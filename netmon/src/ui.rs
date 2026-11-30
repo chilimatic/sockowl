@@ -147,7 +147,10 @@ pub fn draw(f: &mut Frame, app: &mut App, c: &Collector, names: &Names, cap: Opt
                 app.filter
             )
         } else {
-            format!(" q quit  ←→/0-9 view  ↑↓ select  d DNS log  / filter [{}]   newest first, read every 2 s", app.filter)
+            format!(
+                " q quit  ←→/0-9 view  ↑↓ select  d DNS log  b/B/H/P block ip/port/host/program  / filter [{}]   newest first, read every 2 s",
+                app.filter
+            )
         }
     } else if app.tab == Tab::Rules {
         " q quit  ←→/0-9 view  ↑↓ select  d remove rule  t end time 1h/1d/never  P profile  G learn rules  s save to rules file   tmp rules end when the monitor stops".to_string()

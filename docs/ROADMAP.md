@@ -567,6 +567,13 @@ Small, independent features after the firewall core:
   days in `usage-history.json` (once a day). `d` in the Usage tab switches
   to destinations; a bar chart shows the selected row per day. Tested: the
   old single file split into today and history at the first save.
+- **Block from the connection log: done (2026-11-30).** In the Log tab,
+  `b` blocks the remote address of the selected line, `B` its remote port
+  for its protocol, `H` its hostname and `P` its program (exe). Address,
+  port and program toggle like in the Connections and Processes tabs. The
+  host block gets the comment "from the connection log". Only the UI
+  changed: the requests already exist, so the protocol stays 12. Tested:
+  `H` on an example.com line added the host block.
 
 ## Phase 9 – Connection graph
 

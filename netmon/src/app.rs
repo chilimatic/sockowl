@@ -326,6 +326,19 @@ pub struct StreamView {
     pub scroll: usize,
 }
 
+/// The part of a connection log line that a block key blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogBlock {
+    /// The remote address (b).
+    Addr,
+    /// The remote port for the protocol of the line (B).
+    Port,
+    /// The hostname of the remote address (H).
+    Host,
+    /// The program, by its exe (P).
+    Exe,
+}
+
 /// Work the main loop must do after a key press.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
@@ -363,6 +376,8 @@ pub enum Action {
     ScanDevices,
     /// Block the name of the selected DNS log entry.
     BlockDnsName,
+    /// Block a part of the selected connection log line.
+    BlockLogEntry(LogBlock),
     /// Next bandwidth limit of the selected process's exe (off, 1, 5, 20 MB/s).
     CycleLimit,
     /// Wake-on-LAN and port check of the selected device.
@@ -617,6 +632,10 @@ impl App {
                 self.reset_selection();
             }
             Key::Char('b') if self.tab == Tab::Log && self.show_dns => return Some(Action::BlockDnsName),
+            Key::Char('b') if self.tab == Tab::Log => return Some(Action::BlockLogEntry(LogBlock::Addr)),
+            Key::Char('B') if self.tab == Tab::Log && !self.show_dns => return Some(Action::BlockLogEntry(LogBlock::Port)),
+            Key::Char('H') if self.tab == Tab::Log && !self.show_dns => return Some(Action::BlockLogEntry(LogBlock::Host)),
+            Key::Char('P') if self.tab == Tab::Log && !self.show_dns => return Some(Action::BlockLogEntry(LogBlock::Exe)),
             Key::Char('s') if self.tab == Tab::Hosts => return Some(Action::SaveRules),
             Key::Char('H') if self.tab == Tab::Connections => return Some(Action::BlockHostOfRow),
             Key::Char('b') if self.tab == Tab::Connections => return Some(Action::ToggleBlockRemote),
@@ -1216,6 +1235,10 @@ mod tests {
         assert!(!app.editing_host && app.host_input.is_empty());
         app.on_key(Key::Right);
         assert_eq!(app.tab, Tab::Log);
+        assert_eq!(app.on_key(Key::Char('b')), Some(Action::BlockLogEntry(LogBlock::Addr)));
+        assert_eq!(app.on_key(Key::Char('B')), Some(Action::BlockLogEntry(LogBlock::Port)));
+        assert_eq!(app.on_key(Key::Char('H')), Some(Action::BlockLogEntry(LogBlock::Host)));
+        assert_eq!(app.on_key(Key::Char('P')), Some(Action::BlockLogEntry(LogBlock::Exe)));
         app.on_key(Key::Right);
         assert_eq!(app.tab, Tab::Usage);
         app.on_key(Key::Right);

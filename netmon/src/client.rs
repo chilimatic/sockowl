@@ -262,6 +262,14 @@ impl Client {
                     None => Err("no DNS entry selected".into()),
                 }
             }
+            Action::BlockLogEntry(part) => {
+                let rows = app.log_rows();
+                let ids: Vec<_> = rows.iter().map(|(_, id)| id.clone()).collect();
+                match app.selected_in(&ids).map(|i| rows[i].0) {
+                    Some(e) => log_block(e, part),
+                    None => Err("no log line selected".into()),
+                }
+            }
             Action::PickProfile => {
                 // The directory next to the rules file netmond started with.
                 let dir = if self.snap.rules.profiles_dir.is_empty() {
@@ -433,4 +441,66 @@ pub(crate) fn next_limit(now: Option<f64>) -> Option<f64> {
         Some(5.0) => Some(20.0),
         Some(_) => None,
     }
+}
+
+/// The request that blocks one part of a connection log line. Address,
+/// port and program toggle like in the Connections and Processes tabs: a
+/// second key press removes the block rule again.
+fn log_block(e: &crate::connlog::Entry, part: crate::app::LogBlock) -> Result<Request, String> {
+    use crate::app::LogBlock;
+    match part {
+        LogBlock::Addr => Ok(Request::ToggleBlock(BlockTarget::host(e.remote))),
+        LogBlock::Port => {
+            let proto = match e.proto.as_str() {
+                "tcp" => netmon_common::IPPROTO_TCP,
+                "udp" => netmon_common::IPPROTO_UDP,
+                _ => return Err(format!("no port block for protocol {:?}", e.proto)),
+            };
+            match e.port {
+                0 => Err("this line has no port".into()),
+                port => Ok(Request::ToggleBlock(BlockTarget::Port(proto, port))),
+            }
+        }
+        LogBlock::Host if e.host.is_empty() => Err("no hostname known for this line: b blocks its address".into()),
+        LogBlock::Host => Ok(Request::BlockHost { pattern: e.host.clone(), comment: "from the connection log".into() }),
+        LogBlock::Exe if e.exe.is_empty() => Err("exe unknown for this line: b blocks its address".into()),
+        LogBlock::Exe => Ok(Request::ToggleBlock(BlockTarget::Exe(e.exe.clone()))),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn log_block_builds_the_request_for_each_part() {
+    use crate::app::LogBlock;
+    let mut e = crate::connlog::Entry {
+        time: "2026-11-30T10:00:00Z".into(),
+        event: "new".into(),
+        dir: "out".into(),
+        proto: "udp".into(),
+        remote: "192.0.2.7".parse().unwrap(),
+        port: 853,
+        host: "dns.example.com".into(),
+        pid: 42,
+        comm: "curl".into(),
+        exe: "/usr/bin/curl".into(),
+    };
+    assert_eq!(log_block(&e, LogBlock::Addr), Ok(Request::ToggleBlock(BlockTarget::host(e.remote))));
+    assert_eq!(
+        log_block(&e, LogBlock::Port),
+        Ok(Request::ToggleBlock(BlockTarget::Port(netmon_common::IPPROTO_UDP, 853)))
+    );
+    assert_eq!(
+        log_block(&e, LogBlock::Host),
+        Ok(Request::BlockHost { pattern: "dns.example.com".into(), comment: "from the connection log".into() })
+    );
+    assert_eq!(log_block(&e, LogBlock::Exe), Ok(Request::ToggleBlock(BlockTarget::Exe("/usr/bin/curl".into()))));
+    e.host.clear();
+    e.exe.clear();
+    e.port = 0;
+    assert!(log_block(&e, LogBlock::Host).is_err());
+    assert!(log_block(&e, LogBlock::Exe).is_err());
+    assert!(log_block(&e, LogBlock::Port).is_err());
+    e.proto = "icmp".into();
+    e.port = 1;
+    assert!(log_block(&e, LogBlock::Port).is_err());
 }
