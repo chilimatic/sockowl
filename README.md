@@ -419,6 +419,9 @@ and `--no-devices` (no ARP requests and no Devices tab).
 | `w` | Devices | Send a Wake-on-LAN packet to the selected device |
 | `d` | Log | Switch between the connection log and the DNS log |
 | `b` | Log (DNS) | Block the name of the selected DNS answer |
+| `b` `B` | Log | Block the remote address or the remote port of the selected line. A second press removes the block. |
+| `H` | Log | Block the hostname of the selected line |
+| `P` | Log | Block the program (exe) of the selected line. A second press removes the block. |
 | `a` `A` `d` `D` `o` `x` | question window | Answer a question (see [Ask mode](#ask-mode)) |
 | `h` `H` | question window | Allow or deny for 1 hour |
 | `Esc` | question window | Put the questions aside: the tab gets its keys back |
@@ -718,6 +721,19 @@ The Log tab shows the newest 5000 lines of the connection log, newest
 first: time (UTC), event, direction, protocol, remote address, hostname,
 PID and program. Denials are red. `/` filters the lines. The tab reads the
 file every 2 s while it is open.
+
+You can block a destination or a program from a log line. Select the
+line, then push one of these keys:
+
+- `b` blocks the remote address.
+- `B` blocks the remote port for the protocol of the line.
+- `H` blocks the hostname. The host block gets the comment "from the
+  connection log".
+- `P` blocks the program by its exe.
+
+The keys `b`, `B` and `P` toggle like in the Connections and Processes
+tabs. If the same block rule exists, the key removes it. The new rules are
+temporary until you save them with `s` in the Rules or Hosts tab.
 
 `netmond` writes the log to `/var/log/netmon/connections.log`, one JSON
 object per line:
