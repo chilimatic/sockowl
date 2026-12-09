@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/logo.png" width="220" alt="sockowl logo: a knitted sock puppet owl behind a burning brick firewall, in a shield">
+</p>
+
 # sockowl
 
 [![CI](https://github.com/chilimatic/sockowl/actions/workflows/ci.yml/badge.svg)](https://github.com/chilimatic/sockowl/actions/workflows/ci.yml)
