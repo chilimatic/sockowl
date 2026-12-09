@@ -11,6 +11,8 @@ mod collector;
 mod connlog;
 mod daemon;
 mod decode;
+#[cfg(feature = "demo")]
+mod demo;
 mod devices;
 mod dnslog;
 mod engine;
@@ -48,6 +50,8 @@ pub(crate) fn test_fs_lock() -> std::sync::MutexGuard<'static, ()> {
 }
 
 pub use daemon::run as run_daemon;
+#[cfg(feature = "demo")]
+pub use demo::run as run_demo;
 pub use monitor::RulesFileError;
 pub use listupdate::run as run_blocklist_update;
 pub use notify::run as run_notify;
