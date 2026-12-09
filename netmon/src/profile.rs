@@ -52,7 +52,7 @@ impl Profile {
             100.0 * used.as_secs_f64() / wall.as_secs_f64()
         );
         let mut phases = std::mem::take(&mut self.phases);
-        phases.sort_by(|a, b| b.1.cmp(&a.1));
+        phases.sort_by_key(|p| std::cmp::Reverse(p.1));
         for (name, total, calls) in phases {
             eprintln!(
                 "profile:   {name:<22} {:>8.1} ms total {:>6} calls {:>8.2} ms/call {:>5.1} %",

@@ -1,0 +1,74 @@
+name: Release
+
+# Push a tag vX.Y.Z that matches the version in netmon/Cargo.toml. The
+# workflow builds x86_64 and aarch64 on Ubuntu 22.04 (glibc 2.35, so the
+# binaries also run on Debian 12 and newer distributions) and attaches to a
+# GitHub release:
+#   netmon_VERSION_ARCH.deb              Debian, Ubuntu
+#   netmon-VERSION-ARCH-linux.tar.gz     any distribution: sudo tar -xzf ... -C /
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            arch: x86_64
+          - runner: ubuntu-22.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag matches Cargo.toml
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' netmon/Cargo.toml | head -n1)
+          test "v$version" = "$GITHUB_REF_NAME" || { echo "::error::tag $GITHUB_REF_NAME, Cargo.toml $version"; exit 1; }
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: bpf-linker
+      - run: cargo build --release --locked
+      - name: .deb
+        run: sh packaging/deb/build.sh --no-build
+      - name: Tarball
+        run: |
+          stage=target/tarball
+          rm -rf "$stage"
+          sh packaging/install-tree.sh "$PWD" "$stage"
+          tar -czf "target/netmon-$VERSION-${{ matrix.arch }}-linux.tar.gz" --owner=0 --group=0 -C "$stage" usr etc
+      - uses: actions/upload-artifact@v4
+        with:
+          name: netmon-${{ matrix.arch }}
+          path: |
+            target/debian/*.deb
+            target/netmon-*-linux.tar.gz
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: (cd dist && sha256sum * > SHA256SUMS)
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes

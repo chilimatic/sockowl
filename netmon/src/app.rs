@@ -836,7 +836,7 @@ impl App {
             .collect();
         match self.sort {
             Sort::Rate => rows.sort_by(|a, b| (b.tx_rate + b.rx_rate).total_cmp(&(a.tx_rate + a.rx_rate)).then(b.total.cmp(&a.total))),
-            Sort::Total => rows.sort_by(|a, b| b.total.cmp(&a.total)),
+            Sort::Total => rows.sort_by_key(|r| std::cmp::Reverse(r.total)),
             Sort::Process => rows.sort_by(|a, b| a.process.cmp(&b.process).then(a.remote.cmp(&b.remote))),
         }
         rows
@@ -867,7 +867,7 @@ impl App {
         let mut rows: Vec<ProcRow> = by.into_values().filter(|r| self.matches(&[&r.process, &r.pid, &r.user, &r.exe])).collect();
         match self.sort {
             Sort::Rate => rows.sort_by(|a, b| (b.tx_rate + b.rx_rate).total_cmp(&(a.tx_rate + a.rx_rate)).then(b.total.cmp(&a.total))),
-            Sort::Total => rows.sort_by(|a, b| b.total.cmp(&a.total)),
+            Sort::Total => rows.sort_by_key(|r| std::cmp::Reverse(r.total)),
             Sort::Process => rows.sort_by(|a, b| a.process.cmp(&b.process)),
         }
         rows
@@ -889,7 +889,7 @@ impl App {
             .collect();
         match self.sort {
             Sort::Rate => rows.sort_by(|a, b| (b.tx_rate + b.rx_rate).total_cmp(&(a.tx_rate + a.rx_rate)).then(b.total.cmp(&a.total))),
-            Sort::Total => rows.sort_by(|a, b| b.total.cmp(&a.total)),
+            Sort::Total => rows.sort_by_key(|r| std::cmp::Reverse(r.total)),
             Sort::Process => rows.sort_by(|a, b| a.name.cmp(&b.name)),
         }
         rows

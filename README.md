@@ -1,10 +1,24 @@
 # netmon
 
-netmon is a network monitor and a firewall for one Linux host. It runs in a
-terminal. It shows each open connection, the process that owns it, the
-interface it uses, and its upload and download rates. It can block traffic,
-ask before a program connects, name the remote hosts, capture packets, and
-draw the connections as an animated graph.
+[![CI](https://github.com/chilimatic/netmon/actions/workflows/ci.yml/badge.svg)](https://github.com/chilimatic/netmon/actions/workflows/ci.yml)
+
+**See which program talks to whom, and decide if it may.** netmon is an
+eBPF network monitor and per-program firewall for one Linux host, with a
+terminal UI that also works over SSH.
+
+![Connections](docs/screenshots/01-connections.png)
+
+- Every connection with its process, exe, user, interface, hostname, country
+  and upload and download rate.
+- Block a connection, a program, a host or a domain from the UI. Rules are
+  kept in a file and match the program file (device and inode), not its name.
+- Ask mode: a question (in the UI or as a desktop notification) when an
+  unknown program connects out.
+- Packet capture per process, connection or interface, saved as `.pcap`.
+- Traffic history per program and destination, DNS log, LAN devices, and an
+  animated graph of processes and hosts.
+- No kernel module, no netfilter, no BTF or kernel headers needed. Linux 5.17
+  or later.
 
 netmon has two parts:
 
@@ -15,6 +29,74 @@ netmon has two parts:
 
 eBPF is a way to run small, checked programs inside the Linux kernel. netmon
 uses eBPF to see every packet and every socket call without a kernel module.
+
+## Quick start
+
+Install a package:
+
+- Debian, Ubuntu: download `netmon_VERSION_ARCH.deb` from the
+  [releases](https://github.com/chilimatic/netmon/releases) and run
+  `sudo apt install ./netmon_*.deb`.
+- Arch Linux, Manjaro: `cd packaging/arch && makepkg -si` (needs the build
+  toolchain, see [Build](#build)).
+- Any other distribution: download `netmon-VERSION-ARCH-linux.tar.gz` from
+  the releases and run `sudo tar -xzf netmon-*-linux.tar.gz -C /`, then
+  `sudo systemd-sysusers netmon.conf && sudo systemctl daemon-reload`.
+
+Then start the daemon and the UI:
+
+```sh
+sudo usermod -aG netmon "$USER"        # then log out and log in again
+sudo systemctl enable --now netmond
+netmon
+```
+
+Without a rules file, netmon only monitors: nothing is blocked. To try it
+without installing anything, build it and run `sudo ./target/release/netmon
+--local`. See [Install](#install) for the details and [Firewall](#firewall)
+for rules and ask mode.
+
+## Compared with other tools
+
+| Tool | What it is | Difference to netmon |
+|---|---|---|
+| [OpenSnitch](https://github.com/evilsocket/opensnitch) | Interactive application firewall, Go daemon and Qt GUI | Mature and widely packaged. Decides in netfilter (NFQUEUE), uses eBPF only to find the process. Desktop GUI. netmon decides in eBPF (TC and cgroup hooks), runs in a terminal, and also counts traffic and captures packets. |
+| [Portmaster](https://github.com/safing/portmaster) | Application firewall for Windows and Linux, with GUI and DNS filtering | Polished desktop product with DNS-level privacy filters. Uses netfilter on Linux. netmon is Linux only, terminal only, and has no hosted services. |
+| [picosnitch](https://github.com/elesiuta/picosnitch) | Per-program traffic monitor with eBPF and notifications | Monitors only, does not block. |
+| [bandwhich](https://github.com/imsnif/bandwhich), [nethogs](https://github.com/raboof/nethogs) | Bandwidth per process in a terminal | Monitor only. Attribute traffic from `/proc` after the fact, so short connections can be missed. |
+| [Sniffnet](https://github.com/GyulaVoros/sniffnet) | GUI traffic monitor based on pcap | Monitors only, no per-program firewall. |
+
+Pick netmon if you want monitoring, a per-program firewall, ask mode and
+packet capture in one tool that you can use over SSH. Pick OpenSnitch or
+Portmaster if you want a desktop GUI and a longer track record.
+
+## Security model
+
+- `netmond` runs as root, with only the capabilities it needs and a strict
+  systemd sandbox ([systemd unit](#systemd-unit)). The UI never runs as root:
+  it parses untrusted packets and names as your user.
+- Only root and members of group `netmon` can open the socket. A member
+  controls the whole firewall and can capture every packet on the host, so
+  the group is for administrators ([Socket and access](#socket-and-access)).
+- Rules stay in force if `netmond` crashes or restarts, because its eBPF
+  links are pinned. A clean stop removes them. A start never leaves a
+  gap ([Stop and crash](#stop-and-crash)).
+- A lockout guard (loopback, the SSH session and port, DNS to the system
+  resolver, DHCP) is never blocked, so a wrong rule cannot lock you out of
+  a remote host ([Lockout guard](#lockout-guard)).
+- Packets that the parser cannot read pass (fail-open), with one exception
+  for IPv6 header chains ([Decisions](#fail-open-for-errors-lockout-guard-always)).
+- Exe rules control cooperating programs. They do not stop malware that
+  runs as the same user: a copy of a binary, `LD_PRELOAD` or ptrace get
+  around them ([Limits](#firewall-1)).
+
+## How this was built
+
+netmon was written with [Claude Code](https://claude.com/claude-code), an
+AI coding assistant, under human direction and review. The design reviews
+and the fix for each finding are in `docs/REVIEW.md`, `docs/REVIEW2.md`
+and `docs/REVIEW3.md`, and the build order in `docs/ROADMAP.md`. Bug
+reports from real kernels and setups are welcome.
 
 Contents:
 
@@ -200,7 +282,9 @@ interfaces. The section [Counting](#counting) gives the details.
 ## Requirements
 
 - Linux 5.17 or later. The rule table walk uses `bpf_loop`. netmon was
-  tested on 6.18 only.
+  tested by hand on 6.18 and 7.4. CI loads the programs and samples traffic
+  on the kernels of the GitHub Ubuntu 22.04 and 24.04 runners (x86_64 and
+  arm64).
   - On 6.6 and later, the TC programs attach with tcx and run next to other
     tc and tcx programs.
   - Before 6.6, netmon adds a `clsact` qdisc to each interface and attaches
@@ -229,6 +313,24 @@ cargo build --release
 ```
 
 The binaries are `target/release/netmond` and `target/release/netmon`.
+
+### Prebuilt releases
+
+Each release on the
+[releases page](https://github.com/chilimatic/netmon/releases) has, for
+x86_64 and aarch64:
+
+- `netmon_VERSION_ARCH.deb` for Debian and Ubuntu.
+- `netmon-VERSION-ARCH-linux.tar.gz`, the same files for any distribution.
+  It holds only `usr/` and `etc/`. Install it with
+  `sudo tar -xzf netmon-*-linux.tar.gz -C /`, then run
+  `sudo systemd-sysusers netmon.conf && sudo systemctl daemon-reload`.
+  Remove it with the file list from `tar -tzf`.
+- `SHA256SUMS`.
+
+They are built on Ubuntu 22.04 (glibc 2.35) by
+`.github/workflows/release.yml` when a tag `vX.Y.Z` is pushed that matches
+the version in `netmon/Cargo.toml`.
 
 ### Packages
 
@@ -1869,11 +1971,16 @@ Limits of the `/proc` sources:
 
 ### Tests
 
+CI (`.github/workflows/ci.yml`) runs clippy and the tests, then builds the
+eBPF programs and runs `sudo netmon --local --once 3` on several runner
+kernels. A warning on stderr, for example a program that the verifier
+refused, fails the job.
+
 The tests run without root and without the eBPF build:
 
 ```sh
 AYA_BUILD_SKIP=1 cargo test
-AYA_BUILD_SKIP=1 cargo clippy --all-targets
+AYA_BUILD_SKIP=1 cargo clippy --all-targets -- -D warnings
 ```
 
 A binary built with `AYA_BUILD_SKIP=1` has no eBPF object and refuses to

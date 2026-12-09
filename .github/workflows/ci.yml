@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Unit tests and clippy. No eBPF build, no root: AYA_BUILD_SKIP=1.
+  test:
+    runs-on: ubuntu-24.04
+    env:
+      AYA_BUILD_SKIP: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
+  # Full build with the eBPF programs, then a live smoke test as root on
+  # the runner's kernel: the verifier must accept every program, and the
+  # monitor must see traffic.
+  kernel:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-22.04, ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: bpf-linker
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.runner }}
+      - run: cargo build --release --locked
+      - name: Kernel
+        run: uname -a
+      - name: Smoke test (netmon --local --once)
+        run: |
+          # Some traffic to count while the monitor samples.
+          ( for _ in 1 2 3 4 5; do curl -s -o /dev/null https://example.com || true; sleep 0.5; done ) &
+          sudo ./target/release/netmon --local --once 3 > once.out 2> once.err
+          wait
+          echo "--- stdout"; cat once.out
+          echo "--- stderr"; cat once.err
+          # A program that the verifier refused is a warning on stderr.
+          if grep -q 'warning:' once.err; then
+            echo "::error::netmon printed warnings on kernel $(uname -r)"
+            exit 1
+          fi
+          # Header plus at least one connection.
+          test "$(wc -l < once.out)" -ge 2
