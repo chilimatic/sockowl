@@ -1,0 +1,18 @@
+post_install() {
+    cat <<'EOF'
+sockowl is installed. To start the firewall daemon and use the UI without sudo:
+  sudo usermod -aG sockowl "$USER"      (then log out and log in again)
+  sudo cp /usr/share/doc/sockowl/rules.example.toml /etc/sockowl/rules.toml   (optional)
+  sudo systemctl enable --now sockowld
+  sockowl
+Optional: systemctl --user enable --now sockowl-notify   (desktop notifications)
+EOF
+}
+
+post_upgrade() {
+    echo "sockowl: restart the daemon to load the new version: sudo systemctl restart sockowld"
+}
+
+pre_remove() {
+    systemctl disable --now sockowld.service >/dev/null 2>&1 || true
+}

@@ -1,0 +1,3 @@
+# The group that may connect to sockowld's socket (/run/sockowl.sock) and read
+# its connection log and usage files. Add users with: usermod -aG sockowl USER
+g sockowl - -

@@ -51,17 +51,17 @@ jobs:
       - run: cargo build --release --locked
       - name: Kernel
         run: uname -a
-      - name: Smoke test (netmon --local --once)
+      - name: Smoke test (sockowl --local --once)
         run: |
           # Some traffic to count while the monitor samples.
           ( for _ in 1 2 3 4 5; do curl -s -o /dev/null https://example.com || true; sleep 0.5; done ) &
-          sudo ./target/release/netmon --local --once 3 > once.out 2> once.err
+          sudo ./target/release/sockowl --local --once 3 > once.out 2> once.err
           wait
           echo "--- stdout"; cat once.out
           echo "--- stderr"; cat once.err
           # A program that the verifier refused is a warning on stderr.
           if grep -q 'warning:' once.err; then
-            echo "::error::netmon printed warnings on kernel $(uname -r)"
+            echo "::error::sockowl printed warnings on kernel $(uname -r)"
             exit 1
           fi
           # Header plus at least one connection.

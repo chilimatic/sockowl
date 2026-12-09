@@ -1,62 +1,62 @@
-# Arch Linux package of netmon, built from the git repository.
+# Arch Linux package of sockowl, built from the git repository.
 # Build: cd packaging/arch && makepkg -si
 # The eBPF part needs a nightly Rust toolchain and bpf-linker. prepare()
 # installs the nightly toolchain with rustup if it is missing.
-pkgname=netmon-git
+pkgname=sockowl-git
 pkgver=0.1.0.r80.g8832cae
 pkgrel=1
 pkgdesc="eBPF network monitor and per-program firewall with a terminal UI"
 arch=('x86_64' 'aarch64')
-url="https://github.com/chilimatic/netmon"
+url="https://github.com/chilimatic/sockowl"
 license=('MIT OR Apache-2.0')
 depends=('glibc' 'gcc-libs' 'systemd')
 makedepends=('git' 'rustup' 'bpf-linker')
 optdepends=(
-    'libnotify: desktop notifications (netmon-notify)'
+    'libnotify: desktop notifications (sockowl-notify)'
     'curl: GeoIP and block list updates'
     'gzip: GeoIP updates'
 )
-provides=('netmon')
-conflicts=('netmon')
-install=netmon.install
-# NETMON_GIT=file:///path/to/checkout builds a local commit instead.
-source=("netmon::git+${NETMON_GIT:-$url.git}")
+provides=('sockowl')
+conflicts=('sockowl')
+install=sockowl.install
+# SOCKOWL_GIT=file:///path/to/checkout builds a local commit instead.
+source=("sockowl::git+${SOCKOWL_GIT:-$url.git}")
 sha256sums=('SKIP')
 # The eBPF object must not be stripped or built with LTO flags of makepkg.
 options=('!lto' '!debug')
 
 pkgver() {
-    cd netmon
+    cd sockowl
     local v
-    v=$(sed -n 's/^version = "\(.*\)"/\1/p' netmon/Cargo.toml | head -n1)
+    v=$(sed -n 's/^version = "\(.*\)"/\1/p' sockowl/Cargo.toml | head -n1)
     printf '%s.r%s.g%s' "$v" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
 }
 
 prepare() {
-    cd netmon
+    cd sockowl
     rustup toolchain list | grep -q '^nightly' || rustup toolchain install nightly --component rust-src
     rustup component list --toolchain nightly --installed | grep -q '^rust-src' || rustup component add rust-src --toolchain nightly
     cargo fetch --locked
 }
 
 build() {
-    cd netmon
+    cd sockowl
     # makepkg exports RUSTFLAGS for the host; the bpf target must not get
     # them. Only the build path is remapped. makepkg still warns about
-    # $srcdir: the eBPF object in netmond and netmon keeps its source file
+    # $srcdir: the eBPF object in sockowld and sockowl keeps its source file
     # paths in its BTF debug info (aya-build builds it without RUSTFLAGS).
     # They are names only.
-    export RUSTFLAGS="--remap-path-prefix=$srcdir=/usr/src/netmon"
+    export RUSTFLAGS="--remap-path-prefix=$srcdir=/usr/src/sockowl"
     cargo build --release --locked --frozen
 }
 
 check() {
-    cd netmon
-    export RUSTFLAGS="--remap-path-prefix=$srcdir=/usr/src/netmon"
+    cd sockowl
+    export RUSTFLAGS="--remap-path-prefix=$srcdir=/usr/src/sockowl"
     AYA_BUILD_SKIP=1 cargo test --locked --frozen
 }
 
 package() {
-    cd netmon
+    cd sockowl
     sh packaging/install-tree.sh "$PWD" "$pkgdir"
 }
