@@ -270,7 +270,7 @@ fn sni_deny(key: &FlowKey, tgid: u32) {
     let st = ConnState { generation: cfg(CFG_GEN), dir: DIR_OUT, action: ACTION_DENY, exe_known: 1, answered: ANSWER_STICKY, tgid };
     let _ = CONNS.insert(&c, &st, 0);
     if prev != ACTION_DENY {
-        deny_event(&c, tgid);
+        deny_event(&c, tgid, core::ptr::null());
     }
 }
 
@@ -323,16 +323,19 @@ fn ask_event(c: &ConnKey, tgid: u32) -> bool {
 static DENIES: RingBuf = RingBuf::with_byte_size(DENY_RING_BYTES, 0);
 
 /// Sends a deny event. A full ring loses the event: the log misses it,
-/// the verdict does not change.
+/// the verdict does not change. `comm` is the task name, or null from the
+/// TC programs: before Linux 6.10 the verifier refuses
+/// bpf_get_current_comm there, and the current task of a packet is not
+/// its owner anyway.
 #[inline(never)]
-fn deny_event(c: &ConnKey, tgid: u32) {
+fn deny_event(c: &ConnKey, tgid: u32, comm: *const [u8; 16]) {
     let Some(mut e) = DENIES.reserve::<DenyEvent>(0) else { return };
     let ev = e.as_mut_ptr();
     unsafe {
         (*ev).key = *c;
         (*ev).tgid = tgid;
         (*ev)._pad = 0;
-        (*ev).comm = bpf_get_current_comm().unwrap_or([0; 16]);
+        (*ev).comm = if comm.is_null() { [0; 16] } else { *comm };
     }
     e.submit(0);
 }
@@ -517,7 +520,7 @@ fn packet_denied(key: &FlowKey, egress: bool, tgid: u32) -> bool {
     // Only the decision that turns a connection to deny is logged, not each
     // dropped packet.
     if action == ACTION_DENY && dir == DIR_OUT && prev_action != ACTION_DENY {
-        deny_event(&c, tgid);
+        deny_event(&c, tgid, core::ptr::null());
     }
     if action == ACTION_ASK && !ask_event(&c, tgid) {
         return true;
@@ -576,7 +579,8 @@ fn sock_denied(c: &ConnKey, tgid: u32) -> bool {
     // Socket calls are not cached: a program that retries sends one event
     // per try. Userspace logs one line per destination and minute.
     if denied && dir == DIR_OUT {
-        deny_event(c, tgid);
+        let comm = bpf_get_current_comm().unwrap_or([0; 16]);
+        deny_event(c, tgid, &comm);
     }
     denied
 }
