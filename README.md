@@ -166,8 +166,9 @@ example "block this address".
 
 ## Screenshots
 
-Screenshots of a real host. Addresses, MAC addresses, domain names,
-container names and the host name are replaced with made-up values.
+The screenshots show made-up data from `sockowl-demo` (see
+[Screenshots](#screenshots-1)), drawn by the real UI. The Geo column comes
+from the DB-IP Lite files.
 
 ### Connections
 
@@ -240,6 +241,12 @@ The same per destination (`d` in the Usage tab).
 Devices on the local network, with maker, name and open ports.
 
 ![Devices](docs/screenshots/10-devices.png)
+
+### Ask mode
+
+A program without a rule wants to connect: sockowl asks.
+
+![Ask mode](docs/screenshots/11-ask.png)
 
 ## Network diagram
 
@@ -2005,6 +2012,31 @@ the object with `llvm-objdump`. Make sure that:
 After a live start, read `journalctl -u sockowld`. A program that the
 verifier refused shows there as a warning, for example "exec tracking
 off", and sockowld runs on without it.
+
+### Screenshots
+
+`sockowl-demo` stands in for `sockowld`: it serves made-up connections,
+rules, captured packets, logs, usage and devices over the real protocol,
+so the real UI draws them. It is built only with the feature `demo`, and
+the packages do not contain it. `docs/screenshots/screenshots.tape` makes
+every screenshot with [vhs](https://github.com/charmbracelet/vhs):
+
+```sh
+cargo build --release
+cargo build --release -p sockowl --features demo --bin sockowl-demo
+vhs docs/screenshots/screenshots.tape
+```
+
+To look around in the demo yourself:
+
+```sh
+target/release/sockowl-demo /tmp/sockowl-demo &
+target/release/sockowl --socket /tmp/sockowl-demo/demo.sock \
+    --log /tmp/sockowl-demo/connections.log --usage /tmp/sockowl-demo/usage.json
+```
+
+The demo ignores every request: blocking, rules and captures change
+nothing.
 
 ### Without the daemon and without sudo
 
