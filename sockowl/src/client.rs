@@ -285,10 +285,10 @@ impl Client {
             }
             Action::LoadProfile(name) => Ok(Request::LoadProfile(name)),
             Action::Answer(answer) => match &app.ask {
-                Some((p, _)) => match p.selected_dest() {
-                    Some(d) => Ok(Request::Answer { question: p.id, dest: dest_id(d), scope: p.scope, answer }),
-                    None => return None,
-                },
+                Some((p, _)) => {
+                    let d = p.selected_dest()?;
+                    Ok(Request::Answer { question: p.id, dest: dest_id(d), scope: p.scope, answer })
+                }
                 None => return None,
             },
             Action::AskSelect(step) => {

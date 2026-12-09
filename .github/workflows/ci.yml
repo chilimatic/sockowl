@@ -55,10 +55,13 @@ jobs:
         run: |
           # Some traffic to count while the monitor samples.
           ( for _ in 1 2 3 4 5; do curl -s -o /dev/null https://example.com || true; sleep 0.5; done ) &
-          sudo ./target/release/sockowl --local --once 3 > once.out 2> once.err
+          status=0
+          sudo ./target/release/sockowl --local --once 3 > once.out 2> once.err || status=$?
           wait
+          echo "--- exit code: $status"
           echo "--- stdout"; cat once.out
           echo "--- stderr"; cat once.err
+          test "$status" -eq 0
           # A program that the verifier refused is a warning on stderr.
           if grep -q 'warning:' once.err; then
             echo "::error::sockowl printed warnings on kernel $(uname -r)"

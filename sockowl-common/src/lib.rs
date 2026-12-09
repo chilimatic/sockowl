@@ -873,9 +873,7 @@ pub fn parse_packet<S: PacketSource>(s: &S, l3_offset: usize, ethertype: u16) ->
         dport: 0,
         payload: 0,
     };
-    let l4_offset;
-    let has_ports;
-    match ethertype {
+    let (l4_offset, has_ports) = match ethertype {
         ETH_P_IP => {
             let h: [u8; 20] = s.read(l3_offset)?;
             if h[0] >> 4 != 4 {
@@ -890,8 +888,7 @@ pub fn parse_packet<S: PacketSource>(s: &S, l3_offset: usize, ethertype: u16) ->
             p.src[..4].copy_from_slice(&h[12..16]);
             p.dst[..4].copy_from_slice(&h[16..20]);
             let frag_offset = u16::from_be_bytes([h[6], h[7]]) & 0x1fff;
-            l4_offset = l3_offset + ihl;
-            has_ports = frag_offset == 0;
+            (l3_offset + ihl, frag_offset == 0)
         }
         ETH_P_IPV6 => {
             let h: [u8; 40] = s.read(l3_offset)?;
@@ -903,11 +900,10 @@ pub fn parse_packet<S: PacketSource>(s: &S, l3_offset: usize, ethertype: u16) ->
             p.dst.copy_from_slice(&h[24..40]);
             let (proto, off, first) = skip_ipv6_ext(s, h[6], l3_offset + 40);
             p.proto = proto;
-            l4_offset = off;
-            has_ports = first;
+            (off, first)
         }
         _ => return None,
-    }
+    };
     if has_ports && (p.proto == IPPROTO_TCP || p.proto == IPPROTO_UDP)
         && let Some(ports) = s.read::<4>(l4_offset) {
             p.sport = u16::from_be_bytes([ports[0], ports[1]]);
