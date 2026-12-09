@@ -1,8 +1,8 @@
-# netmon
+# sockowl
 
-[![CI](https://github.com/chilimatic/netmon/actions/workflows/ci.yml/badge.svg)](https://github.com/chilimatic/netmon/actions/workflows/ci.yml)
+[![CI](https://github.com/chilimatic/sockowl/actions/workflows/ci.yml/badge.svg)](https://github.com/chilimatic/sockowl/actions/workflows/ci.yml)
 
-**See which program talks to whom, and decide if it may.** netmon is an
+**See which program talks to whom, and decide if it may.** sockowl is an
 eBPF network monitor and per-program firewall for one Linux host, with a
 terminal UI that also works over SSH.
 
@@ -20,65 +20,65 @@ terminal UI that also works over SSH.
 - No kernel module, no netfilter, no BTF or kernel headers needed. Linux 5.17
   or later.
 
-netmon has two parts:
+sockowl has two parts:
 
-- `netmond`, the daemon (a background service). It runs as root, loads the
+- `sockowld`, the daemon (a background service). It runs as root, loads the
   eBPF programs into the kernel and enforces the rules.
-- `netmon`, the user interface. It runs as a normal user and connects to
-  `netmond` over a Unix socket.
+- `sockowl`, the user interface. It runs as a normal user and connects to
+  `sockowld` over a Unix socket.
 
-eBPF is a way to run small, checked programs inside the Linux kernel. netmon
+eBPF is a way to run small, checked programs inside the Linux kernel. sockowl
 uses eBPF to see every packet and every socket call without a kernel module.
 
 ## Quick start
 
 Install a package:
 
-- Debian, Ubuntu: download `netmon_VERSION_ARCH.deb` from the
-  [releases](https://github.com/chilimatic/netmon/releases) and run
-  `sudo apt install ./netmon_*.deb`.
+- Debian, Ubuntu: download `sockowl_VERSION_ARCH.deb` from the
+  [releases](https://github.com/chilimatic/sockowl/releases) and run
+  `sudo apt install ./sockowl_*.deb`.
 - Arch Linux, Manjaro: `cd packaging/arch && makepkg -si` (needs the build
   toolchain, see [Build](#build)).
-- Any other distribution: download `netmon-VERSION-ARCH-linux.tar.gz` from
-  the releases and run `sudo tar -xzf netmon-*-linux.tar.gz -C /`, then
-  `sudo systemd-sysusers netmon.conf && sudo systemctl daemon-reload`.
+- Any other distribution: download `sockowl-VERSION-ARCH-linux.tar.gz` from
+  the releases and run `sudo tar -xzf sockowl-*-linux.tar.gz -C /`, then
+  `sudo systemd-sysusers sockowl.conf && sudo systemctl daemon-reload`.
 
 Then start the daemon and the UI:
 
 ```sh
-sudo usermod -aG netmon "$USER"        # then log out and log in again
-sudo systemctl enable --now netmond
-netmon
+sudo usermod -aG sockowl "$USER"        # then log out and log in again
+sudo systemctl enable --now sockowld
+sockowl
 ```
 
-Without a rules file, netmon only monitors: nothing is blocked. To try it
-without installing anything, build it and run `sudo ./target/release/netmon
+Without a rules file, sockowl only monitors: nothing is blocked. To try it
+without installing anything, build it and run `sudo ./target/release/sockowl
 --local`. See [Install](#install) for the details and [Firewall](#firewall)
 for rules and ask mode.
 
 ## Compared with other tools
 
-| Tool | What it is | Difference to netmon |
+| Tool | What it is | Difference to sockowl |
 |---|---|---|
-| [OpenSnitch](https://github.com/evilsocket/opensnitch) | Interactive application firewall, Go daemon and Qt GUI | Mature and widely packaged. Decides in netfilter (NFQUEUE), uses eBPF only to find the process. Desktop GUI. netmon decides in eBPF (TC and cgroup hooks), runs in a terminal, and also counts traffic and captures packets. |
-| [Portmaster](https://github.com/safing/portmaster) | Application firewall for Windows and Linux, with GUI and DNS filtering | Polished desktop product with DNS-level privacy filters. Uses netfilter on Linux. netmon is Linux only, terminal only, and has no hosted services. |
+| [OpenSnitch](https://github.com/evilsocket/opensnitch) | Interactive application firewall, Go daemon and Qt GUI | Mature and widely packaged. Decides in netfilter (NFQUEUE), uses eBPF only to find the process. Desktop GUI. sockowl decides in eBPF (TC and cgroup hooks), runs in a terminal, and also counts traffic and captures packets. |
+| [Portmaster](https://github.com/safing/portmaster) | Application firewall for Windows and Linux, with GUI and DNS filtering | Polished desktop product with DNS-level privacy filters. Uses netfilter on Linux. sockowl is Linux only, terminal only, and has no hosted services. |
 | [picosnitch](https://github.com/elesiuta/picosnitch) | Per-program traffic monitor with eBPF and notifications | Monitors only, does not block. |
 | [bandwhich](https://github.com/imsnif/bandwhich), [nethogs](https://github.com/raboof/nethogs) | Bandwidth per process in a terminal | Monitor only. Attribute traffic from `/proc` after the fact, so short connections can be missed. |
 | [Sniffnet](https://github.com/GyulaVoros/sniffnet) | GUI traffic monitor based on pcap | Monitors only, no per-program firewall. |
 
-Pick netmon if you want monitoring, a per-program firewall, ask mode and
+Pick sockowl if you want monitoring, a per-program firewall, ask mode and
 packet capture in one tool that you can use over SSH. Pick OpenSnitch or
 Portmaster if you want a desktop GUI and a longer track record.
 
 ## Security model
 
-- `netmond` runs as root, with only the capabilities it needs and a strict
+- `sockowld` runs as root, with only the capabilities it needs and a strict
   systemd sandbox ([systemd unit](#systemd-unit)). The UI never runs as root:
   it parses untrusted packets and names as your user.
-- Only root and members of group `netmon` can open the socket. A member
+- Only root and members of group `sockowl` can open the socket. A member
   controls the whole firewall and can capture every packet on the host, so
   the group is for administrators ([Socket and access](#socket-and-access)).
-- Rules stay in force if `netmond` crashes or restarts, because its eBPF
+- Rules stay in force if `sockowld` crashes or restarts, because its eBPF
   links are pinned. A clean stop removes them. A start never leaves a
   gap ([Stop and crash](#stop-and-crash)).
 - A lockout guard (loopback, the SSH session and port, DNS to the system
@@ -92,7 +92,7 @@ Portmaster if you want a desktop GUI and a longer track record.
 
 ## How this was built
 
-netmon was written with [Claude Code](https://claude.com/claude-code), an
+sockowl was written with [Claude Code](https://claude.com/claude-code), an
 AI coding assistant, under human direction and review. The design reviews
 and the fix for each finding are in `docs/REVIEW.md`, `docs/REVIEW2.md`
 and `docs/REVIEW3.md`, and the build order in `docs/ROADMAP.md`. Bug
@@ -118,9 +118,9 @@ Contents:
 
 ```
  ┌──────────────────────┐                ┌───────────────────────────────────┐
- │ netmon (user)        │  JSON lines    │ netmond (root)                    │
+ │ sockowl (user)       │  JSON lines    │ sockowld (root)                   │
  │  shows the snapshot, │◄──────────────►│  engine: tick every 1 s,          │
- │  decodes packets,    │ /run/netmon.   │  owners, rules, hostnames,        │
+ │  decodes packets,    │ /run/sockowl.  │  owners, rules, hostnames,        │
  │  writes .pcap files  │ sock (0660)    │  questions, capture               │
  └──────────────────────┘                └──────┬───────────────────▲────────┘
           (more UIs can connect)                │ write rules       │ read maps
@@ -155,7 +155,7 @@ call:
   (device and inode), not the path that started it. New threads are not
   recorded: rules look up processes, and thread ids would fill the map.
 
-`netmond` reads the maps once per tick (1 s by default), computes the
+`sockowld` reads the maps once per tick (1 s by default), computes the
 rates, finds the owner of each connection, and sends a snapshot to each
 connected UI. The UI draws the snapshot and sends back requests, for
 example "block this address".
@@ -262,7 +262,7 @@ Devices on the local network, with maker, name and open ports.
              network               encrypted, then sent again on enp5s0
 ```
 
-Where netmon decides about a packet:
+Where sockowl decides about a packet:
 
 - A new connection or UDP send from a local process meets the cgroup hook
   first. If a rule denies it, the call fails with `Operation not permitted`
@@ -275,20 +275,20 @@ Where netmon decides about a packet:
 - Traffic of a container or VM has no socket on the host. Only the TC
   programs see it, on the veth, on the bridge and again on the uplink.
 
-The same packet can cross three interfaces: veth, bridge and uplink. netmon
+The same packet can cross three interfaces: veth, bridge and uplink. sockowl
 shows it on each, but the totals and the graph count only physical
 interfaces. The section [Counting](#counting) gives the details.
 
 ## Requirements
 
-- Linux 5.17 or later. The rule table walk uses `bpf_loop`. netmon was
+- Linux 5.17 or later. The rule table walk uses `bpf_loop`. sockowl was
   tested by hand on 6.18 and 7.4. CI loads the programs and samples traffic
   on the kernels of the GitHub Ubuntu 22.04 and 24.04 runners (x86_64 and
   arm64).
   - On 6.6 and later, the TC programs attach with tcx and run next to other
     tc and tcx programs.
-  - Before 6.6, netmon adds a `clsact` qdisc to each interface and attaches
-    with netlink. The qdisc stays after netmon stops. If nothing else uses
+  - Before 6.6, sockowl adds a `clsact` qdisc to each interface and attaches
+    with netlink. The qdisc stays after sockowl stops. If nothing else uses
     it, remove it with `tc qdisc del dev <iface> clsact`.
 - cgroup v2, mounted at `/sys/fs/cgroup`.
 - The BPF file system at `/sys/fs/bpf`. systemd mounts it.
@@ -312,48 +312,48 @@ Build both binaries:
 cargo build --release
 ```
 
-The binaries are `target/release/netmond` and `target/release/netmon`.
+The binaries are `target/release/sockowld` and `target/release/sockowl`.
 
 ### Prebuilt releases
 
 Each release on the
-[releases page](https://github.com/chilimatic/netmon/releases) has, for
+[releases page](https://github.com/chilimatic/sockowl/releases) has, for
 x86_64 and aarch64:
 
-- `netmon_VERSION_ARCH.deb` for Debian and Ubuntu.
-- `netmon-VERSION-ARCH-linux.tar.gz`, the same files for any distribution.
+- `sockowl_VERSION_ARCH.deb` for Debian and Ubuntu.
+- `sockowl-VERSION-ARCH-linux.tar.gz`, the same files for any distribution.
   It holds only `usr/` and `etc/`. Install it with
-  `sudo tar -xzf netmon-*-linux.tar.gz -C /`, then run
-  `sudo systemd-sysusers netmon.conf && sudo systemctl daemon-reload`.
+  `sudo tar -xzf sockowl-*-linux.tar.gz -C /`, then run
+  `sudo systemd-sysusers sockowl.conf && sudo systemctl daemon-reload`.
   Remove it with the file list from `tar -tzf`.
 - `SHA256SUMS`.
 
 They are built on Ubuntu 22.04 (glibc 2.35) by
 `.github/workflows/release.yml` when a tag `vX.Y.Z` is pushed that matches
-the version in `netmon/Cargo.toml`.
+the version in `sockowl/Cargo.toml`.
 
 ### Packages
 
 `packaging/` builds packages that install the binaries to `/usr/bin`, the
-units to `/usr/lib/systemd` and the group `netmon` with `sysusers.d`. Both
+units to `/usr/lib/systemd` and the group `sockowl` with `sysusers.d`. Both
 need the toolchain above.
 
 - Arch Linux and Manjaro: `cd packaging/arch && makepkg -si` builds the
-  package `netmon-git` from the GitHub repository and installs it. To
-  build a local commit, set `NETMON_GIT=file:///path/to/checkout`.
+  package `sockowl-git` from the GitHub repository and installs it. To
+  build a local commit, set `SOCKOWL_GIT=file:///path/to/checkout`.
 - Debian and Ubuntu: `packaging/deb/build.sh` builds
-  `target/debian/netmon_VERSION_ARCH.deb` with `dpkg-deb`. Install it with
-  `sudo apt install ./target/debian/netmon_*.deb`.
+  `target/debian/sockowl_VERSION_ARCH.deb` with `dpkg-deb`. Install it with
+  `sudo apt install ./target/debian/sockowl_*.deb`.
 
 `packaging/arch/.SRCINFO` is the metadata that the AUR needs. Make it new
 with `makepkg --printsrcinfo > .SRCINFO` after a change of the PKGBUILD.
 
-After the install, add your user to the group `netmon`, log out and in
-again, copy `/usr/share/doc/netmon/rules.example.toml` to
-`/etc/netmon/rules.toml` if you want rules, and run
-`sudo systemctl enable --now netmond`. The optional timers
-(`netmon-geoip.timer`, `netmon-blocklists.timer`) and the user unit
-`netmon-notify.service` are installed, but not enabled.
+After the install, add your user to the group `sockowl`, log out and in
+again, copy `/usr/share/doc/sockowl/rules.example.toml` to
+`/etc/sockowl/rules.toml` if you want rules, and run
+`sudo systemctl enable --now sockowld`. The optional timers
+(`sockowl-geoip.timer`, `sockowl-blocklists.timer`) and the user unit
+`sockowl-notify.service` are installed, but not enabled.
 
 ### Install as a service
 
@@ -361,65 +361,65 @@ With this installation, the rules are in force from boot, also when nobody
 is logged in. Run the commands from the repository directory:
 
 ```sh
-sudo install -o root -g root -m 0755 target/release/netmond target/release/netmon target/release/netmon-notify /usr/local/bin/
-sudo groupadd --system netmon
-sudo usermod -aG netmon "$USER"
-sudo install -d -o root -g root -m 0755 /etc/netmon
-sudo install -o root -g root -m 0644 docs/rules.example.toml /etc/netmon/rules.toml
-sudo install -o root -g root -m 0644 dist/netmond.service /etc/systemd/system/
+sudo install -o root -g root -m 0755 target/release/sockowld target/release/sockowl target/release/sockowl-notify /usr/local/bin/
+sudo groupadd --system sockowl
+sudo usermod -aG sockowl "$USER"
+sudo install -d -o root -g root -m 0755 /etc/sockowl
+sudo install -o root -g root -m 0644 docs/rules.example.toml /etc/sockowl/rules.toml
+sudo install -o root -g root -m 0644 dist/sockowld.service /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable --now netmond
+sudo systemctl enable --now sockowld
 ```
 
 Then log out and log in again, so that your session gets the group
-`netmon`. Start the UI without sudo:
+`sockowl`. Start the UI without sudo:
 
 ```sh
-netmon
+sockowl
 ```
 
 The rules file is optional. `docs/rules.example.toml` sets
 `default = "ask"` and allows common system services. If you do not want ask
 mode, change the line to `default = "allow"` or remove it.
 
-To give options to the daemon, run `sudo systemctl edit netmond` and enter:
+To give options to the daemon, run `sudo systemctl edit sockowld` and enter:
 
 ```ini
 [Service]
 ExecStart=
-ExecStart=/usr/local/bin/netmond --ask
+ExecStart=/usr/local/bin/sockowld --ask
 ```
 
 After a rebuild, install the binaries again and restart the service:
 
 ```sh
-sudo install -o root -g root -m 0755 target/release/netmond target/release/netmon target/release/netmon-notify /usr/local/bin/
-sudo systemctl restart netmond
+sudo install -o root -g root -m 0755 target/release/sockowld target/release/sockowl target/release/sockowl-notify /usr/local/bin/
+sudo systemctl restart sockowld
 ```
 
 A running UI loses its connection at the restart. Start it again.
 
-To remove netmon:
+To remove sockowl:
 
 ```sh
-sudo systemctl disable --now netmond
-sudo rm /etc/systemd/system/netmond.service /usr/local/bin/netmond /usr/local/bin/netmon
+sudo systemctl disable --now sockowld
+sudo rm /etc/systemd/system/sockowld.service /usr/local/bin/sockowld /usr/local/bin/sockowl
 sudo systemctl daemon-reload
 ```
 
 ## Run
 
-netmon has three ways to run:
+sockowl has three ways to run:
 
 | Command | Who | What |
 |---|---|---|
-| `netmon` | member of group `netmon` | UI connected to `netmond` |
-| `sudo netmon --local` | root | Monitor and UI in one process, no daemon |
-| `netmon --once 3` | as above | Samples 3 s, prints the connections as a table, exits |
+| `sockowl` | member of group `sockowl` | UI connected to `sockowld` |
+| `sudo sockowl --local` | root | Monitor and UI in one process, no daemon |
+| `sockowl --once 3` | as above | Samples 3 s, prints the connections as a table, exits |
 
-`netmon` connects to `netmond` if the socket `/run/netmon.sock` exists.
+`sockowl` connects to `sockowld` if the socket `/run/sockowl.sock` exists.
 Otherwise, it runs the monitor in its own process, which needs root. If you
-are not root and the daemon does not run, `netmon` tells you so.
+are not root and the daemon does not run, `sockowl` tells you so.
 
 Options of the monitor:
 
@@ -427,21 +427,21 @@ Options of the monitor:
 |---|---|---|
 | `--interval-ms N` | 1000 | Time between two samples (at least 100) |
 | `--expire-secs N` | 30 | Remove a connection after N s without traffic |
-| `--rules PATH` | `/etc/netmon/rules.toml` | Rules file. A missing default file is not an error. |
+| `--rules PATH` | `/etc/sockowl/rules.toml` | Rules file. A missing default file is not an error. |
 | `--ask` | off | Ask mode: ask before outbound connections that no rule decides |
-| `--guard-port PORT` | 22 for `netmond`, none for `--local` | Local TCP port that no rule can block. Repeat for more, `0` for none. |
+| `--guard-port PORT` | 22 for `sockowld`, none for `--local` | Local TCP port that no rule can block. Repeat for more, `0` for none. |
 
-With a daemon, give these options to `netmond`, not to `netmon`. `netmon`
+With a daemon, give these options to `sockowld`, not to `sockowl`. `sockowl`
 refuses `--rules` and `--ask` when it connects to a daemon.
 
 Options of the UI: `--socket PATH` (another socket), `--local` (no daemon)
 `--log PATH` (the connection log for the Log tab) and `--usage PATH` (the
 usage file for the Usage tab). Options of the daemon: `--socket PATH`,
-`--group NAME` (the group that can connect, default `netmon`), `--log PATH`
-(the connection log, default `/var/log/netmon/connections.log`),
+`--group NAME` (the group that can connect, default `sockowl`), `--log PATH`
+(the connection log, default `/var/log/sockowl/connections.log`),
 `--no-log` (no connection log), `--usage PATH` (the usage file, default
-`/var/lib/netmon/usage.json`), `--no-usage` (no usage count),
-`--devices PATH` (the known devices, default `/var/lib/netmon/devices.json`)
+`/var/lib/sockowl/usage.json`), `--no-usage` (no usage count),
+`--devices PATH` (the known devices, default `/var/lib/sockowl/devices.json`)
 and `--no-devices` (no ARP requests and no Devices tab).
 
 ## The user interface
@@ -449,7 +449,7 @@ and `--no-devices` (no ARP requests and no Devices tab).
 ### Layout
 
 ```
- netmon   ↑ 1.2M/s  ↓ 8.4M/s   flows 213  RULES 4  ASK   <status message>     1
+ sockowl   ↑ 1.2M/s  ↓ 8.4M/s   flows 213  RULES 4  ASK   <status message>     1
  ┌────────────────────────────────────────────────────────────────────────┐
  │ ↓ download (green) above the zero line                                 │   2
  │─────────────────────────────── 120 samples ────────────────────────────│
@@ -496,7 +496,7 @@ and `--no-devices` (no ARP requests and no Devices tab).
 | `B` | Connections | Block or unblock the remote port |
 | `H` | Connections | Block the hostname of the connection (see [Hosts tab](#hosts-tab)) |
 | `b` | Processes | Block or unblock the exe of the process |
-| `Q` | Processes | Turn QUIC (HTTP/3) off or on for the exe: a rule denies its outbound UDP port 443. Browsers then use TCP, where netmon sees the TLS server name. |
+| `Q` | Processes | Turn QUIC (HTTP/3) off or on for the exe: a rule denies its outbound UDP port 443. Browsers then use TCP, where sockowl sees the TLS server name. |
 | `G` | Rules | Suggest allow rules from the connection log (see [Learning mode](#learning-mode)) |
 | `L` | Processes | Bandwidth limit of the exe, both directions: off, 1, 5, 20 MB/s, off (see [Bandwidth limits](#bandwidth-limits)) |
 | `d` | Rules | Remove the selected rule |
@@ -548,7 +548,7 @@ One row per connection and interface.
 | Iface | Interface |
 | State | TCP state from the socket table (`ESTAB`, `LISTEN`, ...), `container`, `nat` or `closed` |
 | ↑ ↓ | Upload and download rate |
-| Total | Bytes in both directions since netmon saw the connection |
+| Total | Bytes in both directions since sockowl saw the connection |
 
 A red row is blocked. The kernel verdict decides the color. If the kernel
 has no verdict yet, the rules decide.
@@ -574,13 +574,13 @@ tell:
 
 | Process | Meaning |
 |---|---|
-| `(forwarded)` | Sent without a socket of this host: container or VM traffic after NAT (until netmon reads the container's tables), or a kernel socket such as WireGuard or NFS |
+| `(forwarded)` | Sent without a socket of this host: container or VM traffic after NAT (until sockowl reads the container's tables), or a kernel socket such as WireGuard or NFS |
 | `(inbound, no socket)` | Only received, nothing sent: scans, packets to closed ports, broadcasts of other hosts |
 | `(closed)` | The socket closed (TIME-WAIT and the like), or its process ended |
 | `(icmp)`, `(ip)` | ICMP or another protocol without ports: no socket to map |
 
 The kernel hooks record the name of the thread that made a socket, for
-example `DNS Resolver #3` of Firefox. netmon shows the name of the
+example `DNS Resolver #3` of Firefox. sockowl shows the name of the
 process instead, from `/proc/<pid>/comm`.
 
 ### Processes tab
@@ -597,7 +597,7 @@ A red row is a process whose exe is blocked.
 
 ### Interfaces tab
 
-One row per interface, with its kind and its traffic since netmon started.
+One row per interface, with its kind and its traffic since sockowl started.
 The box under the table shows the history of the selected interface.
 
 | Kind | Meaning |
@@ -653,11 +653,11 @@ when data changes.
 
 ### Hosts tab
 
-Blocked hostnames. netmon blocks them in two ways:
+Blocked hostnames. sockowl blocks them in two ways:
 
 1. The kernel checks the server name in each TLS ClientHello (see below).
    This applies to host patterns and to block lists.
-2. For host patterns only, netmon also blocks the addresses of the name
+2. For host patterns only, sockowl also blocks the addresses of the name
    (`HOST_BLOCKS`). It learns them only from the answers of a trusted
    resolver: a nameserver of `/etc/resolv.conf`, or a local resolver on
    loopback. This also blocks plain HTTP and QUIC to those addresses.
@@ -678,14 +678,14 @@ users.
   The lockout guard still wins over a host block.
 - A new address makes the kernel decide the open connections again, so an
   open connection to that address is cut too. With host blocks in force,
-  netmond reads the DNS answers every 200 ms. The first packets of a
+  sockowld reads the DNS answers every 200 ms. The first packets of a
   connection that starts right after the DNS answer can pass in that time.
 - An address leaves the block 1 hour after the last answer for the name,
   like the names in the UI.
 - An address block also stops other sites on the same address (a shared
   CDN or front-end address). Use host patterns for names that have their
   own addresses, and block lists for the rest.
-- netmond keeps at most 64 addresses per name and 8192 in total. When the
+- sockowld keeps at most 64 addresses per name and 8192 in total. When the
   total is reached, the oldest address leaves the block.
 
 The kernel also checks the server name (SNI) in each outbound TLS
@@ -718,28 +718,28 @@ address that serves many names.
 
 A host block list is a file with many names, for example the StevenBlack
 hosts file or an OISD list. Each name in a list blocks that name and every
-name below it, like a `*.name` pattern. netmond does not download lists.
+name below it, like a `*.name` pattern. sockowld does not download lists.
 Download them yourself, for example with a systemd timer, then run
-`systemctl reload netmond`.
+`systemctl reload sockowld`.
 
-1. Download a list into `/etc/netmon/lists/`. The file and its directory
+1. Download a list into `/etc/sockowl/lists/`. The file and its directory
    must belong to root and must not be writable by group or others, as the
    rules file:
 
    ```sh
-   sudo install -d -o root -g root -m 0755 /etc/netmon/lists
-   curl -fsSL https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts | sudo tee /etc/netmon/lists/stevenblack.txt > /dev/null
+   sudo install -d -o root -g root -m 0755 /etc/sockowl/lists
+   curl -fsSL https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts | sudo tee /etc/sockowl/lists/stevenblack.txt > /dev/null
    ```
 
-2. Add a section to `/etc/netmon/rules.toml`:
+2. Add a section to `/etc/sockowl/rules.toml`:
 
    ```toml
    [[blocklist]]
-   path = "/etc/netmon/lists/stevenblack.txt"
+   path = "/etc/sockowl/lists/stevenblack.txt"
    comment = "ads and trackers"
    ```
 
-3. Restart netmond: `sudo systemctl restart netmond`.
+3. Restart sockowld: `sudo systemctl restart sockowld`.
 
 - Formats, one entry per line: hosts file (`0.0.0.0 ads.example.com`),
   adblock (`||ads.example.com^`), or one name per line. `#` starts a
@@ -750,7 +750,7 @@ Download them yourself, for example with a systemd timer, then run
 - The Hosts tab shows one row per list with the number of names. A list
   that cannot be read shows its error in yellow. The other rules still
   load.
-- `r` in the Hosts tab and `systemctl reload netmond` (SIGHUP) read every
+- `r` in the Hosts tab and `systemctl reload sockowld` (SIGHUP) read every
   list again. The rules stay.
 - `d` removes the selected list from the running rules. `s` saves the
   rules file without it. The list file stays.
@@ -761,29 +761,29 @@ Optional: automatic updates. Give a list a `url` (https only):
 
 ```toml
 [[blocklist]]
-path = "/etc/netmon/lists/stevenblack.txt"
+path = "/etc/sockowl/lists/stevenblack.txt"
 url = "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts"
 ```
 
-`netmon-blocklist-update` downloads every list with a `url` in the rules
+`sockowl-blocklist-update` downloads every list with a `url` in the rules
 file and in the profiles, over https only, also after a redirect. It runs
 as root, like the GeoIP update, but without capabilities, and it can
-write only `/etc/netmon/lists`. It checks each download with the list parser
+write only `/etc/sockowl/lists`. It checks each download with the list parser
 and replaces the old file only if the download holds at least one name.
 A systemd timer runs it every Sunday, then runs
-`systemctl reload netmond`. Install it from the repository directory:
+`systemctl reload sockowld`. Install it from the repository directory:
 
 ```sh
-sudo install -o root -g root -m 0755 target/release/netmon-blocklist-update /usr/local/bin/
-sudo install -o root -g root -m 0644 dist/netmon-blocklists.service dist/netmon-blocklists.timer /etc/systemd/system/
+sudo install -o root -g root -m 0755 target/release/sockowl-blocklist-update /usr/local/bin/
+sudo install -o root -g root -m 0644 dist/sockowl-blocklists.service dist/sockowl-blocklists.timer /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable --now netmon-blocklists.timer
+sudo systemctl enable --now sockowl-blocklists.timer
 ```
 
-- `sudo systemctl start netmon-blocklists.service` updates at once.
-  `journalctl -u netmon-blocklists.service` shows the result.
-- The service can write only below `/etc/netmon`. Keep the lists there,
-  for example in `/etc/netmon/lists`.
+- `sudo systemctl start sockowl-blocklists.service` updates at once.
+  `journalctl -u sockowl-blocklists.service` shows the result.
+- The service can write only below `/etc/sockowl`. Keep the lists there,
+  for example in `/etc/sockowl/lists`.
 - The same path with two different urls (for example in two profiles) is
   not updated, and the run fails with a message.
 - With `default = "deny"` or `"ask"`, give the download a rule: outbound
@@ -791,12 +791,12 @@ sudo systemctl enable --now netmon-blocklists.timer
 
 Limits:
 
-- A program that uses encrypted DNS (DNS over HTTPS or TLS) gives netmon
+- A program that uses encrypted DNS (DNS over HTTPS or TLS) gives sockowl
   no DNS answer. Its connections are blocked only from their TLS server
   name, which arrives after the TCP handshake.
 - An address can serve many names (CDNs). A blocked name blocks the whole
   address, also for other names on it.
-- Names that a program resolved before netmond started are not known
+- Names that a program resolved before sockowld started are not known
   until the next lookup.
 
 ### Rules tab
@@ -837,7 +837,7 @@ The keys `b`, `B` and `P` toggle like in the Connections and Processes
 tabs. If the same block rule exists, the key removes it. The new rules are
 temporary until you save them with `s` in the Rules or Hosts tab.
 
-`netmond` writes the log to `/var/log/netmon/connections.log`, one JSON
+`sockowld` writes the log to `/var/log/sockowl/connections.log`, one JSON
 object per line:
 
 ```json
@@ -845,18 +845,18 @@ object per line:
 ```
 
 - `new`: the first connection of a program to a destination (address,
-  port, protocol and direction) while `netmond` runs. A flow is logged
+  port, protocol and direction) while `sockowld` runs. A flow is logged
   when its owner is known, or on its second tick without one.
 - `denied`: an outbound connection that a rule, a host block or the
   default denied. The kernel sends one event per denied connection. A
   program that retries gets one line per destination and minute.
 - Inbound denials are not logged, because a port scan would fill the log.
 - `dir` is empty and `pid` is 0 when they are unknown. `exe` is empty if
-  the process exited before `netmond` read it.
+  the process exited before `sockowld` read it.
 - At 10 MB, the file moves to `connections.log.1`, and the old `.1` goes.
-- The file belongs to root and group `netmon`, mode 0640. It shows which
+- The file belongs to root and group `sockowl`, mode 0640. It shows which
   program talks to which host, so only the group can read it.
-- With `sudo netmon --local`, no log is written.
+- With `sudo sockowl --local`, no log is written.
 
 #### DNS log
 
@@ -869,7 +869,7 @@ the result and the DNS server that answered.
   error (`NXDOMAIN`: the name does not exist, `SERVFAIL`, `REFUSED`).
   Errors are yellow.
 - A red line with `blocked:` is a name that a host block or a block list
-  matches. The program got an answer, but `netmond` blocks connections to
+  matches. The program got an answer, but `sockowld` blocks connections to
   its addresses.
 - `b` blocks the name of the selected line (as `a` in the Hosts tab).
 - `/` filters by program, name, type, result or server. Type `blocked` to
@@ -881,8 +881,8 @@ the result and the DNS server that answered.
 - Encrypted DNS (DNS over HTTPS or TLS, for example in a browser) is not
   visible. Answers over TCP (port 53) are logged from their first segment:
   a very large answer shows only the records in that segment.
-- `netmond` keeps the newest 5000 answers in memory only, and sends them
-  to a UI when it connects. A restart of `netmond` clears them.
+- `sockowld` keeps the newest 5000 answers in memory only, and sends them
+  to a UI when it connects. A restart of `sockowld` clears them.
 
 ### Usage tab
 
@@ -899,23 +899,23 @@ registrable domain of the connection's hostname (`whatsapp.net` for
 a bar chart shows the traffic of the selected row per day, for the last
 30 days (or as many as fit).
 
-- `netmond` adds the bytes of each connection to its program: the exe
+- `sockowld` adds the bytes of each connection to its program: the exe
   path, else the process name, `container:<name>/<process>` for a
   container, or `(unknown)`.
 - It counts the interfaces that the header counts (the physical ones), so
   traffic that passes a bridge, a veth and the uplink counts once.
-- Days are local dates. `netmond` keeps 400 days, at most 2000 programs
+- Days are local dates. `sockowld` keeps 400 days, at most 2000 programs
   and 1000 destinations per day. More add up in `(other programs)` and
   `(other destinations)`.
-- `netmond` writes today to `/var/lib/netmon/usage.json` every 60 s and
+- `sockowld` writes today to `/var/lib/sockowl/usage.json` every 60 s and
   when it stops. The older days are in `usage-history.json` next to it,
   written once a day, so the large part is not written every minute. Both
-  files belong to root and group `netmon`, mode 0640. A crash loses at
+  files belong to root and group `sockowl`, mode 0640. A crash loses at
   most the last minute.
 - The destinations of 400 days are readable by every member of the group
-  `netmon`, as the connection log is. Give the group only to users who
+  `sockowl`, as the connection log is. Give the group only to users who
   may see the traffic of all users of the host.
-- With `sudo netmon --local`, no usage is counted.
+- With `sudo sockowl --local`, no usage is counted.
 
 ### Devices tab
 
@@ -961,12 +961,12 @@ IP column.
   (the router often knows the DHCP names). Many devices answer neither.
 - `(router)` marks a default gateway of the host, `(this host)` the host
   itself.
-- `netmond` keeps the known devices in `/var/lib/netmon/devices.json`
-  (root, group `netmon`, 0640) and writes it every 60 s and when it
+- `sockowld` keeps the known devices in `/var/lib/sockowl/devices.json`
+  (root, group `sockowl`, 0640) and writes it every 60 s and when it
   stops. `new_device = true` in `[alerts]` sends an alert for each device
   that is not in the file (see [Alerts](#alerts)).
 - Some managed networks report ARP sweeps as a scan. On such a network,
-  start `netmond --no-devices`. Discovery is on by default. `r` starts a
+  start `sockowld --no-devices`. Discovery is on by default. `r` starts a
   scan at most once per minute.
 - One MAC address can use several IPv4 addresses (a second address, a
   Wi-Fi extender that uses one MAC for its clients). The IP column shows
@@ -981,18 +981,18 @@ IP column.
 With the free DB-IP Lite databases, the Connections tab gets the column
 `Geo (DB-IP)`, for example `DE AS3320 Deutsche Telekom AG`. The detail
 line shows it too, and `/` filters by it. The UI reads the files, so
-netmond does not need them, and netmon sends no address anywhere.
+sockowld does not need them, and sockowl sends no address anywhere.
 
-Download the two files once a month into `/var/lib/netmon/`. Replace
+Download the two files once a month into `/var/lib/sockowl/`. Replace
 `2026-11` with the current year and month:
 
 ```sh
 for db in country asn; do
-  curl -fsSL "https://download.db-ip.com/free/dbip-$db-lite-2026-11.mmdb.gz" | gunzip | sudo tee /var/lib/netmon/dbip-$db-lite.mmdb > /dev/null
+  curl -fsSL "https://download.db-ip.com/free/dbip-$db-lite-2026-11.mmdb.gz" | gunzip | sudo tee /var/lib/sockowl/dbip-$db-lite.mmdb > /dev/null
 done
 ```
 
-Then start `netmon` again. `--geoip DIR` reads the files from another
+Then start `sockowl` again. `--geoip DIR` reads the files from another
 directory.
 
 Optional: a systemd timer does the download on the 5th of each month.
@@ -1002,19 +1002,19 @@ both files are MaxMind DB files before it replaces the old ones. Install
 it from the repository directory:
 
 ```sh
-sudo install -o root -g root -m 0755 dist/netmon-geoip-update /usr/local/bin/
-sudo install -o root -g root -m 0644 dist/netmon-geoip.service dist/netmon-geoip.timer /etc/systemd/system/
+sudo install -o root -g root -m 0755 dist/sockowl-geoip-update /usr/local/bin/
+sudo install -o root -g root -m 0644 dist/sockowl-geoip.service dist/sockowl-geoip.timer /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable --now netmon-geoip.timer
+sudo systemctl enable --now sockowl-geoip.timer
 ```
 
-- `sudo systemctl start netmon-geoip.service` updates at once.
-  `journalctl -u netmon-geoip.service` shows the result. A `404` line for
+- `sudo systemctl start sockowl-geoip.service` updates at once.
+  `journalctl -u sockowl-geoip.service` shows the result. A `404` line for
   the current month is normal early in the month.
-- A running `netmon` keeps the old data until you start it again.
+- A running `sockowl` keeps the old data until you start it again.
 - With `default = "deny"` or `"ask"`, give the download a rule: outbound
   TCP 443 for `/usr/bin/curl` to `download.db-ip.com`.
-- To remove the timer: `sudo systemctl disable --now netmon-geoip.timer`,
+- To remove the timer: `sudo systemctl disable --now sockowl-geoip.timer`,
   then delete the three files.
 
 - Private, loopback, link-local, multicast and CGNAT addresses get no
@@ -1028,25 +1028,25 @@ sudo systemctl enable --now netmon-geoip.timer
 
 ## Hostnames
 
-The Remote column shows a hostname where netmon knows one, for example
-`example.com:443`. netmon gets names from two sources:
+The Remote column shows a hostname where sockowl knows one, for example
+`example.com:443`. sockowl gets names from two sources:
 
 - TLS (`name from tls`). This is the server name (SNI) that the client sent
   in its TLS ClientHello on this connection. It has priority over DNS,
   because one address can serve many names and SNI tells which name this
   connection asked for. It also works when DNS is encrypted.
 - DNS (`name from dns`). The kernel passes each DNS answer (UDP from port
-  53, on every interface) to netmon. With rules in force, it passes only
+  53, on every interface) to sockowl. With rules in force, it passes only
   answers that the rules let through and that belong to a query this host
   sent (an outbound connection to that server and port). Thus a remote
   host cannot put a trusted name on its address with an unasked answer.
   Answers on loopback come from a local resolver and always count. Each A or AAAA address gets the name
   that was asked, not the CDN name behind a CNAME. A name stays for 1 hour
-  after the last answer. netmon keeps up to 4096 names.
+  after the last answer. sockowl keeps up to 4096 names.
 
 Limits:
 
-- netmon sees only DNS answers that arrive while it runs. A connection that
+- sockowl sees only DNS answers that arrive while it runs. A connection that
   opened before shows its address until the next lookup of that name.
 - Encrypted DNS (DNS over TLS or HTTPS) gives no DNS names. SNI still names
   the TLS connections.
@@ -1057,7 +1057,7 @@ Limits:
   `cloudflare-ech.com`.
 - A browser ClientHello is about 1.8 KB and can use two TCP segments. The
   kernel copies up to 4 KiB per packet, and otherwise also copies the next
-  segment of the connection. netmon joins both.
+  segment of the connection. sockowl joins both.
 - DNS and TLS packets come from the network. The parsers test the bounds of
   every read and stop at malformed data. Names are cleaned of control and bidi
   characters before the terminal shows them.
@@ -1117,7 +1117,7 @@ How a deny works:
 - A rule path can go through a symlink, for example `/usr/sbin/x` where
   `/usr/sbin` is a link to `/usr/bin`. The kernel compares the file, and
   the `/proc` scan also accepts the real path.
-- After a package update the exe is a new file. netmon reads the device
+- After a package update the exe is a new file. sockowl reads the device
   and inode of each exe again at each `/proc` scan, every 10 ticks.
 
 ### Lockout guard
@@ -1125,15 +1125,15 @@ How a deny works:
 These are never blocked, whatever the rules say:
 
 - loopback
-- the SSH session that `netmon --local` started from (`SSH_CONNECTION`):
+- the SSH session that `sockowl --local` started from (`SSH_CONNECTION`):
   TCP to and from that address and port
-- inbound and outbound TCP on the guarded local ports: `netmond` guards
+- inbound and outbound TCP on the guarded local ports: `sockowld` guards
   port 22 (sshd), so that no rule can lock out a remote admin. Change it
   with `--guard-port PORT` (repeat for more ports, `0` for none).
 - outbound DNS (UDP and TCP to port 53) to the name servers in
   `/etc/resolv.conf`, and the answers. Inbound packets from a name server
   are not guarded: a host that fakes the address of the name server gets
-  no free pass through the inbound rules. netmon reads
+  no free pass through the inbound rules. sockowl reads
   `/etc/resolv.conf` again every 5 ticks, so a new name server after a
   network change is guarded.
 - the DHCP and DHCPv6 client: local UDP port 68 with server port 67, local
@@ -1156,7 +1156,7 @@ upstream server of a local resolver (systemd-resolved) and NTP.
 
 ### Rules file
 
-At start, the monitor loads `/etc/netmon/rules.toml` or the file given with
+At start, the monitor loads `/etc/sockowl/rules.toml` or the file given with
 `--rules PATH`. Rules keep the order of the file. Rules made in the UI go on
 top.
 
@@ -1227,7 +1227,7 @@ Learning mode helps to change the default action from `allow` to `deny` or
 `ask` without breaking programs. It suggests allow rules for the
 connections that the programs made.
 
-1. Run `netmond` with the default `allow` and the connection log on for
+1. Run `sockowld` with the default `allow` and the connection log on for
    some days.
 2. Press `G` in the Rules tab. The TUI reads the connection log
    (`connections.log` and `connections.log.1`) and lists the suggestions,
@@ -1237,7 +1237,7 @@ connections that the programs made.
 4. Press `Enter`. The picked rules go to the end of the rule table, after
    the blocks.
 5. Press `s` to save the rules. Then set `default = "deny"` (or `"ask"`)
-   in the rules file and restart `netmond`.
+   in the rules file and restart `sockowld`.
 
 How the suggestions are made:
 
@@ -1301,15 +1301,15 @@ comment = "games"
 ### Rule profiles
 
 A rule profile is a second rules file, for example one for home and one
-for work. Each profile is a file `/etc/netmon/profiles/<name>.toml` in the
+for work. Each profile is a file `/etc/sockowl/profiles/<name>.toml` in the
 format of the rules file. The name has lower-case letters, digits, `-` and
-`_`. The profile `default` is the rules file that netmond started with.
+`_`. The profile `default` is the rules file that sockowld started with.
 
 1. Write a profile, for example from the current rules file:
 
    ```sh
-   sudo install -d -o root -g root -m 0755 /etc/netmon/profiles
-   sudo cp /etc/netmon/rules.toml /etc/netmon/profiles/work.toml
+   sudo install -d -o root -g root -m 0755 /etc/sockowl/profiles
+   sudo cp /etc/sockowl/rules.toml /etc/sockowl/profiles/work.toml
    ```
 
 2. In the Rules tab, press `P`, select the profile, and press `Enter`.
@@ -1319,13 +1319,13 @@ format of the rules file. The name has lower-case letters, digits, `-` and
   current ones. A profile without `[alerts]` turns the alerts off.
   Temporary rules (`tmp`) stay.
 - The profiles are in the directory `profiles` next to the rules file
-  that netmond started with (`--rules`), and `P` lists that directory.
+  that sockowld started with (`--rules`), and `P` lists that directory.
 - If the profile file has an error, nothing changes, and the status line
   names the error.
 - `s` saves into the active profile. The header shows `PROFILE <name>`.
-- netmond writes the name of the active profile to `/etc/netmon/profile`
-  and loads that profile at the next start. With `--rules PATH`, netmond
-  starts with that file and ignores `/etc/netmon/profile`. The profile
+- sockowld writes the name of the active profile to `/etc/sockowl/profile`
+  and loads that profile at the next start. With `--rules PATH`, sockowld
+  starts with that file and ignores `/etc/sockowl/profile`. The profile
   `default` removes the file.
 - Profile files have the checks of the rules file: they must belong to
   root and must not be writable by group or others.
@@ -1337,7 +1337,7 @@ or UDP connection that no rule decides. There is one question per program.
 The question lists all waiting connections of the program by destination:
 
 ```
-┌ netmon asks ─────────────────────────────────────────────────────────┐
+┌ sockowl asks ─────────────────────────────────────────────────────────┐
 │firefox (pid 4242, user j)   exe /usr/lib/firefox/firefox              │
 │wants 12 connections to 3 destinations:                                │
 │> example.com (93.184.215.14)  tcp 443  ×9                             │
@@ -1395,9 +1395,9 @@ The question lists all waiting connections of the program by destination:
 
 ### Desktop notifications
 
-`netmon-notify` shows each question as a desktop notification, also when
-no UI is open. It runs as your user, connects to `netmond` like the UI,
-and needs the group `netmon` and `notify-send` (libnotify 0.8 or later).
+`sockowl-notify` shows each question as a desktop notification, also when
+no UI is open. It runs as your user, connects to `sockowld` like the UI,
+and needs the group `sockowl` and `notify-send` (libnotify 0.8 or later).
 The notification shows the program and up to 3 destinations. It has 4
 buttons:
 
@@ -1413,7 +1413,7 @@ buttons:
 - When the question goes away (an answer in a UI, or the 30 s timeout),
   a short notification replaces it.
 - If the notification server shows no buttons, answer in the UI.
-- When `netmond` restarts, the notifier connects again within 5 s.
+- When `sockowld` restarts, the notifier connects again within 5 s.
 - A program that opens a port other hosts can reach also gets a
   notification (see [New listeners](#new-listeners)). `--no-listeners`
   turns these off.
@@ -1421,15 +1421,15 @@ buttons:
 Install it as a systemd user service, from the repository directory:
 
 ```sh
-sudo install -o root -g root -m 0755 target/release/netmon-notify /usr/local/bin/
-install -D -m 0644 dist/netmon-notify.service ~/.config/systemd/user/netmon-notify.service
+sudo install -o root -g root -m 0755 target/release/sockowl-notify /usr/local/bin/
+install -D -m 0644 dist/sockowl-notify.service ~/.config/systemd/user/sockowl-notify.service
 systemctl --user daemon-reload
-systemctl --user enable --now netmon-notify
+systemctl --user enable --now sockowl-notify
 ```
 
 ### Alerts
 
-`netmond` can send four kinds of alerts. All are off until the rules file
+`sockowld` can send four kinds of alerts. All are off until the rules file
 (or the active profile) has an `[alerts]` table. Put it after the
 `default` line, before the first `[[rule]]`:
 
@@ -1438,46 +1438,46 @@ systemctl --user enable --now netmon-notify
 rate_mb = 50          # a program above 50 MB/s (up and down together)
 rate_seconds = 10     # for this many seconds in a row (default 10)
 new_country = true    # a program connects to a country it never used
-new_device = true     # a device that netmond never saw joins a LAN
+new_device = true     # a device that sockowld never saw joins a LAN
 device_changes = true # a known device changes its address, goes offline or comes back
 ```
 
-An alert goes to the journal (`netmond: alert: ...`), the UI status line
-(`ALERT: ...`) and `netmon-notify` (`--no-alerts` turns these off).
+An alert goes to the journal (`sockowld: alert: ...`), the UI status line
+(`ALERT: ...`) and `sockowl-notify` (`--no-alerts` turns these off).
 
 - Rate: the traffic of all connections of a program on the counted
   interfaces. One alert per program every 10 minutes at most.
 - New country: the country comes from the DB-IP file (see
   [Country and network owner](#country-and-network-owner)). Without it,
-  no country alert is possible. `netmond` keeps the pairs of program and
-  country in `/var/lib/netmon/countries.json` (root, group `netmon`,
+  no country alert is possible. `sockowld` keeps the pairs of program and
+  country in `/var/lib/sockowl/countries.json` (root, group `sockowl`,
   0640), so a restart does not alert again.
 - Without that file, the first 10 minutes only learn. A desktop reaches
   dozens of countries in its first minutes, and every one would alert.
 - At most 5 country alerts per tick. Further new pairs are remembered
   without an alert.
 - Each program is the exe, or the process name if the process exited
-  before `netmond` read it. Then one program can show under two names.
-- With `new_country`, netmond reads the two DB-IP files into memory
+  before `sockowld` read it. Then one program can show under two names.
+- With `new_country`, sockowld reads the two DB-IP files into memory
   (about 18 MB).
-- New device: a MAC address that is not in `/var/lib/netmon/devices.json`
+- New device: a MAC address that is not in `/var/lib/sockowl/devices.json`
   (see [Devices tab](#devices-tab)). Without that file, the first 2
   minutes only learn. The host itself never alerts.
 - `device_changes = true`: a known device uses a new IPv4 address, goes
-  offline (not seen for 15 minutes) or comes back. While netmond learns
+  offline (not seen for 15 minutes) or comes back. While sockowld learns
   (the first 2 minutes without a devices file), these alerts wait. Phones sleep often and
   then cause many of these alerts.
 
 ### New listeners
 
-When a program binds a port that other hosts can reach, `netmond` writes
+When a program binds a port that other hosts can reach, `sockowld` writes
 `new listener: python3 (pid 7, /usr/bin/python3.14) on tcp 0.0.0.0:8000`
 to the journal. The UI shows the line in the status line, and
-`netmon-notify` shows a notification.
+`sockowl-notify` shows a notification.
 
 - The kernel's bind hooks record each bound socket. The bound sockets at
   start are the baseline: only binds after it are new.
-- Each program, protocol and port is reported once while `netmond` runs.
+- Each program, protocol and port is reported once while `sockowld` runs.
 - Left out: loopback and multicast addresses, and UDP ports in the
   ephemeral range (`/proc/sys/net/ipv4/ip_local_port_range`), because
   those are client sockets.
@@ -1488,7 +1488,7 @@ to the journal. The UI shows the line in the status line, and
 ## Packet capture
 
 Select a row in Connections, Processes or Interfaces and press `Enter`.
-netmon opens the Capture tab and shows:
+sockowl opens the Capture tab and shows:
 
 - the packet list: number, time since start, direction (↑ out, ↓ in),
   interface, source, destination, protocol, length and a summary (TCP
@@ -1523,7 +1523,7 @@ text, over the whole screen: the client (the side that sent the SYN) in
 red, the server in blue. `↑` `↓` `PgUp` `PgDn` `Home` `End` scroll, `Esc`
 closes.
 
-- netmon puts the segments of each direction together in the order they
+- sockowl puts the segments of each direction together in the order they
   arrived. A retransmitted byte shows once.
 - A hole shows as `[N bytes from the client missing: not captured]`: a
   packet the capture lost, a packet from before the capture started, or
@@ -1539,9 +1539,9 @@ closes.
   missing.
 - The kernel copies the first 1500 bytes of each packet and records the
   original length. The UI keeps up to 20 000 packets and drops the oldest.
-- `s` writes `netmon-<unix time>.pcap` to the directory where you started
-  `netmon`. Wireshark and `tcpdump -r` read it. The file has mode 0600 and
-  belongs to you. netmon never overwrites a file and does not follow a
+- `s` writes `sockowl-<unix time>.pcap` to the directory where you started
+  `sockowl`. Wireshark and `tcpdump -r` read it. The file has mode 0600 and
+  belongs to you. sockowl never overwrites a file and does not follow a
   symlink at that name.
 - Devices without a link layer (tun, wireguard) get a dummy Ethernet header
   with zero MAC addresses. Thus all packets of a capture have one pcap link
@@ -1556,16 +1556,16 @@ closes.
 
 ### Socket and access
 
-`netmond` listens on `/run/netmon.sock`. The socket belongs to `root:netmon`
+`sockowld` listens on `/run/sockowl.sock`. The socket belongs to `root:sockowl`
 and has mode 0660. The daemon also identifies each client with `SO_PEERCRED`
 and `SO_PEERGROUPS`: only root and members of the group can connect. If the
 group does not exist, only root can connect.
 
-Membership in group `netmon` gives full control of the firewall and of the
+Membership in group `sockowl` gives full control of the firewall and of the
 capture. A member can:
 
 1. Add and remove every rule, also the rules of the rules file, and save
-   them to `/etc/netmon/rules.toml`.
+   them to `/etc/sockowl/rules.toml`.
 2. Change the default action.
 3. Answer every question.
 4. Capture the packets of every interface, `lo` included, and of every
@@ -1573,7 +1573,7 @@ capture. A member can:
 
 Thus give the group only to users who are allowed to administer the host.
 
-The protocol is one JSON object per line (`netmon/src/proto.rs`):
+The protocol is one JSON object per line (`sockowl/src/proto.rs`):
 
 1. The client sends `Hello` with the protocol version.
 2. The daemon answers with `Hello` (version, tick interval, start
@@ -1599,40 +1599,40 @@ questions and the capture itself are shared.
 
 ### Stop and crash
 
-- A clean stop (`systemctl stop netmond`, `SIGTERM`, `Ctrl-C`) removes the
+- A clean stop (`systemctl stop sockowld`, `SIGTERM`, `Ctrl-C`) removes the
   socket and all programs. No rule is in force after a clean stop.
-- `SIGHUP` does not stop `netmond`. It writes a line to the journal, and the
+- `SIGHUP` does not stop `sockowld`. It writes a line to the journal, and the
   rules stay.
-- `systemctl restart netmond` keeps the rules in force. The stopping
-  netmond asks systemd (`systemctl list-jobs`) whether a restart job runs.
+- `systemctl restart sockowld` keeps the rules in force. The stopping
+  sockowld asks systemd (`systemctl list-jobs`) whether a restart job runs.
   If so, it leaves its pinned programs attached, as after a crash. The new
-  netmond loads its programs and the rules file next to them (about 3 s)
+  sockowld loads its programs and the rules file next to them (about 3 s)
   and only then detaches the old ones. Rules that were not saved are lost.
-  A restart that `netmond` does not run as a systemd service (or a stop
+  A restart that `sockowld` does not run as a systemd service (or a stop
   of the service) removes the rules.
-- The addresses of blocked names go to `/var/lib/netmon/host-addrs.json`
+- The addresses of blocked names go to `/var/lib/sockowl/host-addrs.json`
   at each stop and come back at the start, if they are less than 1 hour
   old and a host pattern still blocks the name. A program that cached its
   DNS answer sends no new answer to learn them from.
 
-`netmond` pins its links under `/sys/fs/bpf/netmon`: the TC links per
+`sockowld` pins its links under `/sys/fs/bpf/sockowl`: the TC links per
 interface, the cgroup hooks and the tracepoints. A pinned link stays
 attached when the process ends, and it keeps its program and maps. Thus if
-`netmond` crashes or gets `kill -9`, the last rules stay in force:
+`sockowld` crashes or gets `kill -9`, the last rules stay in force:
 
 - Blocks and the default action stay. In ask mode, nobody answers, and new
   outbound connections that no rule decides are dropped.
 - Rules that were not saved also stay until the next start.
 - Counting and hostnames stop, because nothing reads the maps.
 - An interface that comes up in this time (VPN, container veth) gets no
-  programs until `netmond` runs again, 2 s later with systemd.
+  programs until `sockowld` runs again, 2 s later with systemd.
 
-systemd starts `netmond` again 2 s after a crash (`Restart=on-failure`).
+systemd starts `sockowld` again 2 s after a crash (`Restart=on-failure`).
 The start keeps the old rules in force until the new ones are ready:
 
-1. `netmond` makes sure that no other `netmond` runs.
+1. `sockowld` makes sure that no other `sockowld` runs.
 2. It attaches the new programs and pins them in
-   `/sys/fs/bpf/netmon-new`. The old programs stay attached. A packet then
+   `/sys/fs/bpf/sockowl-new`. The old programs stay attached. A packet then
    passes only if the old and the new programs both allow it.
 3. It writes the guard, the rules file and the default action.
 4. It reads the open sockets and their processes from `/proc` once. It
@@ -1640,12 +1640,12 @@ The start keeps the old rules in force until the new ones are ready:
    were open before the start keep their process and their direction, and
    exe rules still apply to them.
 5. It removes the old pins, and the old programs detach. Then it renames
-   `netmon-new` to `netmon`.
+   `sockowl-new` to `sockowl`.
 
-If the rules file has an error, `netmond` stops at step 3 with exit code 78.
+If the rules file has an error, `sockowld` stops at step 3 with exit code 78.
 The old pins, and with them the old rules, stay in force. systemd does not
-restart `netmond` on exit code 78 (`RestartPreventExitStatus=78`). Correct
-the file, then start `netmond`. On the first start after a reboot no old
+restart `sockowld` on exit code 78 (`RestartPreventExitStatus=78`). Correct
+the file, then start `sockowld`. On the first start after a reboot no old
 pins exist: no rule is in force until the file is correct.
 
 On kernels before 6.6, TC programs are netlink filters and cannot be pinned.
@@ -1655,16 +1655,16 @@ removes them on each interface right before it attaches the new ones.
 To remove the rules of a crashed daemon without a new start:
 
 ```sh
-sudo rm -r /sys/fs/bpf/netmon
+sudo rm -r /sys/fs/bpf/sockowl
 ```
 
-`sudo ls /sys/fs/bpf/netmon` and `sudo bpftool link list` show what is
-pinned. The local mode (`netmon --local`) pins nothing. When it ends, its
+`sudo ls /sys/fs/bpf/sockowl` and `sudo bpftool link list` show what is
+pinned. The local mode (`sockowl --local`) pins nothing. When it ends, its
 rules end.
 
 ### systemd unit
 
-`dist/netmond.service`:
+`dist/sockowld.service`:
 
 - starts before `network-pre.target`, so the rules apply before the
   network comes up
@@ -1677,16 +1677,16 @@ rules end.
   ARP requests of the Devices tab). Kernels before 5.8 also
   need `CAP_SYS_ADMIN`.
 - runs with `ProtectSystem=strict`. Only `/run`, `/sys/fs/bpf` and
-  `/etc/netmon` (for `s` in the Rules tab) are writable.
+  `/etc/sockowl` (for `s` in the Rules tab) are writable.
 - has a system call filter (`@system-service`, `bpf`, `perf_event_open`),
   `RestrictAddressFamilies`, `MemoryMax=1G`, `TasksMax=64` and the other
   `Protect*` and `Restrict*` settings in the file.
 
-The log is in the journal: `journalctl -u netmond`.
+The log is in the journal: `journalctl -u sockowld`.
 
 ### Profiling
 
-`NETMON_PROFILE=1` makes `netmond` (or `netmon --local`) write the CPU use
+`SOCKOWL_PROFILE=1` makes `sockowld` (or `sockowl --local`) write the CPU use
 and the time of each step of the monitor loop to stderr every 30 s.
 
 ## Decisions
@@ -1698,17 +1698,17 @@ fixed each finding. `docs/ROADMAP.md` has the phases and the commits.
 
 ### eBPF with aya, Linux only
 
-netmon must see every packet and every socket call, at the moment they
+sockowl must see every packet and every socket call, at the moment they
 happen. eBPF does this without a kernel module. aya lets the kernel
 programs and the user space program share one language (Rust) and one set
-of types (`netmon-common`).
+of types (`sockowl-common`).
 
 ### TC programs for packets, cgroup hooks for sockets
 
 TC programs see every packet on every interface, also forwarded and
 container traffic. They do not know the process. The cgroup socket hooks
 know the process and see each `connect` and `sendmsg` before a packet
-exists. netmon uses both. The hooks give the owner and refuse new
+exists. sockowl uses both. The hooks give the owner and refuse new
 connections early. TC counts bytes and drops what has no socket. Kprobes
 were not used, because they need kernel structure offsets (CO-RE) that aya
 does not give in a stable way.
@@ -1716,7 +1716,7 @@ does not give in a stable way.
 ### Pass to the next program
 
 An allowed packet returns `TC_ACT_UNSPEC`, not `TC_ACT_OK`. Under tcx,
-`TC_ACT_OK` ends the chain, and tools attached after netmon (Cilium,
+`TC_ACT_OK` ends the chain, and tools attached after sockowl (Cilium,
 other monitors) then never run.
 
 ### Owner identity is the exe file, not the process name
@@ -1730,7 +1730,7 @@ can never point to another exe.
 At `exec`, the kernel program reads the file of the new program
 (`current->mm->exe_file`) and looks up its device and inode in
 `EXE_INODES`. A relative path, `..`, a symlink or `execveat` thus match.
-aya gives no stable CO-RE, so netmon reads the struct offsets from the
+aya gives no stable CO-RE, so sockowl reads the struct offsets from the
 kernel's BTF (`/sys/kernel/btf/vmlinux`) with its own small reader
 (`btf.rs`) and passes them in `TRACE_CFG`. User space learns the kernel's
 device number of a file by mapping it and reading `/proc/self/maps`:
@@ -1743,7 +1743,7 @@ can be a worker thread such as `DNS Resolver #3`.
 ### Owner sources, best first
 
 The kernel hooks give the owner of most connections at their first packet.
-`/proc` is the fallback for sockets that existed before netmon started. A
+`/proc` is the fallback for sockets that existed before sockowl started. A
 weaker source never replaces a stronger one. The section [Owners](#owners)
 lists them.
 
@@ -1773,10 +1773,10 @@ therefore never cuts the remote session that is needed to fix it.
 
 ### Rules survive a daemon crash, a clean stop removes them
 
-A firewall that disappears with a crash protects nothing. `netmond` pins
+A firewall that disappears with a crash protects nothing. `sockowld` pins
 its links, so the last rules stay after a crash, and systemd restarts it.
 A clean stop removes them, because the administrator asked for it. The
-local mode (`sudo netmon --local`) stays fail-open: it is for a quick look,
+local mode (`sudo sockowl --local`) stays fail-open: it is for a quick look,
 not for protection.
 
 A start never leaves a gap. The new programs run next to the old ones
@@ -1788,7 +1788,7 @@ Only then the old pins go. A rules file with an error stops the start
 ### Container traffic is decided where it leaves the host
 
 On the host side of a veth or bridge, a container's outbound packet
-arrives on ingress: seen from there, its direction is reversed. netmon
+arrives on ingress: seen from there, its direction is reversed. sockowl
 therefore decides only the host's own packets on bridges and veths
 (`TRANSIT_IFACES`): egress with a host socket, and ingress to a host
 address (`bpf_fib_lookup` says that the kernel delivers it locally).
@@ -1806,7 +1806,7 @@ unasked answer cannot put a trusted name on an address in a question.
 
 ### Ask mode drops the first packet
 
-The kernel cannot hold a packet while a person thinks. netmon drops the
+The kernel cannot hold a packet while a person thinks. sockowl drops the
 packets of an asked connection and relies on TCP retransmits, which come
 after about 1, 3, 7 and 15 s. The first UDP datagram is lost. NFQUEUE holds
 packets, but it leaves eBPF and needs netfilter. It can come later.
@@ -1814,14 +1814,14 @@ packets, but it leaves eBPF and needs netfilter. It can come later.
 ### One question per program
 
 A browser opens many connections at start. One question per connection gave
-about 200 questions. netmon groups the waiting connections by program and by
+about 200 questions. sockowl groups the waiting connections by program and by
 destination. The answer then covers the whole program, one port, one
 destination, or only the waiting connections.
 
 ### Daemon and unprivileged UI
 
 The UI parses untrusted data (packets, DNS, process names) and draws it. It
-must not run as root. `netmond` keeps everything that needs root.
+must not run as root. `sockowld` keeps everything that needs root.
 Packet decoding and pcap writing run in the UI. The UI therefore gets raw
 bytes and writes files as your user.
 
@@ -1833,13 +1833,13 @@ socket file mode and `SO_PEERCRED` give two independent access checks.
 
 ### Hostnames from the kernel, not from reverse DNS
 
-Reverse DNS often gives a CDN name or no name. netmon reads the DNS answers
+Reverse DNS often gives a CDN name or no name. sockowl reads the DNS answers
 that the host itself received and the SNI of each TLS connection. These are
 the names that the programs asked for. No extra DNS traffic is sent.
 
 ### Containers from their network namespaces
 
-A container connection has no socket on the host. netmon finds the
+A container connection has no socket on the host. sockowl finds the
 container processes through `/proc/*/ns/net` and reads their socket tables
 from `/proc/<pid>/net/*`. A read takes about 400 ms on a host with many
 containers, so a background thread does it, and only when a new connection
@@ -1847,7 +1847,7 @@ has no owner, at most every 10 s (every 1 s for a question). Almost all of
 the time goes to the TCP tables: each read makes the kernel walk the
 host's whole TCP hash table, empty buckets included, about 14 ms per
 namespace. Netlink `sock_diag` walks the same buckets, so it would not be
-much faster. `NETMON_PROFILE=1` shows the parts of each read.
+much faster. `SOCKOWL_PROFILE=1` shows the parts of each read.
 
 ### Count each byte once
 
@@ -1860,7 +1860,7 @@ bridges and veth or vlan interfaces until you press `v`.
 The monitor reads `/proc` as little as possible. It reads `/proc/*/fd` only
 for sockets that the kernel hooks did not name, and at most every 2 s. The
 exe scan runs every 10 ticks while the tracepoints run. On a host with 3630
-processes and many containers in ask mode, `netmond` uses about 16 % of one
+processes and many containers in ask mode, `sockowld` uses about 16 % of one
 core. Most of this is container table reads (see above).
 
 ## Limits
@@ -1902,7 +1902,7 @@ Limits of the `/proc` sources:
   encrypted packets on the uplink.
 - Forwarded traffic (router, bridge) shows as if the host sent it: on
   egress, the source counts as local.
-- netmon follows up to 2 VLAN tags and 6 IPv6 extension headers.
+- sockowl follows up to 2 VLAN tags and 6 IPv6 extension headers.
   Fragments after the first count with port 0 and pass. An IPv6 packet
   with more headers counts with the last header type as its protocol and
   gets the default action of TCP and UDP.
@@ -1924,7 +1924,7 @@ Limits of the `/proc` sources:
   With `default = "ask"` or `"deny"`, give the proxy a rule, for example
   `process = "/usr/bin/twingated"` with `direction = "out"`. Without it,
   name lookups hang until someone answers a question for the proxy.
-- In ask mode, netmon can block the tools you work with, also an AI
+- In ask mode, sockowl can block the tools you work with, also an AI
   assistant in the terminal. Give them rules before you switch to ask.
 - Without kernel BTF, an exe started through a symlink or a relative path
   is marked by the `/proc` scan, so it can connect for up to 10 ticks
@@ -1944,35 +1944,35 @@ Limits of the `/proc` sources:
 
 | Path | Content |
 |---|---|
-| `netmon-ebpf/` | Kernel programs (`no_std`): TC, cgroup hooks, tracepoints |
-| `netmon-common/` | Types that kernel and user space share, the packet parser, the rule match |
-| `netmon/src/monitor/mod.rs` | The monitor: state, tick, owners, requests |
-| `netmon/src/monitor/ruleset.rs` | Rule edits, the rules file, exe marks, the lockout guard |
-| `netmon/src/monitor/asks.rs` | Questions from the kernel and their answers |
-| `netmon/src/monitor/hosts.rs` | Hostnames from DNS answers and TLS SNI |
-| `netmon/src/monitor/capturing.rs` | Packet capture |
-| `netmon/src/monitor/containers.rs` | Socket tables of containers |
-| `netmon/src/engine.rs` | The monitor on its clock: ticks and polls |
-| `netmon/src/daemon.rs` | `netmond`: socket, peer check, clients |
-| `netmon/src/tui.rs`, `client.rs`, `remote.rs` | The UI: terminal loop, snapshot view, daemon connection |
-| `netmon/src/proto.rs` | Wire types: requests, snapshots, packets |
-| `netmon/src/ui.rs`, `app.rs` | Drawing and UI state |
-| `netmon/src/graph.rs` | Model and layout of the Graph tab |
-| `netmon/src/collector.rs`, `procmap.rs`, `netns.rs` | Flows and rates, owners from `/proc`, container namespaces |
-| `netmon/src/rules.rs`, `rulefile.rs`, `ask.rs` | Rules, the rules file, questions |
-| `netmon/src/btf.rs` | Struct offsets from the kernel's BTF |
-| `netmon/src/probe.rs` | Loads and attaches the eBPF programs, reads the maps, pins the links |
-| `netmon/src/notify.rs` | `netmon-notify`: questions as desktop notifications |
-| `dist/netmond.service` | systemd unit |
-| `dist/netmon-notify.service` | systemd user unit for `netmon-notify` |
-| `dist/netmon-geoip-update`, `dist/netmon-geoip.service`, `dist/netmon-geoip.timer` | Optional monthly download of the DB-IP Lite files |
-| `netmon/src/listupdate.rs`, `dist/netmon-blocklists.service`, `dist/netmon-blocklists.timer` | Optional weekly download of host block lists with a `url` |
+| `sockowl-ebpf/` | Kernel programs (`no_std`): TC, cgroup hooks, tracepoints |
+| `sockowl-common/` | Types that kernel and user space share, the packet parser, the rule match |
+| `sockowl/src/monitor/mod.rs` | The monitor: state, tick, owners, requests |
+| `sockowl/src/monitor/ruleset.rs` | Rule edits, the rules file, exe marks, the lockout guard |
+| `sockowl/src/monitor/asks.rs` | Questions from the kernel and their answers |
+| `sockowl/src/monitor/hosts.rs` | Hostnames from DNS answers and TLS SNI |
+| `sockowl/src/monitor/capturing.rs` | Packet capture |
+| `sockowl/src/monitor/containers.rs` | Socket tables of containers |
+| `sockowl/src/engine.rs` | The monitor on its clock: ticks and polls |
+| `sockowl/src/daemon.rs` | `sockowld`: socket, peer check, clients |
+| `sockowl/src/tui.rs`, `client.rs`, `remote.rs` | The UI: terminal loop, snapshot view, daemon connection |
+| `sockowl/src/proto.rs` | Wire types: requests, snapshots, packets |
+| `sockowl/src/ui.rs`, `app.rs` | Drawing and UI state |
+| `sockowl/src/graph.rs` | Model and layout of the Graph tab |
+| `sockowl/src/collector.rs`, `procmap.rs`, `netns.rs` | Flows and rates, owners from `/proc`, container namespaces |
+| `sockowl/src/rules.rs`, `rulefile.rs`, `ask.rs` | Rules, the rules file, questions |
+| `sockowl/src/btf.rs` | Struct offsets from the kernel's BTF |
+| `sockowl/src/probe.rs` | Loads and attaches the eBPF programs, reads the maps, pins the links |
+| `sockowl/src/notify.rs` | `sockowl-notify`: questions as desktop notifications |
+| `dist/sockowld.service` | systemd unit |
+| `dist/sockowl-notify.service` | systemd user unit for `sockowl-notify` |
+| `dist/sockowl-geoip-update`, `dist/sockowl-geoip.service`, `dist/sockowl-geoip.timer` | Optional monthly download of the DB-IP Lite files |
+| `sockowl/src/listupdate.rs`, `dist/sockowl-blocklists.service`, `dist/sockowl-blocklists.timer` | Optional weekly download of host block lists with a `url` |
 | `docs/ROADMAP.md`, `docs/REVIEW.md`, `docs/REVIEW2.md` | Phases, reviews and decisions |
 
 ### Tests
 
 CI (`.github/workflows/ci.yml`) runs clippy and the tests, then builds the
-eBPF programs and runs `sudo netmon --local --once 3` on several runner
+eBPF programs and runs `sudo sockowl --local --once 3` on several runner
 kernels. A warning on stderr, for example a program that the verifier
 refused, fails the job.
 
@@ -1985,7 +1985,7 @@ AYA_BUILD_SKIP=1 cargo clippy --all-targets -- -D warnings
 
 A binary built with `AYA_BUILD_SKIP=1` has no eBPF object and refuses to
 run. Tests of the monitor use a fake kernel (`Fake` in
-`netmon/src/monitor/tests.rs`).
+`sockowl/src/monitor/tests.rs`).
 
 For a change to the kernel programs, run `cargo build --release` and read
 the object with `llvm-objdump`. Make sure that:
@@ -1998,9 +1998,9 @@ the object with `llvm-objdump`. Make sure that:
   An `Option<u32>` needs two, and the verifier refuses it with
   `R2 !read_ok`.
 
-After a live start, read `journalctl -u netmond`. A program that the
+After a live start, read `journalctl -u sockowld`. A program that the
 verifier refused shows there as a warning, for example "exec tracking
-off", and netmond runs on without it.
+off", and sockowld runs on without it.
 
 ### Without the daemon and without sudo
 
@@ -2021,9 +2021,9 @@ packet on the host. A rebuild removes the capabilities, and a writable file
 can be replaced. Install a root-owned copy that only one group can run:
 
 ```sh
-sudo install -o root -g netmon -m 0750 target/release/netmon /usr/local/bin/netmon-local
-sudo setcap cap_bpf,cap_net_admin,cap_perfmon,cap_sys_ptrace,cap_dac_read_search+ep /usr/local/bin/netmon-local
-netmon-local --local
+sudo install -o root -g sockowl -m 0750 target/release/sockowl /usr/local/bin/sockowl-local
+sudo setcap cap_bpf,cap_net_admin,cap_perfmon,cap_sys_ptrace,cap_dac_read_search+ep /usr/local/bin/sockowl-local
+sockowl-local --local
 ```
 
 This capability set comes from the kernel checks. It was not tested
@@ -2031,9 +2031,9 @@ without root.
 
 ## License
 
-netmon is licensed under either of the [MIT license](LICENSE-MIT) or the
+sockowl is licensed under either of the [MIT license](LICENSE-MIT) or the
 [Apache License 2.0](LICENSE-APACHE), at your option. The eBPF programs in
-`netmon-ebpf` declare `Dual MIT/GPL` to the kernel, because some kernel
+`sockowl-ebpf` declare `Dual MIT/GPL` to the kernel, because some kernel
 helpers that they call are only available to GPL-compatible programs. The
 DB-IP databases have their own license (see
 [Country and network owner](#country-and-network-owner)).

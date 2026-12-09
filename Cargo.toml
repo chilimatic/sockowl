@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["netmon", "netmon-common", "netmon-ebpf"]
-default-members = ["netmon", "netmon-common"]
+members = ["sockowl", "sockowl-common", "sockowl-ebpf"]
+default-members = ["sockowl", "sockowl-common"]
 
 [workspace.package]
 edition = "2024"
@@ -19,6 +19,6 @@ procfs = "0.18"
 ratatui = "0.30"
 which = { version = "8", default-features = false }
 
-[profile.release.package.netmon-ebpf]
+[profile.release.package.sockowl-ebpf]
 debug = 2
 codegen-units = 1

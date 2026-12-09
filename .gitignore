@@ -1,8 +1,8 @@
 target/
 .omc/
 *.pcap
-netmon-once.txt
+sockowl-once.txt
 packaging/arch/src/
 packaging/arch/pkg/
-packaging/arch/netmon/
+packaging/arch/sockowl/
 packaging/arch/*.pkg.tar.*

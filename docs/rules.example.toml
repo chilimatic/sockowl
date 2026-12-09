@@ -1,7 +1,7 @@
-# Example /etc/netmon/rules.toml for ask mode: system services that
+# Example /etc/sockowl/rules.toml for ask mode: system services that
 # should never ask. Exe paths are those of Arch/Manjaro; check yours with
 # `readlink /proc/$(pidof systemd-resolved)/exe`.
-# Install: sudo install -o root -g root -m 0644 rules.example.toml /etc/netmon/rules.toml
+# Install: sudo install -o root -g root -m 0644 rules.example.toml /etc/sockowl/rules.toml
 default = "ask"
 
 [[rule]]

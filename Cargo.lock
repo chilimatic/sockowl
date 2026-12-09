@@ -997,43 +997,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "netmon"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "aya",
- "aya-build",
- "base64",
- "clap",
- "crossterm",
- "libc",
- "maxminddb",
- "netmon-common",
- "procfs",
- "ratatui",
- "serde",
- "serde_json",
- "toml",
-]
-
-[[package]]
-name = "netmon-common"
-version = "0.1.0"
-dependencies = [
- "aya",
- "serde",
-]
-
-[[package]]
-name = "netmon-ebpf"
-version = "0.1.0"
-dependencies = [
- "aya-ebpf",
- "netmon-common",
- "which",
-]
-
-[[package]]
 name = "nix"
 version = "0.29.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1718,6 +1681,43 @@ name = "smallvec"
 version = "1.16.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
+
+[[package]]
+name = "sockowl"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "aya",
+ "aya-build",
+ "base64",
+ "clap",
+ "crossterm",
+ "libc",
+ "maxminddb",
+ "procfs",
+ "ratatui",
+ "serde",
+ "serde_json",
+ "sockowl-common",
+ "toml",
+]
+
+[[package]]
+name = "sockowl-common"
+version = "0.1.0"
+dependencies = [
+ "aya",
+ "serde",
+]
+
+[[package]]
+name = "sockowl-ebpf"
+version = "0.1.0"
+dependencies = [
+ "aya-ebpf",
+ "sockowl-common",
+ "which",
+]
 
 [[package]]
 name = "stacker"

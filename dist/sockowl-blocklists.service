@@ -1,0 +1,38 @@
+# Optional: downloads the host block lists that have a url in
+# /etc/sockowl/rules.toml or a profile, then makes sockowld read them again.
+# Started by sockowl-blocklists.timer; see README, "Host block lists".
+[Unit]
+Description=Update the sockowl host block lists
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/sockowl-blocklist-update
+# "+": outside the sandbox below; "-": sockowld may not run.
+ExecStartPost=-+/usr/bin/systemctl reload sockowld
+# It only downloads and replaces list files in /etc/sockowl/lists; it cannot
+# write the rules file. Lists in other places need a drop-in with
+# ReadWritePaths. Without capabilities, root can write only files and
+# directories that belong to root.
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=-/etc/sockowl/lists
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service

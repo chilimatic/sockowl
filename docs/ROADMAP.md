@@ -1,6 +1,6 @@
-# netmon roadmap
+# sockowl roadmap
 
-netmon is a monitor today: it counts, attributes and captures traffic. The
+sockowl is a monitor today: it counts, attributes and captures traffic. The
 goal is a host firewall with the same UI: see a connection, block it, keep the
 decision as a rule, and get asked when an unknown process connects.
 
@@ -70,7 +70,7 @@ stable kernel API):
   once per new socket (event via ring buffer). Rules (Phase 3) use these, never
   `comm` or a pid.
 - `/proc` scanning stays only as a fallback for sockets that existed before
-  netmon started.
+  sockowl started.
 
 **Steps.**
 1. **Cookie owners.** `cgroup/sock_create`, `connect4/6` and `sendmsg4/6`
@@ -78,7 +78,7 @@ stable kernel API):
    16 384 entries). The hooks always return 1 (allow) and only observe. TC
    egress stores the skb's socket cookie in the flow counters. Userspace
    prefers the kernel owner and falls back to `/proc`. If a cgroup hook does
-   not load or attach (old kernel, no cgroup v2), netmon warns and runs as
+   not load or attach (old kernel, no cgroup v2), sockowl warns and runs as
    before.
 2. **Exe path and cgroup.** Userspace resolves `tgid` to the exe path
    (`/proc/<pid>/exe`) and the cgroup path (`/proc/<pid>/cgroup`) once per
@@ -118,8 +118,8 @@ tested live.
 - Netlink link events replace the 2-tick interface poll (REVIEW 19).
 - UI: `b` on a connection, process or remote IP toggles a block. Blocked rows
   are red with a drop count. A **Rules** tab lists blocks; `d` removes one.
-- Safety: loopback and the SSH session netmon runs in are never blocked
-  (lockout guard). Without the daemon (Phase 7) blocks end when netmon exits.
+- Safety: loopback and the SSH session sockowl runs in are never blocked
+  (lockout guard). Without the daemon (Phase 7) blocks end when sockowl exits.
 
 **Decisions** (see `docs/REVIEW.md`): fail-open; lockout guard for
 loopback, the SSH session and DNS to the local resolver.
@@ -146,7 +146,7 @@ loopback, the SSH session and DNS to the local resolver.
 - Block the exe `/usr/bin/curl`: new `curl` runs fail with
   `Operation not permitted`; other processes work.
 - Packets with 3 IPv6 extension headers before TCP still match port rules.
-- Quitting netmon removes every block.
+- Quitting sockowl removes every block.
 
 ## Phase 3 – Rule engine and rules file
 
@@ -160,7 +160,7 @@ conditions ("curl may only reach port 443").
 **Decisions (2026-11-19).**
 - Full allow/deny engine: rules combine fields, first match wins, default
   action configurable (default `allow`).
-- File: `/etc/netmon/rules.toml`, `--rules PATH` to override. netmon refuses a
+- File: `/etc/sockowl/rules.toml`, `--rules PATH` to override. sockowl refuses a
   file (or parent directory) that is not owned by root or that group or
   others can write: whoever edits it controls a root firewall.
 - Format: TOML.
@@ -178,7 +178,7 @@ conditions ("curl may only reach port 443").
   parsing, counting and capture are separate BPF functions, so the
   program, the rule check and the callback stay within the 512-byte stack;
   each BPF function takes at most 5 arguments. The same match
-  function lives in `netmon-common`, so userspace (red rows) and tests use
+  function lives in `sockowl-common`, so userspace (red rows) and tests use
   the kernel's exact logic.
 - Two table halves and an active index: userspace writes the inactive half,
   then flips, so packets never see a half-written table.
@@ -199,8 +199,8 @@ conditions ("curl may only reach port 443").
 1. **Kernel rule table.** Ordered table, matcher in common, hit counters,
    exe ids. UI blocks become one-field deny rules at the top. Behaviour of
    Phase 2 unchanged (same live checks).
-2. **Rules file.** Load and validate `/etc/netmon/rules.toml` at startup:
-   ownership and mode check, TOML errors with line and reason, then netmon
+2. **Rules file.** Load and validate `/etc/sockowl/rules.toml` at startup:
+   ownership and mode check, TOML errors with line and reason, then sockowl
    starts with no file rules. Rules tab shows action, fields, comment, hits.
    (Swapped with direction: allow rules can only come from the file, and
    default deny cannot be tested without them.)
@@ -211,7 +211,7 @@ conditions ("curl may only reach port 443").
 
 **Acceptance.**
 - Rules load at startup and appear in the Rules tab.
-- An invalid file is rejected with the line and the reason; netmon still
+- An invalid file is rejected with the line and the reason; sockowl still
   starts with no rules.
 - `allow exe /usr/bin/curl port 443` above `deny exe /usr/bin/curl`: curl to
   443 works, curl to 80 fails.
@@ -325,7 +325,7 @@ processes, so socket inodes resolve to their owners as on the host.
 
 **Design.**
 - Namespaces: group `/proc/*/ns/net` by inode, one pid per namespace,
-  skip netmon's own. Container name from the pid's cgroup: Docker
+  skip sockowl's own. Container name from the pid's cgroup: Docker
   (`docker-<id>.scope`, name from `/var/lib/docker/containers/<id>/
   config.v2.json`), Podman (`libpod-<id>.scope`, short id), else
   `netns:<inode>`.
@@ -357,20 +357,20 @@ for its traffic on the host. Rules by address and port still apply.
 
 ## Phase 7 – Privileged daemon and unprivileged TUI
 
-**Status (2026-11-19): done.** All five steps tested live: library split (`532fed9`), requests and snapshots (`43eda25`), daemon and socket (`fbdf6d1`), pinning (`db2f308`), systemd unit and install (this commit). Acceptance met: rules apply at boot with nobody logged in, the TUI runs without sudo for group `netmon`, a killed daemon leaves its rules in force and systemd restarts it, `systemctl stop` removes them.
+**Status (2026-11-19): done.** All five steps tested live: library split (`532fed9`), requests and snapshots (`43eda25`), daemon and socket (`fbdf6d1`), pinning (`db2f308`), systemd unit and install (this commit). Acceptance met: rules apply at boot with nobody logged in, the TUI runs without sudo for group `sockowl`, a killed daemon leaves its rules in force and systemd restarts it, `systemctl stop` removes them.
 
 **Why.** Rules must hold when the UI is closed, and the UI should not run as
 root.
 
 **Decisions (2026-11-19).**
 - **Rules survive a daemon crash.** The links are pinned under
-  `/sys/fs/bpf/netmon`; a pinned link keeps its program and maps alive, so
+  `/sys/fs/bpf/sockowl`; a pinned link keeps its program and maps alive, so
   programs and maps need no pins of their own. A crash or `kill -9` leaves the last rules
   enforced (including default deny/ask, with nobody to answer: asked
-  connections stay dropped). Only `systemctl stop netmond` (clean exit)
+  connections stay dropped). Only `systemctl stop sockowld` (clean exit)
   unpins and removes them. This replaces fail-open for the daemon; the
-  `sudo netmon` local mode stays fail-open. Recovery after a crash:
-  `systemctl restart netmond` or `rm -r /sys/fs/bpf/netmon`.
+  `sudo sockowl` local mode stays fail-open. Recovery after a crash:
+  `systemctl restart sockowld` or `rm -r /sys/fs/bpf/sockowl`.
 - **Wire format: JSON lines** over the Unix socket for everything for now,
   captured packets as base64. A binary frame format may come later for
   capture throughput.
@@ -379,11 +379,11 @@ root.
   still parses headers.
 
 **Design.**
-- Crate `netmon` becomes a library plus two binaries: `netmond` (daemon)
-  and `netmon` (TUI). `netmon` connects to `/run/netmon.sock` if it exists,
+- Crate `sockowl` becomes a library plus two binaries: `sockowld` (daemon)
+  and `sockowl` (TUI). `sockowl` connects to `/run/sockowl.sock` if it exists,
   else runs locally as today (needs root).
-- `netmond` owns the Probe and the Monitor (flows, owners, rules, names,
-  asks). Socket `/run/netmon.sock`, mode 0660, group `netmon`; the daemon
+- `sockowld` owns the Probe and the Monitor (flows, owners, rules, names,
+  asks). Socket `/run/sockowl.sock`, mode 0660, group `sockowl`; the daemon
   checks the peer with `SO_PEERCRED` and refuses other users.
 - Protocol: the client sends `hello` with the protocol version; the daemon
   pushes a snapshot each tick (flows, interfaces, rules, questions, status)
@@ -398,20 +398,20 @@ root.
 
 **Steps.**
 1. **Split into library + binaries.** Monitor and modules move to a
-   library; `netmon` behaves exactly as before. No daemon yet.
+   library; `sockowl` behaves exactly as before. No daemon yet.
 2. **Monitor without the UI.** Requests and snapshots as plain data
    (serde), the TUI renders snapshots and sends requests; local mode uses
    the same path in one process.
-3. **Daemon and socket.** `netmond`, JSON lines protocol, peer check,
-   `netmon` client mode, capture stream and pcap in the client.
+3. **Daemon and socket.** `sockowld`, JSON lines protocol, peer check,
+   `sockowl` client mode, capture stream and pcap in the client.
 4. **Pinning.** Pin the links, crash survival, clean stop, stale pins on
    start. Before tcx (kernel < 6.6) TC filters are netlink filters, not
    links: they stay on the interface after a crash by themselves.
-5. **systemd and install.** Unit file, group `netmon`, docs.
+5. **systemd and install.** Unit file, group `sockowl`, docs.
 
 **Acceptance.**
 - Rules apply at boot with no user logged in.
-- TUI runs without sudo for a member of group `netmon`.
+- TUI runs without sudo for a member of group `sockowl`.
 - Killing the TUI leaves blocks active; `kill -9` of the daemon leaves them
   active; `systemctl stop` removes them.
 
@@ -419,8 +419,8 @@ root.
 
 Small, independent features after the firewall core:
 
-- **CPU use of netmond: done (2026-11-19).** Measured with
-  `NETMON_PROFILE=1` on a host with 3 630 processes and ~30 container
+- **CPU use of sockowld: done (2026-11-19).** Measured with
+  `SOCKOWL_PROFILE=1` on a host with 3 630 processes and ~30 container
   namespaces in ask mode: 37 % of one core before, 16 % after. Fixes:
   `/proc/*/fd` scans only for sockets the kernel hooks did not name (at
   most every 2 s); container owner scans only over container processes;
@@ -438,8 +438,8 @@ Small, independent features after the firewall core:
   under 5 ms. The kernel walks the whole TCP hash table for each namespace;
   `sock_diag` walks the same buckets and needs `setns` (`CAP_SYS_ADMIN`).
   Kept: reads every 10 s, every 1 s for a question.
-- **Desktop notifications: done (2026-11-23).** `netmon-notify` runs as
-  the desktop user, connects to `netmond` like the UI, and shows each
+- **Desktop notifications: done (2026-11-23).** `sockowl-notify` runs as
+  the desktop user, connects to `sockowld` like the UI, and shows each
   question with `notify-send`. Buttons: Allow, Deny (temporary rule for the
   program), Allow always, Deny always (lasting rule, then the rules file is
   saved). The daemon does not change.
@@ -451,9 +451,9 @@ Small, independent features after the firewall core:
 - **New-listener alerts: done (2026-11-23).** A bind to a port that other
   hosts can reach (not loopback, not multicast, UDP not in the ephemeral
   range) after the start goes to the journal, the UI status line and
-  `netmon-notify`. Once per program, protocol and port. Protocol version 3.
-- **Connection log: done (2026-11-23).** `netmond` writes JSON lines to
-  `/var/log/netmon/connections.log` (root:netmon 0640, rotation at 10 MB):
+  `sockowl-notify`. Once per program, protocol and port. Protocol version 3.
+- **Connection log: done (2026-11-23).** `sockowld` writes JSON lines to
+  `/var/log/sockowl/connections.log` (root:sockowl 0640, rotation at 10 MB):
   `new` once per program and destination, `denied` from a new kernel ring
   (`DENIES`, one event per denied outbound connection, with the thread
   name), at most once per destination and minute. Tab 8 (Log) shows the
@@ -462,37 +462,37 @@ Small, independent features after the firewall core:
   the rules file loads a hosts, adblock or plain list (root-owned, like
   the rules file). Each name blocks itself and the names below it. The
   names stay in the daemon (an `Arc` set, not in snapshots). `r` in the
-  Hosts tab and SIGHUP (`systemctl reload netmond`) read the lists again.
+  Hosts tab and SIGHUP (`systemctl reload sockowld`) read the lists again.
   Protocol version 4. Optional updates: `url = "https://..."` per list;
-  `netmon-blocklist-update` (rules file and profiles, parser check, atomic
-  replace) with `netmon-blocklists.service`/`.timer` (weekly, then
-  `systemctl reload netmond`).
+  `sockowl-blocklist-update` (rules file and profiles, parser check, atomic
+  replace) with `sockowl-blocklists.service`/`.timer` (weekly, then
+  `systemctl reload sockowld`).
 - **Notifier 1-hour buttons, QUIC off per program: done (2026-11-23).**
   The notifier buttons are Allow 1 h, Deny 1 h, Allow always, Deny always.
   `Q` in the Processes tab toggles "deny out exe X udp port 443".
-- **Rule profiles: done (2026-11-23).** `/etc/netmon/profiles/<name>.toml`;
+- **Rule profiles: done (2026-11-23).** `/etc/sockowl/profiles/<name>.toml`;
   `P` in the Rules tab picks one. The profile replaces the file rules,
   default, host blocks and lists; temporary rules stay; an error changes
-  nothing. The active name goes to `/etc/netmon/profile` and loads at the
+  nothing. The active name goes to `/etc/sockowl/profile` and loads at the
   next start (not with `--rules`). Protocol version 6.
-- **Usage per program and day: done (2026-11-23).** `netmond` adds flow
+- **Usage per program and day: done (2026-11-23).** `sockowld` adds flow
   byte deltas on the counted interfaces to the program (exe, process name,
-  container) per local date; `/var/lib/netmon/usage.json` (root:netmon
+  container) per local date; `/var/lib/sockowl/usage.json` (root:sockowl
   0640, `StateDirectory`), saved every 60 s and at stop, 90 days (400
   since the history change). Tab 9
   shows today, yesterday, 7 and 30 days. `s` picks the sort column, `S`
   reverses it.
 - **GeoIP / ASN column: done (2026-11-23).** The UI reads DB-IP Lite
-  (`dbip-country-lite.mmdb`, `dbip-asn-lite.mmdb` in `/var/lib/netmon`,
+  (`dbip-country-lite.mmdb`, `dbip-asn-lite.mmdb` in `/var/lib/sockowl`,
   crate `maxminddb`), caches per address, and shows `DE AS3320 Org` in
-  the Connections tab, the detail line and the filter. netmond does not
-  read the files. Optional monthly update: `dist/netmon-geoip-update` with
-  `netmon-geoip.service`/`.timer` (5th of the month, previous month as
+  the Connections tab, the detail line and the filter. sockowld does not
+  read the files. Optional monthly update: `dist/sockowl-geoip-update` with
+  `sockowl-geoip.service`/`.timer` (5th of the month, previous month as
   fallback, MaxMind marker check, atomic replace, sandboxed unit).
 - **Alerts: done (2026-11-23).** `[alerts]` in the rules file: `rate_mb` and
   `rate_seconds` per program (one alert per 10 minutes), `new_country`
   from DB-IP with (program, country) pairs in
-  `/var/lib/netmon/countries.json`; 10 minutes of learning without that
+  `/var/lib/sockowl/countries.json`; 10 minutes of learning without that
   file, 5 alerts per tick at most. Journal, UI status line, notifier.
   Protocol version 7.
 - **Capture filters: done (2026-11-23).** `/` in the Capture tab sets a
@@ -504,19 +504,19 @@ Small, independent features after the firewall core:
   retransmits once, holes and cut segments as "missing", sequence numbers
   across 2^32, FIN counted. Client red, server blue, TLS noted.
   Tested on a recorded HTTP exchange.
-- **Devices tab: done (2026-11-25).** Tab 0. A thread in netmond sends ARP
+- **Devices tab: done (2026-11-25).** Tab 0. A thread in sockowld sends ARP
   requests to each address of every physical IPv4 LAN (start, every 10 min,
   `r`), records the ARP traffic it hears and reads `/proc/net/arp`. Maker
   from the OUI list (`hwdata`), name from mDNS (legacy unicast PTR query to
   the device) or reverse DNS. Known devices in
-  `/var/lib/netmon/devices.json`; `new_device` in `[alerts]` alerts for an
+  `/var/lib/sockowl/devices.json`; `new_device` in `[alerts]` alerts for an
   unknown MAC, 2 min learning without the file. Protocol 8. The unit got
   `AF_PACKET` and `CAP_NET_RAW`. Tested on the host: 4 devices, router
   marked, alerts for the new ones, none after a restart.
 - **DNS log: done (2026-11-25).** `d` in the Log tab. Every DNS answer
   from the NAMES ring (all interfaces, also NXDOMAIN) with the program of
   the asking flow (looked up at the tick, after owner resolution), type,
-  result, server and a blocked mark. netmond keeps 5000 in memory and
+  result, server and a blocked mark. sockowld keeps 5000 in memory and
   sends new ones as `ToClient::Dns` (backlog at connect). `b` blocks the
   name. Protocol 9. Tested: getent, NXDOMAIN, a blocked ad domain.
 - **Bandwidth limits: done (2026-11-25).** Token bucket per exe id and
@@ -558,7 +558,7 @@ Small, independent features after the firewall core:
   hostnames). The host's own device gets its IPv6 addresses from
   getifaddrs. Tested: a TCP query to 1.0.0.1 logged with its program.
 - **Packaging: done (2026-11-25).** `packaging/install-tree.sh` (shared
-  layout), `packaging/arch/PKGBUILD` (`netmon-git`, nightly via rustup in
+  layout), `packaging/arch/PKGBUILD` (`sockowl-git`, nightly via rustup in
   prepare), `packaging/deb/build.sh` (dpkg-deb). Not published: the AUR
   needs an upload by the owner.
 - **History: done (2026-11-25).** No SQLite: the usage file keeps 400

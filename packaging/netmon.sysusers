@@ -1,3 +1,0 @@
-# The group that may connect to netmond's socket (/run/netmon.sock) and read
-# its connection log and usage files. Add users with: usermod -aG netmon USER
-g netmon - -

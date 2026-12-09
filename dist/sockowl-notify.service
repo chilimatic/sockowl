@@ -1,0 +1,16 @@
+# Desktop notifications for the questions of sockowld (ask mode).
+# A user unit: install it to ~/.config/systemd/user/ and run
+#   systemctl --user enable --now sockowl-notify
+# The user must be in group sockowl.
+[Unit]
+Description=sockowl desktop notifications for questions
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/local/bin/sockowl-notify
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target
