@@ -64,11 +64,11 @@ for rules and ask mode.
 
 | Tool | What it is | Difference to sockowl |
 |---|---|---|
-| [OpenSnitch](https://github.com/evilsocket/opensnitch) | Interactive application firewall, Go daemon and Qt GUI | Mature and widely packaged. Decides in netfilter (NFQUEUE), uses eBPF only to find the process. Desktop GUI. sockowl decides in eBPF (TC and cgroup hooks), runs in a terminal, and also counts traffic and captures packets. |
-| [Portmaster](https://github.com/safing/portmaster) | Application firewall for Windows and Linux, with GUI and DNS filtering | Polished desktop product with DNS-level privacy filters. Uses netfilter on Linux. sockowl is Linux only, terminal only, and has no hosted services. |
+| [OpenSnitch](https://github.com/evilsocket/opensnitch) | Interactive application firewall, Go daemon and Qt GUI | Mature and widely packaged. Decides in netfilter (NFQUEUE), uses eBPF (optional) only to find the process. Desktop GUI. sockowl decides in eBPF (TC and cgroup hooks), runs in a terminal, and also counts traffic and captures packets. |
+| [Portmaster](https://github.com/safing/portmaster) | Application firewall for Windows and Linux, with GUI and DNS filtering | Polished desktop product with DNS-level privacy filters. Uses netfilter (NFQUEUE) on Linux. Some features (network history, bandwidth view, SPN) are paid. sockowl is Linux only, terminal only, and has no hosted services. |
 | [picosnitch](https://github.com/elesiuta/picosnitch) | Per-program traffic monitor with eBPF and notifications | Monitors only, does not block. |
 | [bandwhich](https://github.com/imsnif/bandwhich), [nethogs](https://github.com/raboof/nethogs) | Bandwidth per process in a terminal | Monitor only. Attribute traffic from `/proc` after the fact, so short connections can be missed. |
-| [Sniffnet](https://github.com/GyulaVoros/sniffnet) | GUI traffic monitor based on pcap | Monitors only, no per-program firewall. |
+| [Sniffnet](https://github.com/GyulyVGC/sniffnet) | Cross-platform GUI traffic monitor based on pcap | Shows which programs use the network, but monitors only and does not block. |
 
 Pick sockowl if you want monitoring, a per-program firewall, ask mode and
 packet capture in one tool that you can use over SSH. Pick OpenSnitch or
