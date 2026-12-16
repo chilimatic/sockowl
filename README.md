@@ -496,13 +496,14 @@ and `--no-devices` (no ARP requests and no Devices tab).
 | `←` `→` `Tab` `1`-`9` `0` | everywhere | Select a tab (`0`: Devices) |
 | `↑` `↓` `PgUp` `PgDn` `Home` | tables | Select a row |
 | `/` | tables | Type a filter. `Enter` keeps it, `Esc` clears it. |
-| `Esc` | tables | Clear the filter (never quits) |
+| `Esc` | tables | Clear the filter (never quits). The footer shows `Esc clear` while a filter is set. |
 | `r` `t` `n` | tables | Sort by rate, by total bytes, by name |
 | `h` | Connections | Show hostnames or addresses in the Remote column |
 | `v` | Connections, Processes | Show or hide rows of bridges and veth/vlan interfaces |
 | `p`, `Space` | everywhere | Pause the view. Counting goes on. |
 | `g` | everywhere | Show or hide the traffic graph |
 | `Enter` | Connections, Processes, Interfaces | Capture the packets of the selected row |
+| `a` | Connections, Processes, Graph | Open the rule menu of the selected row or node (see [Rule menu](#rule-menu)) |
 | `b` | Connections | Block or unblock the remote address |
 | `B` | Connections | Block or unblock the remote port |
 | `H` | Connections | Block the hostname of the connection (see [Hosts tab](#hosts-tab)) |
@@ -516,13 +517,15 @@ and `--no-devices` (no ARP requests and no Devices tab).
 | `s` | Rules | Save all rules to the rules file |
 | `s` `c` `x` `f` `End` | Capture | Save the shown packets as `.pcap`, clear, stop, follow new packets |
 | `/` | Capture | Type a display filter, for example `tcp port 443` (see [Packet capture](#packet-capture)) |
+| `Esc` | Capture | Clear the display filter |
 | `S` | Capture | Show the TCP stream of the selected packet as text |
 | `a` | Hosts | Type a hostname to block. `Enter` blocks it, `Esc` cancels. |
 | `d` | Hosts | Remove the selected host block or list |
 | `r` | Hosts | Read the host block lists again |
 | `s` | Hosts | Save the rules and the host blocks to the rules file |
 | `↑` `↓` | Graph | Select a node |
-| `Enter` | Graph | Show the Connections tab, filtered to the selected node |
+| `Enter` | Graph | Show the Connections tab, filtered to the selected node. On `+n more`: show all remote ends of that process. |
+| `e` | Graph | Show all remote ends of the selected process, or fold them again |
 | `b` | Graph | Block the selected node: its exe, hostname or address |
 | `z` | Graph | Switch the level: process, container, domain |
 | `s` `S` | Usage | Sort by the next column, reverse the order |
@@ -639,8 +642,10 @@ An animated map of the connections:
   of their process. The remote end is the hostname if known (`h`), else the
   address.
 - A process shows at most 4 remote ends. The quieter ones share one
-  `+n more` node. At most 12 processes show, the busiest ones. The line
-  below the graph counts the others.
+  `+n more` node. `Enter` on that node shows all of them, up to 64. `e` on the
+  process, or on one of its remote ends, folds them again. At most 12
+  processes show, the busiest ones. The line below the graph counts the
+  others.
 - The color of a line is the kernel's verdict: green allow, yellow ask, red
   deny, blue no rules in force, gray idle. One denied connection makes the
   line red.
@@ -654,6 +659,7 @@ An animated map of the connections:
 - `b` blocks what the node stands for: a process blocks its exe, a
   hostname goes to the Hosts tab, an address gets a block rule. This host,
   `+n more`, a container and a name with several exes block nothing.
+- `a` opens the [rule menu](#rule-menu) of a process or a remote end.
 - `z` switches the level: processes and remote hosts, containers (the
   host's own processes are one node) and remote hosts, or processes and
   remote domains (`*.example.com`, the last two labels of the name).
@@ -1165,6 +1171,35 @@ upstream server of a local resolver (systemd-resolved) and NTP.
 - A new block goes to the top of the list. It stays until the monitor
   stops. `s` in the Rules tab saves it to the rules file.
 
+### Rule menu
+
+`a` in Connections, Processes and Graph opens a menu of rules for the
+selected row or node. Each line is one choice:
+
+- the program to this host or address,
+- the program to this host or address on this port (Connections only),
+- all programs to this host or address,
+- the program to anywhere.
+
+`↑` `↓` select a line. `a` adds allow rules, `d` adds deny rules. `t`
+switches the time: always, 1 hour, 1 day, or until sockowld stops. `Esc`
+closes the menu.
+
+- The rules go to the top of the list, so they win over older rules. An
+  "always" rule replaces a rule with the same match: allow on a blocked
+  address removes the block. A timed rule leaves the older rule below it,
+  so the older rule is in force again when the timed one ends.
+- A host blocked in the Hosts tab stays blocked: allow rules do not
+  change host blocks. The status line says so.
+- Rules match addresses, not names. The rules for a hostname cover the
+  addresses that the connections show for it now, at most 16. The comment
+  of these rules is the hostname. To block a name with all its future
+  addresses, use `H` or the [Hosts tab](#hosts-tab).
+- "Always" rules have no end time. `s` in the Rules tab saves them to the
+  rules file; rules not saved are gone when sockowld stops. Rules "until
+  sockowld stops" are never saved. Timed rules end by themselves, like `t`
+  in the Rules tab.
+
 ### Rules file
 
 At start, the monitor loads `/etc/sockowl/rules.toml` or the file given with
@@ -1513,7 +1548,8 @@ Keys: `↑` `↓` `PgUp` `PgDn` `Home` select, `End` or `f` follow new packets,
 
 `/` sets a display filter, a subset of the tcpdump syntax. Only matching
 packets show, and `s` saves only those. All packets stay in memory, so a
-new filter or an empty one (`/`, `Enter`) shows them again.
+new filter or an empty one (`/`, `Enter`, or `Esc` outside the input) shows
+them again.
 
 | Term | Matches |
 |---|---|

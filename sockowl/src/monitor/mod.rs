@@ -357,6 +357,7 @@ impl<K: Kernel> Monitor<K> {
                     Ok(format!("{n} allow rules added at the end; s saves them"))
                 })
             }
+            Request::AddRules { action, rules, time } => self.add_rules(action, rules, time),
             Request::SetLimit { exe, up_mb, down_mb } => self.change_rules(|r| r.set_limit(&exe, up_mb, down_mb, "")),
             Request::WakeDevice(mac) => match &self.discovery {
                 Some(d) => d.wake(mac),
@@ -371,6 +372,52 @@ impl<K: Kernel> Monitor<K> {
                 None => "device discovery is off (sockowld --no-devices)".into(),
             },
         }
+    }
+
+    /// Rules of a rule menu: on top of the table, in the given order.
+    fn add_rules(&mut self, action: rules::Action, list: Vec<(rules::Match, String)>, time: crate::proto::RuleTime) -> String {
+        if list.is_empty() {
+            return "no rule to add".into();
+        }
+        let n = list.len();
+        let until = time.secs().map(|s| rules::unix_now() + s);
+        self.change_rules(|r| {
+            let names: Vec<String> = list.iter().map(|(_, c)| c.clone()).filter(|c| !c.is_empty()).collect();
+            // Inserted from the last one, so the first ends on top.
+            for (m, comment) in list.into_iter().rev() {
+                if time == crate::proto::RuleTime::Always {
+                    // A rule with the same match goes: allow on a blocked
+                    // address replaces the block instead of hiding it.
+                    let same: Vec<u32> = r.rules.iter().filter(|o| o.m == m).map(|o| o.id).collect();
+                    for id in same {
+                        r.remove(id);
+                    }
+                } else if r.rules.iter().any(|o| o.m == m && o.action == action) {
+                    // A timed rule only covers the older one while it
+                    // lasts: the older rule stays below it.
+                    continue;
+                }
+                let id = r.insert(0, action, m, &comment)?;
+                if time == crate::proto::RuleTime::Session {
+                    r.set_temporary(id);
+                }
+                if until.is_some() {
+                    r.set_until(id, until);
+                }
+            }
+            let what = if n == 1 { "1 rule".to_string() } else { format!("{n} rules") };
+            let mut msg = match time {
+                crate::proto::RuleTime::Always => format!("{action} {what} added on top; s in Rules saves them"),
+                t => format!("{action} {what} added on top, {}", t.label()),
+            };
+            // Host blocks do not go through the rule table.
+            if action == rules::Action::Allow
+                && let Some(h) = names.iter().find(|h| r.host_pattern_blocked(h))
+            {
+                msg.push_str(&format!("; {h} stays blocked in the Hosts tab"));
+            }
+            Ok(msg)
+        })
     }
 
     /// Reads the counters, refreshes owners and attaches to new interfaces.

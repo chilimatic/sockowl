@@ -1039,6 +1039,62 @@ fn learned_allow_rules_go_to_the_end() {
 }
 
 #[test]
+fn menu_rules_go_on_top_replace_the_same_match_and_can_end() {
+    let (mut m, _) = monitor();
+    let ip: std::net::IpAddr = "140.82.121.4".parse().unwrap();
+    m.request(Request::ToggleBlock(BlockTarget::host(ip)));
+    m.request(Request::ToggleBlock(BlockTarget::Exe("/usr/bin/nc".into())));
+    let net = |s: &str| crate::rules::Match { net: Some((s.parse().unwrap(), 32)), ..Default::default() };
+    let list = vec![(net("140.82.121.4"), "github.com".to_string()), (net("140.82.121.3"), "github.com".to_string())];
+    let msg = m.request(Request::AddRules { action: rules::Action::Allow, rules: list, time: crate::proto::RuleTime::Always });
+    assert_eq!(msg, "allow 2 rules added on top; s in Rules saves them");
+    let r = &m.rules.rules;
+    assert_eq!(r.len(), 3, "the block of .4 is replaced: {r:?}");
+    assert_eq!((r[0].m.clone(), r[0].action, r[0].comment.as_str()), (net("140.82.121.4"), rules::Action::Allow, "github.com"));
+    assert_eq!(r[1].m, net("140.82.121.3"));
+    assert!(r[0].until.is_none() && !r[0].temporary);
+    assert_eq!(r[2].m.exe.as_deref(), Some("/usr/bin/nc"));
+    assert_eq!(m.probe.table.len(), 3);
+    let exe = crate::rules::Match { exe: Some("/usr/bin/curl".into()), ..Default::default() };
+    let msg = m.request(Request::AddRules {
+        action: rules::Action::Deny,
+        rules: vec![(exe, String::new())],
+        time: crate::proto::RuleTime::Session,
+    });
+    assert_eq!(msg, "deny 1 rule added on top, until sockowld stops");
+    assert!(m.rules.rules[0].temporary && m.rules.rules[0].until.is_none());
+    // A timed rule leaves the older rule with the same match below it.
+    let nc = crate::rules::Match { exe: Some("/usr/bin/nc".into()), ..Default::default() };
+    m.request(Request::AddRules { action: rules::Action::Allow, rules: vec![(nc.clone(), String::new())], time: crate::proto::RuleTime::Hour });
+    let r = &m.rules.rules;
+    assert_eq!((r[0].action, r[0].m.clone()), (rules::Action::Allow, nc.clone()));
+    assert!(r[0].until.is_some() && !r[0].temporary);
+    assert!(r.iter().any(|x| x.action == rules::Action::Deny && x.m == nc), "the block stays: {r:?}");
+    assert_eq!(m.rules.rules.len(), 5);
+    // A timed rule like one that exists is skipped, not an error.
+    let msg = m.request(Request::AddRules { action: rules::Action::Allow, rules: vec![(nc, String::new())], time: crate::proto::RuleTime::Day });
+    assert!(!msg.contains("exists"), "{msg}");
+    assert_eq!(m.rules.rules.len(), 5);
+    // All or none.
+    let bad = (crate::rules::Match { exe: Some("rel".into()), ..Default::default() }, String::new());
+    let msg = m.request(Request::AddRules {
+        action: rules::Action::Deny,
+        rules: vec![(net("1.1.1.1"), String::new()), bad],
+        time: crate::proto::RuleTime::Always,
+    });
+    assert!(msg.contains("absolute path"), "{msg}");
+    assert_eq!(m.rules.rules.len(), 5);
+    // Allow for a name that a host pattern blocks says so.
+    m.request(Request::BlockHost { pattern: "*.example.com".into(), comment: String::new() });
+    let msg = m.request(Request::AddRules {
+        action: rules::Action::Allow,
+        rules: vec![(net("93.184.216.34"), "www.example.com".into())],
+        time: crate::proto::RuleTime::Always,
+    });
+    assert!(msg.ends_with("; www.example.com stays blocked in the Hosts tab"), "{msg}");
+}
+
+#[test]
 fn host_blocks_reach_the_kernel_server_name_check() {
     let (mut m, _) = monitor();
     m.request(Request::BlockHost { pattern: "*.doubleclick.net".into(), comment: String::new() });

@@ -109,6 +109,8 @@ pub fn draw(f: &mut Frame, app: &mut App, c: &Collector, names: &Names, cap: Opt
         Sort::Total => "total",
         Sort::Process => "name",
     };
+    // The key that clears the filter, shown only while a filter is set.
+    let esc = if app.filter.is_empty() { "" } else { " Esc clear" };
     let footer_text = if app.editing_host {
         format!(" block host (name or *.domain): {}█   (Enter block, Esc cancel)", app.host_input)
     } else if app.editing_capture_filter {
@@ -119,36 +121,39 @@ pub fn draw(f: &mut Frame, app: &mut App, c: &Collector, names: &Names, cap: Opt
     } else if app.editing_filter {
         format!(" filter: {}█   (Enter keep, Esc clear)", app.filter)
     } else if app.tab == Tab::Capture {
-        " q quit  ←→/0-9 view  ↑↓ PgUp/PgDn Home select  End/f follow  / filter  S tcp stream  s save shown as .pcap  c clear  x stop  g graph".to_string()
+        format!(
+            " q quit  ←→/0-9 view  ↑↓ PgUp/PgDn Home select  End/f follow  / filter{}  S tcp stream  s save shown as .pcap  c clear  x stop  g graph",
+            if app.capture_filter_input.is_empty() { "" } else { " Esc clear" }
+        )
     } else if app.tab == Tab::Hosts {
         " q quit  ←→/0-9 view  ↑↓ select  a block a host  d remove  r reload lists  s save to rules file".to_string()
     } else if app.tab == Tab::Graph {
         format!(
-            " q quit  ←→/0-9 view  ↑↓ select node  Enter its connections  b block it  z level [{}]  p pause  h names  v veth/bridge [{}]",
+            " q quit  ←→/0-9 view  ↑↓ select node  Enter its connections  e show all/fold  a rule  b block it  z level [{}]  p pause  h names  v veth/bridge [{}]",
             app.graph_level.label(),
             if app.show_virtual { "on" } else { "off" }
         )
     } else if app.tab == Tab::Usage {
         format!(
-            " q quit  ←→/0-9 view  ↑↓ select  s sort column [{}]  S reverse  d {}  / filter [{}]   local days, 400 kept",
+            " q quit  ←→/0-9 view  ↑↓ select  s sort column [{}]  S reverse  d {}  / filter [{}]{esc}   local days, 400 kept",
             crate::app::USAGE_COLUMNS[app.usage_sort],
             if app.usage_dests { "programs" } else { "destinations" },
             app.filter
         )
     } else if app.tab == Tab::Devices {
         format!(
-            " q quit  ←→/0-9 view  ↑↓ select  r scan now  o check ports  w wake (WoL)  / filter [{}]   gray: not seen for 15 min",
+            " q quit  ←→/0-9 view  ↑↓ select  r scan now  o check ports  w wake (WoL)  / filter [{}]{esc}   gray: not seen for 15 min",
             app.filter
         )
     } else if app.tab == Tab::Log {
         if app.show_dns {
             format!(
-                " q quit  ←→/0-9 view  ↑↓ select  d connection log  b block name  / filter [{}]   DNS answers, newest first",
+                " q quit  ←→/0-9 view  ↑↓ select  d connection log  b block name  / filter [{}]{esc}   DNS answers, newest first",
                 app.filter
             )
         } else {
             format!(
-                " q quit  ←→/0-9 view  ↑↓ select  d DNS log  b/B/H/P block ip/port/host/program  / filter [{}]   newest first, read every 2 s",
+                " q quit  ←→/0-9 view  ↑↓ select  d DNS log  b/B/H/P block ip/port/host/program  / filter [{}]{esc}   newest first, read every 2 s",
                 app.filter
             )
         }
@@ -156,12 +161,12 @@ pub fn draw(f: &mut Frame, app: &mut App, c: &Collector, names: &Names, cap: Opt
         " q quit  ←→/0-9 view  ↑↓ select  d remove rule  t end time 1h/1d/never  P profile  G learn rules  s save to rules file   tmp rules end when the monitor stops".to_string()
     } else {
         let block = match app.tab {
-            Tab::Connections => "  b/B/H block ip/port/host",
-            Tab::Processes => "  b block exe  Q QUIC off  L limit",
+            Tab::Connections => "  a rule  b/B/H block ip/port/host",
+            Tab::Processes => "  a rule  b block exe  Q QUIC off  L limit",
             _ => "",
         };
         format!(
-            " q quit  ←→/0-9 view  Enter capture{block}  r/t/n sort [{sort}]  / filter [{}]  h names  v veth/bridge [{}]  p pause  g graph",
+            " q quit  ←→/0-9 view  Enter capture{block}  r/t/n sort [{sort}]  / filter [{}]{esc}  h names  v veth/bridge [{}]  p pause  g graph",
             app.filter,
             if app.show_virtual { "on" } else { "off" }
         )
@@ -180,6 +185,10 @@ pub fn draw(f: &mut Frame, app: &mut App, c: &Collector, names: &Names, cap: Opt
         && !app.ask_hidden
     {
         draw_ask(f, p, *more, &app.status);
+    }
+    // Last: it takes the keys before the question window.
+    if let Some(menu) = &app.rule_menu {
+        draw_rule_menu(f, menu);
     }
 }
 
@@ -276,6 +285,38 @@ fn draw_profiles(f: &mut Frame, app: &App, rules: &Rules) {
     );
 }
 
+/// The rule menu: one line per scope, the time, and the keys.
+fn draw_rule_menu(f: &mut Frame, menu: &crate::app::RuleMenu) {
+    let a = f.area();
+    let widest = menu.scopes.iter().map(|s| s.label.chars().count()).max().unwrap_or(0).max(menu.title.chars().count());
+    // Never clamp(): a terminal narrower than the minimum would panic.
+    let w = (widest as u16).saturating_add(6).max(50).min(a.width.saturating_sub(4).max(1));
+    let h = (menu.scopes.len() as u16 + 6).min(a.height.saturating_sub(2));
+    let r = Rect { x: a.x + (a.width.saturating_sub(w)) / 2, y: a.y + (a.height.saturating_sub(h)) / 2, width: w, height: h };
+    let mut lines: Vec<Line> = menu
+        .scopes
+        .iter()
+        .enumerate()
+        .map(|(i, sc)| {
+            let style = if i == menu.sel { Style::new().fg(Color::Black).bg(Color::Cyan) } else { Style::new() };
+            Line::from(Span::styled(format!(" {} ", sc.label), style))
+        })
+        .collect();
+    lines.push(Line::from(""));
+    lines.push(Line::from(format!(" time: {}", menu.time.label())));
+    lines.push(Line::from(Span::styled(
+        "↑↓ select  a allow  d deny  t time  Esc cancel",
+        Style::new().fg(Color::Yellow),
+    )));
+    f.render_widget(Clear, r);
+    f.render_widget(
+        Paragraph::new(lines).block(
+            Block::new().borders(Borders::ALL).title(format!(" rule for {} ", menu.title)).border_style(Style::new().fg(Color::Cyan)),
+        ),
+        r,
+    );
+}
+
 /// Color of an edge by the kernel's verdict. Idle edges are gray.
 fn verdict_color(v: Verdict, rate: f64) -> Color {
     match v {
@@ -290,8 +331,10 @@ fn verdict_color(v: Verdict, rate: f64) -> Color {
 /// The Graph tab: processes around this host, their remote ends outside.
 /// Dots run along each line: outward for upload, inward for download.
 fn draw_conn_graph(f: &mut Frame, app: &mut App, c: &Collector, names: &Names, area: Rect) {
-    let g = graph::build(c, names, app.show_virtual, app.show_hosts, app.graph_level);
+    let g = graph::build(c, names, app.show_virtual, app.show_hosts, app.graph_level, &app.graph_open);
     app.graph_labels = g.nodes.iter().map(|n| n.label.clone()).collect();
+    app.graph_kinds = g.nodes.iter().map(|n| n.kind).collect();
+    app.graph_parents = g.nodes.iter().map(|n| n.parent).collect();
     app.graph_targets = g.nodes.iter().map(|n| n.target.clone()).collect();
     // Advance each edge's dots by the time since the last frame.
     let dt = (app.anim - app.anim_drawn).clamp(0.0, 1.0);
@@ -1608,5 +1651,25 @@ mod tests {
         assert_eq!(app.graph_labels[1], "host processes");
     }
 
+    #[test]
+    fn rule_menu_draws_its_lines_and_time() {
+        let scopes = vec![
+            crate::app::RuleScope { label: "/usr/bin/curl to github.com (2 addresses)".into(), rules: Vec::new() },
+            crate::app::RuleScope { label: "all programs to github.com (2 addresses)".into(), rules: Vec::new() },
+        ];
+        let menu = crate::app::RuleMenu { title: "curl to github.com".into(), scopes, sel: 1, time: crate::proto::RuleTime::Day };
+        let mut app = App { rule_menu: Some(menu), ..App::default() };
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| draw(f, &mut app, &Collector::new(30), &Names::default(), None, &Rules::default())).unwrap();
+        let buf = term.backend().buffer();
+        let text: String = (0..30).map(|y| (0..100).map(|x| buf[(x, y)].symbol()).collect::<String>() + "\n").collect();
+        assert!(text.contains(" rule for curl to github.com "), "{text}");
+        assert!(text.contains("all programs to github.com (2 addresses)"), "{text}");
+        assert!(text.contains("time: 1 day"), "{text}");
+        assert!(text.contains("a allow  d deny  t time"), "{text}");
+        // A tiny terminal draws without a panic.
+        let mut term = Terminal::new(TestBackend::new(30, 8)).unwrap();
+        term.draw(|f| draw(f, &mut app, &Collector::new(30), &Names::default(), None, &Rules::default())).unwrap();
+    }
 }
 

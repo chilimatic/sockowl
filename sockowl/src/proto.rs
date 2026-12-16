@@ -122,6 +122,50 @@ pub enum Request {
     AddAllowRules(Vec<(crate::rules::Match, String)>),
     /// Sets or (both None) removes the bandwidth limit of an exe, in MB/s.
     SetLimit { exe: String, up_mb: Option<f64>, down_mb: Option<f64> },
+    /// Adds rules on top of the table, so they win over the older rules,
+    /// with their comments. All or none.
+    AddRules { action: crate::rules::Action, rules: Vec<(crate::rules::Match, String)>, time: RuleTime },
+}
+
+/// How long the rules of a rule menu stay.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum RuleTime {
+    /// No end time. `s` in the Rules tab saves them to the rules file.
+    #[default]
+    Always,
+    Hour,
+    Day,
+    /// Until sockowld stops; never saved.
+    Session,
+}
+
+impl RuleTime {
+    pub fn next(self) -> Self {
+        match self {
+            RuleTime::Always => RuleTime::Hour,
+            RuleTime::Hour => RuleTime::Day,
+            RuleTime::Day => RuleTime::Session,
+            RuleTime::Session => RuleTime::Always,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RuleTime::Always => "always",
+            RuleTime::Hour => "1 hour",
+            RuleTime::Day => "1 day",
+            RuleTime::Session => "until sockowld stops",
+        }
+    }
+
+    /// Seconds until the rules end, for the timed ones.
+    pub fn secs(self) -> Option<u64> {
+        match self {
+            RuleTime::Hour => Some(3600),
+            RuleTime::Day => Some(86_400),
+            RuleTime::Always | RuleTime::Session => None,
+        }
+    }
 }
 
 /// One destination of a question.

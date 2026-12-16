@@ -3,7 +3,7 @@
 //! are here. ui.rs draws them.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     f64::consts::TAU,
     net::IpAddr,
 };
@@ -14,8 +14,11 @@ use crate::{app::owner_cols, collector::Collector, ifaces::Names};
 
 /// Processes shown at most. The others count in `Graph::hidden`.
 pub const MAX_PROCS: usize = 12;
-/// Remote ends shown per process. The others share one "+n more" node.
+/// Remote ends shown per process. The others share one "+n more" node,
+/// unless the process is open (`Enter` on that node, `e`).
 pub const MAX_REMOTES: usize = 4;
+/// Remote ends shown for an open process.
+pub const MAX_OPEN_REMOTES: usize = 64;
 /// Radius of the process ring and of the remote ring (canvas units).
 pub const PROC_RING: f64 = 0.45;
 pub const REMOTE_RING: f64 = 0.95;
@@ -84,6 +87,8 @@ pub struct Node {
     pub traffic: Agg,
     /// What `b` blocks for this node.
     pub target: Target,
+    /// The process node of a remote end or of "+n more".
+    pub parent: Option<usize>,
 }
 
 /// What a node stands for, for blocking it.
@@ -210,10 +215,18 @@ pub fn groups(c: &Collector, names: &Names, show_virtual: bool, show_hosts: bool
     (out, t)
 }
 
-/// The graph of the flows, with block targets.
-pub fn build(c: &Collector, names: &Names, show_virtual: bool, show_hosts: bool, level: Level) -> Graph {
+/// The graph of the flows, with block targets. The processes in `open`
+/// show all their remote ends.
+pub fn build(
+    c: &Collector,
+    names: &Names,
+    show_virtual: bool,
+    show_hosts: bool,
+    level: Level,
+    open: &HashSet<String>,
+) -> Graph {
     let (groups, targets) = groups(c, names, show_virtual, show_hosts, level);
-    let mut g = layout(&groups);
+    let mut g = layout(&groups, open);
     for n in &mut g.nodes {
         n.target = match n.kind {
             Kind::Process => targets.inner.get(&n.label).cloned().unwrap_or_default(),
@@ -227,8 +240,8 @@ pub fn build(c: &Collector, names: &Names, show_virtual: bool, show_hosts: bool,
 /// Places the nodes. The busiest MAX_PROCS processes are shown, in name
 /// order around the ring, so a process keeps its place while the set
 /// stays the same. Each process gets a sector of the outer ring for its
-/// remote ends.
-pub fn layout(groups: &Groups) -> Graph {
+/// remote ends; an open process shows all of them.
+pub fn layout(groups: &Groups, open: &HashSet<String>) -> Graph {
     let mut procs: Vec<(&String, &BTreeMap<String, Agg>)> = groups.iter().collect();
     let total = |r: &BTreeMap<String, Agg>| r.values().map(Agg::rate).sum::<f64>();
     procs.sort_by(|a, b| total(b.1).total_cmp(&total(a.1)).then(a.0.cmp(b.0)));
@@ -243,7 +256,15 @@ pub fn layout(groups: &Groups) -> Graph {
             host.add(a);
         }
     }
-    g.nodes.push(Node { kind: Kind::Host, label: "this host".into(), x: 0.0, y: 0.0, traffic: host, target: Target::None });
+    g.nodes.push(Node {
+        kind: Kind::Host,
+        label: "this host".into(),
+        x: 0.0,
+        y: 0.0,
+        traffic: host,
+        target: Target::None,
+        parent: None,
+    });
     let n = procs.len().max(1) as f64;
     for (i, (name, remotes)) in procs.iter().enumerate() {
         // Start at the top, clockwise.
@@ -260,14 +281,18 @@ pub fn layout(groups: &Groups) -> Graph {
             y: PROC_RING * angle.sin(),
             traffic,
             target: Target::None,
+            parent: None,
         });
         // The busiest remote ends, then the rest in one node.
+        let all = open.contains(*name);
         let mut list: Vec<(&String, &Agg)> = remotes.iter().collect();
         list.sort_by(|a, b| b.1.rate().total_cmp(&a.1.rate()).then(a.0.cmp(b.0)));
         let mut shown: Vec<(Kind, String, Agg)> = Vec::new();
         let mut rest = Agg::default();
+        let max_shown = if all { MAX_OPEN_REMOTES } else { MAX_REMOTES };
         for (k, (label, a)) in list.iter().enumerate() {
-            if k < MAX_REMOTES || list.len() == MAX_REMOTES + 1 {
+            let max = if all { MAX_OPEN_REMOTES } else { MAX_REMOTES };
+            if k < max || list.len() == max + 1 {
                 shown.push((Kind::Remote, (*label).clone(), **a));
             } else {
                 rest.add(a);
@@ -275,7 +300,7 @@ pub fn layout(groups: &Groups) -> Graph {
         }
         shown.sort_by(|a, b| a.1.cmp(&b.1));
         if rest.conns > 0 {
-            let more = list.len() - MAX_REMOTES;
+            let more = list.len() - max_shown;
             shown.push((Kind::More, format!("+{more} more"), rest));
         }
         let sector = TAU / n * 0.8;
@@ -283,7 +308,15 @@ pub fn layout(groups: &Groups) -> Graph {
         for (j, (kind, label, traffic)) in shown.into_iter().enumerate() {
             let a = if k <= 1.0 { angle } else { angle + sector * ((j as f64 + 0.5) / k - 0.5) };
             let r = g.nodes.len();
-            g.nodes.push(Node { kind, label, x: REMOTE_RING * a.cos(), y: REMOTE_RING * a.sin(), traffic, target: Target::None });
+            g.nodes.push(Node {
+                kind,
+                label,
+                x: REMOTE_RING * a.cos(),
+                y: REMOTE_RING * a.sin(),
+                traffic,
+                target: Target::None,
+                parent: Some(p),
+            });
             g.edges.push(Edge { from: p, to: r, traffic });
         }
     }
@@ -350,7 +383,7 @@ mod tests {
 
     #[test]
     fn positions_stay_put_between_ticks() {
-        let a = layout(&sample(3, 2));
+        let a = layout(&sample(3, 2), &HashSet::new());
         let mut later = sample(3, 2);
         // Rates change, the set stays: no node moves.
         for r in later.values_mut() {
@@ -358,7 +391,7 @@ mod tests {
                 a.tx *= 7.0;
             }
         }
-        let b = layout(&later);
+        let b = layout(&later, &HashSet::new());
         let pos = |g: &Graph| g.nodes.iter().map(|n| (n.label.clone(), (n.x * 1e6).round(), (n.y * 1e6).round())).collect::<Vec<_>>();
         assert_eq!(pos(&a), pos(&b));
         assert_eq!(a.nodes[0].kind, Kind::Host);
@@ -368,7 +401,7 @@ mod tests {
 
     #[test]
     fn no_two_nodes_share_a_place() {
-        let g = layout(&sample(MAX_PROCS, MAX_REMOTES + 3));
+        let g = layout(&sample(MAX_PROCS, MAX_REMOTES + 3), &HashSet::new());
         for (i, a) in g.nodes.iter().enumerate() {
             for b in &g.nodes[i + 1..] {
                 let d = ((a.x - b.x).powi(2) + (a.y - b.y).powi(2)).sqrt();
@@ -379,14 +412,24 @@ mod tests {
 
     #[test]
     fn quiet_remotes_and_processes_are_grouped() {
-        let g = layout(&sample(MAX_PROCS + 2, MAX_REMOTES + 3));
+        let g = layout(&sample(MAX_PROCS + 2, MAX_REMOTES + 3), &HashSet::new());
         assert_eq!(g.hidden, 2);
         let more: Vec<&Node> = g.nodes.iter().filter(|n| n.kind == Kind::More).collect();
         assert_eq!(more.len(), MAX_PROCS);
         assert_eq!(more[0].label, "+3 more");
         assert_eq!(more[0].traffic.conns, 3);
+        // An open process shows all its remote ends, and no "+n more".
+        let name = format!("p{:02}", 0);
+        let groups = sample(2, MAX_REMOTES + 3);
+        assert!(groups.contains_key(&name), "{:?}", groups.keys());
+        let g = layout(&groups, &HashSet::from([name.clone()]));
+        let p = g.nodes.iter().position(|n| n.label == name).unwrap();
+        let kids: Vec<&Node> = g.nodes.iter().filter(|n| n.parent == Some(p)).collect();
+        assert_eq!(kids.len(), MAX_REMOTES + 3);
+        assert!(kids.iter().all(|n| n.kind == Kind::Remote));
+        assert_eq!(g.nodes.iter().filter(|n| n.kind == Kind::More).count(), 1, "the other process stays folded");
         // Exactly one remote over the limit: shown, not "+1 more".
-        let g = layout(&sample(1, MAX_REMOTES + 1));
+        let g = layout(&sample(1, MAX_REMOTES + 1), &HashSet::new());
         assert!(g.nodes.iter().all(|n| n.kind != Kind::More));
     }
 

@@ -48,6 +48,11 @@ impl Client {
         }
         // The shown question keeps the destination and scope picked here.
         let picked = app.ask.as_ref().map(|(p, _)| (p.id, p.selected_dest().map(dest_id), p.scope));
+        // A new question closes the rule menu: its keys answer questions.
+        let new_question = snap.questions.first().is_some_and(|q| picked.is_none_or(|p| p.0 != q.id));
+        if new_question && app.rule_menu.take().is_some() {
+            app.status = "a question came: rule menu closed".into();
+        }
         app.ask = snap.questions.first().map(|q| {
             let mut q = q.clone();
             if let Some((id, dest, scope)) = picked
@@ -230,6 +235,14 @@ impl Client {
                     None => Err("no connection selected".into()),
                 }
             }
+            Action::OpenRuleMenu => match self.rule_menu(app) {
+                Ok(m) => {
+                    app.rule_menu = Some(m);
+                    return None;
+                }
+                Err(e) => Err(e),
+            },
+            Action::AddRules { action, rules, time } => Ok(Request::AddRules { action, rules, time }),
             Action::BlockGraphNode => match app.graph_targets.get(app.graph_sel) {
                 Some(crate::graph::Target::Exe(e)) => Ok(Request::ToggleBlock(BlockTarget::Exe(e.clone()))),
                 Some(crate::graph::Target::Host(h)) => Ok(Request::BlockHost { pattern: h.clone(), comment: String::new() }),
@@ -320,6 +333,64 @@ impl Client {
             },
             _ => msg,
         };
+    }
+
+    /// The rule menu for the selected row or graph node.
+    fn rule_menu(&self, app: &App) -> Result<crate::app::RuleMenu, String> {
+        use crate::{graph::Target as G, rulemenu::Remote};
+        let (c, names) = (&self.snap.collector, &self.snap.names);
+        match app.tab {
+            Tab::Connections => {
+                let rows = app.conn_rows(c, names);
+                let ids: Vec<_> = rows.iter().map(|r| r.id()).collect();
+                let r = app.selected_in(&ids).map(|i| &rows[i]).ok_or("no connection selected")?;
+                let k = &r.key;
+                let ip = crate::procmap::normalize(collector::addr(k.family, &k.remote_addr, k.remote_port)).ip();
+                let mut remote = match &r.host {
+                    Some(h) => Remote::host(c, h, Some(ip)),
+                    None => Remote::addr(ip),
+                };
+                // Inbound: the remote port is the client's, a new one each time.
+                if r.conn.is_none_or(|s| s.dir != sockowl_common::DIR_IN) {
+                    remote.port = Some((k.proto, k.remote_port));
+                }
+                crate::rulemenu::menu(&format!("{} to {}", r.process, remote.label), &r.exe, Some(&remote))
+            }
+            Tab::Processes => {
+                let rows = app.proc_rows(c, names);
+                let ids: Vec<_> = rows.iter().map(|r| r.id()).collect();
+                let r = app.selected_in(&ids).map(|i| &rows[i]).ok_or("no process selected")?;
+                crate::rulemenu::menu(&r.process, &r.exe, None)
+            }
+            Tab::Graph => {
+                let sel = app.graph_sel;
+                let label = app.graph_labels.get(sel).cloned().unwrap_or_default();
+                let exe_of = |i: usize| match app.graph_targets.get(i) {
+                    Some(G::Exe(e)) => e.clone(),
+                    _ => String::new(),
+                };
+                match app.graph_kinds.get(sel) {
+                    Some(crate::graph::Kind::Process) => crate::rulemenu::menu(&label, &exe_of(sel), None),
+                    Some(crate::graph::Kind::Remote) => {
+                        let remote = match app.graph_targets.get(sel) {
+                            Some(G::Host(h)) => Remote::host(c, h, None),
+                            Some(G::Addr(ip)) => Remote::addr(*ip),
+                            _ => return Err(format!("no rule possible for {label}")),
+                        };
+                        let parent = app.graph_parents.get(sel).copied().flatten();
+                        let exe = parent.map(exe_of).unwrap_or_default();
+                        let title = match parent.and_then(|p| app.graph_labels.get(p)) {
+                            Some(p) => format!("{p} to {label}"),
+                            None => label,
+                        };
+                        crate::rulemenu::menu(&title, &exe, Some(&remote))
+                    }
+                    Some(crate::graph::Kind::More) => Err("Enter or e shows these remote ends, then a gives a rule".into()),
+                    _ => Err("select a process or a remote end".into()),
+                }
+            }
+            _ => Err("no rules from this tab".into()),
+        }
     }
 
     /// The flow key of the selected row in Connections.

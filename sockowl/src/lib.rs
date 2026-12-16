@@ -33,6 +33,7 @@ mod procmap;
 mod proto;
 mod remote;
 mod rulefile;
+mod rulemenu;
 mod rules;
 mod stream;
 mod text;

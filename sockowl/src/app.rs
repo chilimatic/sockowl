@@ -1,6 +1,6 @@
 //! UI state and the row models for each tab. No rendering here.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use sockowl_common::{FlowKey, IPPROTO_TCP, IPPROTO_UDP};
 
@@ -201,6 +201,11 @@ pub struct App {
     pub graph_sel: usize,
     /// Block targets of the graph nodes as last drawn, for b.
     pub graph_targets: Vec<crate::graph::Target>,
+    /// Kinds and process nodes of the graph nodes as last drawn.
+    pub graph_kinds: Vec<crate::graph::Kind>,
+    pub graph_parents: Vec<Option<usize>>,
+    /// Processes that show all their remote ends (Enter on "+n more", e).
+    pub graph_open: HashSet<String>,
     /// What the graph rings show (z).
     pub graph_level: crate::graph::Level,
     /// Dot motion per edge (process label, remote label).
@@ -212,6 +217,8 @@ pub struct App {
     pub host_input: String,
     /// The "follow stream" view, while open.
     pub stream: Option<StreamView>,
+    /// The rule menu (a), while open.
+    pub rule_menu: Option<RuleMenu>,
     /// Typing the display filter of the capture (Capture tab, /).
     pub editing_capture_filter: bool,
     pub capture_filter_input: String,
@@ -267,9 +274,13 @@ impl Default for App {
             quit: false,
             status: String::new(),
             anim: 0.0,
+            rule_menu: None,
             graph_labels: Vec::new(),
             graph_sel: 0,
             graph_targets: Vec::new(),
+            graph_kinds: Vec::new(),
+            graph_parents: Vec::new(),
+            graph_open: HashSet::new(),
             graph_level: crate::graph::Level::default(),
             graph_motion: HashMap::new(),
             anim_drawn: 0.0,
@@ -339,9 +350,30 @@ pub enum LogBlock {
     Exe,
 }
 
+/// The rule menu: rules for one connection, process, host or graph node.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RuleMenu {
+    /// What the rules are for, as the title.
+    pub title: String,
+    pub scopes: Vec<RuleScope>,
+    pub sel: usize,
+    pub time: crate::proto::RuleTime,
+}
+
+/// One line of the rule menu: the rules that `a` or `d` adds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RuleScope {
+    pub label: String,
+    pub rules: Vec<(crate::rules::Match, String)>,
+}
+
 /// Work the main loop must do after a key press.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
+    /// Open the rule menu for the selected row or graph node.
+    OpenRuleMenu,
+    /// Add the rules of a rule menu line.
+    AddRules { action: crate::rules::Action, rules: Vec<(crate::rules::Match, String)>, time: crate::proto::RuleTime },
     /// Capture the selected row of `tab` (interface, process or connection).
     StartCapture(Tab),
     StopCapture,
@@ -436,6 +468,33 @@ impl App {
                 _ => {}
             }
             return None;
+        }
+        if let Some(menu) = self.rule_menu.as_mut() {
+            let n = menu.scopes.len();
+            let action = match key {
+                Key::Up | Key::Char('k') => {
+                    menu.sel = menu.sel.saturating_sub(1);
+                    return None;
+                }
+                Key::Down | Key::Char('j') => {
+                    menu.sel = (menu.sel + 1).min(n.saturating_sub(1));
+                    return None;
+                }
+                Key::Char('t') => {
+                    menu.time = menu.time.next();
+                    return None;
+                }
+                Key::Char('a') => crate::rules::Action::Allow,
+                Key::Char('d') => crate::rules::Action::Deny,
+                Key::Esc | Key::Char('q') => {
+                    self.rule_menu = None;
+                    return None;
+                }
+                _ => return None,
+            };
+            let menu = self.rule_menu.take()?;
+            let scope = menu.scopes.into_iter().nth(menu.sel)?;
+            return Some(Action::AddRules { action, rules: scope.rules, time: menu.time });
         }
         if self.picking_suggestions {
             let n = self.suggestions.len();
@@ -565,6 +624,11 @@ impl App {
                 Key::Char('s') => return Some(Action::SavePcap),
                 Key::Char('c') => return Some(Action::ClearCapture),
                 Key::Char('S') => return Some(Action::FollowStream),
+                // Esc clears the display filter in one key.
+                Key::Esc if !self.capture_filter_input.is_empty() => {
+                    self.capture_filter_input.clear();
+                    return Some(Action::SetCaptureFilter(String::new()));
+                }
                 // The input keeps the last filter, to edit it.
                 Key::Char('/') => {
                     self.editing_capture_filter = true;
@@ -587,10 +651,20 @@ impl App {
                 Key::Char('z') => {
                     self.graph_level = self.graph_level.next();
                     self.graph_sel = 0;
+                    // Labels differ per level.
+                    self.graph_open.clear();
                     self.graph_motion.clear();
                     return None;
                 }
                 Key::Char('b') => return Some(Action::BlockGraphNode),
+                Key::Char('e') => {
+                    self.toggle_graph_open();
+                    return None;
+                }
+                Key::Enter if self.graph_kinds.get(self.graph_sel) == Some(&crate::graph::Kind::More) => {
+                    self.toggle_graph_open();
+                    return None;
+                }
                 // The Connections tab, filtered to the selected node.
                 Key::Enter => {
                     if let Some(l) = self.graph_labels.get(self.graph_sel).filter(|_| self.graph_sel > 0) {
@@ -622,6 +696,9 @@ impl App {
             Key::Char('9') => self.set_tab(Tab::Usage),
             Key::Char('0') => self.set_tab(Tab::Devices),
             Key::Char('a') if self.tab == Tab::Hosts => self.editing_host = true,
+            Key::Char('a') if matches!(self.tab, Tab::Connections | Tab::Processes | Tab::Graph) => {
+                return Some(Action::OpenRuleMenu);
+            }
             Key::Char('d') if self.tab == Tab::Hosts => return Some(Action::RemoveHost),
             Key::Char('r') if self.tab == Tab::Hosts => return Some(Action::ReloadBlocklists),
             Key::Char('r') if self.tab == Tab::Devices => return Some(Action::ScanDevices),
@@ -680,6 +757,27 @@ impl App {
             _ => {}
         }
         None
+    }
+
+    /// Opens or folds the process of the selected graph node: the process
+    /// itself, or the process of a remote end or of "+n more".
+    fn toggle_graph_open(&mut self) {
+        let sel = self.graph_sel;
+        let proc = match self.graph_kinds.get(sel) {
+            Some(crate::graph::Kind::Process) => Some(sel),
+            _ => self.graph_parents.get(sel).copied().flatten(),
+        };
+        let Some(name) = proc.and_then(|p| self.graph_labels.get(p)).cloned() else {
+            self.status = "select a process, a remote end or \"+n more\"".into();
+            return;
+        };
+        if !self.graph_open.remove(&name) {
+            self.graph_open.insert(name);
+        }
+        // The selection stays on the process, whose place does not change.
+        if let Some(p) = proc {
+            self.graph_sel = p;
+        }
     }
 
     fn set_tab(&mut self, tab: Tab) {
@@ -1096,6 +1194,8 @@ mod tests {
             assert_eq!(app.on_key(Key::Char(c)), None, "typing, not keys");
         }
         assert_eq!(app.on_key(Key::Enter), Some(Action::SetCaptureFilter("dns".into())));
+        assert_eq!(app.on_key(Key::Esc), Some(Action::SetCaptureFilter(String::new())), "Esc clears it");
+        assert_eq!(app.on_key(Key::Esc), None, "nothing left to clear");
         assert_eq!(app.on_key(Key::Char('S')), Some(Action::FollowStream));
         app.stream = Some(StreamView { lines: vec![(None, "a".into()), (None, "b".into())], ..StreamView::default() });
         assert_eq!(app.on_key(Key::Char('x')), None, "the view takes the keys");
@@ -1168,8 +1268,9 @@ mod tests {
     #[test]
     fn answer_keys_only_while_asking() {
         let mut app = App::default();
-        assert_eq!(app.on_key(Key::Char('a')), None);
+        assert_eq!(app.on_key(Key::Char('a')), Some(Action::OpenRuleMenu), "a: rule menu, not an answer");
         app.tab = Tab::Rules;
+        assert_eq!(app.on_key(Key::Char('a')), None);
         assert_eq!(app.on_key(Key::Char('d')), Some(Action::RemoveRule));
         assert_eq!(app.on_key(Key::Char('t')), Some(Action::CycleRuleTimer));
         assert_eq!(app.on_key(Key::Char('P')), Some(Action::PickProfile));
@@ -1250,6 +1351,64 @@ mod tests {
         assert_eq!(app.tab, Tab::Devices);
         app.on_key(Key::Char('1'));
         assert_eq!(app.on_key(Key::Char('H')), Some(Action::BlockHostOfRow));
+    }
+
+    #[test]
+    fn rule_menu_takes_the_keys_and_adds_the_selected_line() {
+        use crate::{proto::RuleTime, rules::Match};
+        let mut app = App::default();
+        let m = |p: u16| Match { ports: Some((p, p)), ..Match::default() };
+        app.rule_menu = Some(RuleMenu {
+            title: "curl".into(),
+            scopes: vec![
+                RuleScope { label: "one".into(), rules: vec![(m(1), String::new())] },
+                RuleScope { label: "two".into(), rules: vec![(m(2), "x".into())] },
+            ],
+            ..RuleMenu::default()
+        });
+        assert_eq!(app.on_key(Key::Char('q')), None);
+        assert!(app.rule_menu.is_none() && !app.quit, "q closes the menu, not the UI");
+        app.rule_menu = Some(RuleMenu {
+            scopes: vec![
+                RuleScope { label: "one".into(), rules: vec![(m(1), String::new())] },
+                RuleScope { label: "two".into(), rules: vec![(m(2), "x".into())] },
+            ],
+            ..RuleMenu::default()
+        });
+        assert_eq!(app.on_key(Key::Down), None);
+        assert_eq!(app.on_key(Key::Down), None, "stops at the end");
+        assert_eq!(app.on_key(Key::Char('t')), None);
+        assert_eq!(app.on_key(Key::Char('1')), None, "no tab switch");
+        assert_eq!(app.tab, Tab::Connections);
+        assert_eq!(
+            app.on_key(Key::Char('d')),
+            Some(Action::AddRules { action: crate::rules::Action::Deny, rules: vec![(m(2), "x".into())], time: RuleTime::Hour })
+        );
+        assert!(app.rule_menu.is_none());
+    }
+
+    #[test]
+    fn graph_more_node_opens_and_e_folds() {
+        use crate::graph::Kind;
+        let mut app = App {
+            tab: Tab::Graph,
+            graph_labels: vec!["this host".into(), "firefox".into(), "a.com".into(), "+3 more".into()],
+            graph_kinds: vec![Kind::Host, Kind::Process, Kind::Remote, Kind::More],
+            graph_parents: vec![None, None, Some(1), Some(1)],
+            graph_sel: 3,
+            ..App::default()
+        };
+        assert_eq!(app.on_key(Key::Enter), None);
+        assert!(app.graph_open.contains("firefox"));
+        assert_eq!(app.graph_sel, 1, "the selection goes to the process");
+        assert_eq!(app.tab, Tab::Graph, "Enter on +n more does not filter");
+        app.graph_sel = 2;
+        app.on_key(Key::Char('e'));
+        assert!(app.graph_open.is_empty(), "e on a remote end folds its process");
+        app.graph_sel = 0;
+        app.on_key(Key::Char('e'));
+        assert!(app.graph_open.is_empty() && !app.status.is_empty(), "this host has no process");
+        assert_eq!(app.on_key(Key::Char('a')), Some(Action::OpenRuleMenu));
     }
 
     #[test]
