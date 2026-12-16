@@ -1,6 +1,6 @@
 pkgbase = sockowl-git
 	pkgdesc = eBPF network monitor and per-program firewall with a terminal UI
-	pkgver = 0.1.0.r80.g8832cae
+	pkgver = 0.2.0
 	pkgrel = 1
 	url = https://github.com/chilimatic/sockowl
 	install = sockowl.install
@@ -18,6 +18,8 @@ pkgbase = sockowl-git
 	optdepends = gzip: GeoIP updates
 	provides = sockowl
 	conflicts = sockowl
+	conflicts = netmon-git
+	replaces = netmon-git
 	options = !lto
 	options = !debug
 	source = sockowl::git+https://github.com/chilimatic/sockowl.git
