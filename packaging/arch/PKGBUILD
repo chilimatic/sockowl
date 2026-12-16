@@ -17,7 +17,9 @@ optdepends=(
     'gzip: GeoIP updates'
 )
 provides=('sockowl')
-conflicts=('sockowl')
+# netmon-git is the package of this project from before the rename.
+conflicts=('sockowl' 'netmon-git')
+replaces=('netmon-git')
 install=sockowl.install
 # SOCKOWL_GIT=file:///path/to/checkout builds a local commit instead.
 source=("sockowl::git+${SOCKOWL_GIT:-$url.git}")
