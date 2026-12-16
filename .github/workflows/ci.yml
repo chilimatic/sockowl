@@ -53,11 +53,14 @@ jobs:
         run: uname -a
       - name: Smoke test (sockowl --local --once)
         run: |
-          # Some traffic to count while the monitor samples.
-          ( for _ in 1 2 3 4 5; do curl -s -o /dev/null https://example.com || true; sleep 0.5; done ) &
+          # Traffic until the monitor is done: loading the eBPF programs takes
+          # a few seconds, and a fixed number of requests can end before it.
+          ( while true; do curl -s -m 2 -o /dev/null https://example.com || true; sleep 0.5; done ) &
+          traffic=$!
           status=0
           sudo ./target/release/sockowl --local --once 3 > once.out 2> once.err || status=$?
-          wait
+          kill "$traffic" 2>/dev/null || true
+          wait "$traffic" 2>/dev/null || true
           echo "--- exit code: $status"
           echo "--- stdout"; cat once.out
           echo "--- stderr"; cat once.err
