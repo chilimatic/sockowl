@@ -10,6 +10,11 @@
 eBPF network monitor and per-program firewall for one Linux host, with a
 terminal UI that also works over SSH.
 
+> **Built with AI.** sockowl was written with
+> [Claude Code](https://claude.com/claude-code) (Anthropic's Claude), under
+> human direction, review and live testing. See
+> [How this was built](#how-this-was-built).
+
 ![sockowl demo: connections, a rule menu, the graph and the DNS log](docs/demo.gif)
 
 The demo uses made-up data (see [Screenshots](#screenshots-1)).
@@ -98,10 +103,19 @@ Portmaster if you want a desktop GUI and a longer track record.
 
 ## How this was built
 
-sockowl was written with [Claude Code](https://claude.com/claude-code), an
-AI coding assistant, under human direction and review. The design reviews
-and the fix for each finding are in `docs/REVIEW.md`, `docs/REVIEW2.md`
-and `docs/REVIEW3.md`, and the build order in `docs/ROADMAP.md`. Bug
+sockowl was written with [Claude Code](https://claude.com/claude-code),
+Anthropic's AI coding assistant. Claude wrote the code, the tests and the
+documentation. A human set the goals and the design, reviewed the changes,
+and tested each kernel change live as root before it was committed.
+
+- Every commit has a `Co-Authored-By: Claude` line.
+- The design reviews and the fix for each finding are in `docs/REVIEW.md`,
+  `docs/REVIEW2.md` and `docs/REVIEW3.md`. Those reviews were also done by
+  Claude, as separate review passes.
+- The build order is in `docs/ROADMAP.md`.
+
+Treat it like any young project: read the [Security model](#security-model)
+and the [Limits](#limits) before you run it on a machine that matters. Bug
 reports from real kernels and setups are welcome.
 
 Contents:
