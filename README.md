@@ -10,7 +10,9 @@
 eBPF network monitor and per-program firewall for one Linux host, with a
 terminal UI that also works over SSH.
 
-![Connections](docs/screenshots/01-connections.png)
+![sockowl demo: connections, a rule menu, the graph and the DNS log](docs/demo.gif)
+
+The demo uses made-up data (see [Screenshots](#screenshots-1)).
 
 - Every connection with its process, exe, user, interface, hostname, country
   and upload and download rate.
@@ -205,6 +207,17 @@ The rule table in match order, with hits and end times.
 Processes and the hosts they talk to, with the traffic between them.
 
 ![Graph](docs/screenshots/06-graph.png)
+
+`Enter` on `+n more` or `e` shows all remote ends of a process:
+
+![Graph with all remote ends of firefox](docs/screenshots/06-graph-open.png)
+
+### Rule menu
+
+`a` on a connection, a process or a graph node: allow or deny, for how
+long, and for which programs.
+
+![Rule menu](docs/screenshots/12-rule-menu.png)
 
 ### Hosts
 
@@ -2055,12 +2068,14 @@ off", and sockowld runs on without it.
 rules, captured packets, logs, usage and devices over the real protocol,
 so the real UI draws them. It is built only with the feature `demo`, and
 the packages do not contain it. `docs/screenshots/screenshots.tape` makes
-every screenshot with [vhs](https://github.com/charmbracelet/vhs):
+every screenshot, and `docs/demo.tape` the animated demo at the top, with
+[vhs](https://github.com/charmbracelet/vhs) (needs `ttyd`):
 
 ```sh
 cargo build --release
 cargo build --release -p sockowl --features demo --bin sockowl-demo
 vhs docs/screenshots/screenshots.tape
+vhs docs/demo.tape
 ```
 
 To look around in the demo yourself:

@@ -27,6 +27,15 @@ Show
 Sleep 1s
 Screenshot "docs/screenshots/01-connections.png"
 
+# The rule menu of the second row.
+Down
+Type "a"
+Sleep 1s
+Screenshot "docs/screenshots/12-rule-menu.png"
+Escape
+Up
+Sleep 500ms
+
 Type "2"
 Sleep 1500ms
 Screenshot "docs/screenshots/02-processes.png"
@@ -50,6 +59,12 @@ Screenshot "docs/screenshots/05-rules.png"
 Type "6"
 Sleep 3s
 Screenshot "docs/screenshots/06-graph.png"
+# All remote ends of firefox (node 12), then fold them again.
+Down 12
+Type "e"
+Sleep 2s
+Screenshot "docs/screenshots/06-graph-open.png"
+Type "e"
 
 Type "7"
 Sleep 1500ms

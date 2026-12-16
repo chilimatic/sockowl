@@ -291,7 +291,7 @@ fn draw_rule_menu(f: &mut Frame, menu: &crate::app::RuleMenu) {
     let widest = menu.scopes.iter().map(|s| s.label.chars().count()).max().unwrap_or(0).max(menu.title.chars().count());
     // Never clamp(): a terminal narrower than the minimum would panic.
     let w = (widest as u16).saturating_add(6).max(50).min(a.width.saturating_sub(4).max(1));
-    let h = (menu.scopes.len() as u16 + 6).min(a.height.saturating_sub(2));
+    let h = (menu.scopes.len() as u16 + 5).min(a.height.saturating_sub(2));
     let r = Rect { x: a.x + (a.width.saturating_sub(w)) / 2, y: a.y + (a.height.saturating_sub(h)) / 2, width: w, height: h };
     let mut lines: Vec<Line> = menu
         .scopes
