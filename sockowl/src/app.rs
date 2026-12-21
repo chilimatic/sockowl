@@ -169,7 +169,6 @@ pub struct App {
     pub usage_sort: usize,
     pub usage_reverse: bool,
     pub filter: String,
-    pub editing_filter: bool,
     pub paused: bool,
     pub show_graph: bool,
     /// Remote column shows hostnames where known.
@@ -211,15 +210,9 @@ pub struct App {
     pub graph_motion: HashMap<(String, String), crate::graph::Motion>,
     /// `anim` at the last graph frame.
     pub anim_drawn: f64,
-    /// Typing a hostname to block (Hosts tab, a).
-    pub editing_host: bool,
-    pub host_input: String,
-    /// The "follow stream" view, while open.
-    pub stream: Option<StreamView>,
-    /// The rule menu (a), while open.
-    pub rule_menu: Option<RuleMenu>,
-    /// Typing the display filter of the capture (Capture tab, /).
-    pub editing_capture_filter: bool,
+    /// The overlay that takes the keys, if one is open.
+    pub modal: Option<Modal>,
+    /// The display filter of the capture. Stays after typing, to edit it.
     pub capture_filter_input: String,
     /// The newest lines of the connection log, newest first (Log tab).
     pub log: Vec<crate::connlog::Entry>,
@@ -239,14 +232,12 @@ pub struct App {
     /// The DNS log, oldest first, and whether the Log tab shows it.
     pub dns: std::collections::VecDeque<crate::dnslog::DnsEntry>,
     pub show_dns: bool,
-    /// The profile picker is open (Rules tab, P): names and selection.
-    pub picking_profile: bool,
     /// Learning mode (Rules tab, G): suggested allow rules and selection.
     pub suggestions: Vec<crate::learn::Suggestion>,
     pub suggest_sel: usize,
-    pub picking_suggestions: bool,
     /// The connection log, for the Log tab and the suggestions.
     pub log_path: std::path::PathBuf,
+    /// The profile picker (Rules tab, P): names and selection.
     pub profiles: Vec<String>,
     pub profile_sel: usize,
 }
@@ -259,13 +250,13 @@ impl Default for App {
             usage_sort: 1,
             usage_reverse: false,
             filter: String::new(),
-            editing_filter: false,
             paused: false,
             show_graph: true,
             show_hosts: true,
             show_virtual: false,
             ask: None,
             ask_hidden: false,
+            modal: None,
             interval_secs: 1.0,
             selected: 0,
             anchor: None,
@@ -273,7 +264,6 @@ impl Default for App {
             quit: false,
             status: String::new(),
             anim: 0.0,
-            rule_menu: None,
             graph: crate::graph::Graph::default(),
             graph_sel: 0,
             graph_key: None,
@@ -281,10 +271,6 @@ impl Default for App {
             graph_level: crate::graph::Level::default(),
             graph_motion: HashMap::new(),
             anim_drawn: 0.0,
-            editing_host: false,
-            host_input: String::new(),
-            stream: None,
-            editing_capture_filter: false,
             capture_filter_input: String::new(),
             log: Vec::new(),
             log_error: String::new(),
@@ -296,10 +282,8 @@ impl Default for App {
             devices: Vec::new(),
             dns: Default::default(),
             show_dns: false,
-            picking_profile: false,
             suggestions: Vec::new(),
             suggest_sel: 0,
-            picking_suggestions: false,
             log_path: crate::connlog::DEFAULT_PATH.into(),
             profiles: Vec::new(),
             profile_sel: 0,
@@ -365,6 +349,114 @@ pub struct RuleScope {
     /// The hostname, for "all programs to" a name: `d` with time always
     /// blocks the name (follows DNS) instead of adding address rules.
     pub host: Option<String>,
+}
+
+/// An overlay that takes all keys while it is open. Only one is open at a
+/// time: a modal opens from a tab key, and no tab key gets through while
+/// one is open.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Modal {
+    /// The "follow stream" view (Capture tab, S).
+    Stream(StreamView),
+    /// The rule menu (a).
+    RuleMenu(RuleMenu),
+    /// Picking the suggested rules in `App::suggestions` (Rules tab, G).
+    /// The list stays in `App`: the client reads it after Enter.
+    Suggestions,
+    /// The profile picker over `App::profiles` (Rules tab, P).
+    Profiles,
+    /// Typing the display filter of the capture into
+    /// `App::capture_filter_input` (Capture tab, /).
+    CaptureFilter,
+    /// Typing a hostname to block (Hosts tab, a).
+    Host(String),
+    /// Typing the row filter into `App::filter` (/).
+    Filter,
+}
+
+impl Modal {
+    /// Handles a key while this modal is open. Returns the modal that stays
+    /// open (None closes it) and the work for the main loop.
+    fn on_key(self, app: &mut App, key: Key) -> (Option<Modal>, Option<Action>) {
+        match self {
+            Modal::Stream(v) => (v.on_key(key).map(Modal::Stream), None),
+            Modal::RuleMenu(m) => m.on_key(key),
+            Modal::Suggestions => app.suggestions_key(key),
+            Modal::Profiles => app.profiles_key(key),
+            Modal::CaptureFilter => app.capture_filter_key(key),
+            Modal::Host(input) => host_key(input, key),
+            Modal::Filter => app.filter_key(key),
+        }
+    }
+}
+
+impl StreamView {
+    /// Scrolls the view. Returns None when the key closes it.
+    fn on_key(mut self, key: Key) -> Option<StreamView> {
+        let last = self.lines.len().saturating_sub(1);
+        match key {
+            Key::Up | Key::Char('k') => self.scroll = self.scroll.saturating_sub(1),
+            Key::Down | Key::Char('j') => self.scroll = (self.scroll + 1).min(last),
+            Key::PageUp => self.scroll = self.scroll.saturating_sub(20),
+            Key::PageDown => self.scroll = (self.scroll + 20).min(last),
+            Key::Home => self.scroll = 0,
+            Key::End => self.scroll = last,
+            Key::Esc | Key::Char('q') | Key::Char('S') => return None,
+            _ => {}
+        }
+        Some(self)
+    }
+}
+
+impl RuleMenu {
+    /// Moves the selection and steps the time; `a` or `d` closes the menu
+    /// and adds the rules of the selected line.
+    fn on_key(mut self, key: Key) -> (Option<Modal>, Option<Action>) {
+        let n = self.scopes.len();
+        let action = match key {
+            Key::Up | Key::Char('k') => {
+                self.sel = self.sel.saturating_sub(1);
+                return (Some(Modal::RuleMenu(self)), None);
+            }
+            Key::Down | Key::Char('j') => {
+                self.sel = (self.sel + 1).min(n.saturating_sub(1));
+                return (Some(Modal::RuleMenu(self)), None);
+            }
+            Key::Char('t') => {
+                self.time = self.time.next();
+                return (Some(Modal::RuleMenu(self)), None);
+            }
+            Key::Char('a') => crate::rules::Action::Allow,
+            Key::Char('d') => crate::rules::Action::Deny,
+            Key::Esc | Key::Char('q') => return (None, None),
+            _ => return (Some(Modal::RuleMenu(self)), None),
+        };
+        let time = self.time;
+        let Some(scope) = self.scopes.into_iter().nth(self.sel) else {
+            return (None, None);
+        };
+        if action == crate::rules::Action::Deny
+            && time == crate::rules::RuleTime::Always
+            && let Some(h) = scope.host
+        {
+            return (None, Some(Action::BlockHost(h)));
+        }
+        (None, Some(Action::AddRules { action, rules: scope.rules, time }))
+    }
+}
+
+/// Typing a hostname to block. Enter blocks it, unless it is blank.
+fn host_key(mut input: String, key: Key) -> (Option<Modal>, Option<Action>) {
+    match key {
+        Key::Char(c) => input.push(c),
+        Key::Backspace => {
+            input.pop();
+        }
+        Key::Enter => return (None, (!input.trim().is_empty()).then_some(Action::BlockHost(input))),
+        Key::Esc => return (None, None),
+        _ => {}
+    }
+    (Some(Modal::Host(input)), None)
 }
 
 /// Work the main loop must do after a key press.
@@ -449,143 +541,20 @@ pub enum Answer {
 }
 
 impl App {
+    /// Handles a key. The order of the checks:
+    ///
+    /// 1. An open modal (`self.modal`) takes every key. Only one modal is
+    ///    open at a time, so the modals have no order among themselves.
+    /// 2. The ask-mode question. It is not a modal: the main loop sets it at
+    ///    any time, also while a modal is open, and keys it does not use
+    ///    fall through to the tab. A hidden question only takes `?`.
+    /// 3. The keys of the Capture tab, then of the Graph tab.
+    /// 4. The keys of all tabs, some only in one tab.
     pub fn on_key(&mut self, key: Key) -> Option<Action> {
-        if let Some(v) = self.stream.as_mut() {
-            let last = v.lines.len().saturating_sub(1);
-            match key {
-                Key::Up | Key::Char('k') => v.scroll = v.scroll.saturating_sub(1),
-                Key::Down | Key::Char('j') => v.scroll = (v.scroll + 1).min(last),
-                Key::PageUp => v.scroll = v.scroll.saturating_sub(20),
-                Key::PageDown => v.scroll = (v.scroll + 20).min(last),
-                Key::Home => v.scroll = 0,
-                Key::End => v.scroll = last,
-                Key::Esc | Key::Char('q') | Key::Char('S') => self.stream = None,
-                _ => {}
-            }
-            return None;
-        }
-        if let Some(menu) = self.rule_menu.as_mut() {
-            let n = menu.scopes.len();
-            let action = match key {
-                Key::Up | Key::Char('k') => {
-                    menu.sel = menu.sel.saturating_sub(1);
-                    return None;
-                }
-                Key::Down | Key::Char('j') => {
-                    menu.sel = (menu.sel + 1).min(n.saturating_sub(1));
-                    return None;
-                }
-                Key::Char('t') => {
-                    menu.time = menu.time.next();
-                    return None;
-                }
-                Key::Char('a') => crate::rules::Action::Allow,
-                Key::Char('d') => crate::rules::Action::Deny,
-                Key::Esc | Key::Char('q') => {
-                    self.rule_menu = None;
-                    return None;
-                }
-                _ => return None,
-            };
-            let menu = self.rule_menu.take()?;
-            let scope = menu.scopes.into_iter().nth(menu.sel)?;
-            if action == crate::rules::Action::Deny
-                && menu.time == crate::rules::RuleTime::Always
-                && let Some(h) = scope.host
-            {
-                return Some(Action::BlockHost(h));
-            }
-            return Some(Action::AddRules { action, rules: scope.rules, time: menu.time });
-        }
-        if self.picking_suggestions {
-            let n = self.suggestions.len();
-            match key {
-                Key::Up | Key::Char('k') => self.suggest_sel = self.suggest_sel.saturating_sub(1),
-                Key::Down | Key::Char('j') => self.suggest_sel = (self.suggest_sel + 1).min(n.saturating_sub(1)),
-                Key::PageUp => self.suggest_sel = self.suggest_sel.saturating_sub(20),
-                Key::PageDown => self.suggest_sel = (self.suggest_sel + 20).min(n.saturating_sub(1)),
-                Key::Char(' ') => {
-                    if let Some(s) = self.suggestions.get_mut(self.suggest_sel) {
-                        s.picked = !s.picked;
-                    }
-                }
-                Key::Char('a') => {
-                    let all = self.suggestions.iter().all(|s| s.picked);
-                    self.suggestions.iter_mut().for_each(|s| s.picked = !all);
-                }
-                Key::Enter => {
-                    self.picking_suggestions = false;
-                    return Some(Action::AddSuggested);
-                }
-                Key::Esc | Key::Char('q') => self.picking_suggestions = false,
-                _ => {}
-            }
-            return None;
-        }
-        if self.picking_profile {
-            match key {
-                Key::Up | Key::Char('k') => self.profile_sel = self.profile_sel.saturating_sub(1),
-                Key::Down | Key::Char('j') => {
-                    self.profile_sel = (self.profile_sel + 1).min(self.profiles.len().saturating_sub(1));
-                }
-                Key::Enter => {
-                    self.picking_profile = false;
-                    return self.profiles.get(self.profile_sel).cloned().map(Action::LoadProfile);
-                }
-                Key::Esc | Key::Char('q') => self.picking_profile = false,
-                _ => {}
-            }
-            return None;
-        }
-        if self.editing_capture_filter {
-            match key {
-                Key::Char(c) => self.capture_filter_input.push(c),
-                Key::Backspace => {
-                    self.capture_filter_input.pop();
-                }
-                Key::Enter => {
-                    self.editing_capture_filter = false;
-                    return Some(Action::SetCaptureFilter(self.capture_filter_input.trim().to_string()));
-                }
-                Key::Esc => self.editing_capture_filter = false,
-                _ => {}
-            }
-            return None;
-        }
-        if self.editing_host {
-            match key {
-                Key::Char(c) => self.host_input.push(c),
-                Key::Backspace => {
-                    self.host_input.pop();
-                }
-                Key::Enter => {
-                    self.editing_host = false;
-                    let p = std::mem::take(&mut self.host_input);
-                    return (!p.trim().is_empty()).then_some(Action::BlockHost(p));
-                }
-                Key::Esc => {
-                    self.host_input.clear();
-                    self.editing_host = false;
-                }
-                _ => {}
-            }
-            return None;
-        }
-        if self.editing_filter {
-            match key {
-                Key::Char(c) => self.filter.push(c),
-                Key::Backspace => {
-                    self.filter.pop();
-                }
-                Key::Enter => self.editing_filter = false,
-                Key::Esc => {
-                    self.filter.clear();
-                    self.editing_filter = false;
-                }
-                _ => {}
-            }
-            self.reset_selection();
-            return None;
+        if let Some(modal) = self.modal.take() {
+            let (keep, action) = modal.on_key(self, key);
+            self.modal = keep;
+            return action;
         }
         if self.ask.is_some() && self.ask_hidden && matches!(key, Key::Char('?')) {
             self.ask_hidden = false;
@@ -633,7 +602,7 @@ impl App {
                 }
                 // The input keeps the last filter, to edit it.
                 Key::Char('/') => {
-                    self.editing_capture_filter = true;
+                    self.modal = Some(Modal::CaptureFilter);
                     return None;
                 }
                 _ => {}
@@ -697,7 +666,7 @@ impl App {
             Key::Char('8') => self.set_tab(Tab::Log),
             Key::Char('9') => self.set_tab(Tab::Usage),
             Key::Char('0') => self.set_tab(Tab::Devices),
-            Key::Char('a') if self.tab == Tab::Hosts => self.editing_host = true,
+            Key::Char('a') if self.tab == Tab::Hosts => self.modal = Some(Modal::Host(String::new())),
             Key::Char('a') if matches!(self.tab, Tab::Connections | Tab::Processes | Tab::Graph) => {
                 return Some(Action::OpenRuleMenu);
             }
@@ -744,7 +713,7 @@ impl App {
             Key::Char('t') => self.sort = Sort::Total,
             Key::Char('n') => self.sort = Sort::Process,
             Key::Char('p') | Key::Char(' ') => self.paused = !self.paused,
-            Key::Char('/') => self.editing_filter = true,
+            Key::Char('/') => self.modal = Some(Modal::Filter),
             Key::Char('g') => self.show_graph = !self.show_graph,
             Key::Char('h') => self.show_hosts = !self.show_hosts,
             Key::Char('v') => {
@@ -759,6 +728,81 @@ impl App {
             _ => {}
         }
         None
+    }
+
+    /// Keys of the suggestion list (`Modal::Suggestions`).
+    fn suggestions_key(&mut self, key: Key) -> (Option<Modal>, Option<Action>) {
+        let n = self.suggestions.len();
+        match key {
+            Key::Up | Key::Char('k') => self.suggest_sel = self.suggest_sel.saturating_sub(1),
+            Key::Down | Key::Char('j') => self.suggest_sel = (self.suggest_sel + 1).min(n.saturating_sub(1)),
+            Key::PageUp => self.suggest_sel = self.suggest_sel.saturating_sub(20),
+            Key::PageDown => self.suggest_sel = (self.suggest_sel + 20).min(n.saturating_sub(1)),
+            Key::Char(' ') => {
+                if let Some(s) = self.suggestions.get_mut(self.suggest_sel) {
+                    s.picked = !s.picked;
+                }
+            }
+            Key::Char('a') => {
+                let all = self.suggestions.iter().all(|s| s.picked);
+                self.suggestions.iter_mut().for_each(|s| s.picked = !all);
+            }
+            Key::Enter => return (None, Some(Action::AddSuggested)),
+            Key::Esc | Key::Char('q') => return (None, None),
+            _ => {}
+        }
+        (Some(Modal::Suggestions), None)
+    }
+
+    /// Keys of the profile picker (`Modal::Profiles`).
+    fn profiles_key(&mut self, key: Key) -> (Option<Modal>, Option<Action>) {
+        match key {
+            Key::Up | Key::Char('k') => self.profile_sel = self.profile_sel.saturating_sub(1),
+            Key::Down | Key::Char('j') => {
+                self.profile_sel = (self.profile_sel + 1).min(self.profiles.len().saturating_sub(1));
+            }
+            Key::Enter => return (None, self.profiles.get(self.profile_sel).cloned().map(Action::LoadProfile)),
+            Key::Esc | Key::Char('q') => return (None, None),
+            _ => {}
+        }
+        (Some(Modal::Profiles), None)
+    }
+
+    /// Typing the display filter of the capture (`Modal::CaptureFilter`).
+    fn capture_filter_key(&mut self, key: Key) -> (Option<Modal>, Option<Action>) {
+        match key {
+            Key::Char(c) => self.capture_filter_input.push(c),
+            Key::Backspace => {
+                self.capture_filter_input.pop();
+            }
+            Key::Enter => return (None, Some(Action::SetCaptureFilter(self.capture_filter_input.trim().to_string()))),
+            Key::Esc => return (None, None),
+            _ => {}
+        }
+        (Some(Modal::CaptureFilter), None)
+    }
+
+    /// Typing the row filter (`Modal::Filter`). Every key starts the
+    /// selection again at the top.
+    fn filter_key(&mut self, key: Key) -> (Option<Modal>, Option<Action>) {
+        let keep = match key {
+            Key::Char(c) => {
+                self.filter.push(c);
+                true
+            }
+            Key::Backspace => {
+                self.filter.pop();
+                true
+            }
+            Key::Enter => false,
+            Key::Esc => {
+                self.filter.clear();
+                false
+            }
+            _ => true,
+        };
+        self.reset_selection();
+        (keep.then_some(Modal::Filter), None)
     }
 
     /// Opens or folds the process of the selected graph node: the process
@@ -1081,6 +1125,11 @@ pub(crate) fn no_owner(f: &Flow) -> &'static str {
 static NO_DETAILS: ProcDetails =
     ProcDetails { name: String::new(), exe: String::new(), user: String::new(), unit: String::new(), cgroup: String::new() };
 
+/// Row ids of the Hosts tab: the host blocks, then the lists.
+pub fn host_row_ids(rules: &crate::rules::Rules) -> Vec<RowId> {
+    rules.hosts.iter().map(|h| h.id).chain(rules.blocklists.iter().map(|l| l.id)).map(RowId::Host).collect()
+}
+
 fn details(f: &Flow) -> &ProcDetails {
     f.owner.as_ref().and_then(|o| o.details.as_ref()).unwrap_or(&NO_DETAILS)
 }
@@ -1247,14 +1296,14 @@ mod tests {
         assert_eq!(app.on_key(Key::Esc), Some(Action::SetCaptureFilter(String::new())), "Esc clears it");
         assert_eq!(app.on_key(Key::Esc), None, "nothing left to clear");
         assert_eq!(app.on_key(Key::Char('S')), Some(Action::FollowStream));
-        app.stream = Some(StreamView { lines: vec![(None, "a".into()), (None, "b".into())], ..StreamView::default() });
+        app.modal = Some(Modal::Stream(StreamView { lines: vec![(None, "a".into()), (None, "b".into())], ..StreamView::default() }));
         assert_eq!(app.on_key(Key::Char('x')), None, "the view takes the keys");
         app.on_key(Key::End);
-        assert_eq!(app.stream.as_ref().unwrap().scroll, 1);
+        assert!(matches!(&app.modal, Some(Modal::Stream(v)) if v.scroll == 1));
         app.on_key(Key::Down);
-        assert_eq!(app.stream.as_ref().unwrap().scroll, 1, "stops at the last line");
+        assert!(matches!(&app.modal, Some(Modal::Stream(v)) if v.scroll == 1), "stops at the last line");
         app.on_key(Key::Esc);
-        assert!(app.stream.is_none());
+        assert!(app.modal.is_none());
         assert_eq!(app.filter, "", "the table filter stays");
         // Outside the capture tab, 's' and 'x' do nothing.
         app.on_key(Key::Char('1'));
@@ -1325,12 +1374,12 @@ mod tests {
         assert_eq!(app.on_key(Key::Char('t')), Some(Action::CycleRuleTimer));
         assert_eq!(app.on_key(Key::Char('P')), Some(Action::PickProfile));
         app.profiles = vec!["default".into(), "home".into()];
-        app.picking_profile = true;
+        app.modal = Some(Modal::Profiles);
         assert_eq!(app.on_key(Key::Char('d')), None, "the picker takes the keys");
         assert_eq!(app.on_key(Key::Down), None);
         assert_eq!(app.on_key(Key::Down), None, "stops at the end");
         assert_eq!(app.on_key(Key::Enter), Some(Action::LoadProfile("home".into())));
-        assert!(!app.picking_profile);
+        assert!(app.modal.is_none());
         let p = crate::ask::Prompt {
             id: 1,
             pid: 1,
@@ -1383,7 +1432,7 @@ mod tests {
             assert_eq!(app.on_key(Key::Char(c)), None, "typing, not keys");
         }
         assert_eq!(app.on_key(Key::Enter), Some(Action::BlockHost("*.ads.example".into())));
-        assert!(!app.editing_host && app.host_input.is_empty());
+        assert!(app.modal.is_none());
         app.on_key(Key::Right);
         assert_eq!(app.tab, Tab::Log);
         assert_eq!(app.on_key(Key::Char('b')), Some(Action::BlockLogEntry(LogBlock::Addr)));
@@ -1404,27 +1453,55 @@ mod tests {
     }
 
     #[test]
+    fn an_open_modal_comes_before_the_question_and_the_tab() {
+        let p = crate::ask::Prompt {
+            id: 1,
+            pid: 1,
+            comm: "x".into(),
+            exe: String::new(),
+            user: String::new(),
+            dests: Vec::new(),
+            since: std::time::Instant::now(),
+            selected: 0,
+            scope: crate::ask::Scope::Program,
+        };
+        let mut app = App { ask: Some((p, 0)), ..App::default() };
+        // The question does not use /, so the tab opens the filter.
+        assert_eq!(app.on_key(Key::Char('/')), None);
+        assert_eq!(app.modal, Some(Modal::Filter));
+        assert_eq!(app.on_key(Key::Char('a')), None, "the filter takes a, not the question");
+        assert_eq!(app.filter, "a");
+        app.on_key(Key::Enter);
+        assert!(app.modal.is_none());
+        assert_eq!(app.on_key(Key::Char('a')), Some(Action::Answer(Answer::Rule { allow: true, time: crate::rules::RuleTime::Session })));
+        // The rule menu also comes first: Esc closes it, not the question.
+        app.modal = Some(Modal::RuleMenu(RuleMenu::default()));
+        assert_eq!(app.on_key(Key::Esc), None);
+        assert!(app.modal.is_none() && !app.ask_hidden);
+    }
+
+    #[test]
     fn rule_menu_takes_the_keys_and_adds_the_selected_line() {
         use crate::rules::{Match, RuleTime};
         let mut app = App::default();
         let m = |p: u16| Match { ports: Some((p, p)), ..Match::default() };
-        app.rule_menu = Some(RuleMenu {
+        app.modal = Some(Modal::RuleMenu(RuleMenu {
             title: "curl".into(),
             scopes: vec![
                 RuleScope { label: "one".into(), rules: vec![(m(1), String::new())], host: None },
                 RuleScope { label: "two".into(), rules: vec![(m(2), "x".into())], host: None },
             ],
             ..RuleMenu::default()
-        });
+        }));
         assert_eq!(app.on_key(Key::Char('q')), None);
-        assert!(app.rule_menu.is_none() && !app.quit, "q closes the menu, not the UI");
-        app.rule_menu = Some(RuleMenu {
+        assert!(app.modal.is_none() && !app.quit, "q closes the menu, not the UI");
+        app.modal = Some(Modal::RuleMenu(RuleMenu {
             scopes: vec![
                 RuleScope { label: "one".into(), rules: vec![(m(1), String::new())], host: None },
                 RuleScope { label: "two".into(), rules: vec![(m(2), "x".into())], host: None },
             ],
             ..RuleMenu::default()
-        });
+        }));
         assert_eq!(app.on_key(Key::Down), None);
         assert_eq!(app.on_key(Key::Down), None, "stops at the end");
         assert_eq!(app.on_key(Key::Char('t')), None);
@@ -1434,21 +1511,21 @@ mod tests {
             app.on_key(Key::Char('d')),
             Some(Action::AddRules { action: crate::rules::Action::Deny, rules: vec![(m(2), "x".into())], time: RuleTime::Hour })
         );
-        assert!(app.rule_menu.is_none());
+        assert!(app.modal.is_none());
         // All programs to a name: deny always is a host block, allow and
         // timed deny stay address rules.
         let host_menu = |time| {
-            Some(RuleMenu {
+            Some(Modal::RuleMenu(RuleMenu {
                 scopes: vec![RuleScope { label: "all".into(), rules: vec![(m(3), "github.com".into())], host: Some("github.com".into()) }],
                 time,
                 ..RuleMenu::default()
-            })
+            }))
         };
-        app.rule_menu = host_menu(RuleTime::Always);
+        app.modal = host_menu(RuleTime::Always);
         assert_eq!(app.on_key(Key::Char('d')), Some(Action::BlockHost("github.com".into())));
-        app.rule_menu = host_menu(RuleTime::Always);
+        app.modal = host_menu(RuleTime::Always);
         assert!(matches!(app.on_key(Key::Char('a')), Some(Action::AddRules { action: crate::rules::Action::Allow, .. })));
-        app.rule_menu = host_menu(RuleTime::Hour);
+        app.modal = host_menu(RuleTime::Hour);
         assert!(matches!(app.on_key(Key::Char('d')), Some(Action::AddRules { action: crate::rules::Action::Deny, .. })));
     }
 

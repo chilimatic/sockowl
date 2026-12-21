@@ -73,7 +73,7 @@ impl Client {
         // A new question while the rule menu is open: the menu keeps its
         // keys, so an `a` meant for the menu does not answer the question.
         let new_question = snap.questions.first().is_some_and(|q| picked.is_none_or(|p| p.0 != q.id));
-        if new_question && app.rule_menu.is_some() {
+        if new_question && matches!(app.modal, Some(crate::app::Modal::RuleMenu(_))) {
             app.status = "a question waits: Esc closes the rule menu".into();
         }
         app.ask = snap.questions.first().map(|q| {
@@ -158,7 +158,7 @@ impl Client {
                     return None;
                 };
                 match crate::stream::follow(&cap.packets, at) {
-                    Some(s) => app.stream = Some(stream_view(&s)),
+                    Some(s) => app.modal = Some(crate::app::Modal::Stream(stream_view(&s))),
                     None => app.status = "follow stream: the selected packet is not TCP".into(),
                 }
                 return None;
@@ -228,7 +228,7 @@ impl Client {
                         Err(format!("no suggestions: rules allow all {} logged connections", log.len()))
                     } else {
                         app.suggest_sel = 0;
-                        app.picking_suggestions = true;
+                        app.modal = Some(crate::app::Modal::Suggestions);
                         return None;
                     }
                 }
@@ -290,7 +290,7 @@ impl Client {
             }
             Action::OpenRuleMenu => match self.rule_menu(app) {
                 Ok(m) => {
-                    app.rule_menu = Some(m);
+                    app.modal = Some(crate::app::Modal::RuleMenu(m));
                     return None;
                 }
                 Err(e) => Err(e),
@@ -303,7 +303,7 @@ impl Client {
                 _ => Err("nothing to block for this node: select a process or a remote end".into()),
             },
             Action::RemoveHost => {
-                let ids = crate::ui::host_row_ids(&self.snap.rules);
+                let ids = crate::app::host_row_ids(&self.snap.rules);
                 match app.selected_in(&ids).map(|i| &ids[i]) {
                     Some(crate::app::RowId::Host(id)) => Ok(Request::RemoveHost(*id)),
                     _ => Err("no host selected".into()),
@@ -346,7 +346,7 @@ impl Client {
                 app.profiles = list_profiles(&dir);
                 let active = if self.snap.rules.profile.is_empty() { "default" } else { &self.snap.rules.profile };
                 app.profile_sel = app.profiles.iter().position(|p| p == active).unwrap_or(0);
-                app.picking_profile = true;
+                app.modal = Some(crate::app::Modal::Profiles);
                 return None;
             }
             Action::LoadProfile(name) => Ok(Request::LoadProfile(name)),
