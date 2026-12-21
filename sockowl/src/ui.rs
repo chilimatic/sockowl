@@ -97,7 +97,7 @@ pub fn draw(f: &mut Frame, app: &mut App, c: &Collector, names: &Names, cap: Opt
         Tab::Processes => draw_procs(f, app, c, names, rules, body),
         Tab::Interfaces => draw_ifaces(f, app, c, names, body),
         Tab::Capture => draw_capture(f, cap, names, body),
-        Tab::Graph => draw_conn_graph(f, app, c, names, body),
+        Tab::Graph => draw_conn_graph(f, app, body),
         Tab::Hosts => draw_hosts(f, app, rules, body),
         Tab::Log => draw_log(f, app, body),
         Tab::Usage => draw_usage(f, app, body),
@@ -330,23 +330,10 @@ fn verdict_color(v: Verdict, rate: f64) -> Color {
 
 /// The Graph tab: processes around this host, their remote ends outside.
 /// Dots run along each line: outward for upload, inward for download.
-fn draw_conn_graph(f: &mut Frame, app: &mut App, c: &Collector, names: &Names, area: Rect) {
-    let g = graph::build(c, names, app.show_virtual, app.show_hosts, app.graph_level, &app.graph_open);
-    app.graph_labels = g.nodes.iter().map(|n| n.label.clone()).collect();
-    app.graph_kinds = g.nodes.iter().map(|n| n.kind).collect();
-    app.graph_parents = g.nodes.iter().map(|n| n.parent).collect();
-    app.graph_targets = g.nodes.iter().map(|n| n.target.clone()).collect();
-    // Advance each edge's dots by the time since the last frame.
-    let dt = (app.anim - app.anim_drawn).clamp(0.0, 1.0);
-    app.anim_drawn = app.anim;
-    let edge_key = |e: &graph::Edge| (g.nodes[e.from].label.clone(), g.nodes[e.to].label.clone());
-    let live: std::collections::HashSet<_> = g.edges.iter().map(edge_key).collect();
-    app.graph_motion.retain(|k, _| live.contains(k));
-    for e in &g.edges {
-        app.graph_motion.entry(edge_key(e)).or_default().step(dt, e.traffic.tx, e.traffic.rx);
-    }
+fn draw_conn_graph(f: &mut Frame, app: &App, area: Rect) {
+    let g = &app.graph;
     let motion = &app.graph_motion;
-    app.graph_sel = app.graph_sel.min(g.nodes.len().saturating_sub(1));
+    let edge_key = |e: &graph::Edge| (g.nodes[e.from].label.clone(), g.nodes[e.to].label.clone());
     let [canvas_area, info] = Layout::vertical([Constraint::Min(5), Constraint::Length(1)]).areas(area);
     let sel = app.graph_sel;
     let canvas = Canvas::default()
@@ -1635,6 +1622,9 @@ mod tests {
         c.ingest([(k, FlowStats { tx_bytes: 0, ..Default::default() })], 1.0);
         c.ingest([(k, FlowStats { tx_bytes: 50_000, rx_bytes: 900_000, ..Default::default() })], 1.0);
         let mut app = App { tab: Tab::Graph, anim: 1.3, ..App::default() };
+        let build = |app: &App| graph::build(&c, &Names::default(), app.show_virtual, app.show_hosts, app.graph_level, &app.graph_open);
+        app.set_graph(build(&app));
+        app.step_graph_motion();
         let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
         term.draw(|f| draw(f, &mut app, &c, &Names::default(), None, &Rules::default())).unwrap();
         let buf = term.backend().buffer();
@@ -1642,13 +1632,15 @@ mod tests {
         assert!(text.contains("this host"), "{text}");
         assert!(text.contains("1.1.1.1"), "{text}");
         assert!(text.contains("6 Graph"));
-        assert_eq!(app.graph_labels, vec!["this host", "(forwarded)", "1.1.1.1"]);
-        assert_eq!(app.graph_targets[2], graph::Target::Addr("1.1.1.1".parse().unwrap()), "b blocks the address");
-        assert_eq!(app.graph_targets[1], graph::Target::None, "no exe known");
+        let labels: Vec<&str> = app.graph.nodes.iter().map(|n| n.label.as_str()).collect();
+        assert_eq!(labels, vec!["this host", "(forwarded)", "1.1.1.1"]);
+        assert_eq!(app.graph.nodes[2].target, graph::Target::Addr("1.1.1.1".parse().unwrap()), "b blocks the address");
+        assert_eq!(app.graph.nodes[1].target, graph::Target::None, "no exe known");
         // z: containers; the host's own processes share one node.
         app.on_key(crate::app::Key::Char('z'));
+        app.set_graph(build(&app));
         term.draw(|f| draw(f, &mut app, &c, &Names::default(), None, &Rules::default())).unwrap();
-        assert_eq!(app.graph_labels[1], "host processes");
+        assert_eq!(app.graph.nodes[1].label, "host processes");
     }
 
     #[test]

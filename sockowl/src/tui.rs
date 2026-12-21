@@ -244,6 +244,10 @@ fn run_tui(
                 dirty = true;
             }
             if dirty {
+                if app.tab == Tab::Graph {
+                    client.refresh_graph(&mut app);
+                    app.step_graph_motion();
+                }
                 terminal.draw(|f| {
                     let s = &client.snap;
                     ui::draw(f, &mut app, &s.collector, &s.names, client.capture.as_ref(), &s.rules)

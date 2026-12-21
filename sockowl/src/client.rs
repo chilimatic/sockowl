@@ -22,11 +22,26 @@ pub struct Client {
     capture_id: u64,
     /// Newest traffic data that arrived while paused.
     live: Option<collector::Collector>,
+    /// Counts the traffic data the UI shows: a new graph is built when it
+    /// or the graph settings change.
+    traffic_gen: u64,
+    /// `traffic_gen` and the graph settings of `App::graph`.
+    graph_inputs: Option<GraphInputs>,
+}
+
+/// What the graph is built from, besides the traffic.
+#[derive(Clone, PartialEq)]
+struct GraphInputs {
+    traffic_gen: u64,
+    show_virtual: bool,
+    show_hosts: bool,
+    level: crate::graph::Level,
+    open: Vec<String>,
 }
 
 impl Client {
     pub fn new(snap: Snapshot, app: &mut App) -> Self {
-        let mut c = Client { snap: snap.clone(), capture: None, capture_id: 0, live: None };
+        let mut c = Client { snap: snap.clone(), capture: None, capture_id: 0, live: None, traffic_gen: 0, graph_inputs: None };
         c.apply(snap, app);
         c
     }
@@ -34,6 +49,9 @@ impl Client {
     /// Takes a new snapshot. While paused the traffic stays as it was;
     /// rules, questions and the capture state still follow the monitor.
     pub fn apply(&mut self, mut snap: Snapshot, app: &mut App) {
+        if !app.paused {
+            self.traffic_gen += 1;
+        }
         if app.paused {
             std::mem::swap(&mut snap.collector, &mut self.snap.collector);
             self.live = Some(std::mem::replace(&mut self.snap.collector, collector::Collector::new(1)));
@@ -78,7 +96,28 @@ impl Client {
     pub fn resume(&mut self) {
         if let Some(c) = self.live.take() {
             self.snap.collector = c;
+            self.traffic_gen += 1;
         }
+    }
+
+    /// Builds the graph of the Graph tab again if the traffic or a graph
+    /// setting changed since the last one.
+    pub fn refresh_graph(&mut self, app: &mut App) {
+        let mut open: Vec<String> = app.graph_open.iter().cloned().collect();
+        open.sort();
+        let inputs = GraphInputs {
+            traffic_gen: self.traffic_gen,
+            show_virtual: app.show_virtual,
+            show_hosts: app.show_hosts,
+            level: app.graph_level,
+            open,
+        };
+        if self.graph_inputs.as_ref() == Some(&inputs) {
+            return;
+        }
+        let s = &self.snap;
+        app.set_graph(crate::graph::build(&s.collector, &s.names, app.show_virtual, app.show_hosts, app.graph_level, &app.graph_open));
+        self.graph_inputs = Some(inputs);
     }
 
     /// Decodes packets of the current capture.
@@ -257,7 +296,7 @@ impl Client {
                 Err(e) => Err(e),
             },
             Action::AddRules { action, rules, time } => Ok(Request::AddRules { action, rules, time, place: crate::rules::Place::Top }),
-            Action::BlockGraphNode => match app.graph_targets.get(app.graph_sel) {
+            Action::BlockGraphNode => match app.graph.nodes.get(app.graph_sel).map(|n| &n.target) {
                 Some(crate::graph::Target::Exe(e)) => Ok(Request::ToggleBlock(BlockTarget::Exe(e.clone()))),
                 Some(crate::graph::Target::Host(h)) => Ok(Request::BlockHost { pattern: h.clone(), comment: String::new() }),
                 Some(crate::graph::Target::Addr(ip)) => Ok(Request::ToggleBlock(BlockTarget::host(*ip))),
@@ -382,25 +421,26 @@ impl Client {
             }
             Tab::Graph => {
                 let sel = app.graph_sel;
-                let label = app.graph_labels.get(sel).cloned().unwrap_or_default();
-                let exe_of = |i: usize| match app.graph_targets.get(i) {
+                let nodes = &app.graph.nodes;
+                let label = nodes.get(sel).map(|n| n.label.clone()).unwrap_or_default();
+                let exe_of = |i: usize| match nodes.get(i).map(|n| &n.target) {
                     Some(G::Exe(e)) => e.clone(),
                     _ => String::new(),
                 };
-                match app.graph_kinds.get(sel) {
+                match nodes.get(sel).map(|n| n.kind) {
                     Some(crate::graph::Kind::Process) if exe_of(sel).is_empty() => {
                         Err(format!("{label} is no single program: select one of its remote ends"))
                     }
                     Some(crate::graph::Kind::Process) => crate::rulemenu::menu(&label, &exe_of(sel), None),
                     Some(crate::graph::Kind::Remote) => {
-                        let remote = match app.graph_targets.get(sel) {
+                        let remote = match nodes.get(sel).map(|n| &n.target) {
                             Some(G::Host(h)) => Remote::host(c, h, None),
                             Some(G::Addr(ip)) => Remote::addr(*ip),
                             _ => return Err(format!("no rule possible for {label}")),
                         };
-                        let parent = app.graph_parents.get(sel).copied().flatten();
+                        let parent = nodes.get(sel).and_then(|n| n.parent);
                         let exe = parent.map(exe_of).unwrap_or_default();
-                        let title = match parent.and_then(|p| app.graph_labels.get(p)) {
+                        let title = match parent.and_then(|p| nodes.get(p)).map(|n| &n.label) {
                             Some(p) if exe.is_empty() => format!("{label} (a rule cannot name {p}: all programs)"),
                             Some(p) => format!("{p} to {label}"),
                             None => label,

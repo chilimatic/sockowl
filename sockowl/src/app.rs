@@ -195,15 +195,14 @@ pub struct App {
     pub status: String,
     /// Seconds of animation in the Graph tab. Stands still while paused.
     pub anim: f64,
-    /// Labels of the graph nodes as last drawn, for Enter.
-    pub graph_labels: Vec<String>,
-    /// Selected graph node.
+    /// The graph the Graph tab shows. Built by `Client::refresh_graph`
+    /// from the snapshot and the settings below; `ui` only reads it.
+    pub graph: crate::graph::Graph,
+    /// Selected graph node: an index into `graph.nodes`.
     pub graph_sel: usize,
-    /// Block targets of the graph nodes as last drawn, for b.
-    pub graph_targets: Vec<crate::graph::Target>,
-    /// Kinds and process nodes of the graph nodes as last drawn.
-    pub graph_kinds: Vec<crate::graph::Kind>,
-    pub graph_parents: Vec<Option<usize>>,
+    /// The selected node as (process label, label): a new graph keeps the
+    /// selection on the same node, even if other nodes came or went.
+    pub graph_key: Option<(Option<String>, String)>,
     /// Processes that show all their remote ends (Enter on "+n more", e).
     pub graph_open: HashSet<String>,
     /// What the graph rings show (z).
@@ -275,11 +274,9 @@ impl Default for App {
             status: String::new(),
             anim: 0.0,
             rule_menu: None,
-            graph_labels: Vec::new(),
+            graph: crate::graph::Graph::default(),
             graph_sel: 0,
-            graph_targets: Vec::new(),
-            graph_kinds: Vec::new(),
-            graph_parents: Vec::new(),
+            graph_key: None,
             graph_open: HashSet::new(),
             graph_level: crate::graph::Level::default(),
             graph_motion: HashMap::new(),
@@ -643,19 +640,19 @@ impl App {
             }
         }
         if self.tab == Tab::Graph {
-            let n = self.graph_labels.len().max(1);
+            let n = self.graph.nodes.len().max(1);
             match key {
                 Key::Up | Key::Char('k') => {
-                    self.graph_sel = (self.graph_sel + n - 1) % n;
+                    self.select_graph((self.graph_sel + n - 1) % n);
                     return None;
                 }
                 Key::Down | Key::Char('j') => {
-                    self.graph_sel = (self.graph_sel + 1) % n;
+                    self.select_graph((self.graph_sel + 1) % n);
                     return None;
                 }
                 Key::Char('z') => {
                     self.graph_level = self.graph_level.next();
-                    self.graph_sel = 0;
+                    self.select_graph(0);
                     // Labels differ per level.
                     self.graph_open.clear();
                     self.graph_motion.clear();
@@ -666,14 +663,14 @@ impl App {
                     self.toggle_graph_open();
                     return None;
                 }
-                Key::Enter if self.graph_kinds.get(self.graph_sel) == Some(&crate::graph::Kind::More) => {
+                Key::Enter if self.graph.nodes.get(self.graph_sel).map(|n| n.kind) == Some(crate::graph::Kind::More) => {
                     self.toggle_graph_open();
                     return None;
                 }
                 // The Connections tab, filtered to the selected node.
                 Key::Enter => {
-                    if let Some(l) = self.graph_labels.get(self.graph_sel).filter(|_| self.graph_sel > 0) {
-                        self.filter = l.clone();
+                    if let Some(n) = self.graph.nodes.get(self.graph_sel).filter(|_| self.graph_sel > 0) {
+                        self.filter = n.label.clone();
                         self.set_tab(Tab::Connections);
                     }
                     return None;
@@ -768,18 +765,19 @@ impl App {
     /// itself, or the process of a remote end or of "+n more".
     fn toggle_graph_open(&mut self) {
         let sel = self.graph_sel;
-        let proc = match self.graph_kinds.get(sel) {
+        let node = self.graph.nodes.get(sel);
+        let proc = match node.map(|n| n.kind) {
             Some(crate::graph::Kind::Process) => Some(sel),
-            _ => self.graph_parents.get(sel).copied().flatten(),
+            _ => node.and_then(|n| n.parent),
         };
-        let Some(name) = proc.and_then(|p| self.graph_labels.get(p)).cloned() else {
+        let Some(name) = proc.and_then(|p| self.graph.nodes.get(p)).map(|n| n.label.clone()) else {
             self.status = "select a process, a remote end or \"+n more\"".into();
             return;
         };
         // One open process at a time: at most MAX_OPEN_REMOTES nodes more,
         // and no labels of processes that are gone.
         let was_open = self.graph_open.contains(&name);
-        let on_more = self.graph_kinds.get(sel) == Some(&crate::graph::Kind::More);
+        let on_more = node.map(|n| n.kind) == Some(crate::graph::Kind::More);
         self.graph_open.clear();
         if on_more && was_open {
             // "+n more" of an open process: more than it can show.
@@ -790,7 +788,45 @@ impl App {
         }
         // The selection stays on the process, whose place does not change.
         if let Some(p) = proc {
-            self.graph_sel = p;
+            self.select_graph(p);
+        }
+    }
+
+    /// The (process label, label) of graph node `i`.
+    fn graph_node_key(&self, i: usize) -> Option<(Option<String>, String)> {
+        let n = self.graph.nodes.get(i)?;
+        let parent = n.parent.and_then(|p| self.graph.nodes.get(p)).map(|p| p.label.clone());
+        Some((parent, n.label.clone()))
+    }
+
+    fn select_graph(&mut self, i: usize) {
+        self.graph_sel = i;
+        self.graph_key = self.graph_node_key(i);
+    }
+
+    /// Takes a new graph. The selection stays on the same node if it is
+    /// still there, else on the same place.
+    pub fn set_graph(&mut self, g: crate::graph::Graph) {
+        self.graph = g;
+        let found = self
+            .graph_key
+            .as_ref()
+            .and_then(|k| (0..self.graph.nodes.len()).find(|&i| self.graph_node_key(i).as_ref() == Some(k)));
+        let i = found.unwrap_or(self.graph_sel).min(self.graph.nodes.len().saturating_sub(1));
+        self.select_graph(i);
+    }
+
+    /// Moves the dots of each graph edge by the animation time since the
+    /// last frame.
+    pub fn step_graph_motion(&mut self) {
+        let dt = (self.anim - self.anim_drawn).clamp(0.0, 1.0);
+        self.anim_drawn = self.anim;
+        let g = &self.graph;
+        let edge_key = |e: &crate::graph::Edge| (g.nodes[e.from].label.clone(), g.nodes[e.to].label.clone());
+        let live: HashSet<_> = g.edges.iter().map(edge_key).collect();
+        self.graph_motion.retain(|k, _| live.contains(k));
+        for e in &g.edges {
+            self.graph_motion.entry(edge_key(e)).or_default().step(dt, e.traffic.tx, e.traffic.rx);
         }
     }
 
@@ -1416,17 +1452,56 @@ mod tests {
         assert!(matches!(app.on_key(Key::Char('d')), Some(Action::AddRules { action: crate::rules::Action::Deny, .. })));
     }
 
+    /// A graph with these nodes: kind, label, process node.
+    fn graph_of(nodes: &[(crate::graph::Kind, &str, Option<usize>)]) -> crate::graph::Graph {
+        let nodes = nodes
+            .iter()
+            .map(|(kind, label, parent)| crate::graph::Node {
+                kind: *kind,
+                label: label.to_string(),
+                x: 0.0,
+                y: 0.0,
+                traffic: Default::default(),
+                target: Default::default(),
+                parent: *parent,
+            })
+            .collect();
+        crate::graph::Graph { nodes, ..Default::default() }
+    }
+
+    #[test]
+    fn graph_selection_stays_on_its_node() {
+        use crate::graph::Kind::*;
+        let mut app = App { tab: Tab::Graph, ..App::default() };
+        app.set_graph(graph_of(&[(Host, "this host", None), (Process, "curl", None), (Remote, "a.com", Some(1))]));
+        app.on_key(Key::Down);
+        app.on_key(Key::Down);
+        assert_eq!(app.graph.nodes[app.graph_sel].label, "a.com");
+        // A new process comes first: a.com moves, the selection with it.
+        app.set_graph(graph_of(&[
+            (Host, "this host", None),
+            (Process, "firefox", None),
+            (Remote, "b.com", Some(1)),
+            (Process, "curl", None),
+            (Remote, "a.com", Some(3)),
+        ]));
+        assert_eq!((app.graph_sel, app.graph.nodes[app.graph_sel].label.as_str()), (4, "a.com"));
+        // a.com is gone: the same place, within the nodes.
+        app.set_graph(graph_of(&[(Host, "this host", None), (Process, "firefox", None)]));
+        assert_eq!(app.graph_sel, 1);
+    }
+
     #[test]
     fn graph_more_node_opens_and_e_folds() {
         use crate::graph::Kind;
-        let mut app = App {
-            tab: Tab::Graph,
-            graph_labels: vec!["this host".into(), "firefox".into(), "a.com".into(), "+3 more".into()],
-            graph_kinds: vec![Kind::Host, Kind::Process, Kind::Remote, Kind::More],
-            graph_parents: vec![None, None, Some(1), Some(1)],
-            graph_sel: 3,
-            ..App::default()
-        };
+        let mut app = App { tab: Tab::Graph, ..App::default() };
+        app.set_graph(graph_of(&[
+            (Kind::Host, "this host", None),
+            (Kind::Process, "firefox", None),
+            (Kind::Remote, "a.com", Some(1)),
+            (Kind::More, "+3 more", Some(1)),
+        ]));
+        app.graph_sel = 3;
         assert_eq!(app.on_key(Key::Enter), None);
         assert!(app.graph_open.contains("firefox"));
         assert_eq!(app.graph_sel, 1, "the selection goes to the process");
@@ -1453,7 +1528,11 @@ mod tests {
         let mut app = App::default();
         app.on_key(Key::Char('6'));
         assert_eq!(app.tab, Tab::Graph);
-        app.graph_labels = vec!["this host".into(), "firefox".into(), "example.com".into()];
+        app.set_graph(graph_of(&[
+            (crate::graph::Kind::Host, "this host", None),
+            (crate::graph::Kind::Process, "firefox", None),
+            (crate::graph::Kind::Remote, "example.com", Some(1)),
+        ]));
         app.on_key(Key::Enter);
         assert_eq!(app.tab, Tab::Graph, "the host node filters nothing");
         app.on_key(Key::Down);
