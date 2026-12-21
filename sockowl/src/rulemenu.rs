@@ -1,6 +1,7 @@
 //! The lines of the rule menu (`a`): which rules a connection, a process,
 //! a host or a graph node can get. Rules match addresses, not names: the
-//! rules for a hostname cover the addresses it has now.
+//! rules for a hostname cover the addresses a trusted resolver gave for it
+//! now, and the address of the selected connection.
 
 use std::net::IpAddr;
 
@@ -31,13 +32,13 @@ impl Remote {
         Remote { label: ip.to_string(), addrs: vec![ip], port: None }
     }
 
-    /// A hostname or `*.domain` with the addresses the flows show for it.
-    /// `known` is added when it is missing (the selected connection).
+    /// A hostname or `*.domain` with the addresses a trusted resolver gave
+    /// for it. `known` (the selected connection) comes first, so the limit
+    /// of MAX_ADDRS never leaves it out.
     pub fn host(c: &Collector, pattern: &str, known: Option<IpAddr>) -> Self {
         let mut addrs = host_addrs(c, pattern);
-        if let Some(ip) = known
-            && !addrs.contains(&ip)
-        {
+        if let Some(ip) = known {
+            addrs.retain(|a| *a != ip);
             addrs.insert(0, ip);
         }
         Remote { label: pattern.to_string(), addrs, port: None }
@@ -47,18 +48,30 @@ impl Remote {
         self.label.parse::<IpAddr>().is_err()
     }
 
-    /// The label with the number of addresses, for a hostname.
+    /// The label with the addresses the rules match, for a hostname: the
+    /// user sees what a line allows or denies.
     fn what(&self, shown: usize) -> String {
-        match (self.is_name(), self.addrs.len()) {
-            (false, _) | (true, 1) => self.label.clone(),
-            (true, n) if n > shown => format!("{} (first {shown} of {n} addresses)", self.label),
-            (true, n) => format!("{} ({n} addresses)", self.label),
+        if !self.is_name() {
+            return self.label.clone();
         }
+        const LISTED: usize = 3;
+        let list: Vec<String> = self.addrs.iter().take(shown.min(LISTED)).map(|a| a.to_string()).collect();
+        let mut s = format!("{} ({}", self.label, list.join(", "));
+        if shown > LISTED {
+            s.push_str(&format!(" +{} more", shown - LISTED));
+        }
+        if self.addrs.len() > shown {
+            s.push_str(&format!(", {} left out", self.addrs.len() - shown));
+        }
+        s.push(')');
+        s
     }
 }
 
-/// The remote addresses of the flows whose hostname matches `pattern`
-/// (`name` or `*.domain`), sorted.
+/// The remote addresses of the flows whose trusted name (from a resolver
+/// of this host) matches `pattern` (`name` or `*.domain`), sorted. A name
+/// from a ClientHello or from a program's own DNS server does not count:
+/// any program could put a popular name on its own server.
 pub fn host_addrs(c: &Collector, pattern: &str) -> Vec<IpAddr> {
     let pattern = pattern.trim_end_matches('.').to_ascii_lowercase();
     let matches = |h: &str| {
@@ -71,7 +84,7 @@ pub fn host_addrs(c: &Collector, pattern: &str) -> Vec<IpAddr> {
     let mut out: Vec<IpAddr> = c
         .flows
         .values()
-        .filter(|f| f.host.as_deref().is_some_and(matches))
+        .filter(|f| f.trusted_host.as_deref().is_some_and(matches))
         .map(|f| crate::procmap::normalize(f.remote).ip())
         .collect();
     out.sort();
@@ -135,7 +148,7 @@ pub fn menu(title: &str, exe: &str, remote: Option<&Remote>) -> Result<RuleMenu,
     }
     if scopes.iter().all(|s| s.rules.is_empty()) {
         return Err(match remote {
-            Some(r) => format!("no address known for {}", r.label),
+            Some(r) => format!("no address from the system resolver for {}", r.label),
             None => "exe unknown: no rule possible".into(),
         });
     }
@@ -159,9 +172,9 @@ mod tests {
         assert_eq!(
             labels,
             [
-                "/usr/bin/curl to github.com (2 addresses)",
-                "/usr/bin/curl to github.com (2 addresses), tcp port 443",
-                "all programs to github.com (2 addresses)",
+                "/usr/bin/curl to github.com (140.82.121.3, 140.82.121.4)",
+                "/usr/bin/curl to github.com (140.82.121.3, 140.82.121.4), tcp port 443",
+                "all programs to github.com (140.82.121.3, 140.82.121.4)",
                 "/usr/bin/curl to anywhere",
             ]
         );
@@ -194,13 +207,49 @@ mod tests {
         let addrs: Vec<IpAddr> = (0..20).map(|i| ip(&format!("10.0.0.{i}"))).collect();
         let r = Remote { label: "*.example.com".into(), addrs, port: None };
         let m = menu("x", "", Some(&r)).unwrap();
-        assert_eq!(m.scopes[0].label, "all programs to *.example.com (first 16 of 20 addresses)");
+        assert_eq!(m.scopes[0].label, "all programs to *.example.com (10.0.0.0, 10.0.0.1, 10.0.0.2 +13 more, 4 left out)");
         assert_eq!(m.scopes[0].rules.len(), MAX_ADDRS);
         let empty = Remote { label: "gone.example".into(), addrs: vec![], port: None };
-        assert_eq!(menu("x", "", Some(&empty)).unwrap_err(), "no address known for gone.example");
+        assert_eq!(menu("x", "", Some(&empty)).unwrap_err(), "no address from the system resolver for gone.example");
         assert_eq!(menu("x", "", None).unwrap_err(), "exe unknown: no rule possible");
         // An exe with a host that has no address: only "to anywhere".
         let m = menu("x", "/usr/bin/a", Some(&empty)).unwrap();
         assert_eq!(m.scopes.len(), 1);
+    }
+
+    fn flow(c: &mut Collector, remote: [u8; 4], host: &str, trusted: Option<&str>) {
+        use sockowl_common::{FlowKey, FlowStats};
+        let mut k = FlowKey { family: 4, proto: 6, local_port: 40000, remote_port: 443, ifindex: 2, ..Default::default() };
+        k.remote_addr[..4].copy_from_slice(&remote);
+        // An ingest keeps only the flows it gets: build each one apart.
+        let mut one = Collector::new(1);
+        one.ingest([(k, FlowStats { rx_bytes: 1, ..Default::default() })], 1.0);
+        let mut f = one.flows.remove(&k).unwrap();
+        f.host = Some(host.into());
+        f.trusted_host = trusted.map(str::to_string);
+        c.flows.insert(k, f);
+    }
+
+    #[test]
+    fn host_takes_resolver_addresses_and_the_selected_one_first() {
+        let mut c = Collector::new(1);
+        flow(&mut c, [140, 82, 121, 3], "github.com", Some("github.com"));
+        // A ClientHello or a program's own DNS server named this one.
+        flow(&mut c, [6, 6, 6, 6], "github.com", None);
+        flow(&mut c, [140, 82, 121, 4], "api.github.com", Some("api.github.com"));
+        assert_eq!(Remote::host(&c, "github.com", None).addrs, vec![ip("140.82.121.3")]);
+        assert_eq!(Remote::host(&c, "*.github.com", None).addrs, vec![ip("140.82.121.3"), ip("140.82.121.4")]);
+        // The selected connection is in its own rule, first, even when it
+        // sorts after the others or has no trusted name.
+        let r = Remote::host(&c, "*.github.com", Some(ip("140.82.121.4")));
+        assert_eq!(r.addrs, vec![ip("140.82.121.4"), ip("140.82.121.3")]);
+        let r = Remote::host(&c, "github.com", Some(ip("6.6.6.6")));
+        assert_eq!(r.addrs, vec![ip("6.6.6.6"), ip("140.82.121.3")]);
+        for i in 0..20 {
+            flow(&mut c, [10, 0, 0, i], "x", Some("cdn.example"));
+        }
+        let r = Remote::host(&c, "cdn.example", Some(ip("10.0.0.19")));
+        let m = menu("x", "", Some(&r)).unwrap();
+        assert!(m.scopes[0].rules.iter().any(|(m, _)| m.net == Some((ip("10.0.0.19"), 32))), "selected address kept under the cap");
     }
 }

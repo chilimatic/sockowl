@@ -1223,14 +1223,21 @@ closes the menu.
 
 - The rules go to the top of the list, so they win over older rules. An
   "always" rule replaces a rule with the same match: allow on a blocked
-  address removes the block. A timed rule leaves the older rule below it,
-  so the older rule is in force again when the timed one ends.
-- A host blocked in the Hosts tab stays blocked: allow rules do not
-  change host blocks. The status line says so.
+  address removes the block. A timed rule leaves an older rule with the
+  other action below it, so that rule is in force again when the timed
+  one ends. A timed or session rule with the same action and match gets
+  the new time and moves on top. The same rule without an end stays where
+  it is, and the status line says that nothing was added.
+- A host blocked in the Hosts tab or by a block list stays blocked: allow
+  rules do not change host blocks. The status line says so.
 - Rules match addresses, not names. The rules for a hostname cover the
-  addresses that the connections show for it now, at most 16. The comment
-  of these rules is the hostname. To block a name with all its future
-  addresses, use `H` or the [Hosts tab](#hosts-tab).
+  addresses that the system resolver (`/etc/resolv.conf`, or a local stub
+  resolver) gave for the name, at most 16, and the address of the selected
+  connection. A name from a TLS server name or from a program's own DNS
+  server does not count: any program can put a popular name on its own
+  server. Each line shows the addresses (the first three and the number
+  of others). The comment of these rules is the hostname. To block a name
+  with all its future addresses, use `H` or the [Hosts tab](#hosts-tab).
 - "Always" rules have no end time. `s` in the Rules tab saves them to the
   rules file; rules not saved are gone when sockowld stops. Rules "until
   sockowld stops" are never saved. Timed rules end by themselves, like `t`

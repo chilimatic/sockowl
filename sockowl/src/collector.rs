@@ -43,6 +43,11 @@ pub struct Flow {
     /// "tls" or "dns".
     #[serde(deserialize_with = "crate::proto::label::deserialize")]
     pub host_source: Label,
+    /// The name a trusted resolver (resolv.conf, or a local stub) gave for
+    /// the remote address. Any program can set `host` with its own DNS
+    /// server or a ClientHello; rules for a name use only this one.
+    #[serde(default)]
+    pub trusted_host: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -128,6 +133,7 @@ impl Collector {
                 conn: None,
                 host: None,
                 host_source: "",
+                trusted_host: None,
                 state: "",
             });
             // A counter that went down means the LRU map evicted and

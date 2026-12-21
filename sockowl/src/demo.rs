@@ -359,6 +359,7 @@ impl World {
                 if !c.host.is_empty() {
                     f.host = Some(c.host.into());
                     f.host_source = if c.remote.1 == 443 { "tls" } else { "dns" };
+                    f.trusted_host = Some(c.host.into());
                 }
                 // Like the kernel: every connection has a verdict.
                 let dir = if matches!(c.local.1, 22 | 80 | 8080 | 22000) { DIR_IN } else { DIR_OUT };

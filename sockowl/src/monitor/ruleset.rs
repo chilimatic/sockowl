@@ -336,9 +336,13 @@ impl<K: Kernel> Monitor<K> {
             })
             .collect();
         let mut failed = false;
+        let (mut timed_dropped, mut session_dropped) = (0usize, 0usize);
         let msg = self.change_rules(|rules| {
             if replace {
+                // Session rules stay. Timed and unsaved rules go with the
+                // old rules: the reply counts the timed ones.
                 let ids: Vec<u32> = rules.rules.iter().filter(|r| !r.temporary).map(|r| r.id).collect();
+                timed_dropped = rules.rules.iter().filter(|r| !r.temporary && r.until.is_some()).count();
                 for id in ids {
                     rules.remove(id);
                 }
@@ -358,6 +362,14 @@ impl<K: Kernel> Monitor<K> {
                 rules.alerts = a;
             }
             for r in rules_in {
+                // A session rule like a file rule gives way: the table may
+                // not hold the same rule twice, and `s` saves only the
+                // file rule.
+                if let Some(t) = rules.rules.iter().find(|x| x.temporary && x.action == r.action && x.m == r.m) {
+                    let id = t.id;
+                    rules.remove(id);
+                    session_dropped += 1;
+                }
                 let id = rules.insert(usize::MAX, r.action, r.m, &r.comment).map_err(|e| {
                     failed = true;
                     format!("line {}: {e}", r.line)
@@ -392,7 +404,13 @@ impl<K: Kernel> Monitor<K> {
                 0 => h,
                 n => format!("{h}, {n} blocklists ({} names)", rules.blocklist_names()),
             };
-            let e = if ended.is_empty() { String::new() } else { format!(", {} ended rules left out", ended.len()) };
+            let mut e = if ended.is_empty() { String::new() } else { format!(", {} ended rules left out", ended.len()) };
+            if timed_dropped > 0 {
+                e.push_str(&format!(", {timed_dropped} timed rules of before removed"));
+            }
+            if session_dropped > 0 {
+                e.push_str(&format!(", {session_dropped} session rules like file rules removed"));
+            }
             Ok(format!("{n} rules from {}{d}{h}{e}", path.display()))
         });
         if failed || msg.starts_with("rule update failed") {

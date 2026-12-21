@@ -28,6 +28,7 @@ impl<K: Kernel> Monitor<K> {
                 (None, Some(n)) => (Some(n.to_string()), "dns"),
                 (None, None) => (None, ""),
             };
+            f.trusted_host = self.trusted_hosts.get(ip, now).map(str::to_string);
         }
     }
 

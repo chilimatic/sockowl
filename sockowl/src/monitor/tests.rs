@@ -460,8 +460,14 @@ fn profiles_replace_the_file_rules_and_keep_temporary_ones() {
     assert!(m.load_rules_file(&a).unwrap().unwrap().starts_with("1 rules from"));
     m.request(Request::ToggleBlock(rules::BlockTarget::Port(IPPROTO_TCP, 9)));
     m.rules.set_temporary(m.rules.rules[0].id);
+    // A session rule like a rule of the profile, and a timed rule.
+    let p443 = rules::Match { ports: Some((443, 443)), ..Default::default() };
+    m.request(Request::AddRules { action: rules::Action::Allow, rules: vec![(p443, String::new())], time: crate::proto::RuleTime::Session });
+    let p80 = rules::Match { ports: Some((80, 80)), ..Default::default() };
+    m.request(Request::AddRules { action: rules::Action::Allow, rules: vec![(p80, String::new())], time: crate::proto::RuleTime::Hour });
     let msg = m.request(Request::LoadProfile("home".into()));
     assert!(msg.starts_with("profile home: 1 rules from"), "{msg}");
+    assert!(msg.ends_with(", 1 timed rules of before removed, 1 session rules like file rules removed"), "{msg}");
     let shown: Vec<String> = m.rules.rules.iter().map(|r| r.to_string()).collect();
     assert_eq!(shown, ["deny tcp port 9", "allow port 443"], "temporary rule stays on top");
     assert_eq!((m.rules.default, m.rules.hosts.len(), m.rules.profile.as_str()), (rules::Action::Deny, 0, "home"));
@@ -622,6 +628,7 @@ fn dns_answers_name_flows() {
     m.tick_at(secs(t0, 1));
     assert_eq!(m.collector.flows[&key(50001)].host.as_deref(), Some("example.com"));
     assert_eq!(m.collector.flows[&key(50001)].host_source, "dns");
+    assert_eq!(m.collector.flows[&key(50001)].trusted_host, None, "the server is no resolver of this host");
     let mut app = App::default();
     let rows = app.conn_rows(&m.collector, &m.names);
     assert_eq!(rows[0].remote, "example.com:443");
@@ -654,6 +661,21 @@ fn dns_answers_name_flows() {
     m.tick_at(secs(t0, 2));
     let f = &m.collector.flows[&key(50001)];
     assert_eq!((f.host.as_deref(), f.host_source), (Some("cdn.example.net"), "tls"));
+    // The same answer from a resolver of resolv.conf is trusted; the
+    // server name stays only in `host`.
+    m.guard.resolv = "nameserver 198.51.100.9\n".into();
+    let mut ev = sockowl_common::NameEvent {
+        key: key(53),
+        len: dns.len() as u16,
+        kind: sockowl_common::NAME_DNS,
+        _pad: 0,
+        data: [0; sockowl_common::NAME_DATA],
+    };
+    ev.data[..dns.len()].copy_from_slice(&dns);
+    m.probe.names.push_back(ev);
+    m.tick_at(secs(t0, 3));
+    let f = &m.collector.flows[&key(50001)];
+    assert_eq!((f.host.as_deref(), f.trusted_host.as_deref()), (Some("cdn.example.net"), Some("example.com")));
     // The connection expires: its name goes with it.
     m.probe.flows.clear();
     for s in 3..40 {
@@ -1071,10 +1093,24 @@ fn menu_rules_go_on_top_replace_the_same_match_and_can_end() {
     assert!(r[0].until.is_some() && !r[0].temporary);
     assert!(r.iter().any(|x| x.action == rules::Action::Deny && x.m == nc), "the block stays: {r:?}");
     assert_eq!(m.rules.rules.len(), 5);
-    // A timed rule like one that exists is skipped, not an error.
-    let msg = m.request(Request::AddRules { action: rules::Action::Allow, rules: vec![(nc, String::new())], time: crate::proto::RuleTime::Day });
-    assert!(!msg.contains("exists"), "{msg}");
+    // A timed rule like a timed one: the new time wins, still on top.
+    let first_until = m.rules.rules[0].until.unwrap();
+    let msg = m.request(Request::AddRules { action: rules::Action::Allow, rules: vec![(nc.clone(), String::new())], time: crate::proto::RuleTime::Day });
+    assert_eq!(msg, "allow 1 rule added on top, 1 day");
     assert_eq!(m.rules.rules.len(), 5);
+    assert_eq!(m.rules.rules[0].m, nc);
+    assert!(m.rules.rules[0].until.unwrap() >= first_until + 86_400 - 3600);
+    // Like a rule without an end: that one stays, and the reply says so.
+    let msg = m.request(Request::AddRules { action: rules::Action::Deny, rules: vec![(nc.clone(), String::new())], time: crate::proto::RuleTime::Hour });
+    assert_eq!(msg, "nothing added: the same deny rule is in the table without an end");
+    assert_eq!(m.rules.rules.len(), 5);
+    let msg = m.request(Request::AddRules {
+        action: rules::Action::Deny,
+        rules: vec![(nc, String::new()), (net("9.9.9.9"), String::new())],
+        time: crate::proto::RuleTime::Session,
+    });
+    assert_eq!(msg, "deny 1 rule added on top, until sockowld stops; 1 rule without an end kept in place");
+    assert_eq!(m.rules.rules.len(), 6);
     // All or none.
     let bad = (crate::rules::Match { exe: Some("rel".into()), ..Default::default() }, String::new());
     let msg = m.request(Request::AddRules {
@@ -1083,7 +1119,7 @@ fn menu_rules_go_on_top_replace_the_same_match_and_can_end() {
         time: crate::proto::RuleTime::Always,
     });
     assert!(msg.contains("absolute path"), "{msg}");
-    assert_eq!(m.rules.rules.len(), 5);
+    assert_eq!(m.rules.rules.len(), 6);
     // Allow for a name that a host pattern blocks says so.
     m.request(Request::BlockHost { pattern: "*.example.com".into(), comment: String::new() });
     let msg = m.request(Request::AddRules {

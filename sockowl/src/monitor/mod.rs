@@ -379,10 +379,10 @@ impl<K: Kernel> Monitor<K> {
         if list.is_empty() {
             return "no rule to add".into();
         }
-        let n = list.len();
         let until = time.secs().map(|s| rules::unix_now() + s);
         self.change_rules(|r| {
             let names: Vec<String> = list.iter().map(|(_, c)| c.clone()).filter(|c| !c.is_empty()).collect();
+            let (mut added, mut kept) = (0usize, 0usize);
             // Inserted from the last one, so the first ends on top.
             for (m, comment) in list.into_iter().rev() {
                 if time == crate::proto::RuleTime::Always {
@@ -392,12 +392,21 @@ impl<K: Kernel> Monitor<K> {
                     for id in same {
                         r.remove(id);
                     }
-                } else if r.rules.iter().any(|o| o.m == m && o.action == action) {
-                    // A timed rule only covers the older one while it
-                    // lasts: the older rule stays below it.
-                    continue;
+                } else if let Some(o) = r.rules.iter().find(|o| o.m == m && o.action == action) {
+                    if o.temporary || o.until.is_some() {
+                        // A timed or session rule like it: the new time
+                        // wins, and the rule moves on top.
+                        let id = o.id;
+                        r.remove(id);
+                    } else {
+                        // A kept rule like it stays where it is: it must
+                        // not end with the timed one.
+                        kept += 1;
+                        continue;
+                    }
                 }
                 let id = r.insert(0, action, m, &comment)?;
+                added += 1;
                 if time == crate::proto::RuleTime::Session {
                     r.set_temporary(id);
                 }
@@ -405,14 +414,18 @@ impl<K: Kernel> Monitor<K> {
                     r.set_until(id, until);
                 }
             }
-            let what = if n == 1 { "1 rule".to_string() } else { format!("{n} rules") };
+            let rules_n = |n: usize| if n == 1 { "1 rule".to_string() } else { format!("{n} rules") };
             let mut msg = match time {
-                crate::proto::RuleTime::Always => format!("{action} {what} added on top; s in Rules saves them"),
-                t => format!("{action} {what} added on top, {}", t.label()),
+                _ if added == 0 => format!("nothing added: the same {action} rule is in the table without an end"),
+                crate::proto::RuleTime::Always => format!("{action} {} added on top; s in Rules saves them", rules_n(added)),
+                t => format!("{action} {} added on top, {}", rules_n(added), t.label()),
             };
+            if kept > 0 && added > 0 {
+                msg.push_str(&format!("; {} without an end kept in place", rules_n(kept)));
+            }
             // Host blocks do not go through the rule table.
             if action == rules::Action::Allow
-                && let Some(h) = names.iter().find(|h| r.host_pattern_blocked(h))
+                && let Some(h) = names.iter().find(|h| r.host_blocked(h))
             {
                 msg.push_str(&format!("; {h} stays blocked in the Hosts tab"));
             }
