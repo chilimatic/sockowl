@@ -1684,7 +1684,7 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "sockowl"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "aya",
@@ -1704,7 +1704,7 @@ dependencies = [
 
 [[package]]
 name = "sockowl-common"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aya",
  "serde",
@@ -1712,7 +1712,7 @@ dependencies = [
 
 [[package]]
 name = "sockowl-ebpf"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aya-ebpf",
  "sockowl-common",

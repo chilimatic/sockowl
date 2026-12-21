@@ -1,6 +1,6 @@
 pkgbase = sockowl-git
 	pkgdesc = eBPF network monitor and per-program firewall with a terminal UI
-	pkgver = 0.2.0
+	pkgver = 0.2.1
 	pkgrel = 1
 	url = https://github.com/chilimatic/sockowl
 	install = sockowl.install
