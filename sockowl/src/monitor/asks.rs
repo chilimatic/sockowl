@@ -142,7 +142,7 @@ impl<K: Kernel> Monitor<K> {
                 format!("{} {comm} to {target}:{} once", if allow { "allowed" } else { "denied" }, d.port)
             }
             Answer::Timed { allow, secs } => {
-                let Some(m) = p.rule_match() else {
+                let Some(m) = p.rule_match().map(|m| self.real_exe(m)) else {
                     return "process unknown: pick port or destination scope with ←→, or o/x for once".into();
                 };
                 let action = if allow { rules::Action::Allow } else { rules::Action::Deny };
@@ -157,7 +157,7 @@ impl<K: Kernel> Monitor<K> {
                 msg
             }
             Answer::Rule { allow, always } => {
-                let Some(m) = p.rule_match() else {
+                let Some(m) = p.rule_match().map(|m| self.real_exe(m)) else {
                     return "process unknown: pick port or destination scope with ←→, or o/x for once".into();
                 };
                 let action = if allow { rules::Action::Allow } else { rules::Action::Deny };

@@ -320,9 +320,34 @@ impl<K: Kernel> Monitor<K> {
         }
     }
 
+    /// The match with the real exe path: UIs show (and send back) paths
+    /// whose zero-width and bidi characters are `?`.
+    pub(crate) fn real_exe(&self, mut m: rules::Match) -> rules::Match {
+        if let Some(e) = &m.exe {
+            m.exe = Some(self.procs.raw_exe(e));
+        }
+        m
+    }
+
+    /// Request with the real exe paths; see `real_exe`.
+    fn real_exes(&self, req: Request) -> Request {
+        match req {
+            Request::ToggleBlock(BlockTarget::Exe(e)) => Request::ToggleBlock(BlockTarget::Exe(self.procs.raw_exe(&e))),
+            Request::ToggleBlock(BlockTarget::Quic(e)) => Request::ToggleBlock(BlockTarget::Quic(self.procs.raw_exe(&e))),
+            Request::SetLimit { exe, up_mb, down_mb } => Request::SetLimit { exe: self.procs.raw_exe(&exe), up_mb, down_mb },
+            Request::AddRules { action, rules, time } => Request::AddRules {
+                action,
+                rules: rules.into_iter().map(|(m, c)| (self.real_exe(m), c)).collect(),
+                time,
+            },
+            Request::AddAllowRules(list) => Request::AddAllowRules(list.into_iter().map(|(m, c)| (self.real_exe(m), c)).collect()),
+            other => other,
+        }
+    }
+
     /// Carries out a request of a UI. Returns a status message.
     pub(crate) fn request(&mut self, req: Request) -> String {
-        match req {
+        match self.real_exes(req) {
             Request::ToggleBlock(target) => self.toggle_block(target),
             Request::RemoveRule(id) => self.remove_rule(id),
             Request::SetRuleTimer { id, secs } => self.set_rule_timer(id, secs),

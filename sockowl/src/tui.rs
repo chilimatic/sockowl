@@ -93,7 +93,8 @@ impl Backend {
 
 /// Entry point of the `sockowl` binary.
 pub fn run() -> anyhow::Result<()> {
-    let args = TuiArgs::parse();
+    let mut args = TuiArgs::parse();
+    args.socket = proto::client_socket(&args.socket);
     let remote = !args.local && std::fs::symlink_metadata(&args.socket).is_ok();
     // SAFETY: geteuid has no preconditions.
     if !remote && !args.local && unsafe { libc::geteuid() } != 0 {

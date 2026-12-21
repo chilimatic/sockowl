@@ -78,9 +78,10 @@ pub fn run() -> anyhow::Result<()> {
         .context("run notify-send (install libnotify)")?;
     let mut last_error: Option<String> = None;
     loop {
-        match Remote::connect_as(&args.socket, true) {
+        let socket = crate::proto::client_socket(&args.socket);
+        match Remote::connect_as(&socket, true) {
             Ok((remote, welcome)) => {
-                eprintln!("sockowl-notify: connected to {}", args.socket.display());
+                eprintln!("sockowl-notify: connected to {}", socket.display());
                 let e = serve(remote, welcome.snapshot.questions, !args.no_listeners, !args.no_alerts);
                 eprintln!("sockowl-notify: {e:#}");
             }

@@ -140,8 +140,8 @@ Contents:
  ┌──────────────────────┐                ┌───────────────────────────────────┐
  │ sockowl (user)       │  JSON lines    │ sockowld (root)                   │
  │  shows the snapshot, │◄──────────────►│  engine: tick every 1 s,          │
- │  decodes packets,    │ /run/sockowl.  │  owners, rules, hostnames,        │
- │  writes .pcap files  │ sock (0660)    │  questions, capture               │
+ │  decodes packets,    │ /run/sockowl/  │  owners, rules, hostnames,        │
+ │  writes .pcap files  │ sockowl.sock   │  questions, capture               │
  └──────────────────────┘                └──────┬───────────────────▲────────┘
           (more UIs can connect)                │ write rules       │ read maps
                                                 │ and verdicts      │ and rings
@@ -464,7 +464,8 @@ sockowl has three ways to run:
 | `sudo sockowl --local` | root | Monitor and UI in one process, no daemon |
 | `sockowl --once 3` | as above | Samples 3 s, prints the connections as a table, exits |
 
-`sockowl` connects to `sockowld` if the socket `/run/sockowl.sock` exists.
+`sockowl` connects to `sockowld` if the socket `/run/sockowl/sockowl.sock`
+exists.
 Otherwise, it runs the monitor in its own process, which needs root. If you
 are not root and the daemon does not run, `sockowl` tells you so.
 
@@ -1661,8 +1662,12 @@ closes.
 
 ### Socket and access
 
-`sockowld` listens on `/run/sockowl.sock`. The socket belongs to `root:sockowl`
-and has mode 0660. The daemon also identifies each client with `SO_PEERCRED`
+`sockowld` listens on `/run/sockowl/sockowl.sock`. The socket belongs to
+`root:sockowl` and has mode 0660. systemd makes the directory
+(`RuntimeDirectory=sockowl`), so the unit needs no write access to the rest
+of `/run`. sockowld 0.2.1 and older listened on `/run/sockowl.sock`; a UI
+that finds only that socket connects there and reports the version
+difference. The daemon also identifies each client with `SO_PEERCRED`
 and `SO_PEERGROUPS`: only root and members of the group can connect. If the
 group does not exist, only root can connect.
 
@@ -1781,8 +1786,9 @@ rules end.
   `CAP_PERFMON`, `CAP_NET_ADMIN`, `CAP_SYS_PTRACE`, `CAP_DAC_READ_SEARCH`,
   `CAP_SYS_RESOURCE`, `CAP_CHOWN`, `CAP_FOWNER`, and `CAP_NET_RAW` for the
   ARP requests of the Devices tab).
-- runs with `ProtectSystem=strict`. Only `/run`, `/sys/fs/bpf` and
-  `/etc/sockowl` (for `s` in the Rules tab) are writable.
+- runs with `ProtectSystem=strict`. Only `/run/sockowl`, `/sys/fs/bpf`,
+  `/etc/sockowl` (for `s` in the Rules tab) and its log and state
+  directories are writable.
 - has a system call filter (`@system-service`, `bpf`, `perf_event_open`),
   `RestrictAddressFamilies`, `MemoryMax=1G`, `TasksMax=64` and the other
   `Protect*` and `Restrict*` settings in the file.

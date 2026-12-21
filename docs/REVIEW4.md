@@ -47,7 +47,7 @@ Status column: the state after the fixes of 2026-12-21 (version 0.2.1).
 | M8 | Low | C | The inbound check for the port line uses `r.conn`, which is `None` in monitor-only mode (`client.rs:353-356`). An inbound SSH session offers "sshd to 1.2.3.4, tcp port 53422". Fix: also check for a listener on the local port. | fixed: without kernel state, an ephemeral remote port to a lower local port counts as inbound |
 | M9 | Low | C | The allow hint checks only `host_pattern_blocked` (`mod.rs:413-417`), not block lists. TLS to a listed name still fails after "allow". Fix: use `host_blocked`. | fixed: `host_blocked` (patterns and lists) |
 | M10 | Low | C | Graph at Container level: the menu title "container:web to X" reads like a container rule, but only "all programs" is offered. "host processes" gives the wrong reason "exe unknown". | fixed: the title says that a rule cannot name the container; "host processes" says it is no single program |
-| M11 | Low | S | Exe rules from the menu and the Log-tab `P` key use the sanitized display path (`procmap.rs:435`). A path with a zero-width character becomes `?` and the rule never matches. Fix: keep the raw path for rules. | open |
+| M11 | Low | S | Exe rules from the menu and the Log-tab `P` key use the sanitized display path (`procmap.rs:435`). A path with a zero-width character becomes `?` and the rule never matches. Fix: keep the raw path for rules. | fixed: sockowld keeps the real path of a program whose path has zero-width or bidi characters and puts it into rules from UIs (`ProcCache::raw_exe`); rule lookups take the shown form (`rules::same_exe`); rules show the path sanitized |
 | M12 | Low | C | One hostname uses up to 16 of 256 rule slots. Document it, or merge addresses into prefixes. | open |
 
 ## Protocol and upgrades
@@ -63,13 +63,13 @@ Status column: the state after the fixes of 2026-12-21 (version 0.2.1).
 |---|---|---|---|---|
 | R1 | Medium | S A C | **Actions and nightly are not pinned; the release is not gated.** `dtolnay/rust-toolchain@stable`/`@nightly` are branches; `actions/*@v4`, `taiki-e/install-action@v2`, `Swatinem/rust-cache@v2` are movable tags. No `rust-toolchain.toml`, so the PKGBUILD and the release build with whatever nightly exists. `release.yml` needs only `build`, not tests or the smoke test. `SHA256SUMS` is in the same release, so it does not prove who built the files. Good: `contents: read` at the top, no `pull_request_target`, `--locked`, no cache in the release. Fix: pin by SHA, pin the nightly date, `persist-credentials: false`, Dependabot for actions, `actions/attest-build-provenance`, tests and smoke as `needs:`. | fixed: actions pinned by SHA, nightly-2026-12-15 via SOCKOWL_EBPF_TOOLCHAIN, release needs ci.yml, provenance attestation, Dependabot, persist-credentials: false |
 | R2 | Low | C | The CI smoke test proves the verifier accepts the programs and that traffic is counted. It never checks that a deny rule blocks. Fix: a `--rules` file that denies example.com, and a `curl` that must fail. The 5.17 minimum kernel is not tested. | fixed: deny test in the kernel job (plain and from a guarded port). The 5.17 minimum is still untested |
-| R3 | Low | C | PKGBUILD `makedepends=rustup` conflicts with the `rust` package. | open |
+| R3 | Low | C | PKGBUILD `makedepends=rustup` conflicts with the `rust` package. | fixed: makedepends names `cargo` (rust and rustup provide it); prepare() stops with a message without rustup and installs the pinned nightly |
 
 ## Daemon hardening
 
 | ID | Sev | Src | Finding | Status |
 |---|---|---|---|---|
-| H1 | Low | S | `ReadWritePaths=/run` with `CAP_CHOWN CAP_FOWNER` (`dist/sockowld.service:43`). Fix: `RuntimeDirectory=sockowl`, socket at `/run/sockowl/sockowl.sock`. | open |
+| H1 | Low | S | `ReadWritePaths=/run` with `CAP_CHOWN CAP_FOWNER` (`dist/sockowld.service:43`). Fix: `RuntimeDirectory=sockowl`, socket at `/run/sockowl/sockowl.sock`. | fixed: `RuntimeDirectory=sockowl`, socket `/run/sockowl/sockowl.sock`, no write access to /run; UIs fall back to the old socket to report the version difference |
 | H2 | Low | S | Comments: no length limit, Unicode format characters accepted (`rules.rs:578`; rendered raw in `ui.rs:730,1053,1069`). Fix: 256 bytes, refuse control and format characters. | fixed: check_comment, 256 bytes, no control or format characters |
 | H3 | Low | S | Notifier ("light") sessions can send every request (`daemon.rs:531-535`). Not a privilege boundary (the group is admin by design). Fix: only `Answer` from light sessions. | fixed: light sessions may send Answer and SaveRules only |
 

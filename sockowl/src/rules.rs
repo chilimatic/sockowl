@@ -169,6 +169,13 @@ impl Match {
     }
 }
 
+/// Does the exe path of a rule name the program `exe`? `exe` is the path
+/// as the UI shows it: zero-width and bidi characters are `?` there
+/// (`text::sanitize`), while the rule keeps the real path.
+pub fn same_exe(rule: &str, exe: &str) -> bool {
+    rule == exe || (exe.contains('?') && crate::text::sanitize(rule) == exe)
+}
+
 impl fmt::Display for Match {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let mut parts = Vec::new();
@@ -178,7 +185,8 @@ impl fmt::Display for Match {
             None => {}
         }
         if let Some(p) = &self.exe {
-            parts.push(format!("exe {p}"));
+            // A path can hold zero-width or bidi characters: shown as ?.
+            parts.push(format!("exe {}", crate::text::sanitize(p)));
         }
         match (self.proto, self.ports) {
             (Some(p), Some((lo, hi))) if lo == hi => parts.push(format!("{} port {lo}", proto_name(p))),
@@ -700,7 +708,7 @@ impl Rules {
     }
 
     pub fn limit_of(&self, exe: &str) -> Option<&BandwidthLimit> {
-        self.limits.iter().find(|l| l.exe == exe)
+        self.limits.iter().find(|l| same_exe(&l.exe, exe))
     }
 
     /// The LIMITS table: exe id, bytes/s up, bytes/s down (0: no limit).
@@ -754,7 +762,11 @@ impl Rules {
     pub fn first_match(&self, proto: u8, remote: SocketAddr, exe: &str, dir: Dir) -> Option<&Rule> {
         let remote = normalize(remote);
         let (family, addr) = addr_bytes(remote.ip());
-        let exe = self.exe_ids.get(exe).copied().unwrap_or(0);
+        let exe = match self.exe_ids.get(exe) {
+            Some(id) => *id,
+            None if exe.contains('?') => self.exe_ids.iter().find(|(p, _)| same_exe(p, exe)).map_or(0, |(_, id)| *id),
+            None => 0,
+        };
         self.rules
             .iter()
             .find(|r| rule_matches(&self.entry(r), family, &addr, proto, remote.port(), exe, dir.kernel()))
@@ -775,7 +787,7 @@ impl Rules {
         !exe.is_empty()
             && self.rules.iter().any(|r| {
                 r.action == Action::Deny
-                    && r.m.exe.as_deref() == Some(exe)
+                    && r.m.exe.as_deref().is_some_and(|p| same_exe(p, exe))
                     && r.m.net.is_none()
                     && r.m.ports.is_none()
                     && r.m.proto.is_none()
@@ -1027,6 +1039,20 @@ mod tests {
         assert!(r.set_limit("/usr/bin/x", Some(f64::NAN), None, "").is_err());
         assert!(r.set_limit("/usr/bin/x", None, Some(20_000.0), "").is_err());
         assert_eq!(r.limit_of("/usr/bin/steam").unwrap().comment, "games");
+    }
+
+    #[test]
+    fn real_exe_paths_match_their_shown_form() {
+        let real = "/tmp/cu\u{200b}rl";
+        assert!(same_exe(real, "/tmp/cu?rl"), "the UI shows ? for the hidden character");
+        assert!(same_exe("/usr/bin/curl", "/usr/bin/curl"));
+        assert!(!same_exe("/usr/bin/curl", "/usr/bin/cur?"));
+        let m = Match { exe: Some(real.into()), ..Match::default() };
+        assert_eq!(m.to_string(), "exe /tmp/cu?rl", "shown without the hidden character");
+        let mut r = Rules::default();
+        r.insert(0, Action::Deny, m, "").unwrap();
+        assert!(r.denies_exe("/tmp/cu?rl"));
+        assert!(r.denies(IPPROTO_TCP, "192.0.2.1:443".parse().unwrap(), "/tmp/cu?rl", Dir::Out));
     }
 
     #[test]

@@ -18,8 +18,26 @@ use crate::{
 /// without a new version.
 pub const VERSION: u32 = 13;
 
-/// Where `sockowld` listens.
-pub const DEFAULT_SOCKET: &str = "/run/sockowl.sock";
+/// Where `sockowld` listens: in its own runtime directory, so the unit
+/// needs no write access to all of /run.
+pub const DEFAULT_SOCKET: &str = "/run/sockowl/sockowl.sock";
+
+/// Where sockowld 0.2.1 and older listened.
+pub const OLD_SOCKET: &str = "/run/sockowl.sock";
+
+/// The socket a UI connects to: `path`, or the socket of an older sockowld
+/// if `path` is the default, it is missing and the old one exists. The UI
+/// then reports that the versions differ, not that sockowld does not run.
+pub fn client_socket(path: &std::path::Path) -> std::path::PathBuf {
+    let old = std::path::Path::new(OLD_SOCKET);
+    if path == std::path::Path::new(DEFAULT_SOCKET)
+        && std::fs::symlink_metadata(path).is_err()
+        && std::fs::symlink_metadata(old).is_ok()
+    {
+        return old.to_path_buf();
+    }
+    path.to_path_buf()
+}
 
 /// Longest line a client may send. Requests are small; a longer line ends
 /// the connection.

@@ -1,7 +1,10 @@
 # Arch Linux package of sockowl, built from the git repository.
 # Build: cd packaging/arch && makepkg -si
 # The eBPF part needs a nightly Rust toolchain and bpf-linker. prepare()
-# installs the nightly toolchain with rustup if it is missing.
+# installs the nightly toolchain with rustup if it is missing. Only
+# rustup can install it: with the plain rust package the build stops
+# and says so. makedepends names cargo, which both provide, so pacman
+# does not ask to swap one for the other.
 pkgname=sockowl-git
 pkgver=0.2.1
 pkgrel=1
@@ -10,7 +13,7 @@ arch=('x86_64' 'aarch64')
 url="https://github.com/chilimatic/sockowl"
 license=('MIT OR Apache-2.0')
 depends=('glibc' 'gcc-libs' 'systemd')
-makedepends=('git' 'rustup' 'bpf-linker')
+makedepends=('git' 'cargo' 'bpf-linker')
 optdepends=(
     'libnotify: desktop notifications (sockowl-notify)'
     'curl: GeoIP and block list updates'
@@ -34,10 +37,19 @@ pkgver() {
     printf '%s.r%s.g%s' "$v" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
 }
 
+# The nightly of the release builds and CI (.github/workflows/ci.yml).
+_ebpf_toolchain=nightly-2026-12-15
+
 prepare() {
     cd sockowl
-    rustup toolchain list | grep -q '^nightly' || rustup toolchain install nightly --component rust-src
-    rustup component list --toolchain nightly --installed | grep -q '^rust-src' || rustup component add rust-src --toolchain nightly
+    if ! command -v rustup >/dev/null; then
+        echo "The eBPF part needs a nightly toolchain from rustup: replace the rust package with rustup." >&2
+        return 1
+    fi
+    rustup toolchain list | grep -q "^$_ebpf_toolchain" \
+        || rustup toolchain install "$_ebpf_toolchain" --profile minimal --component rust-src
+    rustup component list --toolchain "$_ebpf_toolchain" --installed | grep -q '^rust-src' \
+        || rustup component add rust-src --toolchain "$_ebpf_toolchain"
     cargo fetch --locked
 }
 
@@ -49,6 +61,7 @@ build() {
     # paths in its BTF debug info (aya-build builds it without RUSTFLAGS).
     # They are names only.
     export RUSTFLAGS="--remap-path-prefix=$srcdir=/usr/src/sockowl"
+    export SOCKOWL_EBPF_TOOLCHAIN=$_ebpf_toolchain
     cargo build --release --locked --frozen
 }
 
