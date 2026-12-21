@@ -389,14 +389,42 @@ pub fn sni_walk<P: PacketSource>(pkt: &P, off: u32, len: u32, pending: Option<(u
     SniWalk::Name { off: name + 5, len: u16::from_be_bytes([h[3], h[4]]) as u32 }
 }
 
-/// DHCP and DHCPv6 (client and server ports). Never blocked, so a host
-/// with default deny keeps its address.
-#[inline(always)]
 /// DHCP and DHCPv6 of this host as a client: local 68 with server 67,
 /// local 546 with server 547. Both ports must match: a remote host that
 /// only picks source port 67 reaches nothing but the DHCP client port.
+#[inline(always)]
 pub fn is_dhcp(proto: u8, local_port: u16, remote_port: u16) -> bool {
     proto == IPPROTO_UDP && ((local_port == 68 && remote_port == 67) || (local_port == 546 && remote_port == 547))
+}
+
+/// DHCP that passes without rules, so a host with default deny keeps its
+/// address: answers (inbound), and requests to the IPv4 broadcast or an
+/// IPv6 multicast group. A unicast request (a lease renewal) goes through
+/// the rules: any program bound to port 68 could otherwise reach any host.
+/// When the renewal is denied, the client asks again by broadcast.
+#[inline(always)]
+pub fn dhcp_passes(c: &ConnKey, dir: u8) -> bool {
+    if !is_dhcp(c.proto, c.local_port, c.remote_port) {
+        return false;
+    }
+    if dir == DIR_IN {
+        return true;
+    }
+    if c.family == 4 {
+        c.remote_addr[0] == 255 && c.remote_addr[1] == 255 && c.remote_addr[2] == 255 && c.remote_addr[3] == 255
+    } else {
+        c.remote_addr[0] == 0xff
+    }
+}
+
+/// TCP header flags (byte 13 of the header).
+pub const TCP_SYN: u8 = 0x02;
+pub const TCP_ACK: u8 = 0x10;
+
+/// The first packet of a TCP connection this host opens: SYN without ACK.
+#[inline(always)]
+pub fn is_tcp_open(flags: u8) -> bool {
+    flags & (TCP_SYN | TCP_ACK) == TCP_SYN
 }
 
 /// IPv6 extension header types the parser follows. A packet whose
@@ -773,6 +801,8 @@ pub struct Packet {
     /// Offset of the TCP/UDP payload from the start of the data. 0 when
     /// unknown (no ports, other protocols, short header).
     pub payload: u16,
+    /// TCP header flags; 0 for other protocols or a short header.
+    pub tcp_flags: u8,
 }
 
 /// Reads fixed-size byte arrays at an offset into a packet.
@@ -872,6 +902,7 @@ pub fn parse_packet<S: PacketSource>(s: &S, l3_offset: usize, ethertype: u16) ->
         sport: 0,
         dport: 0,
         payload: 0,
+        tcp_flags: 0,
     };
     let (l4_offset, has_ports) = match ethertype {
         ETH_P_IP => {
@@ -910,12 +941,13 @@ pub fn parse_packet<S: PacketSource>(s: &S, l3_offset: usize, ethertype: u16) ->
             p.dport = u16::from_be_bytes([ports[2], ports[3]]);
             if p.proto == IPPROTO_UDP {
                 p.payload = (l4_offset + 8) as u16;
-            } else if let Some([b]) = s.read::<1>(l4_offset + 12) {
+            } else if let Some([b, flags]) = s.read::<2>(l4_offset + 12) {
                 // TCP data offset: header length in 32-bit words.
                 let doff = ((b >> 4) as usize) * 4;
                 if doff >= 20 {
                     p.payload = (l4_offset + doff) as u16;
                 }
+                p.tcp_flags = flags;
             }
         }
     Some(p)
@@ -1164,6 +1196,18 @@ mod tests {
         assert!(!is_dhcp(IPPROTO_TCP, 68, 67), "UDP only");
         assert!(!is_dhcp(IPPROTO_UDP, 5432, 67), "source port 67 to another port");
         assert!(!is_dhcp(IPPROTO_UDP, 67, 68), "not a DHCP server");
+        let mut d = ConnKey { proto: IPPROTO_UDP, local_port: 68, remote_port: 67, family: 4, ..ConnKey::default() };
+        d.remote_addr[..4].copy_from_slice(&[255, 255, 255, 255]);
+        assert!(dhcp_passes(&d, DIR_OUT), "broadcast request");
+        d.remote_addr[..4].copy_from_slice(&[6, 6, 6, 6]);
+        assert!(!dhcp_passes(&d, DIR_OUT), "unicast from port 68 goes through the rules");
+        assert!(dhcp_passes(&d, DIR_IN), "answer");
+        let mut d6 = ConnKey { proto: IPPROTO_UDP, local_port: 546, remote_port: 547, family: 6, ..ConnKey::default() };
+        d6.remote_addr[..2].copy_from_slice(&[0xff, 0x02]);
+        assert!(dhcp_passes(&d6, DIR_OUT), "all DHCP servers multicast");
+        d6.remote_addr[..2].copy_from_slice(&[0x20, 0x01]);
+        assert!(!dhcp_passes(&d6, DIR_OUT));
+        assert!(is_tcp_open(TCP_SYN) && !is_tcp_open(TCP_SYN | TCP_ACK) && !is_tcp_open(TCP_ACK) && !is_tcp_open(0));
         assert!(is_unparsed(6, 60) && is_unparsed(6, 44) && !is_unparsed(6, IPPROTO_TCP) && !is_unparsed(4, 0));
     }
 
@@ -1208,6 +1252,10 @@ mod tests {
         assert_eq!(&p.src[..4], &[10, 0, 0, 2]);
         assert_eq!(&p.dst[..4], &[1, 1, 1, 1]);
         assert_eq!((p.sport, p.dport), (40000, 443));
+        assert_eq!(p.tcp_flags, 0);
+        let mut b = TCP_V4;
+        b[14 + 20 + 13] = TCP_SYN;
+        assert!(is_tcp_open(parse_packet(&&b[..], 14, ETH_P_IP).unwrap().tcp_flags));
     }
 
     #[test]

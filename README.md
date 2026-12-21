@@ -1171,17 +1171,26 @@ These are never blocked, whatever the rules say:
 - loopback
 - the SSH session that `sockowl --local` started from (`SSH_CONNECTION`):
   TCP to and from that address and port
-- inbound and outbound TCP on the guarded local ports: `sockowld` guards
-  port 22 (sshd), so that no rule can lock out a remote admin. Change it
-  with `--guard-port PORT` (repeat for more ports, `0` for none).
+- TCP connections that a remote host opens to a guarded local port, in
+  both directions: `sockowld` guards port 22 (sshd), so that no rule can
+  lock out a remote admin. Change it with `--guard-port PORT` (repeat for
+  more ports, `0` for none). A connection that this host opens from a
+  guarded port (for example `curl --local-port 22`, or a container whose
+  source port NAT keeps as 22) goes through the rules. A TCP packet that
+  sockowl sees without the opening SYN counts as inbound, so SSH sessions
+  from before `sockowld` started stay open.
 - outbound DNS (UDP and TCP to port 53) to the name servers in
   `/etc/resolv.conf`, and the answers. Inbound packets from a name server
   are not guarded: a host that fakes the address of the name server gets
   no free pass through the inbound rules. sockowl reads
   `/etc/resolv.conf` again every 5 ticks, so a new name server after a
   network change is guarded.
-- the DHCP and DHCPv6 client: local UDP port 68 with server port 67, local
-  546 with server 547
+- the DHCP and DHCPv6 client (local UDP port 68 with server port 67, local
+  546 with server 547): requests to the IPv4 broadcast address or an IPv6
+  multicast group, and the answers. A unicast lease renewal goes through
+  the rules; when it is denied, the client renews by broadcast later. A
+  rule with `action = "allow"`, `proto = "udp"` and `port = 67` keeps
+  unicast renewals.
 - later fragments of TCP and UDP packets: they carry no ports, so both
   ports are 0
 
@@ -1875,7 +1884,12 @@ The guard must keep the admin in, but it must not open the host. A name
 server is guarded for outbound UDP and TCP to port 53 only, so a host
 that fakes the server's address gets no free pass through the inbound
 rules. The SSH session is guarded for TCP to and from its address and
-port. DNS names count only from answers to a query this host sent, so an
+port. A guarded local port holds only connections that the remote host
+opened: before 0.2.1 any program that bound port 22 could connect
+anywhere. DHCP passes only to broadcast or multicast addresses: a program
+bound to port 68 cannot reach a unicast host. Raw sockets (root, or
+`CAP_NET_RAW` in a container) can still send a packet without a SYN from
+a guarded port; ICMP passes too, so raw sockets are not contained anyway. DNS names count only from answers to a query this host sent, so an
 unasked answer cannot put a trusted name on an address in a question.
 
 ### Ask mode drops the first packet

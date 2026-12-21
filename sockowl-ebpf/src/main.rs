@@ -21,7 +21,7 @@ use sockowl_common::{
     DIR_OUT, FlowKey, FlowStats, GuardKey, IPPROTO_TCP, IPPROTO_UDP, LOOPBACK_IFINDEX, ListenKey,
     ListenOwner, MAX_CAPTURE_FLOWS, MAX_CONNS, NAME_DATA, NAME_DNS, NAME_RING_BYTES, NAME_TLS, NAME_TLS_CONT, MAX_HELLO_PENDING, NameEvent, MAX_EXE_PATH, MAX_FLOWS, MAX_GUARD, MAX_IFACES,
     AddrKey, CLONE_THREAD, ExeInode, MAX_BLOCKED_ADDRS, MAX_LISTENERS, MAX_MARKED_TGIDS, MAX_RULES, MAX_SOCK_OWNERS, PacketEvent, PacketSource,
-    RuleEntry, SockOwner, TraceCfg, fib_forwarded, is_dhcp, is_loopback, is_unparsed, keep_answer, parse_packet, rule_matches,
+    RuleEntry, SockOwner, TraceCfg, dhcp_passes, fib_forwarded, is_loopback, is_tcp_open, is_unparsed, keep_answer, parse_packet, rule_matches,
     unmap_v4_in_place,
 };
 
@@ -401,10 +401,12 @@ fn decide(c: &ConnKey, tgid: u32, dir: u8) -> u8 {
     // Later fragments carry no ports: both are 0. A packet with only a
     // source port of 0 is checked like any other.
     let fragment = tcp_udp && c.remote_port == 0 && c.local_port == 0;
-    if is_loopback(c.family, &c.remote_addr) || is_dhcp(c.proto, c.local_port, c.remote_port) || fragment {
+    if is_loopback(c.family, &c.remote_addr) || dhcp_passes(c, dir) || fragment {
         return ACTION_ALLOW;
     }
-    if c.proto == IPPROTO_TCP && unsafe { GUARD.get(&GuardKey::local_tcp(c.local_port)) }.is_some() {
+    // A guarded local port (sshd) only for connections the remote opened:
+    // a program that binds port 22 and connects out gets no free pass.
+    if dir == DIR_IN && c.proto == IPPROTO_TCP && guarded_local_tcp(c.local_port) {
         return ACTION_ALLOW;
     }
     let mut scan = Scan {
@@ -439,6 +441,12 @@ fn decide(c: &ConnKey, tgid: u32, dir: u8) -> u8 {
         bpf_loop(scan.count, scan_rule as *mut c_void, &mut scan as *mut Scan as *mut c_void, 0);
     }
     if scan.action == 0 { default_action(scan.guard.family, scan.proto, scan.dir, half) } else { scan.action }
+}
+
+/// Is `port` a guarded local TCP port (the SSH server)?
+#[inline(always)]
+fn guarded_local_tcp(port: u16) -> bool {
+    unsafe { GUARD.get(&GuardKey::local_tcp(port)) }.is_some()
 }
 
 /// Is the remote end an address of a blocked hostname? Counts the hit.
@@ -480,9 +488,10 @@ fn default_action(family: u8, proto: u8, dir: u8, half: u32) -> u8 {
 /// state: the first packet sets the direction (egress: out, ingress: in)
 /// and the verdict, later packets reuse it until the rules change. An
 /// `ask` verdict drops packets until userspace writes the answer into the
-/// state; only the packet that decides sends an ask event.
+/// state; only the packet that decides sends an ask event. `tcp_open`: the
+/// packet is a SYN without ACK.
 #[inline(never)]
-fn packet_denied(key: &FlowKey, egress: bool, tgid: u32) -> bool {
+fn packet_denied(key: &FlowKey, egress: bool, tgid: u32, tcp_open: bool) -> bool {
     if !rules_active() {
         return false;
     }
@@ -511,6 +520,11 @@ fn packet_denied(key: &FlowKey, egress: bool, tgid: u32) -> bool {
         if tgid == 0 {
             tgid = st.tgid;
         }
+    } else if egress && c.proto == IPPROTO_TCP && !tcp_open && guarded_local_tcp(c.local_port) {
+        // No state, but not the start of a connection this host opens: an
+        // SSH session from before the programs were attached, or one the
+        // LRU map dropped. It counts as inbound, so the guard keeps it.
+        dir = DIR_IN;
     }
     if tgid == 0 && dir == DIR_IN {
         tgid = listener_tgid(key);
@@ -622,7 +636,8 @@ pub fn tc_ingress(ctx: TcContext) -> i32 {
 }
 
 /// Parses the packet into `out`, whose ifindex the caller sets. Returns
-/// the payload offset (0: unknown), or -1 if the packet did not parse. A
+/// the payload offset (0: unknown) in the low 16 bits and the TCP flags in
+/// bits 16 to 23, or -1 if the packet did not parse. A
 /// separate BPF function for the same reason as count(): its stack stays
 /// off the rule walk's. BPF functions take at most 5 arguments.
 #[inline(never)]
@@ -630,7 +645,7 @@ fn parse_key(ctx: &TcContext, l3: u32, ethertype: u16, egress: bool, out: &mut F
     match parse_packet(&Skb(ctx), l3 as usize, ethertype) {
         Some(pkt) => {
             *out = FlowKey::from_packet(&pkt, out.ifindex, egress);
-            pkt.payload as i32
+            pkt.payload as i32 | (pkt.tcp_flags as i32) << 16
         }
         None => -1,
     }
@@ -756,8 +771,10 @@ fn handle(ctx: &TcContext, egress: bool) -> i32 {
     let l3 = unsafe { L3_OFFSET.get(&ifindex) }.copied().unwrap_or(14);
 
     let mut parsed = FlowKey { ifindex, ..FlowKey::default() };
-    let payload = parse_key(ctx, l3, ethertype, egress, &mut parsed);
-    let key = (payload >= 0).then_some(parsed);
+    let parsed_ret = parse_key(ctx, l3, ethertype, egress, &mut parsed);
+    let key = (parsed_ret >= 0).then_some(parsed);
+    let payload = parsed_ret & 0xffff;
+    let tcp_open = is_tcp_open((parsed_ret >> 16) as u8);
     let mut action = TC_ACT_UNSPEC;
     if let Some(key) = &key {
         count(ctx, key, egress);
@@ -767,7 +784,7 @@ fn handle(ctx: &TcContext, egress: bool) -> i32 {
         // Unparsed packets have no key and pass (fail-open).
         let local = ifindex != LOOPBACK_IFINDEX && !forwarded(ctx, key, egress);
         let tgid = if local { packet_tgid(ctx, egress) } else { 0 };
-        let denied = local && packet_denied(key, egress, tgid);
+        let denied = local && packet_denied(key, egress, tgid, tcp_open);
         if denied || (local && over_limit(key, egress, tgid, ctx.len() as u64)) {
             action = TC_ACT_SHOT;
         } else if local
