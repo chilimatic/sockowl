@@ -2096,7 +2096,7 @@ Limits of the `/proc` sources:
 | `sockowl/src/daemon.rs` | `sockowld`: socket, peer check, clients |
 | `sockowl/src/tui.rs`, `client.rs`, `remote.rs` | The UI: terminal loop, snapshot view, daemon connection |
 | `sockowl/src/proto.rs` | Wire types: requests, snapshots, packets |
-| `sockowl/src/ui.rs`, `app.rs` | Drawing and UI state |
+| `sockowl/src/ui/`, `app.rs` | Drawing and UI state |
 | `sockowl/src/graph.rs` | Model and layout of the Graph tab |
 | `sockowl/src/collector.rs`, `procmap.rs`, `netns.rs` | Flows and rates, owners from `/proc`, container namespaces |
 | `sockowl/src/rules.rs`, `rulefile.rs`, `ask.rs` | Rules, the rules file, questions |
@@ -2107,6 +2107,7 @@ Limits of the `/proc` sources:
 | `dist/sockowl-notify.service` | systemd user unit for `sockowl-notify` |
 | `dist/sockowl-geoip-update`, `dist/sockowl-geoip.service`, `dist/sockowl-geoip.timer` | Optional monthly download of the DB-IP Lite files |
 | `sockowl/src/listupdate.rs`, `dist/sockowl-blocklists.service`, `dist/sockowl-blocklists.timer` | Optional weekly download of host block lists with a `url` |
+| `docs/ARCHITECTURE.md` | Guide for new contributors: crates, modules, data flow, rule model |
 | `docs/ROADMAP.md`, `docs/REVIEW.md` to `docs/REVIEW4.md` | Phases, reviews and decisions |
 | `sockowl/testdata/wire-requests.jsonl` | The requests on the wire; a change needs a new `proto::VERSION` |
 
