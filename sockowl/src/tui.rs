@@ -156,18 +156,32 @@ fn print_remote_once(mut remote: Remote, mut snap: Snapshot, secs: u64) -> anyho
     Ok(())
 }
 
+/// Prints the connections as a table. A closed pipe (`sockowl --once 2 |
+/// head`) ends the output without an error.
 fn print_rows(snap: &Snapshot) {
+    use std::io::Write as _;
     let rows = App::default().conn_rows(&snap.collector, &snap.names);
-    println!(
-        "{:<16} {:>7} {:<5} {:<40} {:<40} {:<12} {:<10} {:>10} {:>10} {:>8}",
-        "PROCESS", "PID", "PROTO", "LOCAL", "REMOTE", "IFACE", "STATE", "UP/s", "DOWN/s", "TOTAL"
-    );
-    for r in rows {
-        println!(
+    let mut out = std::io::stdout().lock();
+    let write = || -> std::io::Result<()> {
+        writeln!(
+            out,
             "{:<16} {:>7} {:<5} {:<40} {:<40} {:<12} {:<10} {:>10} {:>10} {:>8}",
-            r.process, r.pid, r.proto, r.local, r.remote, r.iface, r.state,
-            human(r.tx_rate), human(r.rx_rate), human(r.total as f64)
-        );
+            "PROCESS", "PID", "PROTO", "LOCAL", "REMOTE", "IFACE", "STATE", "UP/s", "DOWN/s", "TOTAL"
+        )?;
+        for r in rows {
+            writeln!(
+                out,
+                "{:<16} {:>7} {:<5} {:<40} {:<40} {:<12} {:<10} {:>10} {:>10} {:>8}",
+                r.process, r.pid, r.proto, r.local, r.remote, r.iface, r.state,
+                human(r.tx_rate), human(r.rx_rate), human(r.total as f64)
+            )?;
+        }
+        out.flush()
+    };
+    if let Err(e) = write()
+        && e.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        eprintln!("sockowl: {e}");
     }
 }
 
