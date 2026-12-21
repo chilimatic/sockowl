@@ -523,8 +523,12 @@ fn packet_denied(key: &FlowKey, egress: bool, tgid: u32, tcp_open: bool) -> bool
     } else if egress && c.proto == IPPROTO_TCP && !tcp_open && guarded_local_tcp(c.local_port) {
         // No state, but not the start of a connection this host opens: an
         // SSH session from before the programs were attached, or one the
-        // LRU map dropped. It counts as inbound, so the guard keeps it.
-        dir = DIR_IN;
+        // LRU map dropped. It counts as inbound, and the guard allows
+        // inbound connections to this port. No state: the next inbound
+        // packet records it. Returning here and not deciding with
+        // dir = DIR_IN keeps a third direction value off the rule walk,
+        // which the 7.0 verifier refused as too complex.
+        return false;
     }
     if tgid == 0 && dir == DIR_IN {
         tgid = listener_tgid(key);
