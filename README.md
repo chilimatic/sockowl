@@ -679,7 +679,8 @@ An animated map of the connections:
   address.
 - A process shows at most 4 remote ends. The quieter ones share one
   `+n more` node. `Enter` on that node shows all of them, up to 64. `e` on the
-  process, or on one of its remote ends, folds them again. At most 12
+  process, or on one of its remote ends, folds them again. One process is
+  open at a time: opening another folds the first. At most 12
   processes show, the busiest ones. The line below the graph counts the
   others.
 - The color of a line is the kernel's verdict: green allow, yellow ask, red
@@ -698,7 +699,8 @@ An animated map of the connections:
 - `a` opens the [rule menu](#rule-menu) of a process or a remote end.
 - `z` switches the level: processes and remote hosts, containers (the
   host's own processes are one node) and remote hosts, or processes and
-  remote domains (`*.example.com`, the last two labels of the name).
+  remote domains (`*.example.com`: the last two labels of the name, three
+  for names like `www.example.co.uk`).
 - `p` stops the animation. `v` adds the rows of bridges and veths.
 
 The tab redraws every 100 ms while it shows. The other tabs redraw only
@@ -1225,6 +1227,10 @@ selected row or node. Each line is one choice:
 - the program to this host or address on this port (Connections only),
 - all programs to this host or address,
 - the program to anywhere.
+
+These rules have no direction: "the program to anywhere" also matches
+connections that other hosts open to that program, for example to its
+listening port.
 
 `↑` `↓` select a line. `a` adds allow rules, `d` adds deny rules. `t`
 switches the time: always, 1 hour, 1 day, or until sockowld stops. `Esc`
@@ -1774,8 +1780,7 @@ rules end.
 - runs as root with only the capabilities it needs (`CAP_BPF`,
   `CAP_PERFMON`, `CAP_NET_ADMIN`, `CAP_SYS_PTRACE`, `CAP_DAC_READ_SEARCH`,
   `CAP_SYS_RESOURCE`, `CAP_CHOWN`, `CAP_FOWNER`, and `CAP_NET_RAW` for the
-  ARP requests of the Devices tab). Kernels before 5.8 also
-  need `CAP_SYS_ADMIN`.
+  ARP requests of the Devices tab).
 - runs with `ProtectSystem=strict`. Only `/run`, `/sys/fs/bpf` and
   `/etc/sockowl` (for `s` in the Rules tab) are writable.
 - has a system call filter (`@system-service`, `bpf`, `perf_event_open`),
@@ -2042,6 +2047,21 @@ Limits of the `/proc` sources:
   3. A bind mount in a user namespace that puts another file at the path
      of an allowed exe. The path checks (the `/proc` scan, and the kernel
      program when the file does not match) take it for the exe.
+- Other ways out that sockowl does not stop:
+  - DNS tunnels through the guarded name servers: port 53 to them is
+    always allowed, and they forward any name.
+  - Loopback is never blocked: an allowed local proxy (a SOCKS server,
+    `ssh -D`, a browser's helper) carries the traffic of any program.
+  - Rootless containers (podman with pasta or slirp4netns) send through a
+    helper process on the host: rules see the helper's exe, not the
+    program in the container.
+  - ICMP passes, also from unprivileged ICMP sockets: data can leave in
+    echo requests.
+  - A program with raw sockets (root, or `CAP_NET_RAW` in a container)
+    can send TCP packets without a SYN from a guarded local port; they
+    count as part of an SSH session.
+  - DNS over HTTPS and encrypted ClientHello hide names: see
+    [Hosts tab](#hosts-tab).
 
 ## Development
 
@@ -2072,7 +2092,8 @@ Limits of the `/proc` sources:
 | `dist/sockowl-notify.service` | systemd user unit for `sockowl-notify` |
 | `dist/sockowl-geoip-update`, `dist/sockowl-geoip.service`, `dist/sockowl-geoip.timer` | Optional monthly download of the DB-IP Lite files |
 | `sockowl/src/listupdate.rs`, `dist/sockowl-blocklists.service`, `dist/sockowl-blocklists.timer` | Optional weekly download of host block lists with a `url` |
-| `docs/ROADMAP.md`, `docs/REVIEW.md`, `docs/REVIEW2.md` | Phases, reviews and decisions |
+| `docs/ROADMAP.md`, `docs/REVIEW.md` to `docs/REVIEW4.md` | Phases, reviews and decisions |
+| `sockowl/testdata/wire-requests.jsonl` | The requests on the wire; a change needs a new `proto::VERSION` |
 
 ### Tests
 

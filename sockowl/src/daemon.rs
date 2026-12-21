@@ -535,6 +535,10 @@ fn client(stream: UnixStream, id: u64, gid: Option<u32>, tx: &SyncSender<Incomin
     result
 }
 
+fn light_may_send(req: &Request) -> bool {
+    matches!(req, Request::Answer { .. } | Request::SaveRules)
+}
+
 fn session(stream: UnixStream, id: u64, tx: &SyncSender<Incoming>) -> anyhow::Result<()> {
     let mut lines = BufReader::new(stream.try_clone()?);
     stream.set_read_timeout(Some(HELLO_TIMEOUT))?;
@@ -556,6 +560,9 @@ fn session(stream: UnixStream, id: u64, tx: &SyncSender<Incoming>) -> anyhow::Re
     tx.send(Incoming::Joined { id, out, light })?;
     while let Some(msg) = read_request(&mut lines)? {
         match msg {
+            // A light client (the notifier) answers questions and saves the
+            // rules of an "always" answer; nothing else.
+            ToDaemon::Request(req) if light && !light_may_send(&req) => bail!("request not allowed for a light client"),
             ToDaemon::Request(req) => tx.send(Incoming::Request { id, req })?,
             ToDaemon::Hello { .. } => bail!("second hello"),
         }
@@ -741,6 +748,13 @@ mod tests {
         assert!(read_request(&mut r).is_err(), "too long");
         drop(r);
         t.join().unwrap();
+    }
+
+    #[test]
+    fn light_clients_only_answer_and_save() {
+        assert!(light_may_send(&Request::SaveRules));
+        assert!(!light_may_send(&Request::ReloadBlocklists));
+        assert!(!light_may_send(&Request::AddRules { action: crate::rules::Action::Allow, rules: vec![], time: Default::default() }));
     }
 
     #[test]

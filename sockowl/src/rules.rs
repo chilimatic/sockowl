@@ -219,6 +219,21 @@ pub struct Rule {
 }
 
 /// Seconds since 1970, UTC.
+/// Longest comment in bytes. Comments go into each snapshot for every UI.
+pub const MAX_COMMENT: usize = 256;
+
+/// Comments show in other admins' tabs: no control or format characters
+/// (bidi overrides, zero-width), and not longer than MAX_COMMENT.
+pub fn check_comment(comment: &str) -> Result<(), String> {
+    if comment.len() > MAX_COMMENT {
+        return Err(format!("comment: longer than {MAX_COMMENT} bytes"));
+    }
+    if comment.chars().any(|c| c.is_control() || crate::text::is_format(c)) {
+        return Err("comment: control or format characters".into());
+    }
+    Ok(())
+}
+
 pub fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -456,9 +471,7 @@ impl Rules {
     /// Adds a blocked hostname. Returns its id.
     pub fn add_host(&mut self, pattern: &str, comment: &str) -> Result<u32, String> {
         let pattern = host_pattern(pattern)?;
-        if comment.chars().any(char::is_control) {
-            return Err("comment: control characters".into());
-        }
+        check_comment(comment)?;
         if self.hosts.iter().any(|h| h.pattern == pattern) {
             return Err(format!("host {pattern} is already blocked"));
         }
@@ -504,9 +517,7 @@ impl Rules {
         if !path.starts_with('/') || path.chars().any(char::is_control) {
             return Err(format!("blocklist {path:?}: use an absolute path"));
         }
-        if comment.chars().any(char::is_control) {
-            return Err("comment: control characters".into());
-        }
+        check_comment(comment)?;
         if self.blocklists.iter().any(|l| l.path == path) {
             return Err(format!("blocklist {path} is already loaded"));
         }
@@ -575,9 +586,7 @@ impl Rules {
         }
         m.check()?;
         // Other admins see the comment in their Rules tab.
-        if comment.chars().any(char::is_control) {
-            return Err("comment: control characters".into());
-        }
+        check_comment(comment)?;
         if self.rules.iter().any(|r| r.action == action && r.m == m) {
             return Err(format!("{action} {m} already exists"));
         }
@@ -669,9 +678,7 @@ impl Rules {
         for v in [up_mb, down_mb].into_iter().flatten() {
             limit_rate(v)?;
         }
-        if comment.chars().any(char::is_control) {
-            return Err("comment: control characters".into());
-        }
+        check_comment(comment)?;
         let l = match self.limits.iter().position(|l| l.exe == exe) {
             Some(i) => &mut self.limits[i],
             None => {
@@ -1051,6 +1058,15 @@ mod tests {
         assert_eq!(e[0], RuleEntry { fields: RULE_PROTO | RULE_PORT, proto: IPPROTO_UDP, port_lo: 53, port_hi: 53, action: ACTION_DENY, ..Default::default() });
         assert_eq!((e[1].fields, e[1].family, e[1].prefix, e[1].addr[0]), (RULE_NET, 4, 8, 10));
         assert_eq!((e[2].fields, e[2].exe), (RULE_EXE, 1));
+    }
+
+    #[test]
+    fn comments_are_short_and_plain() {
+        assert!(check_comment("github.com").is_ok());
+        assert!(check_comment(&"x".repeat(MAX_COMMENT + 1)).unwrap_err().contains("longer"));
+        assert!(check_comment("a\u{202E}b").is_err(), "bidi override");
+        assert!(check_comment("a\u{200B}b").is_err(), "zero width");
+        assert!(check_comment("a\nb").is_err());
     }
 
     #[test]

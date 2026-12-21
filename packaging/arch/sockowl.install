@@ -1,16 +1,35 @@
+# Before the rename the package was netmon-git, with /etc/netmon and the
+# unit netmond. Nothing is moved by itself: the rules file is the admin's.
+netmon_note() {
+    if [ -d /etc/netmon ] && [ ! -e /etc/sockowl/rules.toml ]; then
+        cat <<'NOTE'
+sockowl: /etc/netmon exists from netmon-git, but /etc/sockowl/rules.toml
+does not: sockowld starts without your old rules. To keep them:
+  sudo cp -a /etc/netmon/. /etc/sockowl/
+  sudo systemctl disable --now netmond 2>/dev/null; sudo systemctl enable --now sockowld
+NOTE
+    fi
+}
+
 post_install() {
-    cat <<'EOF'
+    cat <<'EOF2'
 sockowl is installed. To start the firewall daemon and use the UI without sudo:
   sudo usermod -aG sockowl "$USER"      (then log out and log in again)
   sudo cp /usr/share/doc/sockowl/rules.example.toml /etc/sockowl/rules.toml   (optional)
   sudo systemctl enable --now sockowld
   sockowl
 Optional: systemctl --user enable --now sockowl-notify   (desktop notifications)
-EOF
+EOF2
+    netmon_note
 }
 
 post_upgrade() {
-    echo "sockowl: restart the daemon to load the new version: sudo systemctl restart sockowld"
+    # A UI of the new version cannot talk to the old daemon when the
+    # protocol changed. A restart keeps the rules in force: the new
+    # sockowld takes over the pinned programs.
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl try-restart sockowld.service >/dev/null 2>&1 || true
+    netmon_note
 }
 
 pre_remove() {

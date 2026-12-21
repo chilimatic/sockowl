@@ -35,7 +35,6 @@ RestartPreventExitStatus=78
 #   CAP_SYS_RESOURCE         locked memory for maps on kernels < 5.11
 #   CAP_CHOWN, CAP_FOWNER    give the socket and the connection log to group sockowl
 #   CAP_NET_RAW              ARP requests and replies (Devices tab)
-# Kernels before 5.8 have no CAP_BPF: add CAP_SYS_ADMIN there.
 CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_NET_ADMIN CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_SYS_RESOURCE CAP_CHOWN CAP_FOWNER CAP_NET_RAW
 NoNewPrivileges=yes
 # It writes only the socket in /run, its pins, /etc/sockowl (s in the

@@ -10,6 +10,10 @@ use crate::{
     rules::BlockTarget,
 };
 
+/// First port of Linux's default ephemeral range
+/// (net.ipv4.ip_local_port_range): the ports that clients get.
+const EPHEMERAL_PORTS: u16 = 32768;
+
 pub struct Client {
     pub snap: Snapshot,
     /// The capture shown in the Capture tab, with its packets.
@@ -48,10 +52,11 @@ impl Client {
         }
         // The shown question keeps the destination and scope picked here.
         let picked = app.ask.as_ref().map(|(p, _)| (p.id, p.selected_dest().map(dest_id), p.scope));
-        // A new question closes the rule menu: its keys answer questions.
+        // A new question while the rule menu is open: the menu keeps its
+        // keys, so an `a` meant for the menu does not answer the question.
         let new_question = snap.questions.first().is_some_and(|q| picked.is_none_or(|p| p.0 != q.id));
-        if new_question && app.rule_menu.take().is_some() {
-            app.status = "a question came: rule menu closed".into();
+        if new_question && app.rule_menu.is_some() {
+            app.status = "a question waits: Esc closes the rule menu".into();
         }
         app.ask = snap.questions.first().map(|q| {
             let mut q = q.clone();
@@ -351,7 +356,11 @@ impl Client {
                     None => Remote::addr(ip),
                 };
                 // Inbound: the remote port is the client's, a new one each time.
-                if r.conn.is_none_or(|s| s.dir != sockowl_common::DIR_IN) {
+                // Without kernel state (monitor only), a remote port in the
+                // ephemeral range to a lower local port is a client too.
+                let inbound = r.conn.is_some_and(|s| s.dir == sockowl_common::DIR_IN)
+                    || (k.remote_port >= EPHEMERAL_PORTS && k.local_port < EPHEMERAL_PORTS);
+                if !inbound {
                     remote.port = Some((k.proto, k.remote_port));
                 }
                 crate::rulemenu::menu(&format!("{} to {}", r.process, remote.label), &r.exe, Some(&remote))
@@ -370,6 +379,9 @@ impl Client {
                     _ => String::new(),
                 };
                 match app.graph_kinds.get(sel) {
+                    Some(crate::graph::Kind::Process) if exe_of(sel).is_empty() => {
+                        Err(format!("{label} is no single program: select one of its remote ends"))
+                    }
                     Some(crate::graph::Kind::Process) => crate::rulemenu::menu(&label, &exe_of(sel), None),
                     Some(crate::graph::Kind::Remote) => {
                         let remote = match app.graph_targets.get(sel) {
@@ -380,6 +392,7 @@ impl Client {
                         let parent = app.graph_parents.get(sel).copied().flatten();
                         let exe = parent.map(exe_of).unwrap_or_default();
                         let title = match parent.and_then(|p| app.graph_labels.get(p)) {
+                            Some(p) if exe.is_empty() => format!("{label} (a rule cannot name {p}: all programs)"),
                             Some(p) => format!("{p} to {label}"),
                             None => label,
                         };

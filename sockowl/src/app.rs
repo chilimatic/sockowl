@@ -771,7 +771,16 @@ impl App {
             self.status = "select a process, a remote end or \"+n more\"".into();
             return;
         };
-        if !self.graph_open.remove(&name) {
+        // One open process at a time: at most MAX_OPEN_REMOTES nodes more,
+        // and no labels of processes that are gone.
+        let was_open = self.graph_open.contains(&name);
+        let on_more = self.graph_kinds.get(sel) == Some(&crate::graph::Kind::More);
+        self.graph_open.clear();
+        if on_more && was_open {
+            // "+n more" of an open process: more than it can show.
+            self.status = format!("{name}: the graph shows {} remote ends at most", crate::graph::MAX_OPEN_REMOTES);
+            self.graph_open.insert(name);
+        } else if !was_open {
             self.graph_open.insert(name);
         }
         // The selection stays on the process, whose place does not change.
@@ -1409,6 +1418,14 @@ mod tests {
         app.on_key(Key::Char('e'));
         assert!(app.graph_open.is_empty() && !app.status.is_empty(), "this host has no process");
         assert_eq!(app.on_key(Key::Char('a')), Some(Action::OpenRuleMenu));
+        // One open process at a time; "+n more" of an open one keeps it.
+        app.graph_open.insert("curl".into());
+        app.graph_sel = 3;
+        app.on_key(Key::Enter);
+        assert_eq!(app.graph_open.iter().collect::<Vec<_>>(), ["firefox"]);
+        app.graph_sel = 3;
+        app.on_key(Key::Enter);
+        assert!(app.graph_open.contains("firefox") && app.status.contains("at most"), "{}", app.status);
     }
 
     #[test]

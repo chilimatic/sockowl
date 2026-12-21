@@ -9,7 +9,7 @@ pub fn sanitize(s: &str) -> String {
 }
 
 /// Unicode general category Cf characters that change how text is shown.
-fn is_format(c: char) -> bool {
+pub fn is_format(c: char) -> bool {
     matches!(
         c,
         '\u{00AD}'
