@@ -182,6 +182,9 @@ const USAGE_READ: Duration = Duration::from_secs(10);
 /// Time between two frames of the graph animation.
 const ANIM_FRAME: Duration = Duration::from_millis(100);
 
+/// Longest time without a new frame: the text has timers that count down.
+const REDRAW_AT_LEAST: Duration = Duration::from_secs(1);
+
 fn run_tui(
     mut backend: Backend,
     snapshot: Snapshot,
@@ -200,10 +203,15 @@ fn run_tui(
     let mut frame = std::time::Instant::now();
     let mut log_read: Option<Instant> = None;
     let mut usage_read: Option<Instant> = None;
+    // Draw only after a change: building the rows of up to 65 536 flows
+    // and the graph 20 times a second costs CPU for nothing.
+    let mut dirty = true;
+    let mut drawn = Instant::now();
     let result = (|| -> anyhow::Result<()> {
         while !app.quit {
             if app.tab == Tab::Usage && usage_read.is_none_or(|t| t.elapsed() >= USAGE_READ) {
                 usage_read = Some(Instant::now());
+                dirty = true;
                 match crate::usage::load(usage) {
                     Ok(f) => {
                         app.set_usage(f);
@@ -217,6 +225,7 @@ fn run_tui(
             }
             if app.tab == Tab::Log && log_read.is_none_or(|t| t.elapsed() >= LOG_READ) {
                 log_read = Some(Instant::now());
+                dirty = true;
                 match crate::connlog::tail(log, LOG_LINES) {
                     Ok(l) => (app.log, app.log_error) = (l, String::new()),
                     Err(e) => (app.log, app.log_error) = (Vec::new(), e),
@@ -224,17 +233,27 @@ fn run_tui(
             }
             // The graph's dots move only while it shows and runs.
             let now = std::time::Instant::now();
-            if app.tab == Tab::Graph && !app.paused {
+            let animated = app.tab == Tab::Graph && !app.paused;
+            if animated {
                 app.anim += now.duration_since(frame).as_secs_f64();
             }
             frame = now;
-            terminal.draw(|f| {
-                let s = &client.snap;
-                ui::draw(f, &mut app, &s.collector, &s.names, client.capture.as_ref(), &s.rules)
-            })?;
+            // Timers in the text (rule end times, question timeouts) count
+            // down: at least one frame a second.
+            if (animated && drawn.elapsed() >= ANIM_FRAME) || drawn.elapsed() >= REDRAW_AT_LEAST {
+                dirty = true;
+            }
+            if dirty {
+                terminal.draw(|f| {
+                    let s = &client.snap;
+                    ui::draw(f, &mut app, &s.collector, &s.names, client.capture.as_ref(), &s.rules)
+                })?;
+                dirty = false;
+                drawn = Instant::now();
+            }
             let was_paused = app.paused;
             let mut wait = backend.wait();
-            if app.tab == Tab::Graph && !app.paused {
+            if animated {
                 wait = wait.min(ANIM_FRAME);
             }
             if app.tab == Tab::Log {
@@ -243,20 +262,24 @@ fn run_tui(
             if app.tab == Tab::Usage {
                 wait = wait.min(USAGE_READ);
             }
-            if event::poll(wait).context("poll terminal events")?
-                && let Event::Key(k) = event::read()?
-                && k.kind == KeyEventKind::Press
-                && let Some(key) = map_key(k)
-                && let Some(action) = app.on_key(key)
-                && let Some(req) = client.action(&mut app, action)
-            {
-                backend.send(req)?;
+            if event::poll(wait).context("poll terminal events")? {
+                // Any event can change the screen: a key, a resize.
+                dirty = true;
+                if let Event::Key(k) = event::read()?
+                    && k.kind == KeyEventKind::Press
+                    && let Some(key) = map_key(k)
+                    && let Some(action) = app.on_key(key)
+                    && let Some(req) = client.action(&mut app, action)
+                {
+                    backend.send(req)?;
+                }
             }
             // Resume shows live data at once.
             if was_paused && !app.paused {
                 client.resume();
             }
             for m in backend.poll()? {
+                dirty = true;
                 match m {
                     ToClient::Snapshot(s) => client.apply(*s, &mut app),
                     ToClient::Packets(p) => client.add_packets(p),
