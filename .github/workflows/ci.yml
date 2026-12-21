@@ -5,12 +5,17 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  # The release runs the same checks before it builds.
+  workflow_call:
 
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  # The eBPF build needs nightly. A fixed date: a new nightly can break
+  # aya or bpf-linker. Raise it on purpose, with a green run.
+  SOCKOWL_EBPF_TOOLCHAIN: nightly-2026-12-15
 
 jobs:
   # Unit tests and clippy. No eBPF build, no root: AYA_BUILD_SKIP=1.
@@ -19,11 +24,14 @@ jobs:
     env:
       AYA_BUILD_SKIP: "1"
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12
+        with:
+          toolchain: stable
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy --locked --all-targets --features sockowl/demo -- -D warnings
       - run: cargo test --locked
 
@@ -37,15 +45,20 @@ jobs:
         runner: [ubuntu-22.04, ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12
+        with:
+          toolchain: ${{ env.SOCKOWL_EBPF_TOOLCHAIN }}
           components: rust-src
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: taiki-e/install-action@v2
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12
         with:
-          tool: bpf-linker
-      - uses: Swatinem/rust-cache@v2
+          toolchain: stable
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: bpf-linker@0.13.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.runner }}
       - run: cargo build --release --locked
@@ -72,3 +85,24 @@ jobs:
           fi
           # Header plus at least one connection.
           test "$(wc -l < once.out)" -ge 2
+      - name: Deny test (a rule must block)
+        run: |
+          # The rules file must belong to root. curl is denied, and the
+          # guard must not let it out from a guarded local port either.
+          printf '[[rule]]\naction = "deny"\nprocess = "%s"\n' "$(readlink -f "$(command -v curl)")" | sudo tee /run/deny-test.toml > /dev/null
+          sudo ./target/release/sockowl --local --guard-port 2222 --rules /run/deny-test.toml --once 15 > /dev/null 2> deny.err &
+          mon=$!
+          # Loading the programs takes a few seconds: wait until the rule
+          # is in force (curl fails), at most 20 s.
+          plain=0; guarded=0
+          for i in $(seq 1 40); do
+            curl -s -m 2 -o /dev/null https://example.com || { plain=$?; break; }
+            sleep 0.5
+          done
+          curl -sS -m 3 -o /dev/null --local-port 2222 https://example.com || guarded=$?
+          wait "$mon" || true
+          cat deny.err
+          echo "curl exit codes while denied: plain $plain, from port 2222 $guarded"
+          test "$plain" -ne 0 && test "$guarded" -ne 0
+          # Without the monitor curl works again.
+          curl -sS -m 5 -o /dev/null https://example.com

@@ -351,6 +351,10 @@ cargo build --release
 ```
 
 The binaries are `target/release/sockowld` and `target/release/sockowl`.
+The eBPF part builds with the latest nightly. If a new nightly breaks it,
+use the date that CI uses (`.github/workflows/ci.yml`):
+`rustup toolchain install nightly-2026-12-15 --component rust-src`, then
+`SOCKOWL_EBPF_TOOLCHAIN=nightly-2026-12-15 cargo build --release`.
 
 ### Prebuilt releases
 
@@ -368,7 +372,12 @@ x86_64 and aarch64:
 
 They are built on Ubuntu 22.04 (glibc 2.35) by
 `.github/workflows/release.yml` when a tag `vX.Y.Z` is pushed that matches
-the version in `sockowl/Cargo.toml`.
+the version in `sockowl/Cargo.toml`, after the tests and the kernel smoke
+tests of CI pass. The actions are pinned to commits, and the eBPF build
+uses a fixed nightly (`SOCKOWL_EBPF_TOOLCHAIN`). From 0.2.1 on, each
+`.deb` and tarball has a build provenance attestation: check it with
+`gh attestation verify FILE --repo chilimatic/sockowl`. `SHA256SUMS` only
+shows that a download is complete.
 
 ### Packages
 

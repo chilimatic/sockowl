@@ -20,8 +20,12 @@ fn main() -> anyhow::Result<()> {
     let root_dir = root_dir.to_str().ok_or_else(|| anyhow!("non-UTF-8 path"))?;
     println!("cargo:rerun-if-changed={root_dir}/src");
     println!("cargo:rerun-if-changed={root_dir}/../sockowl-common/src");
-    aya_build::build_ebpf(
-        [Package { name: "sockowl-ebpf", root_dir, ..Default::default() }],
-        Toolchain::default(),
-    )
+    // A fixed nightly (CI, release) or the latest one.
+    println!("cargo:rerun-if-env-changed=SOCKOWL_EBPF_TOOLCHAIN");
+    let toolchain = env::var("SOCKOWL_EBPF_TOOLCHAIN").ok().filter(|t| !t.is_empty());
+    let toolchain = match &toolchain {
+        Some(t) => Toolchain::Custom(t),
+        None => Toolchain::default(),
+    };
+    aya_build::build_ebpf([Package { name: "sockowl-ebpf", root_dir, ..Default::default() }], toolchain)
 }
