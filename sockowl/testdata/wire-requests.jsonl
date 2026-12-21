@@ -1,0 +1,18 @@
+version 13
+{"Request":{"ToggleBlock":{"Net":["192.0.2.1",32]}}}
+{"Request":{"RemoveRule":1}}
+{"Request":{"SetRuleTimer":{"id":1,"secs":60}}}
+{"Request":{"BlockHost":{"pattern":"*.example.com","comment":"c"}}}
+{"Request":{"RemoveHost":2}}
+{"Request":"ReloadBlocklists"}
+{"Request":{"LoadProfile":"work"}}
+{"Request":"SaveRules"}
+{"Request":{"Answer":{"question":3,"dest":{"remote":"192.0.2.1","port":443,"proto":6},"scope":"Port","answer":{"Timed":{"allow":true,"secs":3600}}}}}
+{"Request":{"StartCapture":{"Interface":{"index":2,"name":"eth0"}}}}
+{"Request":"StopCapture"}
+{"Request":"ScanDevices"}
+{"Request":{"WakeDevice":[1,2,3,4,5,6]}}
+{"Request":{"CheckPorts":[1,2,3,4,5,6]}}
+{"Request":{"AddAllowRules":[[{"net":["192.0.2.1",32],"proto":6,"ports":[443,443],"exe":"/usr/bin/curl","dir":"Out"},"c"]]}}
+{"Request":{"SetLimit":{"exe":"/usr/bin/curl","up_mb":1.5,"down_mb":null}}}
+{"Request":{"AddRules":{"action":"Deny","rules":[[{"net":["192.0.2.1",32],"proto":6,"ports":[443,443],"exe":"/usr/bin/curl","dir":"Out"},"c"]],"time":"Hour"}}}

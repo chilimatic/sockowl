@@ -13,8 +13,10 @@ use crate::{
     rules::{BlockTarget, Rules},
 };
 
-/// Version of this protocol. Client and daemon must have the same.
-pub const VERSION: u32 = 12;
+/// Version of this protocol. Client and daemon must have the same. The
+/// test `wire_format_matches_the_version` fails when a request changes
+/// without a new version.
+pub const VERSION: u32 = 13;
 
 /// Where `sockowld` listens.
 pub const DEFAULT_SOCKET: &str = "/run/sockowl.sock";
@@ -312,5 +314,93 @@ pub mod values {
         D: Deserializer<'de>,
     {
         Ok(Vec::<V>::deserialize(d)?.into_iter().map(|v| (v.key(), v)).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rules::{Action, Dir, Match};
+
+    /// One request of each kind. The match has no wildcard arm: a new
+    /// request does not compile until it has a sample here.
+    fn samples() -> Vec<Request> {
+        let ip: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+        let m = Match { net: Some((ip, 32)), proto: Some(6), ports: Some((443, 443)), exe: Some("/usr/bin/curl".into()), dir: Some(Dir::Out) };
+        let all = vec![
+            Request::ToggleBlock(BlockTarget::Net(ip, 32)),
+            Request::RemoveRule(1),
+            Request::SetRuleTimer { id: 1, secs: Some(60) },
+            Request::BlockHost { pattern: "*.example.com".into(), comment: "c".into() },
+            Request::RemoveHost(2),
+            Request::ReloadBlocklists,
+            Request::LoadProfile("work".into()),
+            Request::SaveRules,
+            Request::Answer {
+                question: 3,
+                dest: DestId { remote: ip, port: 443, proto: 6 },
+                scope: Scope::Port,
+                answer: Answer::Timed { allow: true, secs: 3600 },
+            },
+            Request::StartCapture(Target::Interface { index: 2, name: "eth0".into() }),
+            Request::StopCapture,
+            Request::ScanDevices,
+            Request::WakeDevice([1, 2, 3, 4, 5, 6]),
+            Request::CheckPorts([1, 2, 3, 4, 5, 6]),
+            Request::AddAllowRules(vec![(m.clone(), "c".into())]),
+            Request::SetLimit { exe: "/usr/bin/curl".into(), up_mb: Some(1.5), down_mb: None },
+            Request::AddRules { action: Action::Deny, rules: vec![(m, "c".into())], time: RuleTime::Hour },
+        ];
+        for r in &all {
+            match r {
+                Request::ToggleBlock(_)
+                | Request::RemoveRule(_)
+                | Request::SetRuleTimer { .. }
+                | Request::BlockHost { .. }
+                | Request::RemoveHost(_)
+                | Request::ReloadBlocklists
+                | Request::LoadProfile(_)
+                | Request::SaveRules
+                | Request::Answer { .. }
+                | Request::StartCapture(_)
+                | Request::StopCapture
+                | Request::ScanDevices
+                | Request::WakeDevice(_)
+                | Request::CheckPorts(_)
+                | Request::AddAllowRules(_)
+                | Request::SetLimit { .. }
+                | Request::AddRules { .. } => {}
+            }
+        }
+        all
+    }
+
+    /// The requests as JSON lines after a line with the version. A daemon
+    /// of another version cannot read a changed request, so a change needs
+    /// a new VERSION. `UPDATE_WIRE=1 cargo test` writes the file again.
+    #[test]
+    fn wire_format_matches_the_version() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/wire-requests.jsonl");
+        let mut now = format!("version {VERSION}\n");
+        for r in samples() {
+            now.push_str(&line(&ToDaemon::Request(r)));
+        }
+        if std::env::var_os("UPDATE_WIRE").is_some() {
+            std::fs::write(path, &now).unwrap();
+        }
+        let file = std::fs::read_to_string(path).unwrap_or_default();
+        let version_of = |s: &str| s.lines().next().unwrap_or_default().to_string();
+        if file != now {
+            assert_ne!(
+                version_of(&file),
+                version_of(&now),
+                "the requests changed: raise proto::VERSION, then run UPDATE_WIRE=1 cargo test"
+            );
+            panic!("new VERSION: run UPDATE_WIRE=1 cargo test to write {path}");
+        }
+        for l in now.lines().skip(1) {
+            let back: ToDaemon = serde_json::from_str(l).unwrap();
+            assert_eq!(line(&back).trim_end(), l, "round trip");
+        }
     }
 }
