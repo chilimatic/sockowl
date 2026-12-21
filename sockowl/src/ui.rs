@@ -1654,8 +1654,8 @@ mod tests {
     #[test]
     fn rule_menu_draws_its_lines_and_time() {
         let scopes = vec![
-            crate::app::RuleScope { label: "/usr/bin/curl to github.com (2 addresses)".into(), rules: Vec::new() },
-            crate::app::RuleScope { label: "all programs to github.com (2 addresses)".into(), rules: Vec::new() },
+            crate::app::RuleScope { label: "/usr/bin/curl to github.com (2 addresses)".into(), rules: Vec::new(), host: None },
+            crate::app::RuleScope { label: "all programs to github.com (2 addresses)".into(), rules: Vec::new(), host: None },
         ];
         let menu = crate::app::RuleMenu { title: "curl to github.com".into(), scopes, sel: 1, time: crate::proto::RuleTime::Day };
         let mut app = App { rule_menu: Some(menu), ..App::default() };

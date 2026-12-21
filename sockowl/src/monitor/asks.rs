@@ -141,33 +141,20 @@ impl<K: Kernel> Monitor<K> {
                 let target = d.host.unwrap_or_else(|| d.remote.to_string());
                 format!("{} {comm} to {target}:{} once", if allow { "allowed" } else { "denied" }, d.port)
             }
-            Answer::Timed { allow, secs } => {
-                let Some(m) = p.rule_match().map(|m| self.real_exe(m)) else {
-                    return "process unknown: pick port or destination scope with ←→, or o/x for once".into();
-                };
-                let action = if allow { rules::Action::Allow } else { rules::Action::Deny };
-                let label = format!("{action} {m}");
-                let until = rules::unix_now() + secs;
-                let msg = self.change_rules(|r| {
-                    let id = r.insert(0, action, m, "asked")?;
-                    r.set_until(id, Some(until));
-                    Ok(format!("{label} (ends in {})", rules::time_left(secs, 0)))
-                });
-                self.drop_decided_asks();
-                msg
-            }
-            Answer::Rule { allow, always } => {
+            Answer::Rule { allow, time } => {
                 let Some(m) = p.rule_match().map(|m| self.real_exe(m)) else {
                     return "process unknown: pick port or destination scope with ←→, or o/x for once".into();
                 };
                 let action = if allow { rules::Action::Allow } else { rules::Action::Deny };
                 let label = format!("{action} {m}");
                 let msg = self.change_rules(|r| {
-                    let id = r.insert(0, action, m, "asked")?;
-                    if !always {
-                        r.set_temporary(id);
-                    }
-                    Ok(format!("{label} ({})", if always { "always; s in Rules saves it" } else { "until the monitor stops" }))
+                    let done = r.upsert(action, m, "asked", time, rules::Place::Top, rules::unix_now())?;
+                    let how = match time {
+                        rules::RuleTime::Always => "always; s in Rules saves it".to_string(),
+                        rules::RuleTime::Session => "until the monitor stops".to_string(),
+                        t => format!("ends in {}", rules::time_left(t.secs().unwrap_or(0), 0)),
+                    };
+                    Ok(if done.added() { format!("{label} ({how})") } else { format!("{label}: the same rule without an end is in the table") })
                 });
                 self.drop_decided_asks();
                 msg

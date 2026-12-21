@@ -357,7 +357,7 @@ pub struct RuleMenu {
     pub title: String,
     pub scopes: Vec<RuleScope>,
     pub sel: usize,
-    pub time: crate::proto::RuleTime,
+    pub time: crate::rules::RuleTime,
 }
 
 /// One line of the rule menu: the rules that `a` or `d` adds.
@@ -365,6 +365,9 @@ pub struct RuleMenu {
 pub struct RuleScope {
     pub label: String,
     pub rules: Vec<(crate::rules::Match, String)>,
+    /// The hostname, for "all programs to" a name: `d` with time always
+    /// blocks the name (follows DNS) instead of adding address rules.
+    pub host: Option<String>,
 }
 
 /// Work the main loop must do after a key press.
@@ -373,7 +376,7 @@ pub enum Action {
     /// Open the rule menu for the selected row or graph node.
     OpenRuleMenu,
     /// Add the rules of a rule menu line.
-    AddRules { action: crate::rules::Action, rules: Vec<(crate::rules::Match, String)>, time: crate::proto::RuleTime },
+    AddRules { action: crate::rules::Action, rules: Vec<(crate::rules::Match, String)>, time: crate::rules::RuleTime },
     /// Capture the selected row of `tab` (interface, process or connection).
     StartCapture(Tab),
     StopCapture,
@@ -443,15 +446,10 @@ pub enum Action {
 pub enum Answer {
     /// Only the selected destination's waiting connections.
     Once { allow: bool },
-    /// A rule for the chosen scope; `always` keeps it (saved with `s`),
-    /// otherwise it ends when the monitor stops.
-    Rule { allow: bool, always: bool },
-    /// A rule for the chosen scope that ends after `secs`.
-    Timed { allow: bool, secs: u64 },
+    /// A rule for the chosen scope that stays for `time`: `a`/`d` until
+    /// sockowld stops, `A`/`D` always (saved with `s`), `h`/`H` 1 hour.
+    Rule { allow: bool, time: crate::rules::RuleTime },
 }
-
-/// The end time of a timed answer (`h`, `H`).
-pub const ANSWER_SECS: u64 = 3600;
 
 impl App {
     pub fn on_key(&mut self, key: Key) -> Option<Action> {
@@ -494,6 +492,12 @@ impl App {
             };
             let menu = self.rule_menu.take()?;
             let scope = menu.scopes.into_iter().nth(menu.sel)?;
+            if action == crate::rules::Action::Deny
+                && menu.time == crate::rules::RuleTime::Always
+                && let Some(h) = scope.host
+            {
+                return Some(Action::BlockHost(h));
+            }
             return Some(Action::AddRules { action, rules: scope.rules, time: menu.time });
         }
         if self.picking_suggestions {
@@ -591,18 +595,19 @@ impl App {
             return None;
         }
         if self.ask.is_some() && !self.ask_hidden {
-            let rule = |allow, always| Some(Action::Answer(Answer::Rule { allow, always }));
+            use crate::rules::RuleTime;
+            let rule = |allow, time| Some(Action::Answer(Answer::Rule { allow, time }));
             match key {
                 Key::Esc => {
                     self.ask_hidden = true;
                     return None;
                 }
-                Key::Char('a') => return rule(true, false),
-                Key::Char('A') => return rule(true, true),
-                Key::Char('d') => return rule(false, false),
-                Key::Char('D') => return rule(false, true),
-                Key::Char('h') => return Some(Action::Answer(Answer::Timed { allow: true, secs: ANSWER_SECS })),
-                Key::Char('H') => return Some(Action::Answer(Answer::Timed { allow: false, secs: ANSWER_SECS })),
+                Key::Char('a') => return rule(true, RuleTime::Session),
+                Key::Char('A') => return rule(true, RuleTime::Always),
+                Key::Char('d') => return rule(false, RuleTime::Session),
+                Key::Char('D') => return rule(false, RuleTime::Always),
+                Key::Char('h') => return rule(true, RuleTime::Hour),
+                Key::Char('H') => return rule(false, RuleTime::Hour),
                 Key::Char('o') => return Some(Action::Answer(Answer::Once { allow: true })),
                 Key::Char('x') => return Some(Action::Answer(Answer::Once { allow: false })),
                 Key::Up | Key::Char('k') => return Some(Action::AskSelect(-1)),
@@ -1302,11 +1307,11 @@ mod tests {
             scope: crate::ask::Scope::Program,
         };
         app.ask = Some((p, 0));
-        assert_eq!(app.on_key(Key::Char('a')), Some(Action::Answer(Answer::Rule { allow: true, always: false })));
-        assert_eq!(app.on_key(Key::Char('D')), Some(Action::Answer(Answer::Rule { allow: false, always: true })));
-        assert_eq!(app.on_key(Key::Char('d')), Some(Action::Answer(Answer::Rule { allow: false, always: false })), "d answers, not remove");
+        assert_eq!(app.on_key(Key::Char('a')), Some(Action::Answer(Answer::Rule { allow: true, time: crate::rules::RuleTime::Session })));
+        assert_eq!(app.on_key(Key::Char('D')), Some(Action::Answer(Answer::Rule { allow: false, time: crate::rules::RuleTime::Always })));
+        assert_eq!(app.on_key(Key::Char('d')), Some(Action::Answer(Answer::Rule { allow: false, time: crate::rules::RuleTime::Session })), "d answers, not remove");
         assert_eq!(app.on_key(Key::Char('o')), Some(Action::Answer(Answer::Once { allow: true })));
-        assert_eq!(app.on_key(Key::Char('H')), Some(Action::Answer(Answer::Timed { allow: false, secs: ANSWER_SECS })));
+        assert_eq!(app.on_key(Key::Char('H')), Some(Action::Answer(Answer::Rule { allow: false, time: crate::rules::RuleTime::Hour })));
         assert_eq!(app.on_key(Key::Right), Some(Action::AskScope(1)), "arrows steer the question, not the tabs");
         assert_eq!(app.on_key(Key::Down), Some(Action::AskSelect(1)));
         assert_eq!(app.on_key(Key::Char('5')), None, "other keys still work");
@@ -1316,7 +1321,7 @@ mod tests {
         assert_eq!(app.on_key(Key::Char('d')), Some(Action::RemoveRule));
         assert_eq!(app.on_key(Key::Char('?')), None);
         assert!(!app.ask_hidden);
-        assert_eq!(app.on_key(Key::Char('d')), Some(Action::Answer(Answer::Rule { allow: false, always: false })));
+        assert_eq!(app.on_key(Key::Char('d')), Some(Action::Answer(Answer::Rule { allow: false, time: crate::rules::RuleTime::Session })));
     }
 
     #[test]
@@ -1364,14 +1369,14 @@ mod tests {
 
     #[test]
     fn rule_menu_takes_the_keys_and_adds_the_selected_line() {
-        use crate::{proto::RuleTime, rules::Match};
+        use crate::rules::{Match, RuleTime};
         let mut app = App::default();
         let m = |p: u16| Match { ports: Some((p, p)), ..Match::default() };
         app.rule_menu = Some(RuleMenu {
             title: "curl".into(),
             scopes: vec![
-                RuleScope { label: "one".into(), rules: vec![(m(1), String::new())] },
-                RuleScope { label: "two".into(), rules: vec![(m(2), "x".into())] },
+                RuleScope { label: "one".into(), rules: vec![(m(1), String::new())], host: None },
+                RuleScope { label: "two".into(), rules: vec![(m(2), "x".into())], host: None },
             ],
             ..RuleMenu::default()
         });
@@ -1379,8 +1384,8 @@ mod tests {
         assert!(app.rule_menu.is_none() && !app.quit, "q closes the menu, not the UI");
         app.rule_menu = Some(RuleMenu {
             scopes: vec![
-                RuleScope { label: "one".into(), rules: vec![(m(1), String::new())] },
-                RuleScope { label: "two".into(), rules: vec![(m(2), "x".into())] },
+                RuleScope { label: "one".into(), rules: vec![(m(1), String::new())], host: None },
+                RuleScope { label: "two".into(), rules: vec![(m(2), "x".into())], host: None },
             ],
             ..RuleMenu::default()
         });
@@ -1394,6 +1399,21 @@ mod tests {
             Some(Action::AddRules { action: crate::rules::Action::Deny, rules: vec![(m(2), "x".into())], time: RuleTime::Hour })
         );
         assert!(app.rule_menu.is_none());
+        // All programs to a name: deny always is a host block, allow and
+        // timed deny stay address rules.
+        let host_menu = |time| {
+            Some(RuleMenu {
+                scopes: vec![RuleScope { label: "all".into(), rules: vec![(m(3), "github.com".into())], host: Some("github.com".into()) }],
+                time,
+                ..RuleMenu::default()
+            })
+        };
+        app.rule_menu = host_menu(RuleTime::Always);
+        assert_eq!(app.on_key(Key::Char('d')), Some(Action::BlockHost("github.com".into())));
+        app.rule_menu = host_menu(RuleTime::Always);
+        assert!(matches!(app.on_key(Key::Char('a')), Some(Action::AddRules { action: crate::rules::Action::Allow, .. })));
+        app.rule_menu = host_menu(RuleTime::Hour);
+        assert!(matches!(app.on_key(Key::Char('d')), Some(Action::AddRules { action: crate::rules::Action::Deny, .. })));
     }
 
     #[test]

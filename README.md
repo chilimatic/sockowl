@@ -1244,6 +1244,10 @@ closes the menu.
   one ends. A timed or session rule with the same action and match gets
   the new time and moves on top. The same rule without an end stays where
   it is, and the status line says that nothing was added.
+- Answers to questions follow the same steps. Learned rules
+  ([Learning mode](#learning-mode)) go to the end of the list: a rule
+  like one in the table is skipped, and a rule of the other action stays,
+  because it decided first.
 - A host blocked in the Hosts tab or by a block list stays blocked: allow
   rules do not change host blocks. The status line says so.
 - Rules match addresses, not names. The rules for a hostname cover the
@@ -1252,8 +1256,13 @@ closes the menu.
   connection. A name from a TLS server name or from a program's own DNS
   server does not count: any program can put a popular name on its own
   server. Each line shows the addresses (the first three and the number
-  of others). The comment of these rules is the hostname. To block a name
-  with all its future addresses, use `H` or the [Hosts tab](#hosts-tab).
+  of others). The comment of these rules is the hostname. Each address is
+  one rule, and the table holds 256: one hostname can take 16 of them.
+- `d` on "all programs to" a hostname with the time "always" blocks the
+  name, like `H` or the [Hosts tab](#hosts-tab): the block follows the
+  name to its future addresses and takes no rule slots. The line says
+  "d always: host block". Allow and timed deny add address rules, because
+  host blocks have no end time and no allow.
 - "Always" rules have no end time. `s` in the Rules tab saves them to the
   rules file; rules not saved are gone when sockowld stops. Rules "until
   sockowld stops" are never saved. Timed rules end by themselves, like `t`

@@ -768,7 +768,7 @@ mod tests {
     fn light_clients_only_answer_and_save() {
         assert!(light_may_send(&Request::SaveRules));
         assert!(!light_may_send(&Request::ReloadBlocklists));
-        assert!(!light_may_send(&Request::AddRules { action: crate::rules::Action::Allow, rules: vec![], time: Default::default() }));
+        assert!(!light_may_send(&Request::AddRules { action: crate::rules::Action::Allow, rules: vec![], time: Default::default(), place: Default::default() }));
     }
 
     #[test]

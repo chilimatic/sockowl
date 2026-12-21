@@ -196,7 +196,16 @@ impl Client {
             },
             Action::AddSuggested => {
                 let list: Vec<_> = app.suggestions.iter().filter(|s| s.picked).map(|s| (s.m.clone(), s.comment())).collect();
-                if list.is_empty() { Err("no suggestion picked".into()) } else { Ok(Request::AddAllowRules(list)) }
+                if list.is_empty() {
+                    Err("no suggestion picked".into())
+                } else {
+                    Ok(Request::AddRules {
+                        action: crate::rules::Action::Allow,
+                        rules: list,
+                        time: crate::rules::RuleTime::Always,
+                        place: crate::rules::Place::Bottom,
+                    })
+                }
             }
             Action::CycleLimit => {
                 let rows = app.proc_rows(&self.snap.collector, &self.snap.names);
@@ -247,7 +256,7 @@ impl Client {
                 }
                 Err(e) => Err(e),
             },
-            Action::AddRules { action, rules, time } => Ok(Request::AddRules { action, rules, time }),
+            Action::AddRules { action, rules, time } => Ok(Request::AddRules { action, rules, time, place: crate::rules::Place::Top }),
             Action::BlockGraphNode => match app.graph_targets.get(app.graph_sel) {
                 Some(crate::graph::Target::Exe(e)) => Ok(Request::ToggleBlock(BlockTarget::Exe(e.clone()))),
                 Some(crate::graph::Target::Host(h)) => Ok(Request::BlockHost { pattern: h.clone(), comment: String::new() }),

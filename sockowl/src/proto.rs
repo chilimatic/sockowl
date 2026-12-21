@@ -16,7 +16,9 @@ use crate::{
 /// Version of this protocol. Client and daemon must have the same. The
 /// test `wire_format_matches_the_version` fails when a request changes
 /// without a new version.
-pub const VERSION: u32 = 13;
+pub const VERSION: u32 = 14;
+
+pub use crate::rules::{Place, RuleTime};
 
 /// Where `sockowld` listens: in its own runtime directory, so the unit
 /// needs no write access to all of /run.
@@ -137,55 +139,13 @@ pub enum Request {
     WakeDevice([u8; 6]),
     /// Check common TCP ports of a device; the result comes as a status.
     CheckPorts([u8; 6]),
-    /// Adds allow rules at the end of the table (learning mode), with
-    /// their comments. All or none.
-    AddAllowRules(Vec<(crate::rules::Match, String)>),
     /// Sets or (both None) removes the bandwidth limit of an exe, in MB/s.
     SetLimit { exe: String, up_mb: Option<f64>, down_mb: Option<f64> },
-    /// Adds rules on top of the table, so they win over the older rules,
-    /// with their comments. All or none.
-    AddRules { action: crate::rules::Action, rules: Vec<(crate::rules::Match, String)>, time: RuleTime },
-}
-
-/// How long the rules of a rule menu stay.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum RuleTime {
-    /// No end time. `s` in the Rules tab saves them to the rules file.
-    #[default]
-    Always,
-    Hour,
-    Day,
-    /// Until sockowld stops; never saved.
-    Session,
-}
-
-impl RuleTime {
-    pub fn next(self) -> Self {
-        match self {
-            RuleTime::Always => RuleTime::Hour,
-            RuleTime::Hour => RuleTime::Day,
-            RuleTime::Day => RuleTime::Session,
-            RuleTime::Session => RuleTime::Always,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            RuleTime::Always => "always",
-            RuleTime::Hour => "1 hour",
-            RuleTime::Day => "1 day",
-            RuleTime::Session => "until sockowld stops",
-        }
-    }
-
-    /// Seconds until the rules end, for the timed ones.
-    pub fn secs(self) -> Option<u64> {
-        match self {
-            RuleTime::Hour => Some(3600),
-            RuleTime::Day => Some(86_400),
-            RuleTime::Always | RuleTime::Session => None,
-        }
-    }
+    /// Adds rules with their comments, on top of the table (they win over
+    /// the older rules: rule menu) or at its end (learning). All or none.
+    /// A rule like one in the table replaces it or is skipped, see
+    /// `Rules::upsert`.
+    AddRules { action: crate::rules::Action, rules: Vec<(crate::rules::Match, String)>, time: RuleTime, place: Place },
 }
 
 /// One destination of a question.
@@ -358,16 +318,16 @@ mod tests {
                 question: 3,
                 dest: DestId { remote: ip, port: 443, proto: 6 },
                 scope: Scope::Port,
-                answer: Answer::Timed { allow: true, secs: 3600 },
+                answer: Answer::Rule { allow: true, time: RuleTime::Hour },
             },
             Request::StartCapture(Target::Interface { index: 2, name: "eth0".into() }),
             Request::StopCapture,
             Request::ScanDevices,
             Request::WakeDevice([1, 2, 3, 4, 5, 6]),
             Request::CheckPorts([1, 2, 3, 4, 5, 6]),
-            Request::AddAllowRules(vec![(m.clone(), "c".into())]),
             Request::SetLimit { exe: "/usr/bin/curl".into(), up_mb: Some(1.5), down_mb: None },
-            Request::AddRules { action: Action::Deny, rules: vec![(m, "c".into())], time: RuleTime::Hour },
+            Request::AddRules { action: Action::Deny, rules: vec![(m.clone(), "c".into())], time: RuleTime::Hour, place: Place::Top },
+            Request::AddRules { action: Action::Allow, rules: vec![(m, "c".into())], time: RuleTime::Always, place: Place::Bottom },
         ];
         for r in &all {
             match r {
@@ -385,7 +345,6 @@ mod tests {
                 | Request::ScanDevices
                 | Request::WakeDevice(_)
                 | Request::CheckPorts(_)
-                | Request::AddAllowRules(_)
                 | Request::SetLimit { .. }
                 | Request::AddRules { .. } => {}
             }

@@ -130,20 +130,29 @@ pub fn menu(title: &str, exe: &str, remote: Option<&Remote>) -> Result<RuleMenu,
                 .collect::<Vec<_>>()
         };
         if let Some(e) = &exe {
-            scopes.push(RuleScope { label: format!("{e} to {what}"), rules: rules(Some(e), None) });
+            scopes.push(RuleScope { label: format!("{e} to {what}"), rules: rules(Some(e), None), host: None });
             if let Some((proto, port)) = r.port.filter(|p| p.1 != 0 && matches!(p.0, IPPROTO_TCP | IPPROTO_UDP)) {
                 scopes.push(RuleScope {
                     label: format!("{e} to {what}, {} port {port}", proto_name(proto)),
                     rules: rules(Some(e), r.port),
+                    host: None,
                 });
             }
         }
-        scopes.push(RuleScope { label: format!("all programs to {what}"), rules: rules(None, None) });
+        // Deny (always) to a name is a host block: it follows DNS and takes
+        // no rule slots. Allow and timed deny need address rules.
+        let host = r.is_name().then(|| comment.clone());
+        let label = match &host {
+            Some(_) => format!("all programs to {what}; d always: host block"),
+            None => format!("all programs to {what}"),
+        };
+        scopes.push(RuleScope { label, rules: rules(None, None), host });
     }
     if let Some(e) = &exe {
         scopes.push(RuleScope {
             label: format!("{e} to anywhere"),
             rules: vec![(Match { exe: Some(e.clone()), ..Default::default() }, String::new())],
+            host: None,
         });
     }
     if scopes.iter().all(|s| s.rules.is_empty()) {
@@ -174,7 +183,7 @@ mod tests {
             [
                 "/usr/bin/curl to github.com (140.82.121.3, 140.82.121.4)",
                 "/usr/bin/curl to github.com (140.82.121.3, 140.82.121.4), tcp port 443",
-                "all programs to github.com (140.82.121.3, 140.82.121.4)",
+                "all programs to github.com (140.82.121.3, 140.82.121.4); d always: host block",
                 "/usr/bin/curl to anywhere",
             ]
         );
@@ -207,7 +216,7 @@ mod tests {
         let addrs: Vec<IpAddr> = (0..20).map(|i| ip(&format!("10.0.0.{i}"))).collect();
         let r = Remote { label: "*.example.com".into(), addrs, port: None };
         let m = menu("x", "", Some(&r)).unwrap();
-        assert_eq!(m.scopes[0].label, "all programs to *.example.com (10.0.0.0, 10.0.0.1, 10.0.0.2 +13 more, 4 left out)");
+        assert_eq!(m.scopes[0].label, "all programs to *.example.com (10.0.0.0, 10.0.0.1, 10.0.0.2 +13 more, 4 left out); d always: host block");
         assert_eq!(m.scopes[0].rules.len(), MAX_ADDRS);
         let empty = Remote { label: "gone.example".into(), addrs: vec![], port: None };
         assert_eq!(menu("x", "", Some(&empty)).unwrap_err(), "no address from the system resolver for gone.example");
