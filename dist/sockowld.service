@@ -7,14 +7,16 @@
 
 [Unit]
 Description=sockowl network monitor and firewall
-# Rules are in force before the network comes up.
+# Rules are in force before the network comes up: sockowld tells systemd
+# that it started (Type=notify) only when its programs and rules are loaded.
 Wants=network-pre.target
 Before=network-pre.target
 # Links are pinned here so rules survive a crash.
 RequiresMountsFor=/sys/fs/bpf
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
 ExecStart=/usr/local/bin/sockowld
 # Reads the host block lists again; the rules stay.
 ExecReload=/bin/kill -HUP $MAINPID

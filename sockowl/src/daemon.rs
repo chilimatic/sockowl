@@ -222,6 +222,9 @@ pub fn run() -> anyhow::Result<()> {
         eprintln!("sockowld: {w}");
     }
     eprintln!("sockowld: listening on {}", args.socket.display());
+    // Programs, pins and rules are in force now: systemd may start the
+    // network (Type=notify, Before=network-pre.target).
+    notify_ready();
     for sig in [libc::SIGTERM, libc::SIGINT] {
         // SAFETY: the handler only stores to an atomic.
         unsafe { libc::signal(sig, on_signal as *const () as libc::sighandler_t) };
@@ -407,6 +410,29 @@ fn send(clients: &mut HashMap<u64, Client>, to: Option<u64>, msg: &ToClient) {
 /// Binds the socket: root:group 0660, or root 0600 without the group. A
 /// socket left by a crashed daemon is replaced; a running daemon or any
 /// other file at the path is an error.
+/// Tells systemd that the start is done (sd_notify READY=1), when it
+/// started sockowld with Type=notify. Without NOTIFY_SOCKET nothing
+/// happens. A failure is only a warning: systemd then times out the start.
+fn notify_ready() {
+    let Some(path) = std::env::var_os("NOTIFY_SOCKET") else { return };
+    if let Err(e) = send_notify(&path, b"READY=1") {
+        eprintln!("sockowld: warning: telling systemd that the start is done failed: {e:#}");
+    }
+}
+
+fn send_notify(path: &std::ffi::OsStr, msg: &[u8]) -> anyhow::Result<()> {
+    use std::os::{linux::net::SocketAddrExt, unix::ffi::OsStrExt, unix::net::SocketAddr};
+    let bytes = path.as_bytes();
+    // '@' names a socket in the abstract namespace.
+    let addr = match bytes.strip_prefix(b"@") {
+        Some(name) => SocketAddr::from_abstract_name(name)?,
+        None => SocketAddr::from_pathname(Path::new(path))?,
+    };
+    let sock = std::os::unix::net::UnixDatagram::unbound()?;
+    sock.send_to_addr(msg, &addr).context("send to NOTIFY_SOCKET")?;
+    Ok(())
+}
+
 fn bind(path: &Path, gid: Option<u32>) -> anyhow::Result<UnixListener> {
     match std::fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_socket() => {
@@ -715,6 +741,21 @@ mod tests {
         assert!(read_request(&mut r).is_err(), "too long");
         drop(r);
         t.join().unwrap();
+    }
+
+    #[test]
+    fn notify_sends_ready_to_the_socket() {
+        let dir = std::env::temp_dir().join(format!("sockowl-notify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("notify");
+        let rx = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
+        send_notify(path.as_os_str(), b"READY=1").unwrap();
+        let mut buf = [0u8; 16];
+        let n = rx.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"READY=1");
+        assert!(send_notify(dir.join("none").as_os_str(), b"READY=1").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1756,8 +1756,9 @@ rules end.
 
 `dist/sockowld.service`:
 
-- starts before `network-pre.target`, so the rules apply before the
-  network comes up
+- starts before `network-pre.target`, with `Type=notify`: sockowld tells
+  systemd that it started only when its programs and rules are loaded
+  (about 3 s), so the rules apply before the network comes up
 - needs `/sys/fs/bpf` (`RequiresMountsFor`)
 - restarts 2 s after a crash, but not after exit code 78 (error in the
   rules file)
