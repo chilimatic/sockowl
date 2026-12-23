@@ -462,9 +462,9 @@ fn profiles_replace_the_file_rules_and_keep_temporary_ones() {
     m.rules.set_temporary(m.rules.rules[0].id);
     // A session rule like a rule of the profile, and a timed rule.
     let p443 = rules::Match { ports: Some((443, 443)), ..Default::default() };
-    m.request(Request::AddRules { action: rules::Action::Allow, rules: vec![(p443, String::new())], time: crate::proto::RuleTime::Session });
+    m.request(Request::AddRules { action: rules::Action::Allow, rules: vec![(p443, String::new())], time: crate::proto::RuleTime::Session, place: crate::proto::Place::Top });
     let p80 = rules::Match { ports: Some((80, 80)), ..Default::default() };
-    m.request(Request::AddRules { action: rules::Action::Allow, rules: vec![(p80, String::new())], time: crate::proto::RuleTime::Hour });
+    m.request(Request::AddRules { action: rules::Action::Allow, rules: vec![(p80, String::new())], time: crate::proto::RuleTime::Hour, place: crate::proto::Place::Top });
     let msg = m.request(Request::LoadProfile("home".into()));
     assert!(msg.starts_with("profile home: 1 rules from"), "{msg}");
     assert!(msg.ends_with(", 1 timed rules of before removed, 1 session rules like file rules removed"), "{msg}");
@@ -720,7 +720,7 @@ fn ask_answers_once_or_by_rule() {
 
     // d with port scope: a temporary deny rule; the question is decided.
     act(&mut m, &mut app, Action::AskScope(1));
-    act(&mut m, &mut app, Action::Answer(Answer::Rule { allow: false, always: false }));
+    act(&mut m, &mut app, Action::Answer(Answer::Rule { allow: false, time: crate::proto::RuleTime::Session }));
     assert!(m.asks.pending.is_empty(), "{}", app.status);
     let r = &m.rules.rules[0];
     assert_eq!((r.action, r.temporary, r.m.ports), (rules::Action::Deny, true, Some((80, 80))));
@@ -730,7 +730,7 @@ fn ask_answers_once_or_by_rule() {
     // A with program scope: always; later connections of it are decided.
     m.probe.asks.push_back(ask(conn(40003, 8443)));
     m.poll_asks(t0);
-    act(&mut m, &mut app, Action::Answer(Answer::Rule { allow: true, always: true }));
+    act(&mut m, &mut app, Action::Answer(Answer::Rule { allow: true, time: crate::proto::RuleTime::Always }));
     assert!(m.asks.pending.is_empty());
     // Events queued before the answer do not bring the question back.
     m.probe.asks.push_back(ask(conn(40005, 8443)));
@@ -746,10 +746,10 @@ fn ask_answers_once_or_by_rule() {
     m.poll_asks(t0);
     assert_eq!(m.asks.pending[0].comm, "unknown process");
     act(&mut m, &mut app, Action::AskScope(-1));
-    act(&mut m, &mut app, Action::Answer(Answer::Rule { allow: true, always: false }));
+    act(&mut m, &mut app, Action::Answer(Answer::Rule { allow: true, time: crate::proto::RuleTime::Session }));
     assert!(app.status.contains("process unknown"), "{}", app.status);
     act(&mut m, &mut app, Action::AskScope(1));
-    act(&mut m, &mut app, Action::Answer(Answer::Rule { allow: true, always: false }));
+    act(&mut m, &mut app, Action::Answer(Answer::Rule { allow: true, time: crate::proto::RuleTime::Session }));
     assert!(m.asks.pending.is_empty(), "{}", app.status);
     assert_eq!(m.rules.rules[0].m.to_string(), "out tcp port 22");
     let unknown = sockowl_common::AskEvent { key: conn(40007, 23), tgid: 0, _pad: 0 };
@@ -843,7 +843,7 @@ fn snapshot_and_requests_survive_json() {
             question: q.id,
             dest: (&q.dests[0]).into(),
             scope: ask::Scope::Port,
-            answer: crate::app::Answer::Rule { allow: true, always: false },
+            answer: crate::app::Answer::Rule { allow: true, time: crate::proto::RuleTime::Session },
         },
         Request::StartCapture(Target::Process { pid: 7, comm: "curl".into() }),
         Request::StopCapture,
@@ -1048,16 +1048,22 @@ fn learned_allow_rules_go_to_the_end() {
     let rule = |port: u16| {
         (crate::rules::Match { exe: Some("/usr/bin/curl".into()), ports: Some((port, port)), ..Default::default() }, format!("learned {port}"))
     };
-    let msg = m.request(Request::AddAllowRules(vec![rule(80), rule(443)]));
-    assert_eq!(msg, "2 allow rules added at the end; s saves them");
+    let learn = |list| Request::AddRules { action: rules::Action::Allow, rules: list, time: crate::proto::RuleTime::Always, place: crate::proto::Place::Bottom };
+    let msg = m.request(learn(vec![rule(80), rule(443)]));
+    assert_eq!(msg, "allow 2 rules added at the end; s in Rules saves them");
     let r = &m.rules.rules;
     assert_eq!(r.len(), 3);
     assert_eq!((r[0].action, r[2].action, r[2].comment.as_str()), (rules::Action::Deny, rules::Action::Allow, "learned 443"));
     assert_eq!(m.probe.table.len(), 3);
     // All or none: a bad rule adds nothing.
     let bad = (crate::rules::Match { exe: Some("rel".into()), ..Default::default() }, String::new());
-    assert!(m.request(Request::AddAllowRules(vec![rule(8080), bad])).contains("absolute path"));
+    assert!(m.request(learn(vec![rule(8080), bad])).contains("absolute path"));
     assert_eq!(m.rules.rules.len(), 3);
+    // A rule learned before is skipped, not an error for the batch.
+    let msg = m.request(learn(vec![rule(80), rule(8080)]));
+    assert_eq!(msg, "allow 1 rule added at the end; s in Rules saves them; 1 rule without an end kept in place");
+    assert_eq!(m.rules.rules.len(), 4);
+    assert_eq!(m.rules.rules[3].comment, "learned 8080", "at the end");
 }
 
 #[test]
@@ -1068,7 +1074,7 @@ fn menu_rules_go_on_top_replace_the_same_match_and_can_end() {
     m.request(Request::ToggleBlock(BlockTarget::Exe("/usr/bin/nc".into())));
     let net = |s: &str| crate::rules::Match { net: Some((s.parse().unwrap(), 32)), ..Default::default() };
     let list = vec![(net("140.82.121.4"), "github.com".to_string()), (net("140.82.121.3"), "github.com".to_string())];
-    let msg = m.request(Request::AddRules { action: rules::Action::Allow, rules: list, time: crate::proto::RuleTime::Always });
+    let msg = m.request(Request::AddRules { action: rules::Action::Allow, rules: list, time: crate::proto::RuleTime::Always, place: crate::proto::Place::Top });
     assert_eq!(msg, "allow 2 rules added on top; s in Rules saves them");
     let r = &m.rules.rules;
     assert_eq!(r.len(), 3, "the block of .4 is replaced: {r:?}");
@@ -1082,12 +1088,13 @@ fn menu_rules_go_on_top_replace_the_same_match_and_can_end() {
         action: rules::Action::Deny,
         rules: vec![(exe, String::new())],
         time: crate::proto::RuleTime::Session,
+        place: crate::proto::Place::Top,
     });
     assert_eq!(msg, "deny 1 rule added on top, until sockowld stops");
     assert!(m.rules.rules[0].temporary && m.rules.rules[0].until.is_none());
     // A timed rule leaves the older rule with the same match below it.
     let nc = crate::rules::Match { exe: Some("/usr/bin/nc".into()), ..Default::default() };
-    m.request(Request::AddRules { action: rules::Action::Allow, rules: vec![(nc.clone(), String::new())], time: crate::proto::RuleTime::Hour });
+    m.request(Request::AddRules { action: rules::Action::Allow, rules: vec![(nc.clone(), String::new())], time: crate::proto::RuleTime::Hour, place: crate::proto::Place::Top });
     let r = &m.rules.rules;
     assert_eq!((r[0].action, r[0].m.clone()), (rules::Action::Allow, nc.clone()));
     assert!(r[0].until.is_some() && !r[0].temporary);
@@ -1095,19 +1102,20 @@ fn menu_rules_go_on_top_replace_the_same_match_and_can_end() {
     assert_eq!(m.rules.rules.len(), 5);
     // A timed rule like a timed one: the new time wins, still on top.
     let first_until = m.rules.rules[0].until.unwrap();
-    let msg = m.request(Request::AddRules { action: rules::Action::Allow, rules: vec![(nc.clone(), String::new())], time: crate::proto::RuleTime::Day });
+    let msg = m.request(Request::AddRules { action: rules::Action::Allow, rules: vec![(nc.clone(), String::new())], time: crate::proto::RuleTime::Day, place: crate::proto::Place::Top });
     assert_eq!(msg, "allow 1 rule added on top, 1 day");
     assert_eq!(m.rules.rules.len(), 5);
     assert_eq!(m.rules.rules[0].m, nc);
     assert!(m.rules.rules[0].until.unwrap() >= first_until + 86_400 - 3600);
     // Like a rule without an end: that one stays, and the reply says so.
-    let msg = m.request(Request::AddRules { action: rules::Action::Deny, rules: vec![(nc.clone(), String::new())], time: crate::proto::RuleTime::Hour });
+    let msg = m.request(Request::AddRules { action: rules::Action::Deny, rules: vec![(nc.clone(), String::new())], time: crate::proto::RuleTime::Hour, place: crate::proto::Place::Top });
     assert_eq!(msg, "nothing added: the same deny rule is in the table without an end");
     assert_eq!(m.rules.rules.len(), 5);
     let msg = m.request(Request::AddRules {
         action: rules::Action::Deny,
         rules: vec![(nc, String::new()), (net("9.9.9.9"), String::new())],
         time: crate::proto::RuleTime::Session,
+        place: crate::proto::Place::Top,
     });
     assert_eq!(msg, "deny 1 rule added on top, until sockowld stops; 1 rule without an end kept in place");
     assert_eq!(m.rules.rules.len(), 6);
@@ -1117,6 +1125,7 @@ fn menu_rules_go_on_top_replace_the_same_match_and_can_end() {
         action: rules::Action::Deny,
         rules: vec![(net("1.1.1.1"), String::new()), bad],
         time: crate::proto::RuleTime::Always,
+        place: crate::proto::Place::Top,
     });
     assert!(msg.contains("absolute path"), "{msg}");
     assert_eq!(m.rules.rules.len(), 6);
@@ -1126,6 +1135,7 @@ fn menu_rules_go_on_top_replace_the_same_match_and_can_end() {
         action: rules::Action::Allow,
         rules: vec![(net("93.184.216.34"), "www.example.com".into())],
         time: crate::proto::RuleTime::Always,
+        place: crate::proto::Place::Top,
     });
     assert!(msg.ends_with("; www.example.com stays blocked in the Hosts tab"), "{msg}");
 }

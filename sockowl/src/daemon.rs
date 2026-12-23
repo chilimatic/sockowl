@@ -13,7 +13,7 @@ use std::{
     ffi::CString,
     io::{BufRead, BufReader, Read, Write},
     os::unix::{
-        fs::{FileTypeExt, PermissionsExt},
+        fs::{DirBuilderExt, FileTypeExt, PermissionsExt},
         io::{AsRawFd, FromRawFd, OwnedFd},
         net::{UnixListener, UnixStream},
     },
@@ -442,7 +442,7 @@ fn bind(path: &Path, gid: Option<u32>) -> anyhow::Result<UnixListener> {
             std::fs::remove_file(path).with_context(|| format!("remove stale {}", path.display()))?;
         }
         Ok(_) => bail!("{} exists and is not a socket", path.display()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => create_socket_dir(path)?,
         Err(e) => return Err(e).with_context(|| format!("check {}", path.display())),
     }
     // Created 0600: nobody else can connect before the group is set.
@@ -455,6 +455,20 @@ fn bind(path: &Path, gid: Option<u32>) -> anyhow::Result<UnixListener> {
         open_group(path, gid)?;
     }
     Ok(listener)
+}
+
+/// Creates the directory of the socket if it is missing: systemd makes
+/// /run/sockowl (RuntimeDirectory), a sockowld started by hand does not.
+/// Mode 0755: the socket itself limits access to group sockowl.
+fn create_socket_dir(path: &Path) -> anyhow::Result<()> {
+    let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    match std::fs::DirBuilder::new().mode(0o755).create(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("create {}", dir.display())),
+    }
 }
 
 /// Gives the group access to the socket just bound at `path`. Works on
@@ -754,7 +768,7 @@ mod tests {
     fn light_clients_only_answer_and_save() {
         assert!(light_may_send(&Request::SaveRules));
         assert!(!light_may_send(&Request::ReloadBlocklists));
-        assert!(!light_may_send(&Request::AddRules { action: crate::rules::Action::Allow, rules: vec![], time: Default::default() }));
+        assert!(!light_may_send(&Request::AddRules { action: crate::rules::Action::Allow, rules: vec![], time: Default::default(), place: Default::default() }));
     }
 
     #[test]
@@ -788,6 +802,12 @@ mod tests {
         let file = dir.join("plain");
         std::fs::write(&file, b"x").unwrap();
         assert!(bind(&file, None).is_err(), "not a socket");
+        // A missing directory (sockowld started by hand, no systemd
+        // RuntimeDirectory) is created, 0755.
+        let nested = dir.join("run").join("s.sock");
+        let _l = bind(&nested, None).expect("directory created");
+        let dmode = std::fs::metadata(dir.join("run")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dmode, 0o755);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

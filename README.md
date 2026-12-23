@@ -140,8 +140,8 @@ Contents:
  ┌──────────────────────┐                ┌───────────────────────────────────┐
  │ sockowl (user)       │  JSON lines    │ sockowld (root)                   │
  │  shows the snapshot, │◄──────────────►│  engine: tick every 1 s,          │
- │  decodes packets,    │ /run/sockowl.  │  owners, rules, hostnames,        │
- │  writes .pcap files  │ sock (0660)    │  questions, capture               │
+ │  decodes packets,    │ /run/sockowl/  │  owners, rules, hostnames,        │
+ │  writes .pcap files  │ sockowl.sock   │  questions, capture               │
  └──────────────────────┘                └──────┬───────────────────▲────────┘
           (more UIs can connect)                │ write rules       │ read maps
                                                 │ and verdicts      │ and rings
@@ -464,7 +464,8 @@ sockowl has three ways to run:
 | `sudo sockowl --local` | root | Monitor and UI in one process, no daemon |
 | `sockowl --once 3` | as above | Samples 3 s, prints the connections as a table, exits |
 
-`sockowl` connects to `sockowld` if the socket `/run/sockowl.sock` exists.
+`sockowl` connects to `sockowld` if the socket `/run/sockowl/sockowl.sock`
+exists.
 Otherwise, it runs the monitor in its own process, which needs root. If you
 are not root and the daemon does not run, `sockowl` tells you so.
 
@@ -1243,6 +1244,10 @@ closes the menu.
   one ends. A timed or session rule with the same action and match gets
   the new time and moves on top. The same rule without an end stays where
   it is, and the status line says that nothing was added.
+- Answers to questions follow the same steps. Learned rules
+  ([Learning mode](#learning-mode)) go to the end of the list: a rule
+  like one in the table is skipped, and a rule of the other action stays,
+  because it decided first.
 - A host blocked in the Hosts tab or by a block list stays blocked: allow
   rules do not change host blocks. The status line says so.
 - Rules match addresses, not names. The rules for a hostname cover the
@@ -1251,8 +1256,13 @@ closes the menu.
   connection. A name from a TLS server name or from a program's own DNS
   server does not count: any program can put a popular name on its own
   server. Each line shows the addresses (the first three and the number
-  of others). The comment of these rules is the hostname. To block a name
-  with all its future addresses, use `H` or the [Hosts tab](#hosts-tab).
+  of others). The comment of these rules is the hostname. Each address is
+  one rule, and the table holds 256: one hostname can take 16 of them.
+- `d` on "all programs to" a hostname with the time "always" blocks the
+  name, like `H` or the [Hosts tab](#hosts-tab): the block follows the
+  name to its future addresses and takes no rule slots. The line says
+  "d always: host block". Allow and timed deny add address rules, because
+  host blocks have no end time and no allow.
 - "Always" rules have no end time. `s` in the Rules tab saves them to the
   rules file; rules not saved are gone when sockowld stops. Rules "until
   sockowld stops" are never saved. Timed rules end by themselves, like `t`
@@ -1661,8 +1671,12 @@ closes.
 
 ### Socket and access
 
-`sockowld` listens on `/run/sockowl.sock`. The socket belongs to `root:sockowl`
-and has mode 0660. The daemon also identifies each client with `SO_PEERCRED`
+`sockowld` listens on `/run/sockowl/sockowl.sock`. The socket belongs to
+`root:sockowl` and has mode 0660. systemd makes the directory
+(`RuntimeDirectory=sockowl`), so the unit needs no write access to the rest
+of `/run`. sockowld 0.2.1 and older listened on `/run/sockowl.sock`; a UI
+that finds only that socket connects there and reports the version
+difference. The daemon also identifies each client with `SO_PEERCRED`
 and `SO_PEERGROUPS`: only root and members of the group can connect. If the
 group does not exist, only root can connect.
 
@@ -1781,8 +1795,9 @@ rules end.
   `CAP_PERFMON`, `CAP_NET_ADMIN`, `CAP_SYS_PTRACE`, `CAP_DAC_READ_SEARCH`,
   `CAP_SYS_RESOURCE`, `CAP_CHOWN`, `CAP_FOWNER`, and `CAP_NET_RAW` for the
   ARP requests of the Devices tab).
-- runs with `ProtectSystem=strict`. Only `/run`, `/sys/fs/bpf` and
-  `/etc/sockowl` (for `s` in the Rules tab) are writable.
+- runs with `ProtectSystem=strict`. Only `/run/sockowl`, `/sys/fs/bpf`,
+  `/etc/sockowl` (for `s` in the Rules tab) and its log and state
+  directories are writable.
 - has a system call filter (`@system-service`, `bpf`, `perf_event_open`),
   `RestrictAddressFamilies`, `MemoryMax=1G`, `TasksMax=64` and the other
   `Protect*` and `Restrict*` settings in the file.
@@ -2081,7 +2096,7 @@ Limits of the `/proc` sources:
 | `sockowl/src/daemon.rs` | `sockowld`: socket, peer check, clients |
 | `sockowl/src/tui.rs`, `client.rs`, `remote.rs` | The UI: terminal loop, snapshot view, daemon connection |
 | `sockowl/src/proto.rs` | Wire types: requests, snapshots, packets |
-| `sockowl/src/ui.rs`, `app.rs` | Drawing and UI state |
+| `sockowl/src/ui/`, `app.rs` | Drawing and UI state |
 | `sockowl/src/graph.rs` | Model and layout of the Graph tab |
 | `sockowl/src/collector.rs`, `procmap.rs`, `netns.rs` | Flows and rates, owners from `/proc`, container namespaces |
 | `sockowl/src/rules.rs`, `rulefile.rs`, `ask.rs` | Rules, the rules file, questions |
@@ -2092,6 +2107,7 @@ Limits of the `/proc` sources:
 | `dist/sockowl-notify.service` | systemd user unit for `sockowl-notify` |
 | `dist/sockowl-geoip-update`, `dist/sockowl-geoip.service`, `dist/sockowl-geoip.timer` | Optional monthly download of the DB-IP Lite files |
 | `sockowl/src/listupdate.rs`, `dist/sockowl-blocklists.service`, `dist/sockowl-blocklists.timer` | Optional weekly download of host block lists with a `url` |
+| `docs/ARCHITECTURE.md` | Guide for new contributors: crates, modules, data flow, rule model |
 | `docs/ROADMAP.md`, `docs/REVIEW.md` to `docs/REVIEW4.md` | Phases, reviews and decisions |
 | `sockowl/testdata/wire-requests.jsonl` | The requests on the wire; a change needs a new `proto::VERSION` |
 

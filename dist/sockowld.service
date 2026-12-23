@@ -37,11 +37,15 @@ RestartPreventExitStatus=78
 #   CAP_NET_RAW              ARP requests and replies (Devices tab)
 CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_NET_ADMIN CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_SYS_RESOURCE CAP_CHOWN CAP_FOWNER CAP_NET_RAW
 NoNewPrivileges=yes
-# It writes only the socket in /run, its pins, /etc/sockowl (s in the
-# Rules tab saves there), the connection log in /var/log/sockowl and the
-# usage and devices files in /var/lib/sockowl.
+# It writes only its socket in /run/sockowl, its pins, /etc/sockowl (s in
+# the Rules tab saves there), the connection log in /var/log/sockowl and
+# the usage and devices files in /var/lib/sockowl.
 ProtectSystem=strict
-ReadWritePaths=/run /sys/fs/bpf -/etc/sockowl
+ReadWritePaths=/sys/fs/bpf -/etc/sockowl
+# /run/sockowl/sockowl.sock. The directory is open to all; the socket is
+# 0660 root:sockowl.
+RuntimeDirectory=sockowl
+RuntimeDirectoryMode=0755
 LogsDirectory=sockowl
 LogsDirectoryMode=0755
 # Traffic per program and day: /var/lib/sockowl/usage.json. Known LAN

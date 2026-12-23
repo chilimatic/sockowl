@@ -29,7 +29,7 @@ use crate::{
     ask::{Prompt, Scope},
     proto::{self, DestId, Request, ToClient},
     remote::Remote,
-    rules::proto_name,
+    rules::{RuleTime, proto_name},
 };
 
 /// Shows the questions of sockowld (ask mode) as desktop notifications.
@@ -78,9 +78,10 @@ pub fn run() -> anyhow::Result<()> {
         .context("run notify-send (install libnotify)")?;
     let mut last_error: Option<String> = None;
     loop {
-        match Remote::connect_as(&args.socket, true) {
+        let socket = crate::proto::client_socket(&args.socket);
+        match Remote::connect_as(&socket, true) {
             Ok((remote, welcome)) => {
-                eprintln!("sockowl-notify: connected to {}", args.socket.display());
+                eprintln!("sockowl-notify: connected to {}", socket.display());
                 let e = serve(remote, welcome.snapshot.questions, !args.no_listeners, !args.no_alerts);
                 eprintln!("sockowl-notify: {e:#}");
             }
@@ -228,10 +229,10 @@ fn handle_clicks(remote: &mut Remote, clicks: &Receiver<(u64, String)>, question
 /// unknown.
 pub(crate) fn requests(q: &Prompt, action: &str) -> Vec<Request> {
     let (answer, save) = match action {
-        "allow" => (Answer::Timed { allow: true, secs: crate::app::ANSWER_SECS }, false),
-        "deny" => (Answer::Timed { allow: false, secs: crate::app::ANSWER_SECS }, false),
-        "allow-always" => (Answer::Rule { allow: true, always: true }, true),
-        "deny-always" => (Answer::Rule { allow: false, always: true }, true),
+        "allow" => (Answer::Rule { allow: true, time: RuleTime::Hour }, false),
+        "deny" => (Answer::Rule { allow: false, time: RuleTime::Hour }, false),
+        "allow-always" => (Answer::Rule { allow: true, time: RuleTime::Always }, true),
+        "deny-always" => (Answer::Rule { allow: false, time: RuleTime::Always }, true),
         _ => return Vec::new(),
     };
     let Some(d) = q.selected_dest() else { return Vec::new() };
@@ -338,12 +339,12 @@ mod tests {
         let dest = DestId::from(&q.dests[0]);
         assert_eq!(
             requests(&q, "allow"),
-            vec![Request::Answer { question: 7, dest, scope: Scope::Program, answer: Answer::Timed { allow: true, secs: 3600 } }]
+            vec![Request::Answer { question: 7, dest, scope: Scope::Program, answer: Answer::Rule { allow: true, time: RuleTime::Hour } }]
         );
         assert_eq!(
             requests(&q, "deny-always"),
             vec![
-                Request::Answer { question: 7, dest, scope: Scope::Program, answer: Answer::Rule { allow: false, always: true } },
+                Request::Answer { question: 7, dest, scope: Scope::Program, answer: Answer::Rule { allow: false, time: RuleTime::Always } },
                 Request::SaveRules,
             ]
         );

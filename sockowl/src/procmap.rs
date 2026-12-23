@@ -412,12 +412,22 @@ pub fn normalize(a: SocketAddr) -> SocketAddr {
 pub struct ProcCache {
     by_pid: HashMap<u32, Option<ProcDetails>>,
     users: Option<HashMap<u32, String>>,
+    /// Shown exe path -> real path, for paths with zero-width or bidi
+    /// characters (`?` in the shown path). Rules need the real path.
+    raw_exes: HashMap<String, String>,
 }
 
 impl ProcCache {
     /// Forgets processes that are gone.
     pub fn prune(&mut self, alive: impl Fn(u32) -> bool) {
         self.by_pid.retain(|pid, _| alive(*pid));
+    }
+
+    /// The real path of the program shown as `exe`: the shown path hides
+    /// zero-width and bidi characters as `?`. A rule from the UI must name
+    /// the real file, or it never matches.
+    pub fn raw_exe(&self, exe: &str) -> String {
+        self.raw_exes.get(exe).cloned().unwrap_or_else(|| exe.to_string())
     }
 
     /// Fills `owner.details` (and `uid` if unknown) from the cache, reading
@@ -427,13 +437,21 @@ impl ProcCache {
             return;
         }
         let users = self.users.get_or_insert_with(read_users);
+        let raw_exes = &mut self.raw_exes;
         let entry = self.by_pid.entry(owner.pid).or_insert_with(|| {
-            read(owner.pid).map(|r| ProcDetails {
-                name: crate::text::sanitize(&r.name),
-                user: users.get(&r.uid).cloned().unwrap_or_else(|| r.uid.to_string()),
-                unit: unit_of(&r.cgroup).to_string(),
-                exe: crate::text::sanitize(&r.exe),
-                cgroup: crate::text::sanitize(&r.cgroup),
+            read(owner.pid).map(|r| {
+                let exe = crate::text::sanitize(&r.exe);
+                // A path with control characters cannot be a rule at all.
+                if exe != r.exe && !r.exe.chars().any(char::is_control) {
+                    raw_exes.insert(exe.clone(), r.exe.clone());
+                }
+                ProcDetails {
+                    name: crate::text::sanitize(&r.name),
+                    user: users.get(&r.uid).cloned().unwrap_or_else(|| r.uid.to_string()),
+                    unit: unit_of(&r.cgroup).to_string(),
+                    exe,
+                    cgroup: crate::text::sanitize(&r.cgroup),
+                }
             })
         });
         owner.details = entry.clone();
@@ -768,6 +786,22 @@ mod tests {
         let mut c = Owner::new(7, "new");
         cache.fill(&mut c, |_| None);
         assert_eq!(c.details, None);
+    }
+
+    #[test]
+    fn hidden_characters_keep_the_real_exe_for_rules() {
+        let mut cache = ProcCache { users: Some(HashMap::new()), ..Default::default() };
+        let real = "/tmp/cu\u{200b}rl";
+        let mut a = Owner::new(9, "curl");
+        cache.fill(&mut a, |_| Some(RawDetails { name: "curl".into(), exe: real.into(), uid: 0, cgroup: String::new() }));
+        let shown = a.details.unwrap().exe;
+        assert_eq!(shown, "/tmp/cu?rl", "shown without the zero-width space");
+        assert_eq!(cache.raw_exe(&shown), real, "rules get the real path");
+        assert_eq!(cache.raw_exe("/usr/bin/curl"), "/usr/bin/curl", "plain paths stay");
+        // Control characters: no rule can name the file, nothing is kept.
+        let mut b = Owner::new(10, "x");
+        cache.fill(&mut b, |_| Some(RawDetails { name: "x".into(), exe: "/tmp/x\u{1b}".into(), uid: 0, cgroup: String::new() }));
+        assert_eq!(cache.raw_exe("/tmp/x?"), "/tmp/x?");
     }
 
     #[test]

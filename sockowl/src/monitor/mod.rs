@@ -320,9 +320,34 @@ impl<K: Kernel> Monitor<K> {
         }
     }
 
+    /// The match with the real exe path: UIs show (and send back) paths
+    /// whose zero-width and bidi characters are `?`.
+    pub(crate) fn real_exe(&self, mut m: rules::Match) -> rules::Match {
+        if let Some(e) = &m.exe {
+            m.exe = Some(self.procs.raw_exe(e));
+        }
+        m
+    }
+
+    /// Request with the real exe paths; see `real_exe`.
+    fn real_exes(&self, req: Request) -> Request {
+        match req {
+            Request::ToggleBlock(BlockTarget::Exe(e)) => Request::ToggleBlock(BlockTarget::Exe(self.procs.raw_exe(&e))),
+            Request::ToggleBlock(BlockTarget::Quic(e)) => Request::ToggleBlock(BlockTarget::Quic(self.procs.raw_exe(&e))),
+            Request::SetLimit { exe, up_mb, down_mb } => Request::SetLimit { exe: self.procs.raw_exe(&exe), up_mb, down_mb },
+            Request::AddRules { action, rules, time, place } => Request::AddRules {
+                action,
+                rules: rules.into_iter().map(|(m, c)| (self.real_exe(m), c)).collect(),
+                time,
+                place,
+            },
+            other => other,
+        }
+    }
+
     /// Carries out a request of a UI. Returns a status message.
     pub(crate) fn request(&mut self, req: Request) -> String {
-        match req {
+        match self.real_exes(req) {
             Request::ToggleBlock(target) => self.toggle_block(target),
             Request::RemoveRule(id) => self.remove_rule(id),
             Request::SetRuleTimer { id, secs } => self.set_rule_timer(id, secs),
@@ -348,16 +373,7 @@ impl<K: Kernel> Monitor<K> {
                 Err(e) => format!("capture failed: {e:#}"),
             },
             Request::StopCapture => self.stop_capture(),
-            Request::AddAllowRules(list) => {
-                let n = list.len();
-                self.change_rules(|r| {
-                    for (m, comment) in list {
-                        r.insert(usize::MAX, rules::Action::Allow, m, &comment)?;
-                    }
-                    Ok(format!("{n} allow rules added at the end; s saves them"))
-                })
-            }
-            Request::AddRules { action, rules, time } => self.add_rules(action, rules, time),
+            Request::AddRules { action, rules, time, place } => self.add_rules(action, rules, time, place),
             Request::SetLimit { exe, up_mb, down_mb } => self.change_rules(|r| r.set_limit(&exe, up_mb, down_mb, "")),
             Request::WakeDevice(mac) => match &self.discovery {
                 Some(d) => d.wake(mac),
@@ -374,51 +390,37 @@ impl<K: Kernel> Monitor<K> {
         }
     }
 
-    /// Rules of a rule menu: on top of the table, in the given order.
-    fn add_rules(&mut self, action: rules::Action, list: Vec<(rules::Match, String)>, time: crate::proto::RuleTime) -> String {
+    /// Rules of a rule menu (on top, in the given order) or of learning
+    /// (at the end). Rules like ones in the table: see `Rules::upsert`.
+    fn add_rules(&mut self, action: rules::Action, list: Vec<(rules::Match, String)>, time: rules::RuleTime, place: rules::Place) -> String {
         if list.is_empty() {
             return "no rule to add".into();
         }
-        let until = time.secs().map(|s| rules::unix_now() + s);
+        let now = rules::unix_now();
         self.change_rules(|r| {
             let names: Vec<String> = list.iter().map(|(_, c)| c.clone()).filter(|c| !c.is_empty()).collect();
             let (mut added, mut kept) = (0usize, 0usize);
-            // Inserted from the last one, so the first ends on top.
-            for (m, comment) in list.into_iter().rev() {
-                if time == crate::proto::RuleTime::Always {
-                    // A rule with the same match goes: allow on a blocked
-                    // address replaces the block instead of hiding it.
-                    let same: Vec<u32> = r.rules.iter().filter(|o| o.m == m).map(|o| o.id).collect();
-                    for id in same {
-                        r.remove(id);
-                    }
-                } else if let Some(o) = r.rules.iter().find(|o| o.m == m && o.action == action) {
-                    if o.temporary || o.until.is_some() {
-                        // A timed or session rule like it: the new time
-                        // wins, and the rule moves on top.
-                        let id = o.id;
-                        r.remove(id);
-                    } else {
-                        // A kept rule like it stays where it is: it must
-                        // not end with the timed one.
-                        kept += 1;
-                        continue;
-                    }
-                }
-                let id = r.insert(0, action, m, &comment)?;
-                added += 1;
-                if time == crate::proto::RuleTime::Session {
-                    r.set_temporary(id);
-                }
-                if until.is_some() {
-                    r.set_until(id, until);
+            // On top: inserted from the last one, so the first ends on top.
+            let list: Vec<_> = match place {
+                rules::Place::Top => list.into_iter().rev().collect(),
+                rules::Place::Bottom => list,
+            };
+            for (m, comment) in list {
+                if r.upsert(action, m, &comment, time, place, now)?.added() {
+                    added += 1;
+                } else {
+                    kept += 1;
                 }
             }
             let rules_n = |n: usize| if n == 1 { "1 rule".to_string() } else { format!("{n} rules") };
+            let at = match place {
+                rules::Place::Top => "on top",
+                rules::Place::Bottom => "at the end",
+            };
             let mut msg = match time {
                 _ if added == 0 => format!("nothing added: the same {action} rule is in the table without an end"),
-                crate::proto::RuleTime::Always => format!("{action} {} added on top; s in Rules saves them", rules_n(added)),
-                t => format!("{action} {} added on top, {}", rules_n(added), t.label()),
+                rules::RuleTime::Always => format!("{action} {} added {at}; s in Rules saves them", rules_n(added)),
+                t => format!("{action} {} added {at}, {}", rules_n(added), t.label()),
             };
             if kept > 0 && added > 0 {
                 msg.push_str(&format!("; {} without an end kept in place", rules_n(kept)));

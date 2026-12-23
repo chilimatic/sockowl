@@ -169,6 +169,81 @@ impl Match {
     }
 }
 
+/// How long a rule from a UI stays: rule menu, questions, learning.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum RuleTime {
+    /// No end time. `s` in the Rules tab saves them to the rules file.
+    #[default]
+    Always,
+    Hour,
+    Day,
+    /// Until sockowld stops; never saved.
+    Session,
+}
+
+impl RuleTime {
+    pub fn next(self) -> Self {
+        match self {
+            RuleTime::Always => RuleTime::Hour,
+            RuleTime::Hour => RuleTime::Day,
+            RuleTime::Day => RuleTime::Session,
+            RuleTime::Session => RuleTime::Always,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RuleTime::Always => "always",
+            RuleTime::Hour => "1 hour",
+            RuleTime::Day => "1 day",
+            RuleTime::Session => "until sockowld stops",
+        }
+    }
+
+    /// Seconds until the rules end, for the timed ones.
+    pub fn secs(self) -> Option<u64> {
+        match self {
+            RuleTime::Hour => Some(3600),
+            RuleTime::Day => Some(86_400),
+            RuleTime::Always | RuleTime::Session => None,
+        }
+    }
+}
+
+/// Where `Rules::upsert` puts a new rule.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Place {
+    /// On top: wins over the older rules (rule menu, questions).
+    #[default]
+    Top,
+    /// At the end: decides only what no older rule decides (learning).
+    Bottom,
+}
+
+/// What `Rules::upsert` did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Upserted {
+    /// A new rule with this id.
+    Added(u32),
+    /// A new rule with this id, in place of rules like it.
+    Replaced(u32),
+    /// Nothing: a rule like it without an end (id) stays where it is.
+    Kept(u32),
+}
+
+impl Upserted {
+    pub fn added(self) -> bool {
+        !matches!(self, Upserted::Kept(_))
+    }
+}
+
+/// Does the exe path of a rule name the program `exe`? `exe` is the path
+/// as the UI shows it: zero-width and bidi characters are `?` there
+/// (`text::sanitize`), while the rule keeps the real path.
+pub fn same_exe(rule: &str, exe: &str) -> bool {
+    rule == exe || (exe.contains('?') && crate::text::sanitize(rule) == exe)
+}
+
 impl fmt::Display for Match {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let mut parts = Vec::new();
@@ -178,7 +253,8 @@ impl fmt::Display for Match {
             None => {}
         }
         if let Some(p) = &self.exe {
-            parts.push(format!("exe {p}"));
+            // A path can hold zero-width or bidi characters: shown as ?.
+            parts.push(format!("exe {}", crate::text::sanitize(p)));
         }
         match (self.proto, self.ports) {
             (Some(p), Some((lo, hi))) if lo == hi => parts.push(format!("{} port {lo}", proto_name(p))),
@@ -603,6 +679,44 @@ impl Rules {
         Ok(id)
     }
 
+    /// Adds a rule from a UI: the rule menu, a question's answer or
+    /// learning. Every UI path that makes rules comes here, so a rule like
+    /// one in the table never ends up twice. With the same match:
+    /// - `Place::Top` and `RuleTime::Always`: every such rule goes, of
+    ///   either action. Allow on a blocked address replaces the block
+    ///   instead of hiding it below.
+    /// - Otherwise a rule of the same action with an end (timed, session)
+    ///   goes: the new time wins. One without an end stays and nothing is
+    ///   added: a timed rule must not end it.
+    /// - `Place::Bottom` never removes a rule of the other action: the
+    ///   older rule decided first and still does.
+    pub fn upsert(&mut self, action: Action, m: Match, comment: &str, time: RuleTime, place: Place, now: u64) -> Result<Upserted, String> {
+        let mut replaced = false;
+        if place == Place::Top && time == RuleTime::Always {
+            let same: Vec<u32> = self.rules.iter().filter(|r| r.m == m).map(|r| r.id).collect();
+            replaced = !same.is_empty();
+            for id in same {
+                self.remove(id);
+            }
+        } else if let Some(r) = self.rules.iter().find(|r| r.m == m && r.action == action) {
+            if !(r.temporary || r.until.is_some()) {
+                return Ok(Upserted::Kept(r.id));
+            }
+            let id = r.id;
+            self.remove(id);
+            replaced = true;
+        }
+        let at = if place == Place::Top { 0 } else { usize::MAX };
+        let id = self.insert(at, action, m, comment)?;
+        if time == RuleTime::Session {
+            self.set_temporary(id);
+        }
+        if let Some(secs) = time.secs() {
+            self.set_until(id, Some(now + secs));
+        }
+        Ok(if replaced { Upserted::Replaced(id) } else { Upserted::Added(id) })
+    }
+
     /// A UI block: a deny rule on top, so it wins over every other rule.
     pub fn block(&mut self, target: BlockTarget) -> Result<u32, String> {
         self.insert(0, Action::Deny, target.into(), "")
@@ -700,7 +814,7 @@ impl Rules {
     }
 
     pub fn limit_of(&self, exe: &str) -> Option<&BandwidthLimit> {
-        self.limits.iter().find(|l| l.exe == exe)
+        self.limits.iter().find(|l| same_exe(&l.exe, exe))
     }
 
     /// The LIMITS table: exe id, bytes/s up, bytes/s down (0: no limit).
@@ -754,7 +868,11 @@ impl Rules {
     pub fn first_match(&self, proto: u8, remote: SocketAddr, exe: &str, dir: Dir) -> Option<&Rule> {
         let remote = normalize(remote);
         let (family, addr) = addr_bytes(remote.ip());
-        let exe = self.exe_ids.get(exe).copied().unwrap_or(0);
+        let exe = match self.exe_ids.get(exe) {
+            Some(id) => *id,
+            None if exe.contains('?') => self.exe_ids.iter().find(|(p, _)| same_exe(p, exe)).map_or(0, |(_, id)| *id),
+            None => 0,
+        };
         self.rules
             .iter()
             .find(|r| rule_matches(&self.entry(r), family, &addr, proto, remote.port(), exe, dir.kernel()))
@@ -775,7 +893,7 @@ impl Rules {
         !exe.is_empty()
             && self.rules.iter().any(|r| {
                 r.action == Action::Deny
-                    && r.m.exe.as_deref() == Some(exe)
+                    && r.m.exe.as_deref().is_some_and(|p| same_exe(p, exe))
                     && r.m.net.is_none()
                     && r.m.ports.is_none()
                     && r.m.proto.is_none()
@@ -1027,6 +1145,51 @@ mod tests {
         assert!(r.set_limit("/usr/bin/x", Some(f64::NAN), None, "").is_err());
         assert!(r.set_limit("/usr/bin/x", None, Some(20_000.0), "").is_err());
         assert_eq!(r.limit_of("/usr/bin/steam").unwrap().comment, "games");
+    }
+
+    #[test]
+    fn upsert_never_makes_a_rule_twice() {
+        let m = || Match { exe: Some("/usr/bin/curl".into()), ..Match::default() };
+        let other = Match { ports: Some((22, 22)), ..Match::default() };
+        let mut r = Rules::default();
+        r.insert(0, Action::Allow, other.clone(), "").unwrap();
+        // Session rule, then a timed one like it: the time wins, on top.
+        let a = r.upsert(Action::Deny, m(), "", RuleTime::Session, Place::Top, 100).unwrap();
+        assert!(matches!(a, Upserted::Added(_)));
+        let b = r.upsert(Action::Deny, m(), "", RuleTime::Hour, Place::Top, 100).unwrap();
+        assert!(matches!(b, Upserted::Replaced(_)));
+        assert_eq!((r.rules.len(), r.rules[0].until, r.rules[0].temporary), (2, Some(3700), false));
+        // Always replaces it, and an allow always replaces a deny too.
+        r.upsert(Action::Deny, m(), "", RuleTime::Always, Place::Top, 100).unwrap();
+        assert_eq!((r.rules.len(), r.rules[0].until), (2, None));
+        r.upsert(Action::Allow, m(), "", RuleTime::Always, Place::Top, 100).unwrap();
+        assert_eq!((r.rules.len(), r.rules[0].action), (2, Action::Allow));
+        // A timed rule does not end one without an end.
+        let k = r.upsert(Action::Allow, m(), "", RuleTime::Day, Place::Top, 100).unwrap();
+        assert!(!k.added());
+        assert_eq!((r.rules.len(), r.rules[0].until), (2, None));
+        // Learning: at the end, a rule like an older one is kept.
+        assert!(!r.upsert(Action::Allow, other.clone(), "", RuleTime::Always, Place::Bottom, 100).unwrap().added());
+        let p80 = Match { ports: Some((80, 80)), ..Match::default() };
+        r.upsert(Action::Allow, p80.clone(), "", RuleTime::Always, Place::Bottom, 100).unwrap();
+        assert_eq!(r.rules.last().unwrap().m, p80);
+        // At the end, the other action's rule stays: it decided first.
+        r.upsert(Action::Deny, p80.clone(), "", RuleTime::Always, Place::Bottom, 100).unwrap();
+        assert_eq!(r.rules.iter().filter(|x| x.m == p80).count(), 2);
+    }
+
+    #[test]
+    fn real_exe_paths_match_their_shown_form() {
+        let real = "/tmp/cu\u{200b}rl";
+        assert!(same_exe(real, "/tmp/cu?rl"), "the UI shows ? for the hidden character");
+        assert!(same_exe("/usr/bin/curl", "/usr/bin/curl"));
+        assert!(!same_exe("/usr/bin/curl", "/usr/bin/cur?"));
+        let m = Match { exe: Some(real.into()), ..Match::default() };
+        assert_eq!(m.to_string(), "exe /tmp/cu?rl", "shown without the hidden character");
+        let mut r = Rules::default();
+        r.insert(0, Action::Deny, m, "").unwrap();
+        assert!(r.denies_exe("/tmp/cu?rl"));
+        assert!(r.denies(IPPROTO_TCP, "192.0.2.1:443".parse().unwrap(), "/tmp/cu?rl", Dir::Out));
     }
 
     #[test]
