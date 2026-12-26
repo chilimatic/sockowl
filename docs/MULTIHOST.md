@@ -461,8 +461,9 @@ transition function. An illegal transition is refused, never repaired.
   `NO_SIGN = SUSPENDED | DORMANT | REMOVED`: a member with
   `state & NO_SIGN != 0` cannot sign.
 - After every transition, a mask of forbidden combinations is checked
-  (for example `REMOVED` together with any other bit). A hit refuses the
-  transition.
+  (for example `REMOVED` together with any flag bit). A hit refuses the
+  transition. A move to `REMOVED` clears all flags first, so removal is
+  never blocked; the liveness bit stays.
 - A writer refuses an illegal transition, so no event is written. A
   reader that finds an illegal transition in a stream treats the stream
   as corrupt: red problem, the stream stops at that event.

@@ -590,32 +590,43 @@ stateDiagram-v2
     Offline --> Online: session up, data arrives
     Online --> Offline: no data for 10 s
     Online --> Sleeping: going to sleep, or marked expected offline
+    Offline --> Sleeping: marked expected offline
     Sleeping --> Online: session up, data arrives
     Sleeping --> Offline: expected offline time ended
 ```
 
-Membership:
+Membership, for members and controllers in one diagram. Edges marked
+"(controller)" exist only for controllers, edges marked "(not
+controllers)" only for other members. A controller never takes
+Expiring, Expired or the restore.
 
 ```mermaid
 stateDiagram-v2
     [*] --> Invited: fleet invite
     Invited --> Pending: join, code compared, controller signed
+    Invited --> Removed: fleet remove (manual)
     Pending --> Active: all active controllers signed
+    Pending --> Removed: fleet remove (manual)
     Active --> Expiring: less than 14 days left (not controllers)
     Expiring --> Active: weekly renewal batch signed
     Expiring --> Expired: date passed
+    Expiring --> Suspended: binding changed, or same key with two bindings
     Expired --> Active: renewal signed by all active controllers
     Active --> Suspended: binding changed, same key with two bindings, or controller suspended
     Suspended --> Active: controller confirms, new binding signed, or 48 h passed
     Suspended --> Pending: registers again with new keys
-    Active --> Dormant: controller without attestation for 30 days
-    Dormant --> Active: within 180 days: sync, new keys, all active controllers confirm
-    Dormant --> Pending: after 180 days: as a new controller
-    Active --> Removed: fleet remove (manual)
+    Active --> Objecting: (controller) as the suspender, when its target objects
+    Suspended --> Objecting: (controller) by its objection
+    Objecting --> Active: (controller) only by recovery
+    Objecting --> Removed: (controller) only by recovery
+    Active --> Dormant: (controller) without attestation for 30 days
+    Dormant --> Active: (controller) within 180 days: sync, new keys, all active controllers confirm
+    Dormant --> Pending: (controller) after 180 days: as a new controller
+    Active --> Removed: fleet remove (manual); controller: its own removal or recovery
     Expiring --> Removed: fleet remove (manual)
-    Suspended --> Removed: fleet remove (manual, controller after 24 h)
+    Suspended --> Removed: fleet remove (manual, controller after 24 h, or recovery)
     Expired --> Removed: fleet remove (manual)
-    Dormant --> Removed: fleet remove (manual)
+    Dormant --> Removed: (controller) fleet remove (manual)
     Removed --> Active: restore within 24 h (not controllers)
     Removed --> [*]
 ```

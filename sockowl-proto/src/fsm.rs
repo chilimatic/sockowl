@@ -269,16 +269,26 @@ impl StateWord {
         self.0 & NO_SIGN == 0
     }
 
-    /// Applies a Member event to the membership field.
+    /// Applies a Member event to the membership field. A move to
+    /// Removed clears all flags, so removal is never blocked.
     pub fn on_member(self, event: MemberEvent) -> Result<Self, Refused> {
         let to = MemberFsm::transition(self.membership(), event)?;
-        Self::from_bits(self.0 & !MEMBERSHIP | to.bit())
+        self.with_membership(to)
     }
 
-    /// Applies a Controller event to the membership field.
+    /// Applies a Controller event to the membership field. A move to
+    /// Removed clears all flags, so removal is never blocked.
     pub fn on_controller(self, event: ControllerEvent) -> Result<Self, Refused> {
         let to = ControllerFsm::transition(self.membership(), event)?;
-        Self::from_bits(self.0 & !MEMBERSHIP | to.bit())
+        self.with_membership(to)
+    }
+
+    fn with_membership(self, to: Membership) -> Result<Self, Refused> {
+        let mut bits = self.0 & !MEMBERSHIP | to.bit();
+        if to.bit() == REMOVED {
+            bits &= !FLAGS;
+        }
+        Self::from_bits(bits)
     }
 
     /// Applies a Liveness event to the liveness field. Membership and
@@ -471,7 +481,8 @@ mod tests {
     }
 
     /// Runs `events` on every valid word. Each result is not forbidden,
-    /// and only the field `field` may change.
+    /// and only the field `field` may change; a move to Removed also
+    /// clears the flags.
     fn word_events<E: Copy + Debug>(
         events: &[E],
         field: u32,
@@ -483,6 +494,11 @@ mod tests {
             for &e in events {
                 if let Ok(next) = apply(word, e) {
                     assert!(!forbidden(next.bits()), "{word:?} --{e:?}--> {next:?}");
+                    let field = if next.membership() == Membership::Removed {
+                        field | FLAGS
+                    } else {
+                        field
+                    };
                     assert_eq!(word.bits() & !field, next.bits() & !field, "{e:?}");
                     changed += 1;
                 }
@@ -504,21 +520,24 @@ mod tests {
     }
 
     #[test]
-    fn removal_needs_the_flags_cleared() {
-        let w = StateWord::new(Membership::Active, Liveness::Online)
-            .with_flag(Flag::Drift, true)
+    fn removal_clears_every_flag() {
+        let all_flags = Flag::ALL
+            .iter()
+            .try_fold(
+                StateWord::new(Membership::Active, Liveness::Sleeping),
+                |w, f| w.with_flag(*f, true),
+            )
             .unwrap();
-        assert_eq!(w.on_member(MemberEvent::Remove), Err(Refused));
-        let w = w.with_flag(Flag::Drift, false).unwrap();
-        let removed = w.on_member(MemberEvent::Remove).unwrap();
-        assert_eq!(removed.membership(), Membership::Removed);
+        assert_eq!(all_flags.bits() & FLAGS, FLAGS);
+        let removed = all_flags.on_member(MemberEvent::Remove).unwrap();
+        assert_eq!(removed.bits(), REMOVED | SLEEPING);
+        let removed = all_flags.on_controller(ControllerEvent::Remove).unwrap();
+        assert_eq!(removed.bits(), REMOVED | SLEEPING);
+        // A removed word still refuses any flag.
         assert_eq!(removed.with_flag(Flag::Frozen, true), Err(Refused));
         assert_eq!(
-            removed
-                .on_member(MemberEvent::Restore)
-                .unwrap()
-                .membership(),
-            Membership::Active
+            removed.on_member(MemberEvent::Restore).unwrap().bits(),
+            ACTIVE | SLEEPING
         );
         assert_eq!(removed.on_controller(ControllerEvent::Join), Err(Refused));
     }
