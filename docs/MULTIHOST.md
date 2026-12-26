@@ -286,14 +286,26 @@ log file format.
   case is the red problem below, never a silent new start.
 - A host starts without a person, so the key uses no passphrase. It is
   sealed with
-  `systemd-creds encrypt --name=sockowl-ledger --with-key=auto --tpm2-pcrs=`
+  `systemd-creds encrypt --name=sockowl-ledger --with-key=host+tpm2 --tpm2-pcrs=`
   into `/etc/sockowl/fleet/ledger.cred` (root 0600). `--name` is fixed, so
   the name inside the credential always matches when it is opened.
   `--tpm2-pcrs=` (empty) binds the credential to the TPM itself and to no
   PCR, so a firmware, Secure Boot `db`/`dbx` or boot loader update does
   not lock the key. With a TPM2 the credential needs both the TPM and the
   host secret `/var/lib/systemd/credential.secret`; without a TPM only
-  the host secret (root 0600).
+  the host secret (root 0600). `sockowld` picks the key source
+  explicitly, never `auto`: `--with-key=host+tpm2` when
+  `systemd-creds has-tpm2` reports a usable TPM2, else `--with-key=host`,
+  and it shows which one was used. So a hidden TPM never turns silently
+  into a host-only key.
+- The `sockowld` sandbox allows this on fleet hosts: the fleet drop-in
+  (`/etc/systemd/system/sockowld.service.d/fleet.conf`, written by
+  `fleet init` or `fleet join` as root) sets `PrivateDevices=no`,
+  `DevicePolicy=closed` and `DeviceAllow=/dev/tpmrm0 rw`, so only the TPM
+  resource manager is reachable, and
+  `ExecStartPre=+/usr/bin/systemd-creds setup`, which makes the host
+  secret outside the sandbox if it does not exist yet. A machine without
+  a fleet has no drop-in and keeps today's sandbox.
 - `sockowld` opens the key itself at start with
   `systemd-creds decrypt --name=sockowl-ledger /etc/sockowl/fleet/ledger.cred -`
   and reads it from the pipe into locked memory (`mlock`, zeroed on
@@ -320,6 +332,7 @@ log file format.
   a newer TPM binding). `sockowld` keeps running as a local firewall: it
   keeps its last kernel table and `rules.toml`, ask mode and the UI work,
   and it refuses fleet writes. The way out is to rejoin: `fleet leave`
+  asks `sockowld` to close the fleet stores and drop the key, then
   moves the old ledger directory to
   `/var/lib/sockowl/fleet/ledger.lost-<time>/` and removes
   `ledger.cred`; the next `fleet join` starts an empty ledger with a new
@@ -417,22 +430,27 @@ Write transaction on a host:
 |---|---|---|---|
 | 1 | Received | the command arrives from the relay | – |
 | 2 | Verified | signatures, role, allowlist class, content hash, head freshness, nonce, expiry | yes: Refused, nothing changed |
-| 3 | Prepared | the new rule table is built in memory and written into the inactive half of the kernel rule map | yes: Refused, live half untouched |
-| 4 | Committed | lock; compare `base_rev`; append the event and `fsync`; unlock | yes: Conflict, nothing changed |
-| 5 | Applied | flip `CFG_ACTIVE` (one word), the new half is live | no |
+| 3 | Prepared | the new rule table is built and checked in memory only (size, matches, encoding) | yes: Refused, nothing changed |
+| 4 | Committed | lock; compare `base_rev`; append the event and `fsync` | yes: Conflict, unlock, nothing changed |
+| 5 | Applied | still under the lock: write the committed table into the inactive half of the kernel rule map, flip `CFG_ACTIVE` (one word); unlock | no |
 | 6 | Acked | answer `applied` with the new revision | no |
 
-- The transaction window is step 4 only: one compare, one append, one
-  `fsync`. Signature checks and table building happen before it, outside
-  the lock. The kernel already has this double buffer: the daemon writes
-  the inactive half and flips `CFG_ACTIVE`, so a packet never sees a half
-  written table.
+- The transaction window is steps 4 and 5: one compare, one append, one
+  `fsync`, one write of at most 256 rules into the inactive half, one
+  flip. Signature checks and table building happen before it, outside
+  the lock. The kernel half is written only inside the lock, so two
+  writes (or a write and a local or `auto` change) can never fill the
+  same inactive half one after the other: every rule change on the
+  host, from the fleet, the local UI, learn mode or a timer, goes through
+  this one lock. The kernel already has this double buffer: the daemon
+  writes the inactive half and flips `CFG_ACTIVE`, so a packet never sees
+  a half written table.
 - Order: the event is durable before the flip. A crash after step 4 and
   before step 5 is repaired by replay at start: the ledger is the truth,
   the kernel table is rebuilt from it. There is no state where the kernel
   has a rule that the ledger does not.
 - If `base_rev` changed between step 2 and step 4, step 4 refuses with
-  `conflict`, and the prepared half is thrown away.
+  `conflict`, and the prepared table in memory is thrown away.
 - Manifest changes are one append to `manifest` after the proposal is
   Ready. Collecting signatures is not a transaction and holds no lock.
 - `copy rule to all hosts` is N independent transactions, one per host.
@@ -479,10 +497,16 @@ hub --Noise over TCP--> sockowl-relay --unix socket--> sockowld (root)
   `sockowl` only to open the socket. It has a strict systemd sandbox
   (`ProtectSystem=strict`, no capabilities, `IPAddressAllow` set to the
   hub or aggregator addresses from the manifest).
-- `sockowld` writes the `IPAddressAllow` setting itself, as a systemd
-  drop-in in `/run/systemd/system/sockowl-relay.service.d/`, from the
-  verified manifest head. When the addresses change, it writes the drop-in
-  again and restarts the relay.
+- The relay unit ships with `IPAddressDeny=any`. `sockowld` sets the
+  allowed addresses itself from the verified manifest head, as a runtime
+  property over the systemd D-Bus API (the same as
+  `systemctl set-property --runtime sockowl-relay.service IPAddressAllow=...`).
+  It writes no file, so the `ProtectSystem=strict` sandbox of `sockowld`
+  stays as it is, and no `daemon-reload` or relay restart is needed:
+  systemd changes the cgroup filter of the running relay at once. The
+  relay unit has `After=sockowld.service`; `sockowld` sets the property
+  at each start and at each change of the hub or aggregator addresses.
+  Runtime properties end at reboot, so a stale address never survives.
 - `sockowld` identifies the relay by the peer uid of the socket
   (`SO_PEERCRED`). `allowed()` checks this uid first, before the group
   check, because the relay is also in group `sockowl`. From that uid it
@@ -1516,7 +1540,7 @@ is gone, has moved, or holds them back.
   recovery change or a hub move from a file, for example copied over SSH.
   `sockowld` verifies it against its own chain exactly as if it came from
   the relay. A hub key or address move delivered this way rewrites the
-  guard entries and the relay drop-in.
+  guard entries and the relay address filter.
 - `sockowl fleet approve --file <proposal>`: the same for a proposal that
   needs a local person. It writes the signed approval or rejection to a
   file, which the person brings back to a controller.

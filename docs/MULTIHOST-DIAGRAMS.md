@@ -82,7 +82,7 @@ flowchart TD
     D["sockowld<br/>root, no network listener<br/>verifies manifest and signed writes<br/>host key: /etc/sockowl/fleet/host.key"]
     S["/run/sockowl/sockowl.sock<br/>0660 root:sockowl"]
     R["sockowl-relay<br/>uid sockowl-relay, sandboxed<br/>only Noise key via LoadCredential"]
-    DI["relay drop-in<br/>IPAddressAllow from verified head"]
+    DI["relay address filter<br/>IPAddressAllow runtime property<br/>from verified head"]
     FD["/var/lib/sockowl/fleet<br/>root 0700, verified chain, ledger (fjall, encrypted,<br/>key sealed with systemd-creds)"]
     L["local sockowl UI<br/>user in group sockowl"]
     AP["sockowl fleet approve / apply --file<br/>uid 0 at a TTY"]
@@ -218,7 +218,7 @@ sequenceDiagram
     opt heads differ
         Hub->>Relay: missing manifest versions
         Relay->>D: manifest data as bytes on the socket
-        D->>D: verify chain and signatures, update guard entries and relay drop-in
+        D->>D: verify chain and signatures, update guard entries and relay address filter
         D-->>Relay: signed ack with new head
         Relay->>Hub: signed ack
     end
@@ -371,7 +371,7 @@ sequenceDiagram
     Ctl->>LP: file over SSH
     LP->>D: sockowl fleet apply --file change.cbor (uid 0 at a TTY)
     D->>D: verify against own chain, as if from the relay
-    D->>D: new hub key or address: rewrite guard entries and relay drop-in
+    D->>D: new hub key or address: rewrite guard entries and relay address filter
     opt change needs a local person
         LP->>D: sockowl fleet approve --file proposal.cbor
         D-->>LP: approval or rejection, signed with the host key, as a file
@@ -679,11 +679,11 @@ stateDiagram-v2
     [*] --> Received
     Received --> Verified: signatures, role, class, hash, head, nonce ok
     Received --> Refused: any check fails
-    Verified --> Prepared: new table in inactive kernel half
+    Verified --> Prepared: new table built and checked in memory
     Verified --> Refused: table invalid
-    Prepared --> Committed: lock, base_rev equal, append event, fsync, unlock
-    Prepared --> Conflict: base_rev changed
-    Committed --> Applied: flip CFG_ACTIVE
+    Prepared --> Committed: lock, base_rev equal, append event, fsync
+    Prepared --> Conflict: base_rev changed, unlock
+    Committed --> Applied: write inactive half, flip CFG_ACTIVE, unlock
     Applied --> Acked: answer applied, new revision
     Refused --> [*]
     Conflict --> [*]

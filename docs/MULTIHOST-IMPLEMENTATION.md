@@ -596,9 +596,13 @@ network code. They ship together as release 2.
   - Store under `/var/lib/sockowl/fleet/` (root, 0700). Root never reads
     a file the relay owns.
   - Build the S10 fleet guard entries from the verified head.
-  - Write the systemd drop-in with `IPAddressAllow` for the relay in
-    `/run/systemd/system/sockowl-relay.service.d/` and restart the relay
-    when the addresses change.
+  - Set `IPAddressAllow` of `sockowl-relay.service` as a runtime
+    property over the systemd D-Bus API (`SetUnitProperties` with
+    runtime true), at start and when the addresses change. No file in
+    `/run/systemd/system`, no `daemon-reload`, no relay restart. The
+    relay unit (`dist/sockowl-relay.service`) has `IPAddressDeny=any`
+    and `After=sockowld.service`. Test: the property is set again after
+    a `sockowld` restart; a hub move changes it without a relay restart.
 - Tests and acceptance: the relay uid cannot send `AddRules`; a manifest
   with a bad signature is not stored and makes no guard entry; a test
   checks that `sockowld` has no listening TCP or UDP socket; a machine
@@ -730,8 +734,8 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
 - Goal: every rule change on a fleet host is a signed event in
   `ledger/<host>`, and the rule set is the fold of it.
 - Branch: `feature/host-ledger`. Depends on: S08, S20. Size: L.
-- Touches: new `sockowl/src/ledger.rs`, `sockowl/src/ledgerkey.rs`;
-  `sockowl/src/monitor/ruleset.rs`,
+- Touches: new `sockowl/src/ledger.rs`, `sockowl/src/ledgerkey.rs`,
+  `dist/sockowld-fleet.conf`; `sockowl/src/monitor/ruleset.rs`,
   `sockowl/src/rulefile.rs`, `sockowl/src/profile.rs`,
   `sockowl/src/learn.rs`, `sockowl/src/monitor/asks.rs`,
   `sockowl-proto/src/ledger.rs` (new).
@@ -751,8 +755,14 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     32 random bytes the first time it opens an empty ledger on a fleet
     host (genesis hosts from S15 and joined hosts from S27 alike) and
     seals them with
-    `systemd-creds encrypt --name=sockowl-ledger --with-key=auto --tpm2-pcrs= - /etc/sockowl/fleet/ledger.cred`
-    (root 0600). At each start it runs
+    `systemd-creds encrypt --name=sockowl-ledger --with-key=host+tpm2 --tpm2-pcrs= - /etc/sockowl/fleet/ledger.cred`
+    (root 0600) when `systemd-creds has-tpm2` reports a usable TPM2, else
+    with `--with-key=host`; never `auto`, and the UI shows which one.
+  - `dist/sockowld-fleet.conf`: the drop-in that `fleet init` and
+    `fleet join` install for `sockowld`: `PrivateDevices=no`,
+    `DevicePolicy=closed`, `DeviceAllow=/dev/tpmrm0 rw`,
+    `ExecStartPre=+/usr/bin/systemd-creds setup`. Live check on a host
+    with a TPM2: the credential header says `host+tpm2`. At each start it runs
     `systemd-creds decrypt --name=sockowl-ledger /etc/sockowl/fleet/ledger.cred -`
     and reads the key from the pipe into `mlock`ed memory that is zeroed
     on drop. No `LoadCredentialEncrypted=` in the unit, so a bad
@@ -796,21 +806,28 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   and `CFG_ACTIVE`), `sockowl/src/monitor/ruleset.rs`,
   `sockowl/src/ledger.rs`, `sockowl/src/monitor/tests.rs`.
 - Tasks:
-  - Split `set_rules` into `prepare` (write the inactive half) and
-    `flip` (write `CFG_ACTIVE`).
+  - Split `set_rules` into `build` (the table in memory, checked),
+    `write_inactive` and `flip` (write `CFG_ACTIVE`).
   - Transaction steps driven by the S06 write-transaction table:
-    Received, Verified, Prepared, Committed (lock, compare `base_rev`,
-    append, `fsync`, unlock), Applied (flip), Acked.
-  - A conflict at step 4 throws the prepared half away.
+    Received, Verified, Prepared (table in memory only), Committed
+    (lock, compare `base_rev`, append, `fsync`), Applied (write the
+    inactive half, flip, unlock), Acked.
+  - Every rule change (fleet, local UI, learn mode, timers, blocklist
+    reload) takes the same lock, so no two changes write the inactive
+    half one after the other.
+  - A conflict at step 4 unlocks and throws the table in memory away.
   - Test hooks that stop the daemon at each step.
 - Tests and acceptance: crash test: kill `sockowld` at each step; after
   restart invariant 5 holds (live kernel table equals the fold); no lock
   is held across a network call (invariant 8, by structure: the lock
   type is not `Send` across an `await` or a socket call).
 - Proto and versions: none.
+- Tests and acceptance (more): two writes prepared at the same time
+  give one applied and one conflict, and the live kernel table equals
+  the ledger fold after both.
 - Risks: `probe.rs` waits a grace time after a flip before the old half
-  is written again; a prepare right after a flip must wait outside the
-  lock. Live root check of the flip under traffic.
+  is written again; that wait must happen before the lock is taken (wait
+  for the grace time, then lock), so the window stays short. Live root check of the flip under traffic.
 
 ### S23 – Signed writes: checks, classes, content binding
 
@@ -1097,11 +1114,16 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     fork rules.
   - Yearly test and rotation of the recovery key.
   - `fleet apply --file` and `fleet approve --file` for a local person.
-  - `fleet leave` removes the fleet config and the guard entries, moves
-    `/var/lib/sockowl/fleet/ledger/` to `ledger.lost-<time>/` and
-    removes `/etc/sockowl/fleet/ledger.cred`, so the next `fleet join`
-    starts an empty ledger with a new key. Test: leave then join after a
-    changed key opens a fresh ledger without a red problem.
+  - `fleet leave` is a local request to `sockowld` (uid 0 only). In
+    one step `sockowld` closes the fleet stores, zeroes the ledger key in
+    memory, removes the guard entries and the relay address filter,
+    moves `/var/lib/sockowl/fleet/ledger/` to `ledger.lost-<time>/`,
+    removes `/etc/sockowl/fleet/ledger.cred` and the fleet config. If
+    `sockowld` does not run, the CLI does the same itself while it holds
+    the fjall directory lock. The next `fleet join` starts an empty
+    ledger with a new key. Tests: leave then join after a changed key
+    opens a fresh ledger without a red problem; leave while `sockowld`
+    runs leaves no open handle on `ledger.lost-*`.
   - Hub move by a manifest change with up to 3 hub addresses.
 - Tests and acceptance: a veto stops recovery; without veto it applies
   after 72 h on confirmed hosts; unconfirmed hosts are left out;
