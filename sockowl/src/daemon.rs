@@ -773,6 +773,9 @@ mod tests {
 
     #[test]
     fn notify_sends_ready_to_the_socket() {
+        // `bind` narrows the umask for a moment; without the lock the
+        // directory below can be made without its search bit.
+        let _fs = crate::test_fs_lock();
         let dir = std::env::temp_dir().join(format!("sockowl-notify-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
