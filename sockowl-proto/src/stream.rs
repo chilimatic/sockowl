@@ -126,16 +126,21 @@ impl<K: Fn(&str, u16) -> bool> StreamReader<K> {
     /// Goes on after `seq`, whose event has the hash `head`, for example
     /// from a [`Snapshot`].
     ///
-    /// Only for a stream this reader has not seen yet. For a known stream
-    /// it changes nothing and refuses: moving back would hand out applied
-    /// events again, and a stopped stream must keep its [`Stop`] evidence.
+    /// Only for a stream that has applied nothing yet (a stream only seen
+    /// through a gap counts as new). For any other stream it changes
+    /// nothing and refuses: moving back would hand out applied events
+    /// again, and a stopped stream must keep its [`Stop`] evidence.
     pub fn start_at(
         &mut self,
         stream: StreamId,
         seq: u64,
         head: Hash,
     ) -> Result<(), AlreadyStarted> {
-        if self.streams.contains_key(&stream) {
+        if self
+            .streams
+            .get(&stream)
+            .is_some_and(|c| c.seq != 0 || !c.recent.is_empty() || c.stop.is_some())
+        {
             return Err(AlreadyStarted);
         }
         let recent = if seq == 0 {
@@ -532,6 +537,16 @@ mod tests {
             Outcome::Gap { missing, .. } => assert_eq!(missing, u64::MAX - 9..=u64::MAX - 1),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn start_at_works_after_only_a_gap() {
+        let c = chain(&ledger(), 5);
+        let mut r = StreamReader::new(known);
+        assert!(matches!(r.offer(c[4].clone()), Outcome::Gap { .. }));
+        r.start_at(ledger(), 3, c[2].hash()).unwrap();
+        assert!(matches!(r.offer(c[3].clone()), Outcome::Apply(_)));
+        assert!(matches!(r.offer(c[4].clone()), Outcome::Apply(_)));
     }
 
     #[test]
