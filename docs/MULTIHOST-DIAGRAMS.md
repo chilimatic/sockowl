@@ -83,7 +83,7 @@ flowchart TD
     S["/run/sockowl/sockowl.sock<br/>0660 root:sockowl"]
     R["sockowl-relay<br/>uid sockowl-relay, sandboxed<br/>only Noise key via LoadCredential"]
     DI["relay drop-in<br/>IPAddressAllow from verified head"]
-    FD["/var/lib/sockowl/fleet<br/>root 0700, verified chain, ledger (fjall)"]
+    FD["/var/lib/sockowl/fleet<br/>root 0700, verified chain, ledger (fjall, encrypted,<br/>key sealed with systemd-creds)"]
     L["local sockowl UI<br/>user in group sockowl"]
     AP["sockowl fleet approve / apply --file<br/>uid 0 at a TTY"]
     N(("network<br/>Noise over TCP"))

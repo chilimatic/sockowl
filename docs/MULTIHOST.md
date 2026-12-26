@@ -268,9 +268,36 @@ log file format.
   they include, and they can be deleted and built again from the streams.
 - Hosts: the `ledger/<host>` stream on each host is a fjall store in a
   root-owned directory, `/var/lib/sockowl/fleet/ledger/` (root 0700), with
-  the same keys and the same CBOR envelopes. A host starts without a
-  person, so it has no disk key passphrase; its ledger values are signed,
-  not encrypted, and the directory is readable only by root.
+  the same keys and the same CBOR envelopes. Each value is signed and also
+  encrypted on its own with ChaCha20-Poly1305 (random 96-bit nonce in
+  front), with the host ledger key. The same key encrypts every other
+  host store in `/var/lib/sockowl/fleet/` that holds rule history or ask
+  answers (projections, the counter of state statements, seen beacons).
+- The host ledger key is 32 random bytes, made at `fleet join`. A host
+  starts without a person, so it uses no passphrase. The key is sealed
+  with `systemd-creds encrypt --with-key=auto`: with a TPM2 the
+  credential needs both the TPM and the host secret
+  `/var/lib/systemd/credential.secret`; without a TPM only the host
+  secret (root 0600). The sealed file is
+  `/etc/sockowl/fleet/ledger.cred`; the unit loads it with
+  `LoadCredentialEncrypted=`, so the plain key exists only in memory and
+  in the unit's credential directory (not swapped). A host without
+  systemd-creds (systemd older than 250) refuses to join a fleet.
+- What this protects: other local users, a copied data directory, a
+  backup or image without the host secret, and, with a TPM2, a stolen
+  disk. What it does not protect: root on the running host (`sockowld`
+  holds the key in memory), and a stolen disk of a host without TPM2 and
+  without LUKS, because the host secret is on the same disk. LUKS is
+  recommended on hosts without TPM2.
+- The kernel tables and `rules.toml` hold only the current rules, never
+  the history. On a fleet host, `rules.toml` is written from the fold with
+  mode 0600 (today 0644), so other users cannot read the current rules
+  either.
+- A lost or unusable ledger key (new TPM, lost host secret, broken
+  credential) is a red problem "ledger cannot be opened". The host keeps
+  its last kernel table, refuses fleet writes, and rejoins: `fleet leave`,
+  then a new `fleet join` with a new ledger key. The old history stays in
+  the controllers' encrypted copies.
 - Before a value is used, the key format (stream id, 8-byte `seq`) and
   the CBOR envelope are checked with the strict decoder. A value whose
   tag does not verify is a red problem for that stream.
@@ -458,6 +485,7 @@ signs another kind (see "Signed structures").
 |---|---|---|---|---|
 | host Noise key (X25519) | transport host to hub | root file, given to `sockowl-relay` | `sockowl-relay` | `/etc/sockowl/fleet/relay-noise.key` (root 0600), passed with systemd `LoadCredential=` |
 | host key (Ed25519) | ledger entries, signed acks, state statements, join request, local approvals | root | `sockowld`, `sockowl fleet approve` | `/etc/sockowl/fleet/host.key` (root 0600) |
+| host ledger key (32 bytes) | encrypts the values of the host's ledger and its other fleet stores at rest | root | `sockowld` | `/etc/sockowl/fleet/ledger.cred`, sealed with `systemd-creds` (TPM2 plus host secret if a TPM2 exists, else host secret), passed with `LoadCredentialEncrypted=` |
 | aggregator Noise key (X25519) | admission sessions and the outer session to the hub (phase 3b) | root file, given to `sockowl-aggregator` | `sockowl-aggregator` | `/etc/sockowl/fleet/agg-noise.key`, `LoadCredential=` |
 | hub Noise key (X25519) | transport on the hub side | root file, given to `sockowl-hub` | `sockowl-hub` | `/etc/sockowl/fleet/hub-noise.key`, `LoadCredential=` |
 | hub disk key | encrypts the values of the hub's fjall store at rest; MAC key for model files | root file, given to `sockowl-hub` | `sockowl-hub` | `/etc/sockowl/fleet/hub-disk.key`, encrypted with a passphrase (Argon2id) that a person enters when the hub starts; or a plain file on a LUKS volume |
@@ -475,8 +503,9 @@ signs another kind (see "Signed structures").
   at start and refuse a secret key that others can read.
 - With the disk key passphrase, the hub does not start unattended. With
   LUKS it does, and the disk is protected only while the machine is off.
-- TPM sealing of keys is in "Later". Until then, all secret keys are files
-  as listed here.
+- The host ledger key uses a TPM2 through `systemd-creds` when the machine
+  has one, and works without one. Other TPM sealing of keys is in
+  "Later". Until then, all other secret keys are files as listed here.
 
 ### Crypto
 
@@ -2240,6 +2269,13 @@ These are out of scope now. Each one comes only when it is needed:
   the hub with a key from the hub disk key; batches with one `SyncAll`
   commit. No SQL database; an SQL read-only cache is in "Later". See
   "Storage benchmark".
+- Host ledger encryption (2026-12-26): the ledger on each host is
+  encrypted, not only signed, so no one can read the rule history from
+  the disk. The key is sealed with `systemd-creds` (TPM2 if present, else
+  the root-only host secret), so hosts start unattended and offline. No
+  passphrase at boot and no network unlock. On fleet hosts `rules.toml`
+  becomes 0600. Accepted limit: root on the running host can read it, and
+  without TPM2 and LUKS a stolen disk exposes it.
 
 ## Open questions
 

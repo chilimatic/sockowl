@@ -1988,6 +1988,39 @@ exe scan runs every 10 ticks while the tracepoints run. On a host with 3630
 processes and many containers in ask mode, `sockowld` uses about 16 % of one
 core. Most of this is container table reads (see above).
 
+### Many hosts (planned, not built yet)
+
+sockowl will be able to show and control several machines from one place.
+The plan is in `docs/MULTIHOST.md`, the build steps are in
+`docs/MULTIHOST-IMPLEMENTATION.md`, and the diagrams are in
+`docs/MULTIHOST-DIAGRAMS.md`. A machine that does not join a fleet keeps
+working as today: no new port, no new process. These decisions are taken:
+
+- Encrypted transport: Noise IK (X25519, ChaCha20-Poly1305) between hosts,
+  the hub and the UIs. Each machine has its own keys; a new machine is
+  admitted only after its key fingerprint is compared and signed.
+- `sockowld` stays root and gets no network socket. An unprivileged relay
+  carries the traffic.
+- Control is explicit: a signed, hash-chained manifest says which machines
+  are controllers. A new controller needs the signatures of all
+  controllers and a confirmation on every host. A write that gives more
+  rights needs the controller passphrase.
+- Rule changes are events in a signed ledger per host. Two controllers
+  that change the same rule at the same time get one success and one
+  conflict with the current rules. Changes made locally on a host are
+  shown to the controllers as drift with a diff.
+- The ledger on each host is encrypted, not only signed. Its key is sealed
+  with `systemd-creds`: with the TPM2 if the machine has one, otherwise
+  with the root-only host secret. Hosts start without a passphrase and
+  without a network. Root on the running host can still read it, and on
+  a host without TPM2 and without LUKS a stolen disk exposes it.
+- The hub stores its events in fjall, with each value encrypted
+  (ChaCha20-Poly1305). Hashes are BLAKE3; signed data is deterministic
+  CBOR. Every message type has a version that only grows.
+- Anomaly detection runs on the hub: statistics first, then a small
+  local model (Isolation Forest). An optional local AI model explains
+  findings. Nothing goes to a hosted service.
+
 ## Limits
 
 ### Owners

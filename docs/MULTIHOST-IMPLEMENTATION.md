@@ -737,8 +737,19 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     `auto`), origin, and the rule before and after; signed with the host
     key (`sockowl/ledger/v1`), hash chained. Stored with the S18 event
     store in a fjall directory `/var/lib/sockowl/fleet/ledger/` (root
-    0700), same keys and CBOR envelopes as the hub, values signed but
-    not encrypted; one `SyncAll` commit per append, before the flip.
+    0700), same keys and CBOR envelopes as the hub, values signed and
+    encrypted with the host ledger key (ChaCha20-Poly1305 per value, as
+    on the hub); one `SyncAll` commit per append, before the flip.
+  - Host ledger key: 32 random bytes made at `fleet join`, sealed with
+    `systemd-creds encrypt --with-key=auto` into
+    `/etc/sockowl/fleet/ledger.cred`; the unit drop-in adds
+    `LoadCredentialEncrypted=`. `sockowld` reads it from
+    `$CREDENTIALS_DIRECTORY` and never writes it to disk in plain. Join
+    is refused without systemd-creds. A ledger that cannot be opened is a
+    red problem; the host keeps its kernel table and refuses fleet
+    writes.
+  - On a fleet host `rules.toml` is written from the fold with mode
+    0600.
   - Revision: counter of non-`auto` entries plus the hash of
     (`rules`, `default`, `limits`) as deterministic CBOR. Profiles count:
     `LoadProfile` raises the counter. Every snapshot carries the
@@ -751,7 +762,10 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     `rules.toml` as its only truth.
 - Tests and acceptance: replaying a ledger gives the host's rule-set
   hash; the end of a timed rule raises no counter; a learned rule and a
-  local ask answer are `local` entries; invariant 4 on the ledger.
+  local ask answer are `local` entries; invariant 4 on the ledger; no
+  rule text, exe path or address appears in plain in the ledger files
+  (grep the fjall directory in a test); a wrong key or a changed value
+  is a red problem, never a panic; `rules.toml` on a fleet host is 0600.
 - Proto and versions: the ledger event types v1, golden file per type.
 - Risks: two truths (`rules.toml` and the ledger) on a fleet host. The
   ledger wins; the file is written from the fold.
@@ -1439,7 +1453,7 @@ These are in "Later" of the design and come only when needed:
 
 ## Design points to settle during the steps
 
-All four points are decided (owner, 2026-12-26) and written into the
+All five points are decided (owner, 2026-12-26) and written into the
 design ("Decisions so far"):
 
 - S04: decided: `ciborium` with deterministic CBOR rules, BLAKE3 for all
@@ -1450,3 +1464,6 @@ design ("Decisions so far"):
   JSON on the network.
 - S36: decided: fjall with per-value ChaCha20-Poly1305 from the hub disk
   key; no SQL database.
+- S21: decided: the host ledger is encrypted with a host ledger key
+  sealed by `systemd-creds` (TPM2 if present, else the host secret);
+  no passphrase at boot, no network unlock.
