@@ -451,18 +451,44 @@ transition function. An illegal transition is refused, never repaired.
   | 0 to 8 | membership (Member and Controller machines) | 0 `INVITED`, 1 `PENDING`, 2 `ACTIVE`, 3 `EXPIRING`, 4 `EXPIRED`, 5 `SUSPENDED`, 6 `REMOVED`, 7 `OBJECTING`, 8 `DORMANT` |
   | 9 to 11 | liveness | 9 `ONLINE`, 10 `OFFLINE`, 11 `SLEEPING` |
   | 12 to 15 | flags | 12 `DRIFT`, 13 `PENDING_CHANGE`, 14 `FROZEN` (fork), 15 `RECOVERY_PENDING` |
-  | 16 to 31 | reserved | must be 0 |
+  | 16 | role | 16 `CONTROLLER`: set for a controller, clear for any other member |
+  | 17 to 31 | reserved | must be 0 |
 
-  16 bits are used. All states and flags that the UI shows (see "Status
+  17 bits are used. All states and flags that the UI shows (see "Status
   and problems") have a bit; with them a `u16` would have no room left,
-  so the word is a `u32` with 16 reserved bits. Exactly one membership
-  bit and exactly one liveness bit are set; a reserved bit set is a
-  forbidden combination. Rules are masks, for example
-  `NO_SIGN = SUSPENDED | DORMANT | REMOVED`: a member with
-  `state & NO_SIGN != 0` cannot sign.
+  so the word is a `u32` with 15 reserved bits. Exactly one membership
+  bit is set, except in a removed word: it holds `REMOVED` and keeps the
+  bit of its state before the removal (`REMOVED_FROM`, at most one
+  bit), so that a restore returns there and cannot skip an approval or
+  a suspension. The rule masks below apply only to a word without
+  `REMOVED`. Exactly one liveness bit is set; a reserved bit set is a
+  forbidden combination. The role bit picks the machine: a word with
+  `CONTROLLER` takes only Controller events, a word without it only
+  Member events. A controller word with `EXPIRING` or `EXPIRED`, or a
+  member word with `OBJECTING` or `DORMANT`, is forbidden, because its
+  table never reaches those states. Rules are masks, with three sign
+  rules:
+  - Writes and manifest changes: `state & SIGN_STATES != 0`
+    (`SIGN_STATES = ACTIVE | EXPIRING`) and `state & NO_SIGN_FLAGS == 0`
+    (`NO_SIGN_FLAGS = FROZEN`). `RECOVERY_PENDING` does not stop
+    signing.
+  - What a suspended controller may still sign (its objection, its own
+    removal, and the removal of another controller): a controller word
+    with `state & OBJECT_OR_REMOVE_STATES != 0`
+    (`OBJECT_OR_REMOVE_STATES = ACTIVE | SUSPENDED`) and
+    `state & NO_SIGN_FLAGS == 0`.
+  - Vetoes of a recovery: a controller word with
+    `state & VETO_STATES != 0` (`VETO_STATES = ACTIVE`). `FROZEN` does
+    not stop a veto: recovery outranks the fork rules, and a veto only
+    stops a change. Otherwise whoever holds the recovery key could
+    freeze every controller with a fork, so that nobody can veto.
 - After every transition, a mask of forbidden combinations is checked
-  (for example `REMOVED` together with any other bit). A hit refuses the
-  transition.
+  (for example `REMOVED` together with `DRIFT` or `PENDING_CHANGE`). A
+  hit refuses the transition. A move to `REMOVED` clears `DRIFT` and
+  `PENDING_CHANGE` first, so removal is never blocked. `FROZEN`,
+  `RECOVERY_PENDING`, the liveness bit and the old membership bit stay,
+  so a removal does not hide a fork or a recovery, and a restored member
+  is still frozen.
 - A writer refuses an illegal transition, so no event is written. A
   reader that finds an illegal transition in a stream treats the stream
   as corrupt: red problem, the stream stops at that event.
@@ -471,12 +497,27 @@ transition function. An illegal transition is refused, never repaired.
 
 | Machine | States | Transitions (from: to) |
 |---|---|---|
-| Member | Invited, Pending, Active, Expiring, Expired, Suspended, Removed | Invited: Pending, Removed. Pending: Active, Removed. Active: Expiring, Suspended, Removed. Expiring: Active (renewal), Expired, Suspended, Removed. Expired: Active (renewal by all active controllers), Removed. Suspended: Active, Pending (registers again with new keys), Removed. Removed: Active (restore within 24 h, by all active controllers). Controllers never take Expiring, Expired or the restore |
-| Controller (on top of Member) | Active, Suspended, Objecting, Dormant | Active: Suspended, Dormant, Objecting (as the suspender, when its target objects), Removed (by its own removal or by recovery). Suspended: Active (after 48 h), Objecting (by its objection), Pending (registers again with new keys), Removed (by others between 24 h and 48 h, by its own removal, or by recovery). Objecting: Active or Removed only by recovery; no end by time. Dormant: Active (reactivation within 180 days), Pending (after 180 days, as a new controller), Removed. Removed: none. For a controller, these transitions replace the Member transitions from Active, Suspended and Removed |
+| Member | Invited, Pending, Active, Expiring, Expired, Suspended, Removed | Invited: Pending, Removed. Pending: Active, Removed. Active: Expiring, Expired (date passed), Suspended, Removed. Expiring: Active (renewal), Expired, Suspended, Removed. Expired: Active (renewal by all active controllers), Removed. Suspended: Active, Pending (registers again with new keys), Removed. Removed: Active, Expiring, Expired or Suspended (restore within 24 h, by all active controllers, to the state before the removal; a member removed while Invited or Pending joins again). Controllers never take Expiring, Expired or the restore |
+| Controller (on top of Member) | Active, Suspended, Objecting, Dormant | Active: Suspended, Dormant, Objecting (as the suspender, when its target objects), Removed (by its own removal or by recovery). Suspended: Active (after 48 h, or by recovery), Suspended (a further suspension, an equivocation proof, or a frozen member instead of a removal; it stays suspended), Objecting (by its objection), Pending (registers again with new keys), Removed (by others between 24 h and 48 h, by its own removal, or by recovery). Objecting: Active or Removed only by recovery; no end by time. Dormant: Active (reactivation within 180 days, or by recovery), Pending (after 180 days, as a new controller), Removed (also by recovery). Removed: none. For a controller, these transitions replace the Member transitions from Active, Suspended and Removed |
 | Liveness | Online, Offline, Sleeping | any to any; never changes membership |
 | Proposal | Draft, Signed, Collecting, Ready, Applied, Rebased, Expired, Refused | Draft: Signed. Signed: Collecting. Collecting: Ready, Rebased, Expired, Refused. Rebased: Collecting, Refused. Ready: Applied, Refused. Applied, Expired, Refused: none |
 | Recovery | Started, Waiting, Vetoed, Applied | Started: Waiting. Waiting: Vetoed, Applied (after 72 h). Vetoed, Applied: none |
 | Write transaction | see below | see below |
+
+A restore returns a member to its state before the removal
+(`RESTORABLE = ACTIVE | EXPIRING | EXPIRED | SUSPENDED`), which the
+removed state word keeps (see "Encoding"). Nothing else leaves Removed
+but a restore or a recovery.
+Expiry is a date, not a state. After a Resume or a restore, the caller
+checks the expiry date again at once and moves the member to Expiring
+or Expired if the date says so; that is why Active can go straight to
+Expired. Right after a restore the caller also computes `DRIFT` and
+`PENDING_CHANGE` again, because the removal cleared them. The role changes only in Active, and only by a
+manifest change: `add-controller` gives a member in Active the
+controller role, and taking the role away again turns a controller in
+Active back into a member. Flags and liveness stay. The design has no
+own action for taking the role away yet; a controller normally leaves
+by removal.
 
 ### Transactions: small and local
 
@@ -971,8 +1012,12 @@ Rules for the manifest:
   - it applies suspensions and removals of members that are not
     controllers from both branches (removing rights is safe);
   - it never applies a controller removal of either branch. It suspends
-    the target instead, so the fleet can never reach zero controllers;
-  - it accepts nothing else, except a resolution or a recovery.
+    the target instead, so the fleet can never reach zero controllers. If
+    the target is Dormant, it stays Dormant: the transition is a no-op,
+    not a refused or corrupt transition, because only a reactivation with
+    new keys brings a dormant controller back;
+  - it accepts nothing else, except a resolution, a recovery, or a veto
+    of a pending recovery.
 - Equivocation proof: two signatures by one controller key on two
   conflicting changes that are both valid on the same parent. Every member
   that sees the proof suspends that controller and excludes it from the
@@ -986,7 +1031,7 @@ Rules for the manifest:
   resolves the fork. Members then drop the losing branch and continue.
   Changes on the losing branch must be made again.
 - Recovery outranks the fork rules: a frozen member accepts a valid
-  recovery (see "Recovery").
+  recovery and a veto of a pending recovery (see "Recovery").
 
 ### Controllers and their keys
 
@@ -1649,7 +1694,10 @@ is gone, has moved, or holds them back.
     every member and in every UI, with the time left.
   - During the 72 hours, any active controller (not dormant, not
     suspended) can veto it with its controller key. A veto ends the
-    recovery.
+    recovery. A frozen controller can veto too: recovery outranks the
+    fork rules and a veto only stops a change, so whoever holds the
+    recovery key cannot block every veto by freezing the controllers
+    with a fork.
   - A local person on every host confirms with `sockowl fleet approve`,
     also with `--file` over SSH when the hub is gone.
   - Each host counts the 72 hours on its own clock, from the time it first
@@ -2405,8 +2453,8 @@ These are out of scope now. Each one comes only when it is needed:
 - State word (2026-12-26, widened after review round 3): one bit per
   state also for liveness (3 bits). Membership bits 0 to 8 (with
   `EXPIRING` and `EXPIRED`), liveness bits 9 to 11, flags bits 12 to 15
-  (`DRIFT`, `PENDING_CHANGE`, `FROZEN`, `RECOVERY_PENDING`); a `u32`
-  with 16 reserved bits.
+  (`DRIFT`, `PENDING_CHANGE`, `FROZEN`, `RECOVERY_PENDING`), role bit
+  16 (`CONTROLLER`); a `u32` with 15 reserved bits.
 - Network encoding (2026-12-26): length-prefixed CBOR envelopes inside
   Noise messages, no JSON on the network. The local unix socket keeps
   JSON lines for now.
