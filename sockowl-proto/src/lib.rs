@@ -10,9 +10,12 @@
 
 #![forbid(unsafe_code)]
 
+pub mod cbor;
+pub mod event;
 pub mod limits;
 pub mod local;
 pub mod rawstr;
+pub mod stream;
 pub mod version;
 
 #[cfg(test)]
@@ -20,5 +23,6 @@ mod golden;
 #[cfg(test)]
 mod probe;
 
+pub use event::{Event, Hash, StreamId};
 pub use rawstr::RawStr;
 pub use version::{ToCurrent, Upcast, Versioned};

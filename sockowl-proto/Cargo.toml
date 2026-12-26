@@ -7,6 +7,8 @@ rust-version.workspace = true
 description = "Wire types of sockowl: versioned structs, limits and pure conversions"
 
 [dependencies]
+blake3 = { version = "1.8.9", default-features = false }
+ciborium = { version = "0.2.2", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 
 [dev-dependencies]
