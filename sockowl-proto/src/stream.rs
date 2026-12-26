@@ -48,7 +48,7 @@ pub enum Outcome {
     ///
     /// A stream that is not kept forever may have lost the missing events
     /// to retention. If the writer no longer has them, the caller skips
-    /// forward with [`StreamReader::start_at`]`(stream, seq - 1, prev)` of
+    /// forward with [`StreamReader::skip_to`]`(stream, seq - 1, prev)` of
     /// this event, offers it again, and starts its fold with
     /// [`Snapshot::at`]. A forever stream never joins in the middle.
     Gap {
@@ -129,28 +129,50 @@ impl<K: Fn(&str, u16) -> bool> StreamReader<K> {
         }
     }
 
-    /// Goes on after `seq`, whose event has the hash `head`, for example
-    /// from a [`Snapshot`].
-    ///
-    /// Allowed for a stream that has applied nothing yet, and for a stream
-    /// that is not kept forever when `seq` is ahead of the reader (it fell
-    /// behind retention and skips the lost events). Otherwise it changes
-    /// nothing and refuses: moving back would hand out applied events
-    /// again, a forever stream never skips events, and a stopped stream
-    /// must keep its [`Stop`] evidence.
+    /// Goes on after `seq`, whose event has the hash `head`, from the
+    /// caller's own [`Snapshot`], which holds every event up to `seq`.
+    /// Only for a stream that has applied nothing yet; otherwise it
+    /// changes nothing and refuses (moving back would hand out applied
+    /// events again, and a stopped stream keeps its [`Stop`] evidence).
+    /// Never use it to skip events the reader has not seen: that is
+    /// [`StreamReader::skip_to`], and only for retention streams.
     pub fn start_at(
         &mut self,
         stream: StreamId,
         seq: u64,
         head: Hash,
     ) -> Result<(), AlreadyStarted> {
-        if self.streams.get(&stream).is_some_and(|c| {
-            let fresh = c.seq == 0 && c.recent.is_empty();
-            let forward = !stream.is_forever() && seq > c.seq;
-            c.stop.is_some() || !(fresh || forward)
-        }) {
+        let fresh = |c: &Cursor| c.seq == 0 && c.recent.is_empty() && c.stop.is_none();
+        if self.streams.get(&stream).is_some_and(|c| !fresh(c)) {
             return Err(AlreadyStarted);
         }
+        self.set(stream, seq, head);
+        Ok(())
+    }
+
+    /// Skips forward to after `seq`, whose event has the hash `head`: for a
+    /// stream that is not kept forever, whose missing events are gone by
+    /// retention. Refused for a forever stream, a stopped stream, and a
+    /// `seq` that is not ahead of the reader.
+    pub fn skip_to(
+        &mut self,
+        stream: StreamId,
+        seq: u64,
+        head: Hash,
+    ) -> Result<(), AlreadyStarted> {
+        let ok = !stream.is_forever()
+            && match self.streams.get(&stream) {
+                None => true,
+                Some(c) => c.stop.is_none() && seq > c.seq,
+            };
+        if !ok {
+            return Err(AlreadyStarted);
+        }
+        self.set(stream, seq, head);
+        Ok(())
+    }
+
+    fn set(&mut self, stream: StreamId, seq: u64, head: Hash) {
         let recent = if seq == 0 {
             VecDeque::new()
         } else {
@@ -164,7 +186,6 @@ impl<K: Fn(&str, u16) -> bool> StreamReader<K> {
                 stop: None,
             },
         );
-        Ok(())
     }
 
     /// Takes one event and says what to do with it.
@@ -270,9 +291,9 @@ pub enum NotNext {
     WrongPrev,
 }
 
-/// [`StreamReader::start_at`] was called for a stream the reader already
-/// knows; [`StreamReader::last_seq`] and [`StreamReader::stopped`] tell
-/// where it is.
+/// [`StreamReader::start_at`] or [`StreamReader::skip_to`] was refused;
+/// [`StreamReader::last_seq`] and [`StreamReader::stopped`] tell where the
+/// stream is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AlreadyStarted;
 
@@ -591,7 +612,7 @@ mod tests {
         let mut r = StreamReader::new(known);
         assert!(matches!(r.offer(c[4].clone()), Outcome::Gap { .. }));
         let e = c[4].envelope();
-        r.start_at(s.clone(), e.seq - 1, e.prev).unwrap();
+        r.skip_to(s.clone(), e.seq - 1, e.prev).unwrap();
         assert!(matches!(r.offer(c[4].clone()), Outcome::Apply(_)));
         assert!(matches!(r.offer(c[5].clone()), Outcome::Apply(_)));
     }
@@ -604,9 +625,9 @@ mod tests {
         assert!(matches!(r.offer(c[0].clone()), Outcome::Apply(_)));
         assert!(matches!(r.offer(c[6].clone()), Outcome::Gap { .. }));
         // Back or to the same seq is refused, forward works.
-        assert_eq!(r.start_at(s.clone(), 1, c[0].hash()), Err(AlreadyStarted));
+        assert_eq!(r.skip_to(s.clone(), 1, c[0].hash()), Err(AlreadyStarted));
         let e = c[6].envelope();
-        r.start_at(s.clone(), e.seq - 1, e.prev).unwrap();
+        r.skip_to(s.clone(), e.seq - 1, e.prev).unwrap();
         assert!(matches!(r.offer(c[6].clone()), Outcome::Apply(_)));
         let mut snap = Snapshot::at(s, e.seq - 1, e.prev, Seqs::default());
         snap.apply(&c[6]).unwrap();
@@ -618,7 +639,9 @@ mod tests {
         let c = chain(&ledger(), 3);
         let mut r = StreamReader::new(known);
         assert!(matches!(r.offer(c[0].clone()), Outcome::Apply(_)));
-        assert_eq!(r.start_at(ledger(), 2, c[1].hash()), Err(AlreadyStarted));
+        assert_eq!(r.skip_to(ledger(), 2, c[1].hash()), Err(AlreadyStarted));
+        let mut fresh = StreamReader::new(known);
+        assert_eq!(fresh.skip_to(ledger(), 2, c[1].hash()), Err(AlreadyStarted));
     }
 
     #[test]
