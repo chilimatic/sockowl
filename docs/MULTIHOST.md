@@ -498,7 +498,7 @@ transition function. An illegal transition is refused, never repaired.
 | Machine | States | Transitions (from: to) |
 |---|---|---|
 | Member | Invited, Pending, Active, Expiring, Expired, Suspended, Removed | Invited: Pending, Removed. Pending: Active, Removed. Active: Expiring, Expired (date passed), Suspended, Removed. Expiring: Active (renewal), Expired, Suspended, Removed. Expired: Active (renewal by all active controllers), Removed. Suspended: Active, Pending (registers again with new keys), Removed. Removed: Active, Expiring, Expired or Suspended (restore within 24 h, by all active controllers, to the state before the removal; a member removed while Invited or Pending joins again). Controllers never take Expiring, Expired or the restore |
-| Controller (on top of Member) | Active, Suspended, Objecting, Dormant | Active: Suspended, Dormant, Objecting (as the suspender, when its target objects), Removed (by its own removal or by recovery). Suspended: Active (after 48 h, or by recovery), Suspended (a further suspension, an equivocation proof, or a frozen member instead of a removal; it stays suspended), Objecting (by its objection), Pending (registers again with new keys), Removed (by others between 24 h and 48 h, by its own removal, or by recovery). Objecting: Active or Removed only by recovery; no end by time. Dormant: Active (reactivation within 180 days, or by recovery), Suspended (a frozen member instead of a removal), Pending (after 180 days, as a new controller), Removed (also by recovery). Removed: none. For a controller, these transitions replace the Member transitions from Active, Suspended and Removed |
+| Controller (on top of Member) | Active, Suspended, Objecting, Dormant | Active: Suspended, Dormant, Objecting (as the suspender, when its target objects), Removed (by its own removal or by recovery). Suspended: Active (after 48 h, or by recovery), Suspended (a further suspension, an equivocation proof, or a frozen member instead of a removal; it stays suspended), Objecting (by its objection), Pending (registers again with new keys), Removed (by others between 24 h and 48 h, by its own removal, or by recovery). Objecting: Active or Removed only by recovery; no end by time. Dormant: Active (reactivation within 180 days, or by recovery), Pending (after 180 days, as a new controller), Removed (also by recovery). Removed: none. For a controller, these transitions replace the Member transitions from Active, Suspended and Removed |
 | Liveness | Online, Offline, Sleeping | any to any; never changes membership |
 | Proposal | Draft, Signed, Collecting, Ready, Applied, Rebased, Expired, Refused | Draft: Signed. Signed: Collecting. Collecting: Ready, Rebased, Expired, Refused. Rebased: Collecting, Refused. Ready: Applied, Refused. Applied, Expired, Refused: none |
 | Recovery | Started, Waiting, Vetoed, Applied | Started: Waiting. Waiting: Vetoed, Applied (after 72 h). Vetoed, Applied: none |
@@ -1012,7 +1012,10 @@ Rules for the manifest:
   - it applies suspensions and removals of members that are not
     controllers from both branches (removing rights is safe);
   - it never applies a controller removal of either branch. It suspends
-    the target instead, so the fleet can never reach zero controllers;
+    the target instead, so the fleet can never reach zero controllers. If
+    the target is Dormant, it stays Dormant: the transition is a no-op,
+    not a refused or corrupt transition, because only a reactivation with
+    new keys brings a dormant controller back;
   - it accepts nothing else, except a resolution, a recovery, or a veto
     of a pending recovery.
 - Equivocation proof: two signatures by one controller key on two

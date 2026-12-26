@@ -1099,6 +1099,13 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   - Frozen format `sockowl/remove/v1` that every build reads.
   - A host that cannot decode a version and has no frozen removal is red
     and freezes.
+  - Member `Suspend` does not start from Expired. Decide whether a
+    binding incident on an expired member suspends it, or blocks its
+    renewal until the incident is cleared (from the S06 review, PR #18).
+  - Say which path the removal of a dormant controller takes: directly
+    Dormant to Removed, as in the Controller table, or the 24 h
+    suspension that the removal text asks for. A dormant controller
+    cannot be suspended (from the S06 review, PR #18).
 - Tests and acceptance: removing the last controller is refused;
   removing before 24 h of suspension is refused; an objection suspends
   both; a suspension ends after 48 h; the cool-down holds; with 2
@@ -1119,9 +1126,15 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     preconditions conflict. Freeze with a red problem and both versions
     as proof.
   - While frozen: apply suspensions and removals of non-controllers from
-    both branches; suspend instead of removing controller targets;
-    accept only a resolution or a recovery.
+    both branches; suspend instead of removing controller targets (a
+    dormant target stays dormant, a no-op); accept only a resolution, a
+    recovery, or a veto of a pending recovery.
   - Equivocation proof suspends the signer everywhere.
+  - Decide for each of these cases whether it is a no-op, a self-edge or
+    a new edge: an equivocation proof against a controller in Objecting,
+    and a frozen member's removal of a controller in Invited or Pending.
+    The reader must not mark the stream corrupt for them (from the S06
+    review, PR #18).
   - Resolution signed by every active controller of the common parent,
     except the excluded ones.
 - Tests and acceptance: conflicting versions freeze members; an

@@ -146,7 +146,7 @@ pub const CONTROLLER_NEXT: [u32; Membership::COUNT] = [
     /* Suspended */ ACTIVE | SUSPENDED | OBJECTING | PENDING | REMOVED,
     /* Removed   */ 0,
     /* Objecting */ ACTIVE | REMOVED,
-    /* Dormant   */ ACTIVE | SUSPENDED | PENDING | REMOVED,
+    /* Dormant   */ ACTIVE | PENDING | REMOVED,
 ];
 
 fsm_enum!(events
@@ -159,6 +159,10 @@ fsm_enum!(events
         /// Suspended by another controller, by an equivocation proof, or
         /// by a frozen member instead of a controller removal. From
         /// Suspended it is a self-edge: the controller stays suspended.
+        /// Not from Dormant: a suspension ends after 48 h, and only a
+        /// reactivation with new keys brings a dormant controller back.
+        /// The caller treats a frozen member's removal of a dormant
+        /// controller as a no-op.
         Suspend,
         /// 48 h passed without an objection.
         Resume,
@@ -186,7 +190,7 @@ fsm_enum!(events
 pub const CONTROLLER_EVENT_FROM: [u32; ControllerEvent::COUNT] = [
     /* Join            */ INVITED,
     /* Approve         */ PENDING,
-    /* Suspend         */ ACTIVE | SUSPENDED | DORMANT,
+    /* Suspend         */ ACTIVE | SUSPENDED,
     /* Resume          */ SUSPENDED,
     /* Object          */ ACTIVE | SUSPENDED,
     /* GoDormant       */ ACTIVE,
@@ -586,10 +590,7 @@ mod tests {
                 ],
             ),
             (S::Objecting, &[S::Active, S::Removed]),
-            (
-                S::Dormant,
-                &[S::Active, S::Suspended, S::Pending, S::Removed],
-            ),
+            (S::Dormant, &[S::Active, S::Pending, S::Removed]),
         ]);
         assert_eq!(runs, 9 * 11);
     }
@@ -620,16 +621,28 @@ mod tests {
     fn frozen_members_and_equivocation_suspend_controllers() {
         use ControllerEvent as E;
         use Membership as S;
-        for from in [S::Active, S::Suspended, S::Dormant] {
+        for from in [S::Active, S::Suspended] {
             assert_eq!(
                 ControllerFsm::transition(from, E::Suspend),
                 Ok(S::Suspended)
             );
         }
-        assert_eq!(
-            ControllerFsm::transition(S::Objecting, E::Suspend),
-            Err(super::super::Refused)
-        );
+        // A dormant controller is never suspended: a suspension ends
+        // after 48 h, and only a reactivation with new keys may bring it
+        // back. The caller treats this case as a no-op.
+        for from in [S::Dormant, S::Objecting] {
+            assert_eq!(
+                ControllerFsm::transition(from, E::Suspend),
+                Err(super::super::Refused)
+            );
+        }
+        let dormant =
+            crate::fsm::StateWord::new(crate::fsm::Role::Controller, S::Dormant, Liveness::Offline)
+                .unwrap();
+        let back = dormant
+            .on_controller(E::Suspend)
+            .and_then(|w| w.on_controller(E::Resume));
+        assert!(back.is_err());
     }
 
     #[test]

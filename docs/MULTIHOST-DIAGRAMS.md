@@ -623,7 +623,6 @@ stateDiagram-v2
     Active --> Dormant: (controller) without attestation for 30 days
     Dormant --> Active: (controller) within 180 days: sync, new keys, all active controllers confirm; or by recovery
     Dormant --> Pending: (controller) after 180 days: as a new controller
-    Dormant --> Suspended: (controller) a frozen member instead of a removal
     Suspended --> Suspended: (controller) equivocation proof, or a frozen member instead of a removal
     Active --> Removed: fleet remove (manual); controller: its own removal or recovery
     Expiring --> Removed: fleet remove (manual)
