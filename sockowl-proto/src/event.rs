@@ -206,8 +206,8 @@ pub struct EnvelopeV1 {
     /// The body, in deterministic CBOR. It is checked with the envelope,
     /// and decoded only by a reader that knows `kind` in `version`.
     pub body: Bytes,
-    /// The writer's signature, in signed streams. Step S05 defines what
-    /// it covers.
+    /// The writer's signature, in signed streams: Ed25519 over the
+    /// envelope encoded with `sig` null (see `sockowl-fleet`).
     pub sig: Option<Bytes>,
 }
 

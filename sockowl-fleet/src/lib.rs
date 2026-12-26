@@ -1,0 +1,71 @@
+//! Fleet keys of sockowl.
+//!
+//! - [`sign`]: signed structures bound to a context and the fleet
+//!   fingerprint, the key kinds and the contexts each kind may sign, and
+//!   the signature of an event envelope.
+//! - [`keyfile`]: secret key files, plain (with a mode check) or
+//!   encrypted with a passphrase (Argon2id).
+//! - [`show_path`]: how a path is shown in every signing prompt.
+
+#![forbid(unsafe_code)]
+
+pub mod keyfile;
+pub mod sign;
+
+pub use keyfile::{KeyFileError, Secret};
+pub use sign::{Context, KeyKind, PublicKey, SecretKey, SignError, SignedMap};
+
+/// Shows a path (or any untrusted bytes) in a signing prompt, so that two
+/// paths that look the same are never shown the same.
+///
+/// Printable ASCII stays as it is, except `\`. Every other character
+/// (control characters, `\` and everything outside ASCII) is shown as
+/// `\u{…}` with its code point in lowercase hex. Each byte that is not
+/// part of valid UTF-8 is shown as `\x{…}` with the byte in two lowercase
+/// hex digits. So `/usr/bіn/curl` with a Cyrillic `і` shows as
+/// `/usr/b\u{456}n/curl`, and the byte 0xff as `\x{ff}`.
+pub fn show_path(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            if (' '..='~').contains(&c) && c != '\\' {
+                out.push(c);
+            } else {
+                let _ = write!(out, "\\u{{{:x}}}", u32::from(c));
+            }
+        }
+        for b in chunk.invalid() {
+            let _ = write!(out, "\\x{{{b:02x}}}");
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::show_path;
+
+    #[test]
+    fn cyrillic_i_is_visible() {
+        assert_eq!(
+            show_path("/usr/b\u{456}n/curl".as_bytes()),
+            "/usr/b\\u{456}n/curl"
+        );
+        assert_eq!(show_path(b"/usr/bin/curl"), "/usr/bin/curl");
+    }
+
+    #[test]
+    fn controls_backslash_and_bad_bytes_are_escaped() {
+        assert_eq!(show_path(b"a\nb\tc\x7f"), "a\\u{a}b\\u{9}c\\u{7f}");
+        assert_eq!(show_path(b"a\\u{456}"), "a\\u{5c}u{456}");
+        assert_eq!(show_path(b"\xff/\xc3"), "\\x{ff}/\\x{c3}");
+        // Invisible format characters and wide characters.
+        assert_eq!(
+            show_path("\u{202e}x\u{200b}".as_bytes()),
+            "\\u{202e}x\\u{200b}"
+        );
+        assert_eq!(show_path("\u{1f600}".as_bytes()), "\\u{1f600}");
+        assert_eq!(show_path(b""), "");
+    }
+}
