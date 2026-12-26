@@ -1,0 +1,1558 @@
+# Implementation plan: many hosts
+
+Status: plan only. Nothing here is built yet.
+
+This file splits the design in [MULTIHOST.md](MULTIHOST.md) into steps.
+Each step is one pull request of about 1 to 4 days of work. The design is
+the source of truth: when this file and the design differ, the design
+wins, and this file is fixed. Diagrams: [MULTIHOST-DIAGRAMS.md](MULTIHOST-DIAGRAMS.md).
+The D1 finding: [REVIEW4.md](REVIEW4.md).
+
+## How to work
+
+- One step is one branch and one pull request into `main`. `main` is
+  protected: a pull request is required, commits must be signed, and
+  force push is not allowed. Never push to `main` directly.
+- Branch names are `feature/<slug>`: lowercase, at most 24 characters,
+  no dots. Each step names its branch.
+- Make one signed commit (`git commit -S`) per finished task of a step.
+  A task is finished when its tests pass.
+- Before each commit:
+
+  ```sh
+  AYA_BUILD_SKIP=1 cargo test
+  AYA_BUILD_SKIP=1 cargo clippy --all-targets --features sockowl/demo -- -D warnings
+  ```
+
+- Before each pull request, also build the release with the eBPF part:
+
+  ```sh
+  SOCKOWL_EBPF_TOOLCHAIN=nightly-2026-12-15 cargo build --release
+  ```
+
+- A step that changes kernel code, the `GUARD` map, the rule tables or
+  the probe gets a live check as root on a real machine before merge.
+  The step says so under "Risks". The person runs it; the pull request
+  states the result.
+- Single-host users must keep working after every step. A machine
+  without `/etc/sockowl/fleet/` starts no relay, opens no port and
+  behaves as today. Fleet code in `sockowl` is behind the cargo feature
+  `fleet` (off by default) until step S28. New binaries live in new
+  crates and are not installed by the existing packages until the admin
+  enables them.
+- New crates go into `[workspace] members` and `default-members` in the
+  root `Cargo.toml`, so `cargo test` runs them. They never depend on
+  `aya` or `ratatui`.
+- Golden files are never changed after a release. A changed type gets a
+  new version and a new golden file.
+- Every state change goes through one transition function with a
+  bit-mask table (step S06). A step that adds a stateful part adds its
+  table and its exhaustive test.
+- Open questions that come up during a step go to the pull request and
+  to the "Open questions" of the design, not into silent choices.
+
+## All steps
+
+| Id | Title | Phase | Depends on | Size |
+|---|---|---|---|---|
+| S01 | `sockowl-proto` crate, versioned types, golden harness | D1 | – | M |
+| S02 | Wire structs for requests and the hello | D1 | S01 | M |
+| S03 | Wire structs for snapshots and replies, raw string type | D1 | S02 | L |
+| S04 | Event envelope and stream primitives | D1 | S01 | M |
+| S05 | `sockowl-fleet`: signing with context prefixes, key files | D1 | S04 | M |
+| S06 | State machine framework | D1 | S01 | M |
+| S07 | Logs and usage over the protocol | 1 (local) | S03 | M |
+| S08 | Rule `origin` field | 1 (local) | S03 | S |
+| S09 | Ask ids with boot nonce, content-bound answers and removals | 1 (local) | S03 | M |
+| S10 | Fleet guard entries, `DIR_OUT` only | 1 (local) | – | S |
+| S11 | Multi-node netns test harness | 1 | S03 | M |
+| S12 | Transport: Noise IK, `mac1`, TAI64N | 1 | S01 | M |
+| S13 | Transport: frames, padding, steady rate | 1 | S12 | M |
+| S14 | Network message types, hello negotiation, deltas | 1 | S03, S04, S13 | L |
+| S15 | Keys and the static genesis manifest (`fleet init`) | 1 | S05, S06 | M |
+| S16 | `sockowld` fleet requests and the relay peer uid | 1 | S10, S15 | M |
+| S17 | `sockowl-relay` | 1 | S14, S16 | M |
+| S18 | Minimal `sockowl-hub` with its store | 1 | S14, S15 | L |
+| S19 | Phase 1 acceptance, packaging and CI | 1 | S11, S17, S18 | M |
+| S20 | Manifest chain and the version floor | 1b | S19 | M |
+| S21 | Host ledger, revision and replay | 1b | S07, S08, S20 | L |
+| S22 | Write transaction with the prepared half, crash tests | 1b | S21 | M |
+| S23 | Signed writes: checks, classes, content binding | 1b | S09, S22 | L |
+| S24 | `base_rev`, ack, conflict, new requests, `fleet write` | 1b | S23 | M |
+| S25 | State statements, head beacons, head lag | 1b | S23 | M |
+| S26 | Drift and baseline | 1b | S24 | M |
+| S27 | Registration: invite, join, code comparison | 1b | S20 | L |
+| S28 | Binding, re-registration, member states, problems | 1b | S27 | M |
+| S29 | Proposals, signatures and local approvals | 1b | S28 | L |
+| S30 | Liveness, dormancy, member expiry and renewal | 1b | S29 | M |
+| S31 | Suspension, removal, objection, frozen removal format | 1b | S30 | L |
+| S32 | Forks, equivocation and resolution | 1b | S31 | M |
+| S33 | Epoch keys and ledger copies on controllers | 1b | S30 | M |
+| S34 | Recovery and out-of-band delivery | 1b | S32 | L |
+| S35 | Model check and phase 1b acceptance | 1b | S33, S34 | M |
+| S36 | Hub history as fjall projections, retention | 3 | S35 | M |
+| S37 | History reads, backup and restore, hub budget | 3 | S36 | M |
+| S38 | UI session to the hub, one state per host | 2 | S35 | M |
+| S39 | Host column, host filter, ids with a host part | 2 | S38 | M |
+| S40 | Signing in the UI, copy rule to all hosts, remote asks | 2 | S39 | L |
+| S41 | Fleet graph | 2 | S39, S37 | M |
+| S42 | `sockowl-notify` on the hub, phase 2 acceptance | 2 | S40, S41 | S |
+| S43 | `sockowl-aggregator`: admission and channels | 3b | S35 | L |
+| S44 | Aggregators in the manifest, guard, problems, graph | 3b | S43, S41 | M |
+| S45 | Findings stream, Anomalies tab, signals 1 to 3 | 4 | S37 | M |
+| S46 | Signals 4 to 9 | 4 | S45 | M |
+| S47 | `expected` marks and the false-alarm budget | 4 | S46 | M |
+| S48 | Features, `sockowl-train`, Isolation Forest | 4b | S47 | M |
+| S49 | Poisoning defenses and quality harness | 4b | S48 | M |
+| S50 | `sockowl-triage` unit | 5 | S47 | M |
+| S51 | Triage in the UI, daily summary, questions | 5 | S50 | S |
+
+Steps with the same dependencies can run in parallel. For example S04,
+S05 and S06 after S01, and S07 to S10 after S03.
+
+## Milestones
+
+| After | What works for the user |
+|---|---|
+| S06 | Release 1 (migration step 1). Nothing visible changes. Wire types have their own crate and golden files. `proto::VERSION` goes up once: daemon, UI and notifier must be updated together. |
+| S10 | Release 2 (migration step 2). Over SSH (phase 0), the Log and Usage tabs now show the remote machine. Rules show who made them (`origin`). Ask answers and rule removals are bound to their content. |
+| S19 | Hosts send encrypted data to a minimal hub with a static genesis manifest. `sockowl fleet status` shows sessions and metrics. No writes yet. Opt-in only. |
+| S28 | A fleet with one controller: register hosts with a code comparison, sign rule writes with `sockowl fleet write`, see conflicts, drift and diffs. The `fleet` feature is on by default from here; a machine still needs a fleet config to use it. |
+| S35 | Full fleet trust: more than one controller, proposals, dormancy, suspension and removal, forks, ledger copies, recovery, out-of-band delivery. Phase 1b acceptance passes. |
+| S37 | The hub keeps history over restarts, with backup and restore. |
+| S42 | One TUI for many hosts: merged and single views, signing in the UI, `copy rule to all hosts`, remote ask prompts, the fleet graph, the notifier on the hub. |
+| S44 | Site aggregators: hosts of one site reach the hub through one entry point that cannot read their data. |
+| S47 | Anomalies tab with statistical findings, reasons and `expected` marks. |
+| S49 | Isolation Forest score next to the statistics, only if it passes the quality harness. |
+| S51 | Optional AI triage with a local model: explanation, severity and daily summary. |
+
+## Phase D1 – The wire crate
+
+Acceptance for the phase (design): wire types in their own crate, golden
+files pass, no behavior change.
+
+### S01 – `sockowl-proto` crate, versioned types, golden harness
+
+- Goal: a new crate that holds wire types with an explicit type name and
+  version, and a test harness for golden files per type and version.
+- Branch: `feature/proto-crate`. Depends on: –. Size: M.
+- Touches: new `sockowl-proto/Cargo.toml`, `sockowl-proto/src/lib.rs`,
+  `sockowl-proto/src/version.rs`, `sockowl-proto/src/limits.rs`,
+  `sockowl-proto/src/golden.rs` (test only), `sockowl-proto/testdata/`;
+  root `Cargo.toml`.
+- Tasks:
+  - Crate with `serde` only. No `aya`, no `ratatui`, no `std::net`
+    sockets.
+  - Trait `Versioned { const TYPE: &str; const VERSION: u16; }`.
+  - Trait `Upcast` with a pure function from version N to N+1. A helper
+    chains upcasters up to the current version, in memory only.
+  - Per type: one struct per version (`FooV1`, ...) and one enum for the
+    current in-memory form.
+  - `limits.rs`: frame size, total update size, string length, list
+    length, nesting depth, as constants used by every decoder.
+  - Golden harness: for each type and version a file under
+    `sockowl-proto/testdata/<type>/v<N>.<ext>`. The test decodes every
+    file, upcasts it to the current version and compares it with an
+    expected value. A second test encodes the current version and
+    compares the bytes with its golden file.
+- Tests and acceptance: harness tests with one example type; a changed
+  field without a new version fails the test (check with a deliberate
+  change in a test-only type).
+- Proto and versions: none on the wire yet.
+- Risks: keep the crate small. Do not move logic into it, only types,
+  limits and pure conversions.
+
+### S02 – Wire structs for requests and the hello
+
+- Goal: `ToDaemon`, `Request` and the hello become explicit wire structs
+  in `sockowl-proto`, separate from the internal types.
+- Branch: `feature/proto-requests`. Depends on: S01. Size: M.
+- Touches: `sockowl-proto/src/local.rs` (new); `sockowl/src/proto.rs`,
+  `sockowl/src/client.rs`, `sockowl/src/daemon.rs`,
+  `sockowl/src/bin/sockowl-notify.rs`; `sockowl/Cargo.toml`;
+  `sockowl/testdata/wire-requests.jsonl` moves to
+  `sockowl-proto/testdata/request/v1.jsonl`.
+- Tasks:
+  - Wire structs for every `Request` variant (`ToggleBlock`,
+    `RemoveRule`, `SetRuleTimer`, `BlockHost`, `RemoveHost`,
+    `ReloadBlocklists`, `LoadProfile`, `SaveRules`, `Answer`,
+    `StartCapture`, `StopCapture`, `ScanDevices`, `WakeDevice`,
+    `CheckPorts`, `SetLimit`, `AddRules`), with their own copies of
+    `BlockTarget`, `Scope`, `Answer`, `Match`, `Action`, `RuleTime`,
+    `Place`, `Target`.
+  - `From`/`TryFrom` conversions in `sockowl/src/proto.rs`. Internal
+    types stop deriving the wire format where the wire struct replaces
+    them.
+  - Unknown fields are refused (`deny_unknown_fields`).
+  - The test `wire_format_matches_the_version` moves into the golden
+    harness.
+- Tests and acceptance: every request in the old golden file decodes to
+  the same internal value as before; the daemon tests in
+  `sockowl/src/monitor/tests.rs` pass unchanged.
+- Proto and versions: type `sockowl/local/request` v1, `sockowl/local/hello`
+  v1. `proto::VERSION` goes from 14 to 15 in S03, once for D1.
+- Risks: serde attribute drift between the old and the new struct. The
+  golden file is the check.
+
+### S03 – Wire structs for snapshots and replies, raw string type
+
+- Goal: `ToClient`, `Snapshot` and everything inside them become wire
+  structs. Remote strings get an opaque type that becomes display text
+  only through one cleaning function.
+- Branch: `feature/proto-snapshot`. Depends on: S02. Size: L.
+- Touches: `sockowl-proto/src/local.rs`, `sockowl-proto/src/rawstr.rs`
+  (new); `sockowl/src/proto.rs`, `sockowl/src/text.rs`,
+  `sockowl/src/collector.rs`, `sockowl/src/ifaces.rs`,
+  `sockowl/src/rules.rs`, `sockowl/src/ask.rs`, `sockowl/src/devices.rs`,
+  `sockowl/src/dnslog.rs`, `sockowl/src/monitor/listen.rs`,
+  `sockowl/src/remote.rs`, `sockowl/src/client.rs`.
+- Tasks:
+  - Wire structs for `ToClient` (`Hello`, `Error`, `Snapshot`, `Packets`,
+    `Reply`, `Status`, `Listener`, `Alert`, `Dns`), `Snapshot`,
+    `CaptureInfo`, `RawPacket`, and the parts of `Collector`, `Names`,
+    `Rules`, `Prompt`, devices and `DnsEntry` that go on the wire.
+  - `RawStr`: holds bytes, can be stored and sent back as bytes, and has
+    no `Display`. The only way to text is `RawStr::shown()`, which calls
+    `sanitize` (moved from `sockowl/src/text.rs` into the crate;
+    `text::sanitize` re-exports it).
+  - Use `RawStr` for program paths, command lines, DNS names, SNI,
+    comments and interface names in the wire structs.
+  - Bump `proto::VERSION` to 15.
+- Tests and acceptance: golden files per type; a test lists every string
+  field of the wire structs and checks that it is `RawStr` (design:
+  "Untrusted data", layer 1); the M11 path back-mapping test still
+  passes; the demo (`sockowl-demo`) shows the same screens.
+- Proto and versions: `sockowl/local/to-client` v1, `sockowl/local/snapshot`
+  v1. One `proto::VERSION` bump for D1.
+- Risks: large diff. Split into two commits per area (snapshot, then
+  replies). Snapshot size must not grow; measure with the demo.
+
+### S04 – Event envelope and stream primitives
+
+- Goal: the event envelope and the stream rules of the design, as pure
+  code without network or keys.
+- Branch: `feature/event-envelope`. Depends on: S01. Size: M.
+- Touches: `sockowl-proto/src/event.rs`, `sockowl-proto/src/cbor.rs`,
+  `sockowl-proto/src/stream.rs` (new); `sockowl-proto/Cargo.toml`
+  (`ciborium`, `blake3`).
+- Tasks:
+  - `Envelope { type, version, stream, seq, prev, causation, issued_at,
+    body, sig }`. `StreamId` for `manifest`, `ledger/<host>`,
+    `alive/<controller>`, `telemetry/<host>`, `findings`,
+    `audit/<member>`.
+  - Deterministic CBOR with the `ciborium` crate (design "Streams and
+    events"): definite lengths only, map keys sorted by their encoded
+    bytes, shortest form for integers and lengths, no duplicate keys, no
+    floats in signed or hashed data. The decoder refuses bytes that break
+    a rule and keeps the original bytes of signed structures; they are
+    never encoded again.
+  - BLAKE3 (`blake3` crate, 32 bytes) for `prev`, rule-set hashes,
+    content hashes, the fleet fingerprint, the manifest chain and the
+    join code; record it in a golden file.
+  - `StreamReader`: keeps the last `seq` per stream; a gap returns "ask
+    for the missing events" and applies nothing; a duplicate
+    `(stream, seq)` is dropped; a wrong `prev` stops the stream.
+  - Unknown versions: in a forever stream the reader stops at that `seq`
+    and keeps the event; in telemetry the event is dropped and counted.
+  - `Fold` trait: state is a fold over events; a snapshot cache names
+    the `seq` it includes.
+- Tests and acceptance: invariant 4 (`seq = previous + 1`, correct
+  `prev`) as a property test; gap, duplicate and reorder tests; unknown
+  version tests for both stream kinds; golden files for the envelope; a
+  non-canonical encoding (indefinite length, unsorted keys, long integer
+  form) is refused.
+- Proto and versions: `sockowl/event/envelope` v1.
+- Risks: the CBOR rules and BLAKE3 are permanent for forever streams.
+  `ciborium` does not sort map keys by itself: the encoder wrapper must
+  do it, and the golden files check it.
+
+### S05 – `sockowl-fleet`: signing with context prefixes, key files
+
+- Goal: Ed25519 signing and checking of signed structures, bound to the
+  context string and the fleet fingerprint, and safe key files.
+- Branch: `feature/fleet-signing`. Depends on: S04. Size: M.
+- Touches: new `sockowl-fleet/Cargo.toml`, `sockowl-fleet/src/lib.rs`,
+  `sockowl-fleet/src/sign.rs`, `sockowl-fleet/src/keyfile.rs`; root
+  `Cargo.toml`.
+- Tasks:
+  - `ed25519-dalek` and `argon2`. A `Signed<T>` keeps the signed bytes as
+    received.
+  - The first two CBOR keys are always `ctx` and `fleet`. A `Context`
+    enum lists every context of the table "Signed structures"
+    (`sockowl/manifest/v1` ... `sockowl/model/v1`). A key type is tied
+    to the contexts it may sign (host key, request key, controller key,
+    recovery key), so a host key cannot sign a manifest change.
+  - Key files: plain secret files with a mode check (refuse if others
+    can read them), and Argon2id passphrase files for the controller,
+    data and recovery keys.
+  - Path fields shown with every non-ASCII byte and control character
+    escaped (`\u{…}`), as one function for all signing prompts.
+- Tests and acceptance: a signature with the wrong context, the wrong
+  fleet or the wrong key type fails; a key file with mode 0644 is
+  refused; the Cyrillic `і` example shows as `\u{456}`; golden files per
+  context with fixed test keys.
+- Proto and versions: the context strings are the type and version pairs
+  of the design.
+- Risks: never log secret key bytes. Zero keys on drop.
+
+### S06 – State machine framework
+
+- Goal: one way to write every state machine: typestate inside Rust,
+  bit-mask tables at the boundaries, forbidden masks, and exhaustive
+  tests.
+- Branch: `feature/state-machines`. Depends on: S01. Size: M.
+- Touches: new `sockowl-proto/src/fsm.rs`, `sockowl-proto/src/fsm/tables.rs`.
+- Tasks:
+  - A state is one bit in a `u32`. `NEXT: [u32; N]` per machine;
+    `allowed = NEXT[from.index()] & to.bit() != 0`. `const` tables, no
+    loops.
+  - One `u32` state word with separate fields, one bit per state (design
+    "Encoding"): membership bits 0 to 8 (`INVITED`, `PENDING`, `ACTIVE`,
+    `EXPIRING`, `EXPIRED`, `SUSPENDED`, `REMOVED`, `OBJECTING`,
+    `DORMANT`), liveness bits 9 to 11 (`ONLINE`, `OFFLINE`, `SLEEPING`),
+    flags bits 12 to 15 (`DRIFT`, `PENDING_CHANGE`, `FROZEN`,
+    `RECOVERY_PENDING`), bits 16 to 31 reserved and 0. Rule masks, for
+    example `NO_SIGN = SUSPENDED | DORMANT | REMOVED`.
+  - `FORBIDDEN` masks checked after every transition (for example
+    `REMOVED` with any other bit, more than one membership or liveness
+    bit, a reserved bit). A hit refuses the transition.
+  - One `transition(from, event) -> Result<State, Refused>` per machine.
+    A reader that finds an illegal transition in a stream marks the
+    stream corrupt.
+  - Tables for Member, Controller, Liveness, Proposal, Recovery and the
+    write transaction (Received, Verified, Prepared, Committed, Applied,
+    Saved, Acked, Refused, Conflict), from the design table.
+  - Typestate helpers: `Controller<Active>` has `sign()`,
+    `Controller<Dormant>` does not.
+  - A macro or generic test that runs all states times all events.
+- Tests and acceptance: exhaustive test per machine: every result is an
+  allowed state or `Refused`, and the forbidden mask never matches; a
+  compile-fail test (doc test with `compile_fail`) for `sign()` on a
+  dormant controller.
+- Proto and versions: the bit layout of the state word is a wire format:
+  golden file `sockowl-proto/testdata/state-word/v1`.
+- Risks: a new state later needs a free bit; 4 bits are reserved. If
+  they run out, the word becomes a `u32` in a new version of the golden
+  file.
+
+## Phase 1 – Local changes first (migration step 2)
+
+These steps change the local protocol and the rules file. They need no
+network code. They ship together as release 2.
+
+### S07 – Logs and usage over the protocol
+
+- Goal: the UI gets the connection log and the usage data from the
+  daemon socket, not from local files.
+- Branch: `feature/logs-over-proto`. Depends on: S03. Size: M.
+- Touches: `sockowl-proto/src/local.rs`; `sockowl/src/connlog.rs`,
+  `sockowl/src/usage.rs`, `sockowl/src/monitor/logging.rs`,
+  `sockowl/src/daemon.rs`, `sockowl/src/client.rs`, `sockowl/src/tui.rs`,
+  `sockowl/src/main.rs`, `sockowl/src/ui/logs.rs`, `sockowl/src/demo.rs`.
+- Tasks:
+  - New `ToClient` messages for connection log events (opened, closed,
+    bytes, DNS answer, program and parent) as they happen, and for usage
+    rows. A new client first gets the recent entries, as `Dns` does.
+  - Light clients (`sockowl-notify`) do not get them.
+  - The TUI reads the Log and Usage tabs from the socket. `--log` and
+    `--usage` stay only for `--local`.
+  - The daemon keeps writing the files as today.
+- Tests and acceptance: over an SSH forward of the socket (phase 0) the
+  Log and Usage tabs show the remote machine; `--local` still reads
+  files; the demo shows log and usage rows.
+- Proto and versions: `sockowl/local/log-event` v1, `sockowl/local/usage`
+  v1; `proto::VERSION` 16. Release note: scripts that pass `--log` or
+  `--usage` to the TUI break.
+- Risks: the log rate on a busy host. Batch per tick and cap the batch.
+
+### S08 – Rule `origin` field
+
+- Goal: every rule records who made it.
+- Branch: `feature/rule-origin`. Depends on: S03. Size: S.
+- Touches: `sockowl/src/rules.rs` (`Rule`), `sockowl/src/rulefile.rs`,
+  `sockowl/src/monitor/ruleset.rs`, `sockowl/src/monitor/asks.rs`,
+  `sockowl/src/learn.rs`, `sockowl/src/rulemenu.rs`,
+  `sockowl/src/ui/rules.rs`, `sockowl-proto/src/local.rs`.
+- Tasks:
+  - `Origin`: `Local { user }`, `Ask { user }`, `Learn { user }`,
+    `File`, `Controller { name }`, `Auto { cause }`. The user comes from
+    the peer uid of the request.
+  - `rules.toml` without the field loads; a missing field means `local`.
+  - Set it on `AddRules`, `Answer`, `ToggleBlock`, learn mode and file
+    load. Show it in the rule details.
+- Tests and acceptance: an old `rules.toml` loads unchanged and saves
+  with `origin`; each path sets the expected origin.
+- Proto and versions: new field in the rule wire struct: `sockowl/local/snapshot`
+  v2 with an upcaster from v1 (origin `local`).
+- Risks: none beyond the rules file format.
+
+### S09 – Ask ids with boot nonce, content-bound answers and removals
+
+- Goal: an answer can never hit the wrong question, and a removal can
+  never hit the wrong rule.
+- Branch: `feature/ask-ids`. Depends on: S03. Size: M.
+- Touches: `sockowl/src/ask.rs` (`Prompt::id`, `next_id`),
+  `sockowl/src/monitor/asks.rs`, `sockowl/src/monitor/ruleset.rs`,
+  `sockowl/src/app.rs`, `sockowl/src/client.rs`,
+  `sockowl/src/rulemenu.rs`, `sockowl/src/bin/sockowl-notify.rs`,
+  `sockowl-proto/src/local.rs`.
+- Tasks:
+  - Ask id = (boot nonce, counter). The boot nonce is random at daemon
+    start.
+  - `Answer` also carries the program path and the destination. The
+    daemon applies it only if they match the open question.
+  - `RemoveRule` and `SetRuleTimer` carry the hash of the full rule. The
+    daemon acts only if the rule with that id has that hash. Define the
+    rule hash with the S04 CBOR and hash.
+- Tests and acceptance: an answer with the id of a question from before
+  a restart is refused; an answer with another program or destination
+  is refused; `RemoveRule` with a wrong hash is refused (design 1b
+  acceptance, local part).
+- Proto and versions: `sockowl/local/request` v2 (upcaster: old requests
+  without hash are refused, not upcast, because the binding is the
+  point); `proto::VERSION` 17.
+- Risks: the notifier answers asks too. Update and test it in the same
+  step.
+
+### S10 – Fleet guard entries, `DIR_OUT` only
+
+- Goal: the monitor can hold fleet guard entries with an explicit
+  direction, so later steps can keep fleet traffic open.
+- Branch: `feature/fleet-guard`. Depends on: –. Size: S.
+- Touches: `sockowl/src/monitor/ruleset.rs` (`Guard`),
+  `sockowl/src/monitor/mod.rs`, `sockowl/src/rules.rs`
+  (`GuardEndpoint`, `guard_endpoints`), `sockowl/src/probe.rs`
+  (`set_guard`), `sockowl/src/ui/rules.rs`, `sockowl-common/src/lib.rs`
+  (only if a constant is needed).
+- Tasks:
+  - `Guard` gets `fleet_out: Vec<GuardEndpoint>` (always `DIR_OUT`, TCP)
+    and `fleet_ports: Vec<u16>` (local inbound port 7466).
+  - A function that refuses an outbound fleet entry with direction 0.
+  - At most 4 fleet entries; total stays under `MAX_GUARD` (64).
+  - The Rules tab shows them as `guard (fleet)`. They are not rules and
+    use no slot of `MAX_RULES`.
+  - No source for the entries yet: the setter is used by S16.
+- Tests and acceptance: unit test with the fake kernel: entries are
+  written with `DIR_OUT`; a test of the guard lookup logic: an inbound
+  SYN from `hub_ip:7466` to port 8080 is denied while an outbound
+  connection to `hub_ip:7466` passes with a deny-all rule.
+- Proto and versions: the snapshot shows guard entries: part of
+  `sockowl/local/snapshot` v2 (same release as S08).
+- Risks: kernel-facing. Live root check: deny-all rule, ask mode, and a
+  test connection to a fake hub port. The inbound fleet entry is
+  `DIR_IN`, as in the design: a new `GuardKey::local_tcp_in(7466)`. With
+  direction 0 a program could bind source port 7466 and connect out to
+  any address past a deny-all rule. The eBPF lookup already tries the
+  packet's direction after direction 0, so no kernel change is needed.
+  Test: an outbound connection from local port 7466 to another address
+  is denied by a deny-all rule.
+
+## Phase 1 – Keys, transport, relay and a minimal hub
+
+### S11 – Multi-node netns test harness
+
+- Goal: a harness that runs real binaries in network namespaces on one
+  machine, used by every later step.
+- Branch: `feature/netns-harness`. Depends on: S03. Size: M.
+- Touches: new `sockowl-harness/` (dev-only crate, not in
+  `default-members`), `sockowl-harness/src/lib.rs`,
+  `sockowl-harness/tests/`; `.github/workflows/ci.yml`.
+- Tasks:
+  - Create namespaces and veth links for: hub, 3 hosts, an aggregator,
+    2 controllers (a variant with 3 controllers).
+  - Each node runs the real binaries; where no kernel is available, the
+    daemon is `sockowl-demo` or `sockowld` with the fake `Kernel`
+    (`sockowl/src/probe.rs`).
+  - Fault injection with `tc netem`: drop, delay, reorder; kill and
+    restart processes; cut links.
+  - Clock skew: a test-only clock offset (cargo feature `test-clock`),
+    because time namespaces do not move the wall clock.
+  - CI job that runs the harness with `sudo`, separate from
+    `cargo test`. Tests are `#[ignore]` outside that job.
+- Tests and acceptance: a smoke test starts 7 nodes and reaches each
+  daemon socket; a fault test shows dropped packets.
+- Proto and versions: none.
+- Risks: CI runners need root for `ip netns`. Keep a local script
+  `sockowl-harness/run.sh` that does the same.
+
+### S12 – Transport: Noise IK, `mac1`, TAI64N
+
+- Goal: an authenticated encrypted session between two static keys,
+  cheap to refuse before the peer is known.
+- Branch: `feature/transport-noise`. Depends on: S01. Size: M.
+- Touches: new `sockowl-transport/Cargo.toml`,
+  `sockowl-transport/src/lib.rs`, `sockowl-transport/src/handshake.rs`;
+  root `Cargo.toml`.
+- Tasks:
+  - `snow` with `Noise_IK_25519_ChaChaPoly_BLAKE2s`.
+  - `mac1` on every message 1, keyed with the responder's public key,
+    checked before any DH.
+  - Message 1 payload: only a TAI64N timestamp. The responder refuses a
+    timestamp that is not greater than the last one of that key (store
+    interface, persisted by the hub in S18). The initiator stores its
+    last sent value and sends at least that value plus one.
+  - No application data before message 2. Key confirmation after the
+    first transport message of the initiator.
+  - Limits: handshake timeout 5 s, handshakes per source address.
+- Tests and acceptance: replayed message 1 is refused; a wrong `mac1`
+  costs no DH (counter); a clock step back on the initiator still
+  connects; fuzz target for message 1 parsing.
+- Proto and versions: handshake format v1, golden bytes with fixed keys.
+- Risks: crypto misuse. Ask for a review of this step by a second
+  person.
+
+### S13 – Transport: frames, padding, steady rate
+
+- Goal: the message layer inside the session.
+- Branch: `feature/transport-frames`. Depends on: S12. Size: M.
+- Touches: `sockowl-transport/src/frame.rs`,
+  `sockowl-transport/src/pad.rs`, `sockowl-transport/src/session.rs`
+  (new).
+- Tasks:
+  - Length field inside the encrypted part. Split and join large
+    updates (a Noise message is at most 65535 bytes).
+  - Padding to size classes 1, 4, 16, 32 KB (settings), after
+    compression, zeros removed after decryption.
+  - Steady rate: one message per second, a padded heartbeat when idle.
+  - Per-session sequence numbers and keepalive. Limits: bytes per second
+    per session, sessions per member.
+- Tests and acceptance: round trip of sizes around every class border;
+  a frame over the limit closes the session with an error value, never
+  a panic; fuzz target for the frame decoder.
+- Proto and versions: frame format v1, golden bytes.
+- Risks: the size classes are open questions in the design; keep them as
+  settings.
+
+### S14 – Network message types, hello negotiation, deltas
+
+- Goal: the four message types, the version negotiation and the delta
+  code that the relay, the hub and the fleet UI share.
+- Branch: `feature/net-messages`. Depends on: S03, S04, S13. Size: L.
+- Touches: `sockowl-proto/src/net.rs`, `sockowl-proto/src/delta.rs`,
+  `sockowl-proto/src/hello.rs` (new); `sockowl-proto/Cargo.toml`
+  (`zstd`).
+- Tasks:
+  - `HostToHub` (snapshot, delta, log events, usage, problem reports,
+    acks, state statements), `HubToHost` (signed requests, manifest
+    data, beacons), `UiToHub`, `HubToUi`. The hub can decode only
+    `HostToHub` from a host.
+  - Hello: per type, the highest version it can read and write, bound
+    to the Noise handshake hash. The sender writes `min(own, peer)`.
+  - Deltas against the last sent snapshot; a full snapshot after a
+    connect and after a sequence gap. Rules, asks, alerts and listeners
+    every second, flows every 5 s (setting).
+  - Compression: only the number part with `zstd`. Strings go in a
+    string table, sent once and then only as additions.
+  - `Problem` type (red, yellow, grey) used by all later steps.
+  - Times as ages; the receiver stamps its own time.
+- Tests and acceptance: delta round trip gives the same snapshot as the
+  full one; a forced downgrade in the hello fails the handshake-hash
+  check; golden files per message type; fuzz targets for the snapshot
+  and delta decoders; no string is compressed (test with a chosen DNS
+  name next to a command line).
+- Proto and versions: `sockowl/net/host-to-hub` v1, `hub-to-host` v1,
+  `ui-to-hub` v1, `hub-to-ui` v1, `sockowl/net/hello` v1.
+  - Framing: each Noise message carries one or more length-prefixed
+    CBOR envelopes (4-byte big-endian length, then the deterministic
+    CBOR envelope). No JSON on the network. The local unix socket keeps
+    JSON lines; the relay converts.
+- Risks: the length prefix is checked against the frame limit before any
+  byte is decoded.
+
+### S15 – Keys and the static genesis manifest (`fleet init`)
+
+- Goal: `sockowl fleet init --members <file>` makes all keys and one
+  signed genesis manifest that cannot change.
+- Branch: `feature/fleet-init`. Depends on: S05, S06. Size: M.
+- Touches: `sockowl-fleet/src/manifest.rs`, `sockowl-fleet/src/keys.rs`
+  (new); `sockowl/src/main.rs` (subcommand `fleet`), new
+  `sockowl/src/fleet_cli.rs`.
+- Tasks:
+  - Manifest member entry with the full schema of the design (name,
+    kind, keys, role, `capture` right, binding, valid until, aggregator
+    fields, hub addresses up to 3 as IP addresses, hub key, recovery
+    public key). Unused fields stay empty in phase 1.
+  - Genesis: one version signed with `sockowl/manifest/v1`. Its hash is
+    the fleet fingerprint.
+  - Key generation for every key in the key table, with the paths and
+    modes of the design. The recovery key is printed or exported once.
+- Tests and acceptance: golden file of a genesis with fixed keys; init
+  twice refuses to overwrite keys; key modes checked.
+- Proto and versions: `sockowl/manifest/v1` with the member entry v1.
+- Risks: the member entry is in a forever stream. Review the field list
+  against the whole of phase 1b before merge, so v1 does not need an
+  upcaster right away.
+
+### S16 – `sockowld` fleet requests and the relay peer uid
+
+- Goal: `sockowld` verifies manifest data itself and serves the verified
+  head, without any network code.
+- Branch: `feature/daemon-fleet`. Depends on: S10, S15. Size: M.
+- Touches: `sockowl/src/daemon.rs` (`allowed`, `peer_cred`,
+  `MAX_CLIENTS`), `sockowl/src/bin/sockowld.rs`, new
+  `sockowl/src/fleet.rs`, `sockowl/src/monitor/ruleset.rs`,
+  `sockowl/Cargo.toml` (feature `fleet`), `sockowl-proto/src/local.rs`.
+- Tasks:
+  - `allowed()` checks the peer uid `sockowl-relay` first, then
+    `sockowl-aggregator`, then the group. The relay may send read
+    requests, manifest data and (from S23) signed writes only. The
+    aggregator may only read the verified head.
+  - Requests `DeliverManifest(bytes)` and `ReadVerifiedHead`.
+  - Store under `/var/lib/sockowl/fleet/` (root, 0700). Root never reads
+    a file the relay owns.
+  - Build the S10 fleet guard entries from the verified head.
+  - Set `IPAddressAllow` of `sockowl-relay.service` as a runtime
+    property over the systemd D-Bus API (`SetUnitProperties` with
+    runtime true), at start and when the addresses change. No file in
+    `/run/systemd/system`, no `daemon-reload`, no relay restart. The
+    relay unit (`dist/sockowl-relay.service`) has `IPAddressDeny=any`
+    and `After=sockowld.service`. Test: the property is set again after
+    a `sockowld` restart; a hub move changes it without a relay restart.
+- Tests and acceptance: the relay uid cannot send `AddRules`; a manifest
+  with a bad signature is not stored and makes no guard entry; a test
+  checks that `sockowld` has no listening TCP or UDP socket; a machine
+  without fleet config starts as today.
+- Proto and versions: `sockowl/local/request` v3; `proto::VERSION` 18.
+- Risks: root parses manifest bytes. Strict limits from S01 and a fuzz
+  target for the manifest decoder.
+
+### S17 – `sockowl-relay`
+
+- Goal: the process that reads the local daemon and talks to the hub.
+- Branch: `feature/relay`. Depends on: S14, S16. Size: M.
+- Touches: new `sockowl-relay/Cargo.toml`, `sockowl-relay/src/main.rs`;
+  `dist/sockowl-relay.service` (new); root `Cargo.toml`.
+- Tasks:
+  - Reads the verified head from `sockowld`, dials the hub addresses in
+    order, keeps one long-lived session with keepalive.
+  - Reads full snapshots and log events as a normal client (one of the
+    16 `MAX_CLIENTS`), computes deltas, sends at the steady rate.
+  - Passes received manifest data to `sockowld` as bytes. Parses only
+    handshake bytes before the handshake has proved the peer.
+  - Unit: own user `sockowl-relay`, `ProtectSystem=strict`, no
+    capabilities, Noise key via `LoadCredential=`. Off until the host
+    has a fleet config.
+- Tests and acceptance: in the harness, a relay connects to a stub
+  responder; restart of `sockowld` reconnects; no write passes yet.
+- Proto and versions: uses S14 types.
+- Risks: memory and CPU budget (1 % of one core, 30 MB). Measure in S19.
+
+### S18 – Minimal `sockowl-hub` with its store
+
+- Goal: the minimal hub of phase 1: accept sessions, check keys, keep
+  the head and pass data to UIs.
+- Branch: `feature/minimal-hub`. Depends on: S14, S15. Size: L.
+- Touches: new `sockowl-hub/Cargo.toml`, `sockowl-hub/src/main.rs`,
+  `sockowl-hub/src/store.rs`, `sockowl-hub/src/sessions.rs`,
+  `sockowl-hub/src/metrics.rs`; `sockowl-fleet/src/store.rs` (new;
+  `fjall`, `chacha20poly1305`); `dist/sockowl-hub.service`; root
+  `Cargo.toml`; `sockowl/src/fleet_cli.rs` (`fleet status`).
+- Tasks:
+  - Accept relay and UI sessions on TCP 7466 and on a unix socket for
+    local UIs (same Noise session on top). Check each key against the
+    manifest.
+  - Forward per-host deltas to subscribed UIs (`HubToUi`).
+  - Event store `sockowl-fleet/src/store.rs` on `fjall` (design
+    "Storage"), shared with the host ledger of S21: one partition per
+    stream kind, key = stream id + big-endian `u64` `seq`, value = the
+    CBOR envelope. On the hub each value is encrypted with
+    XChaCha20-Poly1305 (`chacha20poly1305::XChaCha20Poly1305`, random
+    192-bit nonce in front) with the subkey `sockowl hub store v1`
+    derived (BLAKE3 `derive_key`) from the hub disk key (Argon2id
+    passphrase or a plain file on LUKS). The model MAC key is a second
+    subkey, never the store key. Writes in batches, one
+    `PersistMode::SyncAll` commit per batch.
+  - Run the storage benchmark again with XChaCha20-Poly1305 and record
+    the numbers in the design ("Storage benchmark").
+  - Hub store: manifest chain, last TAI64N per member, last state
+    statement and beacon counter per member, open proposals (empty in
+    phase 1). No host data.
+  - Fleet metrics of the design; `sockowl fleet status` prints them.
+  - Runs as user `sockowl-hub`, no root.
+- Tests and acceptance: proposals, heads and timestamps survive a hub
+  restart; a key not in the manifest is refused; a value with a changed
+  byte fails its tag and is a red problem; a stored key with a wrong
+  format is refused.
+- Proto and versions: uses S14 types.
+- Risks: the hub decodes data from every host. Limits and fuzz targets
+  from S14 apply; `cargo fuzz` runs on each PR from S19.
+
+### S19 – Phase 1 acceptance, packaging and CI
+
+- Goal: the phase 1 acceptance of the design passes in the harness, and
+  the new parts build and package.
+- Branch: `feature/phase1-accept`. Depends on: S11, S17, S18. Size: M.
+- Touches: `sockowl-harness/tests/phase1.rs`; `.github/workflows/ci.yml`,
+  `.github/workflows/release.yml`; `packaging/`, `dist/`; `README.md`
+  (phase 0 SSH section).
+- Tasks:
+  - Harness tests for every phase 1 criterion: snapshots pass between
+    namespaces with the static genesis; replayed message 1 is refused,
+    also after a hub restart; `sockowld` has no listening socket; fleet
+    guard entries keep the session up with a deny-all rule and ask mode;
+    an inbound SYN from `hub_ip:7466` to port 8080 is denied; the relay
+    gets no group rights on the socket; the hub keeps its store over a
+    restart.
+  - Budgets: an idle host sends at most 1.5 KB/s; the relay uses at most
+    1 % of one core and 30 MB.
+  - CI: `cargo fuzz` targets for a short time per PR, `cargo audit`,
+    arm64 build with the new crates (`snow`, `ed25519-dalek`, `argon2`,
+    `zstd`).
+  - Packaging: new system users, units, `/etc/sockowl/fleet/`,
+    `/var/lib/sockowl/fleet`, in a separate package or optional part.
+  - README: phase 0 (SSH) as the supported way until phase 2.
+- Tests and acceptance: as above.
+- Proto and versions: none new.
+- Risks: live root check of the guard entries with deny-all and ask
+  mode on a real machine.
+
+## Phase 1b – Fleet trust
+
+The first steps (S20 to S28) give a fleet with one controller. It needs
+none of the contest rules. S29 to S35 add more controllers and the rest.
+
+### S20 – Manifest chain and the version floor
+
+- Goal: the manifest becomes a hash chain that only grows.
+- Branch: `feature/manifest-chain`. Depends on: S19. Size: M.
+- Touches: `sockowl-fleet/src/manifest.rs`, `sockowl-fleet/src/chain.rs`
+  (new); `sockowl/src/fleet.rs`; `sockowl-hub/src/store.rs`.
+- Tasks:
+  - Version number and parent hash; refuse a version that does not
+    extend the head, and one whose signatures do not meet the rules of
+    its parent.
+  - Field `floor` per type; a lower floor is refused; a member below the
+    floor is "outdated" and read-only for that type.
+  - Member state machine (S06 table) drives member entries.
+  - The hub distributes new versions; `sockowld` stores only verified
+    ones and updates the guard entries.
+- Tests and acceptance: rollback refused; a second chain refused; a
+  lower floor refused; a gap in the stream is filled before anything is
+  applied; golden files of a 3-version chain.
+- Proto and versions: manifest change events under `sockowl/manifest/v1`
+  (diff types: member-added, member-changed, floor-raised).
+- Risks: the chain is forever. Every decoder and upcaster stays in every
+  build.
+
+### S21 – Host ledger, revision and replay
+
+- Goal: every rule change on a fleet host is a signed event in
+  `ledger/<host>`, and the rule set is the fold of it.
+- Branch: `feature/host-ledger`. Depends on: S07, S08, S20. Size: L.
+- Touches: new `sockowl/src/ledger.rs`, `sockowl/src/ledgerkey.rs`,
+  `dist/sockowld-fleet.conf`; `sockowl/src/fleet_cli.rs` (drop-in and
+  restart at `fleet init`); `sockowl/src/monitor/ruleset.rs`,
+  `sockowl/src/rulefile.rs`, `sockowl/src/profile.rs`,
+  `sockowl/src/learn.rs`, `sockowl/src/monitor/asks.rs`,
+  `sockowl-proto/src/ledger.rs` (new).
+- Tasks:
+  - Event types `sockowl/ledger/rule-added`, `rule-removed`,
+    `rule-changed`, `default-set`, `limit-set`, `rules-replaced`,
+    `baseline-accepted`, each with class (`control`, `local`, `file`,
+    `auto`), origin, and the rule before and after; signed with the host
+    key (`sockowl/ledger/v1`), hash chained. Stored with the S18 event
+    store in a fjall directory `/var/lib/sockowl/fleet/ledger/` (root
+    0700), same keys and CBOR envelopes as the hub, values signed and
+    encrypted with XChaCha20-Poly1305 per value (as on the hub) with the
+    subkey `sockowl host ledger v1` of the host ledger key; other host
+    fleet stores use their own subkeys. One `SyncAll` commit per append,
+    before the flip.
+  - Host ledger key (`sockowl/src/ledgerkey.rs`, new): `sockowld` makes
+    32 random bytes on a fleet host only when `ledger.cred` does not
+    exist and every fleet store is empty (genesis hosts from S15 and
+    joined hosts from S27 alike); an existing credential is never
+    written over. TPM2
+    check by `sockowld` itself: `/sys/class/tpm/tpm0/tpm_version_major`
+    is `2` and `/dev/tpmrm0` exists. Seal with
+    `systemd-creds encrypt --name=sockowl-ledger --with-key=host+tpm2 --tpm2-pcrs= --tpm2-public-key= --tpm2-public-key-pcrs= - /etc/sockowl/fleet/ledger.cred`
+    (root 0600) on a TPM2 host, `--with-key=host` otherwise; never
+    `auto`, no fallback from `host+tpm2` to `host`, and the UI shows the
+    source. It never makes a new key while the ledger directory holds
+    data.
+  - At each start `sockowld` runs
+    `systemd-creds decrypt --name=sockowl-ledger /etc/sockowl/fleet/ledger.cred -`
+    and reads the key from the pipe into `mlock`ed memory that is zeroed
+    on drop; a failed decrypt is retried 5 times within 30 s before
+    the red problem. No `LoadCredentialEncrypted=` in the unit, so a bad
+    credential never stops `sockowld`.
+  - `dist/sockowld-fleet.conf`: the drop-in for `sockowld` on fleet
+    hosts: `PrivateDevices=no`, `DevicePolicy=closed`,
+    `DeviceAllow=/dev/tpmrm0 rw`, `Wants=`/`After=tpm2.target`,
+    `SupplementaryGroups=` with the group of `/dev/tpmrm0` if it is not
+    `root` (`fleet init`/`join` read it from the node),
+    `ExecStartPre=-+/usr/bin/systemd-creds setup` (the `-` keeps
+    `sockowld` starting when the step fails). `fleet init` (S15) and
+    `fleet join` (S27)
+    write it, run `systemctl daemon-reload`, restart `sockowld` with
+    kept rules, and only then ask it to open the fleet stores, so the
+    first key is made inside the fleet sandbox.
+  - Local request `RestartKeepRules` (uid 0 only): `sockowld` exits as
+    after a crash, pins and rules stay, exit code 75, and
+    `Restart=on-failure` starts it again. The fleet CLI never uses a
+    plain `systemctl restart`. Test: during the restart the kernel
+    table stays in force (live root check).
+  - A ledger that cannot be opened is a red problem; `sockowld` keeps
+    running as a local firewall (kernel table, `rules.toml`, ask mode,
+    UI) and refuses fleet writes. With systemd older than 252 (no
+    `--tpm2-public-key` options) the fleet part does not start.
+  - On a fleet host `rules.toml`, the profile files and the
+    active-profile file are written with mode 0600, and so are the
+    connection log, `usage.json`, `devices.json`, `host-addrs.json` and
+    `countries.json` (the UI reads logs and usage over the socket since
+    S07; the GeoIP files stay 0644).
+  - Live checks: on a TPM2 host the first `fleet init` or `fleet join`
+    gives a `host+tpm2` credential, on Arch, Debian and Fedora (TPM node
+    owner and group differ); the key opens on the next boot; with the TPM hidden the key is not
+    made and a red problem shows; with `systemd-creds setup` failing,
+    `sockowld` still starts.
+  - Revision: counter of non-`auto` entries plus the hash of
+    (`rules`, `default`, `limits`) as deterministic CBOR. Profiles count:
+    `LoadProfile` raises the counter. Every snapshot carries the
+    revision.
+  - `auto` only for the end of a timed rule and a blocklist reload.
+  - A `rules.toml` edit outside sockowl is found on start, on reload and
+    by a file watch, and logged as `file` with the diff.
+  - On start: replay the ledger and rebuild the kernel table from it.
+  - Only on hosts with a fleet config. A machine without it keeps
+    `rules.toml` as its only truth.
+- Tests and acceptance: replaying a ledger gives the host's rule-set
+  hash; the end of a timed rule raises no counter; a learned rule and a
+  local ask answer are `local` entries; invariant 4 on the ledger; no
+  rule text, exe path or address appears in plain in the ledger files
+  (grep the fjall directory in a test); a wrong key or a changed value
+  is a red problem, never a panic; with a missing or broken credential
+  `sockowld` starts, the UI and ask mode work, and fleet writes are
+  refused; a ledger directory with data and no key never gets a new key;
+  `rules.toml` on a fleet host is 0600.
+- Proto and versions: the ledger event types v1, golden file per type.
+- Risks: two truths (`rules.toml` and the ledger) on a fleet host. The
+  ledger wins; the file is written from the fold in step 6 (Saved) of
+  the write transaction, and a file that equals the fold of the revision
+  in its first line is never drift (crash between steps 5 and 6, or
+  sockowld's own write seen by the file watch).
+
+### S22 – Write transaction with the prepared half, crash tests
+
+- Goal: the six-step write transaction, with the lock held only for one
+  compare, one append and one `fsync`.
+- Branch: `feature/write-tx`. Depends on: S21. Size: M.
+- Touches: `sockowl/src/probe.rs` (`Kernel::set_rules`, the table halves
+  and `CFG_ACTIVE`), `sockowl/src/monitor/ruleset.rs`,
+  `sockowl/src/ledger.rs`, `sockowl/src/monitor/tests.rs`.
+- Tasks:
+  - Split `set_rules` into `build` (the table in memory, checked),
+    `write_inactive` and `flip` (write `CFG_ACTIVE`).
+  - Transaction steps driven by the S06 write-transaction table:
+    Received, Verified, Prepared (table in memory only), Committed
+    (lock, compare `base_rev`, append, `fsync`), Applied (write the
+    inactive half, flip, unlock), Saved (`rules.toml` from the fold,
+    temp file and rename, first line with revision and hash), Acked.
+  - Every rule change (fleet, local UI, learn mode, timers, blocklist
+    reload) takes the same lock, so no two changes write the inactive
+    half one after the other.
+  - A conflict at step 4 unlocks and throws the table in memory away.
+  - Test hooks that stop the daemon at each step.
+- Tests and acceptance: crash test: kill `sockowld` at each step; after
+  restart invariant 5 holds (live kernel table equals the fold); no lock
+  is held across a network call (invariant 8, by structure: the lock
+  type is not `Send` across an `await` or a socket call).
+- Proto and versions: none.
+- Tests and acceptance (more): two writes prepared at the same time
+  give one applied and one conflict, and the live kernel table equals
+  the ledger fold after both.
+- Risks: `probe.rs` waits a grace time (`FLIP_GRACE`, 20 ms) after a
+  flip before the old half is written again. The check is made inside
+  the lock, right before `write_inactive`, because another transaction
+  may flip between an earlier wait and the lock; the wait is at most
+  20 ms, so the window stays short. A failed map write moves the
+  transaction to Stuck (retry from the fold, red problem, new writes
+  refused); test it with an injected map error. Live root check of the flip under traffic.
+
+### S23 – Signed writes: checks, classes, content binding
+
+- Goal: `sockowld` accepts writes from the fleet only with a valid
+  signature, in the right class, bound to content.
+- Branch: `feature/signed-writes`. Depends on: S09, S22. Size: L.
+- Touches: `sockowl-fleet/src/write.rs` (new), `sockowl/src/fleet.rs`,
+  `sockowl/src/daemon.rs`, `sockowl-hub/src/sessions.rs`,
+  `sockowl-proto/src/net.rs`.
+- Tasks:
+  - Write map `{ctx, fleet, host, base_rev, head, issued_at, nonce,
+    expiry, request}` under `sockowl/write/v1`.
+  - The 11 checks of the design, in order (signature, active controller
+    and `capture` right, host id, times, nonce since start, head, beacon
+    (from S25; until then a stub that refuses), class, content binding,
+    rate limit, `base_rev`).
+  - Class allowlist: narrowing writes need the request key only;
+    everything else needs the controller key too. The class is decided
+    by the variant and by the resulting rule diff.
+  - `StartCapture`, `CheckPorts`, `ScanDevices` and `WakeDevice` become
+    write-class.
+  - A read-only host still accepts narrowing writes and every removal.
+  - The hub checks the signature and role first, then forwards; the
+    relay passes the write unchanged.
+- Tests and acceptance: classification test over every `Request`
+  variant and every kind of resulting diff; unsigned or wrongly signed
+  writes are refused; a non-narrowing write without the controller key
+  is refused; a write replayed after a daemon restart is refused; the
+  rate limit holds.
+- Proto and versions: `sockowl/write/v1`; `sockowl/net/hub-to-host` v2
+  if the write wrapper changes the message.
+- Risks: the classification is the core of the security model. Ask for
+  a review by a second person.
+
+### S24 – `base_rev`, ack, conflict, new requests, `fleet write`
+
+- Goal: optimistic concurrency per host, and a way for a controller to
+  send writes before the multi-host UI exists.
+- Branch: `feature/write-conflicts`. Depends on: S23. Size: M.
+- Touches: `sockowl/src/fleet.rs`, `sockowl/src/ledger.rs`,
+  `sockowl/src/fleet_cli.rs`, `sockowl/src/monitor/asks.rs`,
+  `sockowl-proto/src/local.rs`, `sockowl-proto/src/net.rs`.
+- Tasks:
+  - Signed `applied` ack (`sockowl/ack/v1`) with the new revision;
+    signed `conflict` (`sockowl/conflict/v1`) with the full rule set and
+    the ledger entries since `base_rev`.
+  - New requests `ReplaceRules { base_rev, rules }` and
+    `AcceptBaseline { rev }`. A timed rule in the new set keeps its end
+    time.
+  - Ask answers from controllers: the first valid answer wins, the
+    others get `conflict` with the answer and the rule it made.
+  - `sockowl fleet write --host <name> ...` signs and sends one write
+    through the hub, with the passphrase prompt that shows the decoded
+    content.
+- Tests and acceptance: two controllers on the same `base_rev` give one
+  `applied` and one `conflict`; two answers to one ask: the first wins.
+- Proto and versions: `sockowl/ack/v1`, `sockowl/conflict/v1`;
+  `sockowl/local/request` v4.
+- Risks: the CLI is a stop-gap until S40. Keep it small.
+
+### S25 – State statements, head beacons, head lag
+
+- Goal: hosts state their revision and head; controllers prove they are
+  alive and current.
+- Branch: `feature/head-beacons`. Depends on: S23. Size: M.
+- Touches: `sockowl/src/fleet.rs`, `sockowl-fleet/src/statement.rs`
+  (new), `sockowl-hub/src/sessions.rs`, `sockowl/src/fleet_cli.rs`.
+- Tasks:
+  - State statement (`sockowl/state/v1`) about once a minute and after
+    every change, with a counter that never goes down (stored).
+  - Head beacon (`sockowl/beacon/v1`) once a minute from a running
+    controller client; the hub forwards it to every host.
+  - A newer head in a beacon or a write makes the host fetch it first.
+  - Check 7 of the signed writes: no beacon of an active controller for
+    10 minutes refuses writes.
+  - Head lag over 5 minutes is a yellow problem.
+- Tests and acceptance: a write with a stale head is refused; a write
+  without a beacon for 10 minutes is refused; a held-back head shows
+  "head lags".
+- Proto and versions: `sockowl/state/v1`, `sockowl/beacon/v1`.
+- Risks: time values are settings (open questions in the design).
+
+### S26 – Drift and baseline
+
+- Goal: local changes on a fleet host are visible, diffable and need a
+  controller to accept or revert them.
+- Branch: `feature/drift`. Depends on: S24. Size: M.
+- Touches: `sockowl/src/ledger.rs`, `sockowl/src/fleet.rs`,
+  `sockowl/src/fleet_cli.rs` (`fleet diff`), `sockowl-hub/src/sessions.rs`.
+- Tasks:
+  - Signed baseline (`sockowl/baseline/v1`); an applied controller
+    write moves the baseline in the same ledger entry.
+  - Drift = `local` or `file` entries after the baseline. Yellow problem
+    with count, user and time.
+  - `sockowl fleet diff <host>`: every change against the baseline, with
+    who, when and how; `auto` changes in grey.
+  - Accept on the controller's own machine over the local socket, with
+    the controller key, without check 7.
+- Tests and acceptance: a `rules.toml` edit, a local ask answer and a
+  learned rule show as drift with a diff; `AcceptBaseline` raises the
+  counter; a revert signed on the old state gets a conflict.
+- Proto and versions: `sockowl/baseline/v1`.
+- Risks: none beyond S21.
+
+### S27 – Registration: invite, join, code comparison
+
+- Goal: a new machine joins with a one-time token and a code that the
+  controller compares.
+- Branch: `feature/registration`. Depends on: S20. Size: L.
+- Touches: `sockowl-fleet/src/join.rs`, `sockowl-fleet/src/words.rs`
+  (new, 2048-word list); `sockowl/src/fleet_cli.rs` (`invite`, `join`);
+  `sockowl/src/fleet.rs` (temporary join guard entry);
+  `sockowl-hub/src/sessions.rs`.
+- Tasks:
+  - `fleet invite <name>`: token `fleet_fp:hub_noise_pub:secret`,
+    15 minutes, one use.
+  - `fleet join <hub-addr>`: token on stdin only; makes keys; pins the
+    fingerprint; `sockowld` adds a temporary `DIR_OUT` guard entry for
+    15 minutes.
+  - Join request (`sockowl/join/v1`) after message 2, with a token proof
+    bound to the handshake hash. The hub accepts an unknown initiator
+    key only while an invitation is open, and only for join messages.
+  - Commit-then-reveal nonces; code of 6 words (66 bits) from
+    H(fleet fingerprint, the new public keys, both nonces). The
+    controller computes the code from the keys it signs.
+  - With one controller: the controller signs the new member; the hub
+    builds the next manifest version.
+- Tests and acceptance: a hub that swaps keys gives a different code;
+  an expired or used token is refused; the join guard entry is removed
+  after the join or after 15 minutes; adding a host takes at most 4
+  actions.
+- Proto and versions: `sockowl/join/v1`, manifest diff member-added v1.
+- Risks: the token secret must never reach argv, logs or the shell
+  history.
+
+### S28 – Binding, re-registration, member states, problems
+
+- Goal: changed machines must register again; every member state and
+  problem is visible.
+- Branch: `feature/rebinding`. Depends on: S27. Size: M.
+- Touches: `sockowl-fleet/src/binding.rs` (new), `sockowl/src/fleet.rs`,
+  `sockowl-hub/src/sessions.rs`, `sockowl/src/fleet_cli.rs`;
+  `sockowl/Cargo.toml` (feature `fleet` on by default).
+- Tasks:
+  - `file` binding level and fingerprint. A changed binding or keys used
+    from elsewhere: re-register or controller confirmation.
+  - Suspicion counted only after key confirmation.
+  - Member states and colors of the design table; "sleeping" is grey.
+  - Problems are shown, never fixed in silence: a problem list in
+    `fleet status`.
+- Tests and acceptance: a forged message 1 never suspends a member; a
+  sleeping laptop raises no alert.
+- Proto and versions: problem types v1.
+- Risks: the `fleet` feature on by default: check that a machine without
+  fleet config starts no relay and opens no port (S19 test again).
+
+### S29 – Proposals, signatures and local approvals
+
+- Goal: manifest changes for more than one controller.
+- Branch: `feature/proposals`. Depends on: S28. Size: L.
+- Touches: `sockowl-fleet/src/proposal.rs` (new),
+  `sockowl-hub/src/store.rs`, `sockowl-hub/src/sessions.rs`,
+  `sockowl/src/fleet.rs`, `sockowl/src/fleet_cli.rs` (`approve`).
+- Tasks:
+  - Proposal `{ctx, fleet, id, expiry, pre, diff}`; Proposal state
+    machine (Draft to Applied, Rebased, Expired, Refused).
+  - Rebase keeps signatures only while the preconditions hold.
+  - Changes that give rights need all active controllers.
+  - Local person on every host (`sockowl fleet approve`, uid 0 at a TTY,
+    `sockowl/approval/v1`) only for: adding a controller or a forwarder,
+    a hub key move, a controller removal with 2 controllers, recovery.
+  - Proposal expiry 7 days; a host without answer red after 7 days.
+  - Different orders on the same parent are not a fork: apply in
+    proposal id order.
+- Tests and acceptance: rebase keeps signatures only while the
+  preconditions hold; a proposal expires after 7 days; a host without
+  answer is red after 7 days; different orders are not a fork.
+- Proto and versions: proposal and approval types v1.
+- Risks: the UI must refuse to sign a change that conflicts with a
+  pending change of the same controller (prepares S32).
+
+### S30 – Liveness, dormancy, member expiry and renewal
+
+- Goal: controllers do not expire but go dormant; other members expire
+  and are renewed in a weekly batch.
+- Branch: `feature/dormancy`. Depends on: S29. Size: M.
+- Touches: `sockowl-fleet/src/alive.rs` (new), `sockowl/src/fleet.rs`,
+  `sockowl/src/fleet_cli.rs`, `sockowl-hub/src/sessions.rs`.
+- Tasks:
+  - Liveness attestation (`sockowl/alive/v1`) at least every 30 days;
+    prompt from day 21.
+  - Dormant after 30 days: hosts enforce it themselves; signatures,
+    writes and votes refused; does not count.
+  - Reactivation within 180 days: sync, new keys, binding check, all
+    active controllers with a code comparison. After 180 days: a new
+    controller.
+  - Hosts and users without `control` expire after 90 days; weekly
+    renewal batch with one passphrase per controller.
+  - Clock problem: fail closed for time rules.
+- Tests and acceptance: no attestation for 30 days gives dormant and
+  refused signatures (harness clock skew); reactivation needs new keys;
+  the weekly routine takes at most 1 action per controller.
+- Proto and versions: `sockowl/alive/v1`, manifest diff renewal v1.
+- Risks: clock skew tests depend on the S11 test clock.
+
+### S31 – Suspension, removal, objection, frozen removal format
+
+- Goal: controllers and members can be suspended and removed safely,
+  also on hosts that cannot read a newer version.
+- Branch: `feature/suspension`. Depends on: S30. Size: L.
+- Touches: `sockowl-fleet/src/remove.rs`, `sockowl-fleet/src/suspend.rs`
+  (new), `sockowl/src/fleet.rs`, `sockowl-hub/src/sessions.rs`.
+- Tasks:
+  - Controller state machine: suspension (48 h by the host clock),
+    objection (suspends both, only recovery settles it), removal after
+    at least 24 h of suspension by all controllers except the target,
+    one active suspension per controller, 7-day cool-down per target.
+  - A controller can always remove itself; the last controller never.
+  - Removing an ordinary member: one controller, undo for 24 h.
+  - Frozen format `sockowl/remove/v1` that every build reads.
+  - A host that cannot decode a version and has no frozen removal is red
+    and freezes.
+- Tests and acceptance: removing the last controller is refused;
+  removing before 24 h of suspension is refused; an objection suspends
+  both; a suspension ends after 48 h; the cool-down holds; with 2
+  controllers a removal waits for every host; a host that cannot read a
+  newer version applies a removal in the frozen format.
+- Proto and versions: `sockowl/remove/v1` (frozen forever).
+- Risks: the frozen format can never change. Review it with S35 in mind.
+
+### S32 – Forks, equivocation and resolution
+
+- Goal: conflicting fully signed versions freeze members until a
+  resolution.
+- Branch: `feature/forks`. Depends on: S31. Size: M.
+- Touches: `sockowl-fleet/src/fork.rs` (new), `sockowl-fleet/src/chain.rs`,
+  `sockowl/src/fleet.rs`.
+- Tasks:
+  - Detect a fork: two fully signed versions on one parent whose
+    preconditions conflict. Freeze with a red problem and both versions
+    as proof.
+  - While frozen: apply suspensions and removals of non-controllers from
+    both branches; suspend instead of removing controller targets;
+    accept only a resolution or a recovery.
+  - Equivocation proof suspends the signer everywhere.
+  - Resolution signed by every active controller of the common parent,
+    except the excluded ones.
+- Tests and acceptance: conflicting versions freeze members; an
+  equivocation proof suspends the signer; a frozen member suspends
+  controller-removal targets instead of removing them.
+- Proto and versions: resolution and equivocation proof types v1.
+- Risks: complex. The S35 model check is the main proof.
+
+### S33 – Epoch keys and ledger copies on controllers
+
+- Goal: every controller holds a copy of the ledger that only active
+  controllers of the epoch can read.
+- Branch: `feature/epoch-keys`. Depends on: S30. Size: M.
+- Touches: `sockowl-fleet/src/epoch.rs` (new), `sockowl-hub/src/store.rs`,
+  `sockowl/src/fleet_cli.rs` (`fleet sync`).
+- Tasks:
+  - A new epoch at each change of the set of reading controllers.
+  - The hub writes ledger copies encrypted with the epoch key; the epoch
+    key is wrapped with HPKE for each active controller's data key.
+  - `sockowl fleet sync` fetches and checks the copies (hash chain,
+    signatures).
+- Tests and acceptance: a removed or dormant controller cannot read
+  ledger copies of a later epoch.
+- Proto and versions: epoch key wrap v1, ledger copy v1.
+- Risks: the HPKE crate is new; add it to the `cargo audit` list.
+
+### S34 – Recovery and out-of-band delivery
+
+- Goal: a way back when the controllers are lost, and a way to bring
+  signed changes over SSH.
+- Branch: `feature/recovery`. Depends on: S32. Size: L.
+- Touches: `sockowl-fleet/src/recovery.rs` (new), `sockowl/src/fleet.rs`,
+  `sockowl/src/fleet_cli.rs` (`recover`, `apply --file`,
+  `approve --file`, `leave`), `sockowl-hub/src/store.rs`.
+- Tasks:
+  - Recovery state machine: Started, Waiting (72 h), Vetoed, Applied.
+    Shown red to everyone; every active controller can veto. Hosts that
+    do not confirm are left out and join again. Recovery outranks the
+    fork rules.
+  - Yearly test and rotation of the recovery key.
+  - `fleet apply --file` and `fleet approve --file` for a local person.
+  - `fleet leave` is a local request to `sockowld` (uid 0 only). In
+    one step `sockowld` closes every fleet store, zeroes the ledger key
+    in memory, removes the guard entries and the relay address filter,
+    and moves the whole `/var/lib/sockowl/fleet/` to
+    `/var/lib/sockowl/fleet.lost-<time>/`. The CLI then removes the whole
+    `/etc/sockowl/fleet/` (host key, relay Noise key, `ledger.cred`,
+    fleet config), stops and disables `sockowl-relay`, removes the fleet
+    drop-in, runs `systemctl daemon-reload` and restarts `sockowld` with
+    kept rules and today's sandbox. `fleet join` refuses to run while
+    `/etc/sockowl/fleet/` exists and always makes new keys. If `sockowld` does not run, the CLI does the store
+    part itself while it holds the fjall directory lock. The next
+    `fleet join` is a new membership with new host keys and empty
+    stores. Tests: leave then join after a changed key opens fresh stores
+    without a red problem (ledger, projections, state-statement counter,
+    seen beacons); leave while `sockowld` runs leaves no open handle on
+    `fleet.lost-*`; after leave the unit has no fleet drop-in.
+  - Hub move by a manifest change with up to 3 hub addresses.
+- Tests and acceptance: a veto stops recovery; without veto it applies
+  after 72 h on confirmed hosts; unconfirmed hosts are left out;
+  `fleet apply --file` delivers a hub move; a recovery ends within 72 h
+  plus the deadline (invariant 6).
+- Proto and versions: recovery and veto types under `sockowl/manifest/v1`.
+- Risks: the accepted limit of the design (a hostile last controller can
+  veto every recovery) stays; `fleet leave` is the way out.
+
+### S35 – Model check and phase 1b acceptance
+
+- Goal: proof that the fleet protocol keeps its invariants, and every
+  phase 1b criterion passes.
+- Branch: `feature/model-check`. Depends on: S33, S34. Size: M.
+- Touches: new `sockowl-fleet/tests/model.rs` (`stateright` as a dev
+  dependency); `sockowl-harness/tests/phase1b.rs`.
+- Tasks:
+  - `stateright` model of suspension, objection, forks, dormancy,
+    recovery, offline hosts and a hostile hub that drops or reorders
+    messages, checked against invariants 1 to 8.
+  - Harness tests for the full 1b acceptance list of the design that are
+    not covered yet, with fault injection and clock skew.
+  - Fleet metrics complete in `fleet status`.
+- Tests and acceptance: the model check finds no counter-example within
+  the set bounds; the whole 1b row of the acceptance table passes.
+- Proto and versions: none new.
+- Risks: state space size. Keep bounds small (2 to 3 controllers, 2
+  hosts) and run longer checks nightly.
+
+## Phase 3 – The hub with history
+
+### S36 – Hub history as fjall projections, retention
+
+- Goal: the hub stores events with a retention time, encrypted at rest,
+  and builds the history view from them.
+- Branch: `feature/hub-history`. Depends on: S35. Size: M.
+- Touches: `sockowl-hub/src/history.rs` (new), `sockowl-hub/src/store.rs`,
+  `sockowl-fleet/src/store.rs`.
+- Tasks:
+  - Telemetry streams (connections, DNS answers, listeners, alerts) in
+    the S18 event store, next to the ledger copies and the manifest.
+    Remote strings as raw bytes. No capture data.
+  - Projections as separate fjall partitions: the history view and the
+    time steps of the fleet graph. Each names the `seq` per stream it
+    includes and can be deleted and built again from the streams.
+  - Keys only from the checked stream id and `seq`; values only as CBOR
+    envelopes that the strict decoder accepted. Retention (default 30
+    days) removes old telemetry keys by range; forever streams are kept.
+- Tests and acceptance: history survives a hub restart; no stored value
+  is readable without the disk key passphrase; a rebuilt projection
+  equals the old one; a write rate of 5 000 events per second in
+  batches of 1000 holds (design "Storage benchmark").
+- Proto and versions: none on the wire.
+- Risks: scans decrypt every value (about 75 % slower than plain).
+  Read the history view from projections, not by scanning streams.
+
+### S37 – History reads, backup and restore, hub budget
+
+- Goal: UIs can read history; backups never roll back the manifest.
+- Branch: `feature/hub-backup`. Depends on: S36. Size: M.
+- Touches: `sockowl-hub/src/history.rs`, `sockowl-hub/src/main.rs`
+  (`backup`, `restore`), `sockowl-proto/src/net.rs`.
+- Tasks:
+  - `UiToHub` read requests for history and diffs.
+  - `sockowl-hub backup` and restore; on restore, the manifest head is
+    taken from the members if it is newer than the backup.
+- Tests and acceptance: backup and restore never roll back the manifest
+  head; the hub uses at most 10 % of one core for 50 hosts (harness).
+- Proto and versions: `sockowl/net/ui-to-hub` v2, `hub-to-ui` v2.
+- Risks: none beyond S36.
+
+## Phase 2 – The UI with many hosts
+
+### S38 – UI session to the hub, one state per host
+
+- Goal: the TUI connects to the hub with a Noise session and keeps one
+  state per host.
+- Branch: `feature/ui-hub-session`. Depends on: S35. Size: M.
+- Touches: `sockowl/src/remote.rs`, `sockowl/src/client.rs`,
+  `sockowl/src/app.rs`, `sockowl/src/tui.rs`, `sockowl/src/main.rs`;
+  `sockowl/Cargo.toml` (`sockowl-transport` for the UI only).
+- Tasks:
+  - `sockowl --hub <addr>` opens a session with the user Noise key.
+  - One `Client` state per host; deltas applied with the S14 delta
+    code. `Client::apply` for the local socket does not change.
+  - A host that goes away shows `offline since 14:02`, or grey when it
+    sleeps.
+- Tests and acceptance: in the harness, the UI state for 3 hosts equals
+  the hosts' own snapshots.
+- Proto and versions: uses `hub-to-ui`.
+- Risks: `sockowld` must never link the transport: a build test checks
+  that the `sockowld` binary has no `snow` symbol.
+
+### S39 – Host column, host filter, ids with a host part
+
+- Goal: merged and single views of many hosts.
+- Branch: `feature/ui-multi-host`. Depends on: S38. Size: M.
+- Touches: `sockowl/src/app.rs` (`RowId`, graph keys),
+  `sockowl/src/ui/tables.rs`, `sockowl/src/ui/mod.rs`,
+  `sockowl/src/graph.rs`, `sockowl/src/rulemenu.rs`,
+  `sockowl/src/ui/logs.rs`.
+- Tasks:
+  - Every row id and graph key gets a host part.
+  - A `host` column when more than one host is shown; filter by host
+    with `H`; total view merges, single view shows one host.
+- Tests and acceptance: the UI shows 3 hosts merged and single; a row
+  selection stays on the same host after an update.
+- Proto and versions: none.
+- Risks: the D3 rule of `REVIEW4.md`: only `Client` writes the graph,
+  `ui` only reads.
+
+### S40 – Signing in the UI, copy rule to all hosts, remote asks
+
+- Goal: controllers change rules on any host from the TUI.
+- Branch: `feature/ui-signing`. Depends on: S39. Size: L.
+- Touches: `sockowl/src/app.rs` (new `Modal` for the passphrase),
+  `sockowl/src/ui/overlays.rs`, `sockowl/src/client.rs`,
+  `sockowl/src/rulemenu.rs`, `sockowl/src/ask.rs`.
+- Tasks:
+  - Passphrase dialog shows the decoded bytes to be signed (host,
+    action, escaped program, address, port, scope), not hub text.
+  - Rules on the host of the selected row; narrowing writes with the
+    request key, others with the controller key.
+  - `copy rule to all hosts`: one passphrase signs the list of write
+    hashes; one write per host with its own `base_rev`; per-host result.
+  - Remote rules are built from raw typed values, not shown text (M11).
+  - Ask prompts from remote hosts, only for controllers, with the host
+    name.
+  - Compare the shown rules with the state statement hash; mismatch is
+    red and blocks signing for that host.
+  - Head beacon and liveness attestation prompts move from the CLI into
+    the UI.
+- Tests and acceptance: `copy rule to all hosts` shows per-host results;
+  the M11 test covers the local and the remote path; the UI flags rules
+  that do not match the state statement.
+- Proto and versions: none new.
+- Risks: the dialog is the only place where a person sees what is
+  signed. Review it.
+
+### S41 – Fleet graph
+
+- Goal: a topology tab of your machines.
+- Branch: `feature/fleet-graph`. Depends on: S39, S37. Size: M.
+- Touches: new `sockowl/src/fleetgraph.rs`; `sockowl/src/graph.rs`,
+  `sockowl/src/ui/charts.rs`, `sockowl/src/app.rs`, `sockowl/src/client.rs`.
+- Tasks:
+  - One node per machine with the color table of "Member states";
+    controller marker; edges between your machines with rate; dashed hub
+    links; one `+n external` node per machine that expands.
+  - Enter on a machine opens its normal views.
+  - Time key over the phase 3 history (last hour, last day).
+- Tests and acceptance: graph colors match the color table, including
+  sleeping and dormant.
+- Proto and versions: none.
+- Risks: reuse the layout code; no new animation code.
+
+### S42 – `sockowl-notify` on the hub, phase 2 acceptance
+
+- Goal: notifications for the fleet, and the phase 2 acceptance.
+- Branch: `feature/notify-hub`. Depends on: S40, S41. Size: S.
+- Touches: `sockowl/src/bin/sockowl-notify.rs`, `sockowl/src/notify.rs`;
+  `sockowl-harness/tests/phase2.rs`.
+- Tasks:
+  - The notifier watches the hub with a user member key: drift, asks,
+    problems.
+  - Escape `<`, `>` and `&`; URLs without a scheme; no actions.
+- Tests and acceptance: the phase 2 row of the acceptance table.
+- Proto and versions: none new.
+- Risks: notification injection; test with markup in a DNS name.
+
+## Phase 3b – Site aggregators
+
+### S43 – `sockowl-aggregator`: admission and channels
+
+- Goal: an aggregator forwards hosts' encrypted sessions without reading
+  them.
+- Branch: `feature/aggregator`. Depends on: S35. Size: L.
+- Touches: new `sockowl-aggregator/Cargo.toml`,
+  `sockowl-aggregator/src/main.rs`; `sockowl-transport/src/channel.rs`
+  (new); `sockowl-hub/src/sessions.rs`; `sockowl/src/daemon.rs`
+  (aggregator uid); `dist/sockowl-aggregator.service`.
+- Tasks:
+  - Admission: a light IK session host to aggregator; the host key must
+    be in the aggregator's host list from the verified head.
+  - Inner host-to-hub sessions on channel numbers inside the outer
+    aggregator-to-hub session. Each channel tagged with the admitted
+    host key.
+  - The hub accepts a channel only if the inner key equals the tag and
+    the manifest lists that host for this aggregator; one channel per
+    host.
+  - Sequence numbers and heartbeat per inner session; delay per inner
+    session measured.
+- Tests and acceptance: an unlisted host is refused by the aggregator;
+  a channel whose inner key differs from its tag is refused; a channel
+  for a host of another aggregator is refused.
+- Proto and versions: channel frame v1, admission message v1.
+- Risks: the aggregator sees sizes and LAN addresses (accepted limit).
+
+### S44 – Aggregators in the manifest, guard, problems, graph
+
+- Goal: aggregators as fleet members with their own rules and display.
+- Branch: `feature/aggregator-fleet`. Depends on: S43, S41. Size: M.
+- Touches: `sockowl-fleet/src/manifest.rs`, `sockowl/src/fleet.rs`,
+  `sockowl/src/monitor/ruleset.rs`, `sockowl-hub/src/sessions.rs`,
+  `sockowl/src/fleetgraph.rs`.
+- Tasks:
+  - Role `forwarder`; per aggregator its hosts, per host its aggregator.
+    Adding an aggregator or moving a host needs all active controllers
+    and a local person on every host.
+  - Guard entries: host `DIR_OUT` to its aggregator; aggregator
+    `DIR_OUT` to the hubs and inbound port 7466.
+  - Problems: one grouped problem `via aggregator-a offline`; red on
+    dropped or reordered messages; yellow on delay over the limit.
+  - Graph: hosts grouped around their aggregator; Enter folds the group.
+- Tests and acceptance: the phase 3b row of the acceptance table, plus
+  the grouped problem.
+- Proto and versions: manifest member entry v2 if fields are added
+  (upcaster from v1).
+- Risks: live root check of the aggregator guard entries.
+
+## Phase 4 – Anomaly detection without AI
+
+### S45 – Findings stream, Anomalies tab, signals 1 to 3
+
+- Goal: the first statistical findings with score, reason and rows.
+- Branch: `feature/anomaly-base`. Depends on: S37. Size: M.
+- Touches: new `sockowl-hub/src/anomaly/mod.rs`,
+  `sockowl-hub/src/anomaly/signals.rs`; `sockowl-proto/src/finding.rs`;
+  new `sockowl/src/ui/anomalies.rs`; `sockowl/src/fleetgraph.rs`.
+- Tasks:
+  - `findings` stream, written by the hub; finding = score, one-sentence
+    reason, rows.
+  - Signals: new destination (with the hub's own `geoip` lookup), new
+    listener, volume (median plus a multiple of the MAD).
+  - Input: connection log events, not flow samples.
+  - Anomalies tab; mark on the graph node; notifier.
+- Tests and acceptance: each signal has a test with recorded data and a
+  reason text.
+- Proto and versions: `sockowl/finding` v1.
+- Risks: a host never sends ASN or country; check it in a test.
+
+### S46 – Signals 4 to 9
+
+- Goal: the rest of the statistical signals.
+- Branch: `feature/anomaly-signals`. Depends on: S45. Size: M.
+- Touches: `sockowl-hub/src/anomaly/signals.rs`.
+- Tasks: beaconing, DNS entropy and failures, program change, time of
+  day, fleet outlier, trust events.
+- Tests and acceptance: each signal has a test with recorded data and a
+  reason text.
+- Proto and versions: none new.
+- Risks: false alarms; measured in S47.
+
+### S47 – `expected` marks and the false-alarm budget
+
+- Goal: controllers can mark findings as expected, and the false-alarm
+  budget is measured.
+- Branch: `feature/expected-marks`. Depends on: S46. Size: M.
+- Touches: `sockowl-hub/src/anomaly/mod.rs`, `sockowl-fleet/src/expected.rs`
+  (new), `sockowl/src/ui/anomalies.rs`; `sockowl-harness/tests/phase4.rs`.
+- Tasks:
+  - `expected` mark (`sockowl/expected/v1`) with the controller key,
+    scoped to one program, one signal and a time span, at most 30 days,
+    logged; the baseline learns it.
+  - Harness with recorded data that measures false alarms per host per
+    day after the cold start.
+- Tests and acceptance: an `expected` mark works only within its scope
+  and ends at its expiry.
+- Proto and versions: `sockowl/expected/v1`.
+- Risks: the corpus for the budget must exist before S48.
+
+## Phase 4b – A small model for anomalies
+
+### S48 – Features, `sockowl-train`, Isolation Forest
+
+- Goal: an Isolation Forest per host in its own sandboxed unit.
+- Branch: `feature/iforest`. Depends on: S47. Size: M.
+- Touches: new `sockowl-train/Cargo.toml`, `sockowl-train/src/main.rs`,
+  `sockowl-train/src/iforest.rs`; `sockowl-hub/src/anomaly/features.rs`
+  (new); `dist/sockowl-train.service`.
+- Tasks:
+  - Feature vectors per program, host and 5-minute window from log
+    events; clamped ranges; NaN and infinity refused and counted; top
+    K = 50 programs plus `other`; cap of windows per host per day.
+  - Trainer gets a read-only feature snapshot over a unix socket; no
+    network; no database access.
+  - Isolation Forest in plain Rust; score as a percentile; reason from
+    the features that isolate first.
+  - Model files with a MAC from a key derived from the hub disk key; no
+    import command. Cold start 21 days.
+- Tests and acceptance: NaN windows are refused; a model with a wrong
+  MAC is not loaded.
+- Proto and versions: model file format v1.
+- Risks: no ML crate; keep the code small and tested.
+
+### S49 – Poisoning defenses and quality harness
+
+- Goal: the model cannot be moved slowly, and its value is measured.
+- Branch: `feature/iforest-quality`. Depends on: S48. Size: M.
+- Touches: `sockowl-train/src/main.rs`, `sockowl-hub/src/anomaly/mod.rs`,
+  `sockowl-fleet/src/model.rs` (new); `sockowl-harness/tests/phase4b.rs`.
+- Tasks:
+  - Train only on windows older than 7 days without open findings;
+    held-out set and frozen reference model from the first 21 days; a
+    large change waits for a controller (`sockowl/model/v1`).
+  - Fleet model with robust statistics and equal shares per host.
+  - Quality harness: corpus of at least 28 days, 5 hosts, 3 kinds, with
+    injected cases.
+- Tests and acceptance: at the shared false-alarm budget, phases 4 and
+  4b together find at least as many cases as phase 4 alone and at least
+  half of the combination cases; a large model change waits for a
+  controller. If this fails, phase 4b does not ship.
+- Proto and versions: `sockowl/model/v1`.
+- Risks: the corpus needs recorded data from real hosts; plan its
+  collection early (from S36 on).
+
+## Phase 5 – AI triage
+
+### S50 – `sockowl-triage` unit
+
+- Goal: an optional local model explains and ranks findings.
+- Branch: `feature/ai-triage`. Depends on: S47. Size: M.
+- Touches: new `sockowl-triage/Cargo.toml`, `sockowl-triage/src/main.rs`;
+  `sockowl-hub/src/triage.rs` (new); `dist/sockowl-triage.service`.
+- Tasks:
+  - Own unit and user, own sandbox; off by default; OpenAI-compatible
+    HTTP endpoint, local by default; the config says that data leaves
+    the machine if another endpoint is set.
+  - Input: one finding with context in marked data fields, with length
+    limits. No tools.
+  - Output cleaned like remote strings; rate limit; cache per finding.
+- Tests and acceptance: model output with escape sequences is shown
+  cleaned; the triage unit cannot open the hub database.
+- Proto and versions: triage request and answer over the unix socket v1.
+- Risks: prompt injection through DNS names and command lines; the
+  answer never triggers an action.
+
+### S51 – Triage in the UI, daily summary, questions
+
+- Goal: show the triage next to the statistics.
+- Branch: `feature/ai-triage-ui`. Depends on: S50. Size: S.
+- Touches: `sockowl/src/ui/anomalies.rs`, `sockowl-hub/src/triage.rs`,
+  `sockowl/src/bin/sockowl-notify.rs`.
+- Tasks: explanation, severity and next checks per finding; statistical
+  score always next to the AI severity, sortable by it; daily summary;
+  questions in plain words answered from the hub's data.
+- Tests and acceptance: the statistical score is shown next to the AI
+  severity.
+- Proto and versions: none new.
+- Risks: none beyond S50.
+
+## Not in this plan
+
+These are in "Later" of the design and come only when needed:
+
+- A standby aggregator per site, with failover after 10 s.
+- MLS (RFC 9420) instead of HPKE per controller.
+- TPM support: a `tpm` binding level, sealed keys, `tss-esapi` as a
+  cargo feature, the "weak binding" note for `file` members.
+- FIDO2 tokens for controller keys (`sk-ssh-ed25519` envelope).
+- Cookie and `mac2` under load.
+- Replication of the history to other controllers.
+- The autoencoder of phase 4b, only if the Isolation Forest fails.
+- Verification of manifest data in a separate sandboxed helper of
+  `sockowld`.
+- Decoding in the hub in a separate child process with a stricter
+  sandbox.
+- SQLite as a read-only cache built from the fjall streams, only if SQL
+  queries over the history are wanted.
+
+## Design points to settle during the steps
+
+All five points are decided (owner, 2026-12-26) and written into the
+design ("Decisions so far"):
+
+- S04: decided: `ciborium` with deterministic CBOR rules, BLAKE3 for all
+  hashes.
+- S06: decided: one bit per liveness state (3 bits); the state word is
+  a `u32` with 16 bits used (widened after review round 3).
+- S14: decided: length-prefixed CBOR envelopes inside Noise messages, no
+  JSON on the network.
+- S36: decided: fjall with per-value XChaCha20-Poly1305 from a subkey of the hub disk
+  key; no SQL database.
+- S21: decided: the host ledger is encrypted with a host ledger key
+  sealed by `systemd-creds --name=sockowl-ledger --tpm2-pcrs=` (TPM2 if
+  present, else the host secret) and decrypted by `sockowld` itself; no
+  passphrase at boot, no network unlock.
