@@ -12,6 +12,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::time::SystemTime;
 
 use crate::RawStr;
 use crate::version::Versioned;
@@ -60,15 +61,15 @@ pub enum RequestV1 {
     },
     /// Block a hostname pattern (`name` or `*.domain`).
     BlockHost {
-        pattern: String,
-        comment: String,
+        pattern: RawStr,
+        comment: RawStr,
     },
     /// Remove a host block or a host block list.
     RemoveHost(u32),
     /// Read the host block lists again.
     ReloadBlocklists,
     /// Switch to a rule profile ("default": the rules file).
-    LoadProfile(String),
+    LoadProfile(RawStr),
     SaveRules,
     /// Answer a question for one of its destinations.
     Answer {
@@ -87,14 +88,14 @@ pub enum RequestV1 {
     CheckPorts([u8; 6]),
     /// Sets or (both None) removes the bandwidth limit of an exe, in MB/s.
     SetLimit {
-        exe: String,
+        exe: RawStr,
         up_mb: Option<f64>,
         down_mb: Option<f64>,
     },
     /// Adds rules with their comments, on top of the table or at its end.
     AddRules {
         action: Action,
-        rules: Vec<(Match, String)>,
+        rules: Vec<(Match, RawStr)>,
         time: RuleTime,
         place: Place,
     },
@@ -114,9 +115,9 @@ pub enum BlockTarget {
     /// Remote port for one protocol.
     Port(u8, u16),
     /// Every process running this binary (absolute exe path).
-    Exe(String),
+    Exe(RawStr),
     /// QUIC (outbound UDP 443) of this binary.
-    Quic(String),
+    Quic(RawStr),
 }
 
 /// One destination of a question.
@@ -213,6 +214,194 @@ pub struct FlowKey {
     /// 4 or 6.
     pub family: u8,
     pub _pad: [u8; 2],
+}
+
+/// One line from the daemon to a UI.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ToClientV1 {
+    /// First line after the client's hello.
+    Hello(DaemonHello),
+    /// The connection ends: wrong version or not allowed.
+    Error(RawStr),
+    Snapshot(Box<SnapshotV1>),
+    Packets(Vec<RawPacket>),
+    /// Result of this client's request.
+    Reply(Reply),
+    /// A problem while running, for every client.
+    Status(RawStr),
+    /// A program bound a port that other hosts can reach.
+    Listener(NewListener),
+    /// A rate, new-country or new-device alert.
+    Alert(RawStr),
+    /// New DNS log entries, oldest first.
+    Dns(Vec<DnsEntry>),
+}
+
+impl Versioned for ToClientV1 {
+    const TYPE: &'static str = "sockowl/local/to-client";
+    const VERSION: u16 = 1;
+}
+crate::versions!(ToClientV1);
+
+/// The daemon's first line.
+///
+/// Like [`HelloV1`], it accepts unknown fields, and only `version` must be
+/// there: a UI must read the version of a newer daemon to report that the
+/// versions differ.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DaemonHello {
+    pub version: u32,
+    /// Refresh interval, for the graph's time axis.
+    #[serde(default)]
+    pub interval_ms: u64,
+    /// Problems found at start (interfaces, rules file).
+    #[serde(default)]
+    pub warnings: Vec<RawStr>,
+}
+
+/// The answer to one request of this client.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reply {
+    pub req: RequestV1,
+    pub msg: RawStr,
+}
+
+/// One captured packet. The UI decodes it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawPacket {
+    pub time: SystemTime,
+    pub ifindex: u32,
+    pub egress: bool,
+    /// Length on the wire, including the Ethernet header.
+    pub orig_len: u32,
+    /// Ethernet-framed bytes.
+    pub data: Bytes,
+}
+
+/// A bound socket that other hosts can reach.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewListener {
+    pub proto: u8,
+    pub addr: SocketAddr,
+    pub pid: u32,
+    pub comm: RawStr,
+    pub exe: RawStr,
+}
+
+/// One DNS answer the daemon saw.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsEntry {
+    /// Unix seconds.
+    pub time: u64,
+    pub program: RawStr,
+    pub pid: Option<u32>,
+    /// The DNS server that answered.
+    pub server: IpAddr,
+    pub name: RawStr,
+    /// "A", "AAAA", "HTTPS", ...
+    pub qtype: RawStr,
+    /// "ok", "NXDOMAIN", ...
+    pub rcode: RawStr,
+    /// Addresses and CNAME targets.
+    pub answers: Vec<RawStr>,
+    /// A host block or block list matches the name.
+    pub blocked: bool,
+}
+
+/// Binary data: one base64 string (standard alphabet, with padding) in
+/// human-readable formats such as JSON, a byte string in others. A JSON
+/// list of numbers would be four times as long.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Bytes(pub Vec<u8>);
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+impl Serialize for Bytes {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        if !s.is_human_readable() {
+            return s.serialize_bytes(&self.0);
+        }
+        let mut out = String::with_capacity(self.0.len().div_ceil(3) * 4);
+        for chunk in self.0.chunks(3) {
+            let b = [
+                chunk[0],
+                *chunk.get(1).unwrap_or(&0),
+                *chunk.get(2).unwrap_or(&0),
+            ];
+            let n = u32::from(b[0]) << 16 | u32::from(b[1]) << 8 | u32::from(b[2]);
+            for i in 0..4 {
+                if i <= chunk.len() {
+                    out.push(B64[(n >> (18 - 6 * i) & 63) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        s.serialize_str(&out)
+    }
+}
+
+impl<'de> Deserialize<'de> for Bytes {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        if !d.is_human_readable() {
+            return serde_bytes_buf(d).map(Bytes);
+        }
+        let text = String::deserialize(d)?;
+        decode_base64(text.as_bytes())
+            .map(Bytes)
+            .ok_or_else(|| D::Error::custom("invalid base64"))
+    }
+}
+
+fn serde_bytes_buf<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+    struct V;
+    impl<'de> serde::de::Visitor<'de> for V {
+        type Value = Vec<u8>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("bytes")
+        }
+        fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Vec<u8>, E> {
+            Ok(v.to_vec())
+        }
+        fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Vec<u8>, E> {
+            Ok(v)
+        }
+    }
+    d.deserialize_byte_buf(V)
+}
+
+/// Strict base64: padded to a multiple of 4, and the unused bits of the
+/// last character are zero, so each byte string has one encoding.
+fn decode_base64(text: &[u8]) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(4) {
+        return None;
+    }
+    let value = |c: u8| B64.iter().position(|&b| b == c).map(|v| v as u32);
+    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    let chunks = text.len() / 4;
+    for (i, chunk) in text.chunks(4).enumerate() {
+        let pad = chunk.iter().rev().take_while(|&&c| c == b'=').count();
+        if pad > 2 || (pad > 0 && i + 1 != chunks) {
+            return None;
+        }
+        let mut n = 0u32;
+        for &c in &chunk[..4 - pad] {
+            n = n << 6 | value(c)?;
+        }
+        n <<= 6 * pad as u32;
+        let bytes = [(n >> 16) as u8, (n >> 8) as u8, n as u8];
+        let keep = 3 - pad;
+        if bytes[keep..].iter().any(|&b| b != 0) {
+            return None;
+        }
+        out.extend_from_slice(&bytes[..keep]);
+    }
+    Some(out)
 }
 
 /// Everything a UI shows, taken after each change.
@@ -669,7 +858,7 @@ mod tests {
                             exe: None,
                             dir: Some(Dir::In),
                         },
-                        String::new(),
+                        RawStr::default(),
                     ),
                     (
                         Match {
@@ -955,11 +1144,72 @@ mod tests {
         vec![full, empty]
     }
 
+    /// One line of each kind, in the order of the golden file. The match
+    /// has no wildcard arm: a new kind does not compile until it has a
+    /// sample here.
+    fn to_clients() -> Vec<ToClientV1> {
+        let all = vec![
+            ToClientV1::Hello(DaemonHello {
+                version: u32::MAX,
+                interval_ms: u64::MAX,
+                warnings: vec!["rules file: line 3".into()],
+            }),
+            ToClientV1::Error("protocol 14 not supported".into()),
+            ToClientV1::Snapshot(Box::new(snapshots().remove(0))),
+            ToClientV1::Packets(vec![RawPacket {
+                time: SystemTime::UNIX_EPOCH + std::time::Duration::new(1_700_000_000, 999_999_999),
+                ifindex: u32::MAX,
+                egress: true,
+                orig_len: u32::MAX,
+                data: Bytes(vec![0, 1, 2, 0xfe, 0xff]),
+            }]),
+            ToClientV1::Reply(Reply {
+                req: requests().pop().unwrap(),
+                msg: "added 2 rules".into(),
+            }),
+            ToClientV1::Status("capture stopped".into()),
+            ToClientV1::Listener(NewListener {
+                proto: 6,
+                addr: "[2001:db8::1]:65535".parse().unwrap(),
+                pid: u32::MAX,
+                comm: "python3".into(),
+                exe: "/usr/bin/python3.14".into(),
+            }),
+            ToClientV1::Alert("curl sends 12.5 MB/s".into()),
+            ToClientV1::Dns(vec![DnsEntry {
+                time: u64::MAX,
+                program: "firefox".into(),
+                pid: Some(u32::MAX),
+                server: "2001:db8::53".parse().unwrap(),
+                name: "example.com".into(),
+                qtype: "AAAA".into(),
+                rcode: "ok".into(),
+                answers: vec!["2001:db8::1".into(), "cdn.example.net".into()],
+                blocked: true,
+            }]),
+        ];
+        for m in &all {
+            match m {
+                ToClientV1::Hello(_)
+                | ToClientV1::Error(_)
+                | ToClientV1::Snapshot(_)
+                | ToClientV1::Packets(_)
+                | ToClientV1::Reply(_)
+                | ToClientV1::Status(_)
+                | ToClientV1::Listener(_)
+                | ToClientV1::Alert(_)
+                | ToClientV1::Dns(_) => {}
+            }
+        }
+        all
+    }
+
     #[test]
     fn every_local_version_has_a_file() {
         every_version_has_a_file::<Json>(HelloV1::TYPE, HelloV1::VERSION).unwrap();
         every_version_has_a_file::<Json>(RequestV1::TYPE, RequestV1::VERSION).unwrap();
         every_version_has_a_file::<Json>(SnapshotV1::TYPE, SnapshotV1::VERSION).unwrap();
+        every_version_has_a_file::<Json>(ToClientV1::TYPE, ToClientV1::VERSION).unwrap();
     }
 
     #[test]
@@ -967,6 +1217,7 @@ mod tests {
         decodes::<Json, HelloV1, _>(&hellos()).unwrap();
         decodes::<Json, RequestV1, _>(&requests()).unwrap();
         decodes::<Json, SnapshotV1, _>(&snapshots()).unwrap();
+        decodes::<Json, ToClientV1, _>(&to_clients()).unwrap();
     }
 
     #[test]
@@ -974,13 +1225,15 @@ mod tests {
         encodes::<Json, _>(&hellos()).unwrap();
         encodes::<Json, _>(&requests()).unwrap();
         encodes::<Json, _>(&snapshots()).unwrap();
+        encodes::<Json, _>(&to_clients()).unwrap();
     }
 
     /// Design "Untrusted data", layer 1: every string a wire struct
     /// carries is a `RawStr`. The samples set every field.
     #[test]
     fn every_wire_string_is_raw() {
-        let found = crate::probe::plain_strings(&snapshots());
+        let mut found = crate::probe::plain_strings(&to_clients());
+        found.extend(crate::probe::plain_strings(&requests()));
         assert!(found.is_empty(), "plain strings: {found:?}");
     }
 
@@ -1036,6 +1289,61 @@ mod tests {
                 serde_json::from_str::<ToDaemonV1>(line).is_err(),
                 "accepted {line}"
             );
+        }
+    }
+
+    #[test]
+    fn a_daemon_hello_with_unknown_fields_still_gives_the_version() {
+        for line in [
+            r#"{"Hello":{"version":16,"interval_ms":500,"warnings":[],"host":"x"}}"#,
+            r#"{"Hello":{"version":16}}"#,
+        ] {
+            let msg: ToClientV1 = serde_json::from_str(line).unwrap();
+            assert!(
+                matches!(msg, ToClientV1::Hello(h) if h.version == 16),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_daemon_lines_refuse_unknown_fields() {
+        for line in [
+            r#"{"Reply":{"req":"SaveRules","msg":"ok","x":1}}"#,
+            r#"{"Listener":{"proto":6,"addr":"192.0.2.1:80","pid":1,"comm":"a","exe":"b","x":1}}"#,
+            r#"{"Dns":[{"time":1,"program":"a","pid":null,"server":"192.0.2.1","name":"n","qtype":"A","rcode":"ok","answers":[],"blocked":false,"x":1}]}"#,
+            r#"{"Packets":[{"time":{"secs_since_epoch":1,"nanos_since_epoch":0},"ifindex":1,"egress":true,"orig_len":1,"data":"AA==","x":1}]}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<ToClientV1>(line).is_err(),
+                "accepted {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn bytes_are_strict_base64() {
+        for (raw, text) in [
+            (&b""[..], ""),
+            (b"f", "Zg=="),
+            (b"fo", "Zm8="),
+            (b"foo", "Zm9v"),
+            (b"foob", "Zm9vYg=="),
+            (&[0xfb, 0xff, 0xbf], "+/+/"),
+        ] {
+            let json = serde_json::to_string(&Bytes(raw.to_vec())).unwrap();
+            assert_eq!(json, format!("\"{text}\""));
+            assert_eq!(serde_json::from_str::<Bytes>(&json).unwrap().0, raw);
+        }
+        for bad in [
+            "\"Zg=\"",
+            "\"Zh==\"",
+            "\"Zg==Zg==\"",
+            "\"Z===\"",
+            "\"Zm9v!\"",
+            "\"Zm=v\"",
+        ] {
+            assert!(serde_json::from_str::<Bytes>(bad).is_err(), "{bad}");
         }
     }
 }

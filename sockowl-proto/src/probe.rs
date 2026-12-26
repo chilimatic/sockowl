@@ -2,8 +2,8 @@
 //!
 //! Design "Untrusted data", layer 1: every string in a wire struct is a
 //! `RawStr`. [`plain_strings`] serializes a sample with a serializer that
-//! records the path of each string, char or byte string it meets outside
-//! a `RawStr`. A `RawStr` announces itself as a newtype struct named
+//! records the path of each string or char it meets outside a `RawStr`.
+//! Byte strings (packets) are binary data and pass. A `RawStr` announces itself as a newtype struct named
 //! [`RAW_STR`]; JSON writes only its inner value, so the bytes on the
 //! wire do not show the difference.
 //!
@@ -99,8 +99,9 @@ impl ser::Serializer for &mut Probe {
         self.plain()
     }
 
+    /// Binary data (packets) is never shown as text.
     fn serialize_bytes(self, _: &[u8]) -> Result<(), Never> {
-        self.plain()
+        Ok(())
     }
 
     fn serialize_none(self) -> Result<(), Never> {

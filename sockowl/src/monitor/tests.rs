@@ -829,9 +829,10 @@ fn snapshot_and_requests_survive_json() {
     assert_eq!(back.capture, snap.capture);
 
     let packets = m.take_packets();
-    let json = serde_json::to_string(&packets).unwrap();
+    let json = crate::proto::line(&crate::proto::ToClient::Packets(packets.clone()));
     assert!(json.contains("\"data\":\"BwcH\""), "bytes as base64: {json}");
-    assert_eq!(serde_json::from_str::<Vec<RawPacket>>(&json).unwrap(), packets);
+    let Ok(crate::proto::ToClient::Packets(back)) = serde_json::from_str(&json) else { panic!("{json}") };
+    assert_eq!(back, packets);
 
     let q = &snap.questions[0];
     for req in [
@@ -848,8 +849,9 @@ fn snapshot_and_requests_survive_json() {
         Request::StartCapture(Target::Process { pid: 7, comm: "curl".into() }),
         Request::StopCapture,
     ] {
-        let json = serde_json::to_string(&req).unwrap();
-        assert_eq!(serde_json::from_str::<Request>(&json).unwrap(), req, "{json}");
+        let json = serde_json::to_string(&sockowl_proto::local::RequestV1::from(req.clone())).unwrap();
+        let back: sockowl_proto::local::RequestV1 = serde_json::from_str(&json).unwrap();
+        assert_eq!(Request::from(back), req, "{json}");
     }
 }
 
