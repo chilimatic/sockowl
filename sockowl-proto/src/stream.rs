@@ -125,7 +125,13 @@ impl<K: Fn(&str, u16) -> bool> StreamReader<K> {
 
     /// Goes on after `seq`, whose event has the hash `head`, for example
     /// from a [`Snapshot`].
-    pub fn start_at(&mut self, stream: StreamId, seq: u64, head: Hash) {
+    ///
+    /// A stopped stream stays stopped: this refuses it and changes nothing,
+    /// so the evidence in [`Stop`] is kept.
+    pub fn start_at(&mut self, stream: StreamId, seq: u64, head: Hash) -> Result<(), &Stop> {
+        if self.streams.get(&stream).is_some_and(|c| c.stop.is_some()) {
+            return Err(self.streams[&stream].stop.as_ref().unwrap());
+        }
         let recent = if seq == 0 {
             VecDeque::new()
         } else {
@@ -139,9 +145,15 @@ impl<K: Fn(&str, u16) -> bool> StreamReader<K> {
                 stop: None,
             },
         );
+        Ok(())
     }
 
     /// Takes one event and says what to do with it.
+    ///
+    /// The reader holds no keys. The caller must check the event's
+    /// signature and writer before it offers the event; otherwise one
+    /// forged event can stop a forever stream with a fork or a wrong
+    /// `prev`.
     pub fn offer(&mut self, event: Event) -> Outcome {
         let e = event.envelope();
         let stream = e.stream.clone();
@@ -168,7 +180,7 @@ impl<K: Fn(&str, u16) -> bool> StreamReader<K> {
         }
         if e.seq > cur.seq + 1 {
             let first = cur.seq + 1;
-            let last = (e.seq - 1).min(first + (MAX_GAP as u64 - 1));
+            let last = (e.seq - 1).min(first.saturating_add(MAX_GAP as u64 - 1));
             return Outcome::Gap {
                 stream,
                 missing: first..=last,
@@ -500,6 +512,29 @@ mod tests {
     }
 
     #[test]
+    fn a_gap_near_the_last_seq_does_not_overflow() {
+        let mut r = StreamReader::new(known);
+        r.start_at(ledger(), u64::MAX - 10, Hash::ZERO).unwrap();
+        let e = event(&ledger(), u64::MAX, Hash::ZERO, 1);
+        match r.offer(e) {
+            Outcome::Gap { missing, .. } => assert_eq!(missing, u64::MAX - 9..=u64::MAX - 1),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn start_at_keeps_a_stopped_stream_stopped() {
+        let c = chain(&ledger(), 2);
+        let mut r = StreamReader::new(known);
+        assert!(matches!(r.offer(c[0].clone()), Outcome::Apply(_)));
+        let wrong = event(&ledger(), 2, Hash::ZERO, 1);
+        assert!(matches!(r.offer(wrong), Outcome::Stopped(_)));
+        assert!(r.start_at(ledger(), 1, c[0].hash()).is_err());
+        assert!(matches!(r.stopped(&ledger()), Some(Stop::WrongPrev { .. })));
+        assert!(matches!(r.offer(c[1].clone()), Outcome::Stopped(_)));
+    }
+
+    #[test]
     fn a_snapshot_at_the_last_seq_takes_no_more_events() {
         let mut snap = Snapshot::new(ledger(), Seqs::default());
         snap.seq = u64::MAX;
@@ -528,7 +563,7 @@ mod tests {
 
         // A reader starts after the snapshot and hands out the rest.
         let mut r = StreamReader::new(known);
-        r.start_at(ledger(), snap.seq, snap.head);
+        r.start_at(ledger(), snap.seq, snap.head).unwrap();
         for e in &c {
             if let Outcome::Apply(e) = r.offer(e.clone()) {
                 snap.apply(&e).unwrap();
