@@ -597,8 +597,9 @@ fn write_lines(mut stream: UnixStream, out: &Outbox) {
     let _ = stream.shutdown(std::net::Shutdown::Both);
 }
 
-/// The next line, parsed. None at the end of the stream. Lines longer
-/// than MAX_REQUEST_LINE and malformed lines are errors.
+/// The next line, parsed as a wire struct and converted. None at the end
+/// of the stream. Lines longer than MAX_REQUEST_LINE and malformed lines
+/// are errors.
 fn read_request(r: &mut BufReader<UnixStream>) -> anyhow::Result<Option<ToDaemon>> {
     let mut buf = Vec::new();
     let n = r.by_ref().take(proto::MAX_REQUEST_LINE).read_until(b'\n', &mut buf)?;
@@ -608,7 +609,8 @@ fn read_request(r: &mut BufReader<UnixStream>) -> anyhow::Result<Option<ToDaemon
     if buf.last() != Some(&b'\n') {
         bail!("line too long or cut off");
     }
-    Ok(Some(serde_json::from_slice(&buf).context("malformed line")?))
+    let msg: sockowl_proto::local::ToDaemonV1 = serde_json::from_slice(&buf).context("malformed line")?;
+    Ok(Some(msg.into()))
 }
 
 fn peer_cred(s: &UnixStream) -> anyhow::Result<libc::ucred> {

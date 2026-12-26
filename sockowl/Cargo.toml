@@ -7,6 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 sockowl-common = { path = "../sockowl-common", features = ["user"] }
+sockowl-proto = { path = "../sockowl-proto" }
 aya = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }

@@ -4,18 +4,21 @@
 
 use std::time::SystemTime;
 
+use sockowl_common::FlowKey;
+use sockowl_proto::local as wire;
+
 use crate::{
     app::Answer,
     ask::{Dest, Prompt, Scope},
     capture::Target,
     collector::Collector,
     ifaces::Names,
-    rules::{BlockTarget, Rules},
+    rules::{Action, BlockTarget, Dir, Match, Rules},
 };
 
 /// Version of this protocol. Client and daemon must have the same. The
-/// test `wire_format_matches_the_version` fails when a request changes
-/// without a new version.
+/// lines a UI sends are the wire structs of `sockowl_proto::local`; their
+/// golden files fail when a request changes without a new version.
 pub const VERSION: u32 = 14;
 
 pub use crate::rules::{Place, RuleTime};
@@ -45,17 +48,14 @@ pub fn client_socket(path: &std::path::Path) -> std::path::PathBuf {
 /// the connection.
 pub const MAX_REQUEST_LINE: u64 = 64 * 1024;
 
-/// One line from a UI to the daemon. The first must be `Hello`.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+/// One line from a UI to the daemon. The first must be `Hello`. On the
+/// socket it is a `wire::ToDaemonV1`.
+#[derive(Clone, Debug, PartialEq)]
 pub enum ToDaemon {
     /// `light`: the client reads only questions and messages (the
     /// notifier): its snapshots have no flows, and it gets no packets and
     /// no DNS log.
-    Hello {
-        version: u32,
-        #[serde(default)]
-        light: bool,
-    },
+    Hello { version: u32, light: bool },
     Request(Request),
 }
 
@@ -113,7 +113,11 @@ pub fn line<T: serde::Serialize>(msg: &T) -> String {
 /// A change the UI asks for. Rows are named by what they are (address,
 /// exe, rule id, question id), never by their position on the screen: the
 /// monitor's data may have changed since the UI drew it.
+///
+/// On the wire it is a `wire::RequestV1`. It is serializable only for
+/// `ToClient::Reply`, with the bytes of the wire struct.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(into = "wire::RequestV1", from = "wire::RequestV1")]
 pub enum Request {
     /// Block, or remove the block rule if it exists.
     ToggleBlock(BlockTarget),
@@ -149,7 +153,7 @@ pub enum Request {
 }
 
 /// One destination of a question.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DestId {
     pub remote: std::net::IpAddr,
     pub port: u16,
@@ -198,6 +202,228 @@ impl From<&Dest> for DestId {
     fn from(d: &Dest) -> Self {
         DestId { remote: d.remote, port: d.port, proto: d.proto }
     }
+}
+
+// Conversions between the wire structs of `sockowl_proto::local` and the
+// types sockowl works with. Both sides have the same fields, so no
+// direction can fail.
+
+impl From<wire::ToDaemonV1> for ToDaemon {
+    fn from(w: wire::ToDaemonV1) -> Self {
+        match w {
+            wire::ToDaemonV1::Hello(h) => ToDaemon::Hello { version: h.version, light: h.light },
+            wire::ToDaemonV1::Request(r) => ToDaemon::Request(r.into()),
+        }
+    }
+}
+
+impl From<ToDaemon> for wire::ToDaemonV1 {
+    fn from(m: ToDaemon) -> Self {
+        match m {
+            ToDaemon::Hello { version, light } => wire::ToDaemonV1::Hello(wire::HelloV1 { version, light }),
+            ToDaemon::Request(r) => wire::ToDaemonV1::Request(r.into()),
+        }
+    }
+}
+
+impl From<wire::RequestV1> for Request {
+    fn from(w: wire::RequestV1) -> Self {
+        use wire::RequestV1 as W;
+        match w {
+            W::ToggleBlock(t) => Request::ToggleBlock(t.into()),
+            W::RemoveRule(id) => Request::RemoveRule(id),
+            W::SetRuleTimer { id, secs } => Request::SetRuleTimer { id, secs },
+            W::BlockHost { pattern, comment } => Request::BlockHost { pattern, comment },
+            W::RemoveHost(id) => Request::RemoveHost(id),
+            W::ReloadBlocklists => Request::ReloadBlocklists,
+            W::LoadProfile(name) => Request::LoadProfile(name),
+            W::SaveRules => Request::SaveRules,
+            W::Answer { question, dest, scope, answer } => {
+                Request::Answer { question, dest: dest.into(), scope: scope.into(), answer: answer.into() }
+            }
+            W::StartCapture(t) => Request::StartCapture(t.into()),
+            W::StopCapture => Request::StopCapture,
+            W::ScanDevices => Request::ScanDevices,
+            W::WakeDevice(mac) => Request::WakeDevice(mac),
+            W::CheckPorts(mac) => Request::CheckPorts(mac),
+            W::SetLimit { exe, up_mb, down_mb } => Request::SetLimit { exe, up_mb, down_mb },
+            W::AddRules { action, rules, time, place } => Request::AddRules {
+                action: action.into(),
+                rules: rules.into_iter().map(|(m, c)| (m.into(), c)).collect(),
+                time: time.into(),
+                place: place.into(),
+            },
+        }
+    }
+}
+
+impl From<Request> for wire::RequestV1 {
+    fn from(r: Request) -> Self {
+        use wire::RequestV1 as W;
+        match r {
+            Request::ToggleBlock(t) => W::ToggleBlock(t.into()),
+            Request::RemoveRule(id) => W::RemoveRule(id),
+            Request::SetRuleTimer { id, secs } => W::SetRuleTimer { id, secs },
+            Request::BlockHost { pattern, comment } => W::BlockHost { pattern, comment },
+            Request::RemoveHost(id) => W::RemoveHost(id),
+            Request::ReloadBlocklists => W::ReloadBlocklists,
+            Request::LoadProfile(name) => W::LoadProfile(name),
+            Request::SaveRules => W::SaveRules,
+            Request::Answer { question, dest, scope, answer } => {
+                W::Answer { question, dest: dest.into(), scope: scope.into(), answer: answer.into() }
+            }
+            Request::StartCapture(t) => W::StartCapture(t.into()),
+            Request::StopCapture => W::StopCapture,
+            Request::ScanDevices => W::ScanDevices,
+            Request::WakeDevice(mac) => W::WakeDevice(mac),
+            Request::CheckPorts(mac) => W::CheckPorts(mac),
+            Request::SetLimit { exe, up_mb, down_mb } => W::SetLimit { exe, up_mb, down_mb },
+            Request::AddRules { action, rules, time, place } => W::AddRules {
+                action: action.into(),
+                rules: rules.into_iter().map(|(m, c)| (m.into(), c)).collect(),
+                time: time.into(),
+                place: place.into(),
+            },
+        }
+    }
+}
+
+impl From<wire::BlockTarget> for BlockTarget {
+    fn from(w: wire::BlockTarget) -> Self {
+        match w {
+            wire::BlockTarget::Net(ip, len) => BlockTarget::Net(ip, len),
+            wire::BlockTarget::Port(proto, port) => BlockTarget::Port(proto, port),
+            wire::BlockTarget::Exe(path) => BlockTarget::Exe(path),
+            wire::BlockTarget::Quic(path) => BlockTarget::Quic(path),
+        }
+    }
+}
+
+impl From<BlockTarget> for wire::BlockTarget {
+    fn from(t: BlockTarget) -> Self {
+        match t {
+            BlockTarget::Net(ip, len) => wire::BlockTarget::Net(ip, len),
+            BlockTarget::Port(proto, port) => wire::BlockTarget::Port(proto, port),
+            BlockTarget::Exe(path) => wire::BlockTarget::Exe(path),
+            BlockTarget::Quic(path) => wire::BlockTarget::Quic(path),
+        }
+    }
+}
+
+impl From<wire::DestId> for DestId {
+    fn from(w: wire::DestId) -> Self {
+        DestId { remote: w.remote, port: w.port, proto: w.proto }
+    }
+}
+
+impl From<DestId> for wire::DestId {
+    fn from(d: DestId) -> Self {
+        wire::DestId { remote: d.remote, port: d.port, proto: d.proto }
+    }
+}
+
+impl From<wire::Answer> for Answer {
+    fn from(w: wire::Answer) -> Self {
+        match w {
+            wire::Answer::Once { allow } => Answer::Once { allow },
+            wire::Answer::Rule { allow, time } => Answer::Rule { allow, time: time.into() },
+        }
+    }
+}
+
+impl From<Answer> for wire::Answer {
+    fn from(a: Answer) -> Self {
+        match a {
+            Answer::Once { allow } => wire::Answer::Once { allow },
+            Answer::Rule { allow, time } => wire::Answer::Rule { allow, time: time.into() },
+        }
+    }
+}
+
+impl From<wire::Match> for Match {
+    fn from(w: wire::Match) -> Self {
+        Match { net: w.net, proto: w.proto, ports: w.ports, exe: w.exe, dir: w.dir.map(Into::into) }
+    }
+}
+
+impl From<Match> for wire::Match {
+    fn from(m: Match) -> Self {
+        wire::Match { net: m.net, proto: m.proto, ports: m.ports, exe: m.exe, dir: m.dir.map(Into::into) }
+    }
+}
+
+impl From<wire::Target> for Target {
+    fn from(w: wire::Target) -> Self {
+        match w {
+            wire::Target::Interface { index, name } => Target::Interface { index, name },
+            wire::Target::Process { pid, comm } => Target::Process { pid, comm },
+            wire::Target::Connection { key: k, label } => Target::Connection {
+                key: FlowKey {
+                    local_addr: k.local_addr,
+                    remote_addr: k.remote_addr,
+                    ifindex: k.ifindex,
+                    local_port: k.local_port,
+                    remote_port: k.remote_port,
+                    proto: k.proto,
+                    family: k.family,
+                    _pad: k._pad,
+                },
+                label,
+            },
+        }
+    }
+}
+
+impl From<Target> for wire::Target {
+    fn from(t: Target) -> Self {
+        match t {
+            Target::Interface { index, name } => wire::Target::Interface { index, name },
+            Target::Process { pid, comm } => wire::Target::Process { pid, comm },
+            Target::Connection { key: k, label } => wire::Target::Connection {
+                key: wire::FlowKey {
+                    local_addr: k.local_addr,
+                    remote_addr: k.remote_addr,
+                    ifindex: k.ifindex,
+                    local_port: k.local_port,
+                    remote_port: k.remote_port,
+                    proto: k.proto,
+                    family: k.family,
+                    _pad: k._pad,
+                },
+                label,
+            },
+        }
+    }
+}
+
+/// `From` in both directions for enums whose variants have no fields and
+/// the same names on both sides.
+macro_rules! same_variants {
+    ($($ty:ty, $wire:ident: $($v:ident)*;)*) => {$(
+        impl From<wire::$wire> for $ty {
+            fn from(w: wire::$wire) -> Self {
+                match w {
+                    $(wire::$wire::$v => Self::$v,)*
+                }
+            }
+        }
+
+        impl From<$ty> for wire::$wire {
+            fn from(v: $ty) -> Self {
+                match v {
+                    $(<$ty>::$v => Self::$v,)*
+                }
+            }
+        }
+    )*};
+}
+
+same_variants! {
+    Scope, Scope: Program Port Destination;
+    Action, Action: Allow Deny Ask;
+    Dir, Dir: Out In;
+    RuleTime, RuleTime: Always Hour Day Session;
+    Place, Place: Top Bottom;
 }
 
 /// Bytes as one base64 string: JSON arrays of numbers are four times as
@@ -298,13 +524,32 @@ pub mod values {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rules::{Action, Dir, Match};
 
-    /// One request of each kind. The match has no wildcard arm: a new
-    /// request does not compile until it has a sample here.
+    const GOLDEN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../sockowl-proto/testdata/sockowl/local");
+
+    fn golden(name: &str) -> Vec<String> {
+        let path = format!("{GOLDEN}/{name}/v1.jsonl");
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}")).lines().map(String::from).collect()
+    }
+
+    /// One request of each kind, in the order of the golden file
+    /// `sockowl/local/request/v1.jsonl`. The match has no wildcard arm: a
+    /// new request does not compile until it has a sample here.
     fn samples() -> Vec<Request> {
         let ip: std::net::IpAddr = "192.0.2.1".parse().unwrap();
         let m = Match { net: Some((ip, 32)), proto: Some(6), ports: Some((443, 443)), exe: Some("/usr/bin/curl".into()), dir: Some(Dir::Out) };
+        let mut addr = [0; 16];
+        addr[..4].copy_from_slice(&[192, 0, 2, 1]);
+        let key = FlowKey {
+            local_addr: addr,
+            remote_addr: [255; 16],
+            ifindex: u32::MAX,
+            local_port: 40000,
+            remote_port: 443,
+            proto: 6,
+            family: 4,
+            _pad: [0, 0],
+        };
         let all = vec![
             Request::ToggleBlock(BlockTarget::Net(ip, 32)),
             Request::RemoveRule(1),
@@ -328,6 +573,35 @@ mod tests {
             Request::SetLimit { exe: "/usr/bin/curl".into(), up_mb: Some(1.5), down_mb: None },
             Request::AddRules { action: Action::Deny, rules: vec![(m.clone(), "c".into())], time: RuleTime::Hour, place: Place::Top },
             Request::AddRules { action: Action::Allow, rules: vec![(m, "c".into())], time: RuleTime::Always, place: Place::Bottom },
+            Request::ToggleBlock(BlockTarget::Port(17, u16::MAX)),
+            Request::ToggleBlock(BlockTarget::Exe("/usr/bin/curl".into())),
+            Request::ToggleBlock(BlockTarget::Quic("/usr/bin/firefox".into())),
+            Request::ToggleBlock(BlockTarget::Net("2001:db8::".parse().unwrap(), 128)),
+            Request::SetRuleTimer { id: u32::MAX, secs: None },
+            Request::Answer {
+                question: u64::MAX,
+                dest: DestId { remote: "2001:db8::1".parse().unwrap(), port: u16::MAX, proto: 17 },
+                scope: Scope::Program,
+                answer: Answer::Once { allow: false },
+            },
+            Request::Answer {
+                question: 4,
+                dest: DestId { remote: ip, port: 53, proto: 17 },
+                scope: Scope::Destination,
+                answer: Answer::Rule { allow: false, time: RuleTime::Day },
+            },
+            Request::StartCapture(Target::Process { pid: u32::MAX, comm: "curl".into() }),
+            Request::StartCapture(Target::Connection { key, label: "curl 192.0.2.1:443".into() }),
+            Request::SetLimit { exe: "/usr/bin/curl".into(), up_mb: None, down_mb: Some(0.25) },
+            Request::AddRules {
+                action: Action::Ask,
+                rules: vec![
+                    (Match { dir: Some(Dir::In), ..Match::default() }, String::new()),
+                    (Match { proto: Some(17), ports: Some((1, u16::MAX)), ..Match::default() }, "ünïcode \"quoted\"".into()),
+                ],
+                time: RuleTime::Session,
+                place: Place::Top,
+            },
         ];
         for r in &all {
             match r {
@@ -352,32 +626,52 @@ mod tests {
         all
     }
 
-    /// The requests as JSON lines after a line with the version. A daemon
-    /// of another version cannot read a changed request, so a change needs
-    /// a new VERSION. `UPDATE_WIRE=1 cargo test` writes the file again.
+    /// A request goes out as the line it had before the wire structs, and
+    /// `ToClient::Reply` carries it with the same bytes.
     #[test]
-    fn wire_format_matches_the_version() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/wire-requests.jsonl");
-        let mut now = format!("version {VERSION}\n");
-        for r in samples() {
-            now.push_str(&line(&ToDaemon::Request(r)));
+    fn requests_keep_their_bytes() {
+        let file = golden("request");
+        let all = samples();
+        assert_eq!(all.len(), file.len(), "one sample per line of the golden file");
+        for (r, want) in all.into_iter().zip(&file) {
+            assert_eq!(serde_json::to_string(&r).unwrap(), *want, "in a reply");
+            assert_eq!(line(&wire::ToDaemonV1::from(ToDaemon::Request(r))), format!("{{\"Request\":{want}}}\n"));
         }
-        if std::env::var_os("UPDATE_WIRE").is_some() {
-            std::fs::write(path, &now).unwrap();
+    }
+
+    #[test]
+    fn hellos_keep_their_bytes() {
+        let file = golden("hello");
+        let hellos = [ToDaemon::Hello { version: 14, light: false }, ToDaemon::Hello { version: u32::MAX, light: true }];
+        assert_eq!(hellos.len(), file.len());
+        for (h, want) in hellos.into_iter().zip(&file) {
+            assert_eq!(line(&wire::ToDaemonV1::from(h)), format!("{{\"Hello\":{want}}}\n"));
         }
-        let file = std::fs::read_to_string(path).unwrap_or_default();
-        let version_of = |s: &str| s.lines().next().unwrap_or_default().to_string();
-        if file != now {
-            assert_ne!(
-                version_of(&file),
-                version_of(&now),
-                "the requests changed: raise proto::VERSION, then run UPDATE_WIRE=1 cargo test"
-            );
-            panic!("new VERSION: run UPDATE_WIRE=1 cargo test to write {path}");
-        }
-        for l in now.lines().skip(1) {
-            let back: ToDaemon = serde_json::from_str(l).unwrap();
-            assert_eq!(line(&back).trim_end(), l, "round trip");
+    }
+
+    /// `proto::VERSION` is what client and daemon compare in the hello. It
+    /// must change whenever a wire type of the local socket gets a new
+    /// version, or an old client and a new daemon would accept each other
+    /// and then fail on every changed request. Change both, then this table.
+    #[test]
+    fn version_follows_the_wire_types() {
+        use sockowl_proto::{ToCurrent, Versioned};
+        // Through the chain: a new version is a new struct (`RequestV2`),
+        // so the constant of `RequestV1` never changes.
+        let request = <<wire::RequestV1 as ToCurrent>::Current as Versioned>::VERSION;
+        let hello = <<wire::HelloV1 as ToCurrent>::Current as Versioned>::VERSION;
+        let now = (VERSION, request, hello);
+        assert_eq!(now, (14, 1, 1), "a wire type version changed: raise proto::VERSION, then update this table");
+    }
+
+    #[test]
+    fn golden_requests_convert_both_ways() {
+        for l in golden("request") {
+            let w: wire::RequestV1 = serde_json::from_str(&l).unwrap();
+            let back = wire::RequestV1::from(Request::from(w.clone()));
+            assert_eq!(back, w, "{l}");
+            let r: Request = serde_json::from_str(&l).unwrap();
+            assert_eq!(r, Request::from(w), "a reply reads the same request");
         }
     }
 }

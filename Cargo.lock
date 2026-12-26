@@ -1699,6 +1699,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sockowl-common",
+ "sockowl-proto",
  "toml",
 ]
 
