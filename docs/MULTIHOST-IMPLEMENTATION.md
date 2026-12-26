@@ -90,7 +90,7 @@ The D1 finding: [REVIEW4.md](REVIEW4.md).
 | S33 | Epoch keys and ledger copies on controllers | 1b | S30 | M |
 | S34 | Recovery and out-of-band delivery | 1b | S32 | L |
 | S35 | Model check and phase 1b acceptance | 1b | S33, S34 | M |
-| S36 | Hub history in SQLite, retention | 3 | S35 | M |
+| S36 | Hub history as fjall projections, retention | 3 | S35 | M |
 | S37 | History reads, backup and restore, hub budget | 3 | S36 | M |
 | S38 | UI session to the hub, one state per host | 2 | S35 | M |
 | S39 | Host column, host filter, ids with a host part | 2 | S38 | M |
@@ -233,17 +233,22 @@ files pass, no behavior change.
   code without network or keys.
 - Branch: `feature/event-envelope`. Depends on: S01. Size: M.
 - Touches: `sockowl-proto/src/event.rs`, `sockowl-proto/src/cbor.rs`,
-  `sockowl-proto/src/stream.rs` (new); `sockowl-proto/Cargo.toml`.
+  `sockowl-proto/src/stream.rs` (new); `sockowl-proto/Cargo.toml`
+  (`ciborium`, `blake3`).
 - Tasks:
   - `Envelope { type, version, stream, seq, prev, causation, issued_at,
     body, sig }`. `StreamId` for `manifest`, `ledger/<host>`,
     `alive/<controller>`, `telemetry/<host>`, `findings`,
     `audit/<member>`.
-  - Deterministic CBOR (RFC 8949 core deterministic encoding): choose
-    the crate and fix the encoder; a decoder that keeps the original
-    bytes of signed structures and never encodes them again.
-  - Fix the hash function for `prev` and for content hashes (the design
-    does not name one) and record it in a golden file.
+  - Deterministic CBOR with the `ciborium` crate (design "Streams and
+    events"): definite lengths only, map keys sorted by their encoded
+    bytes, shortest form for integers and lengths, no duplicate keys, no
+    floats in signed or hashed data. The decoder refuses bytes that break
+    a rule and keeps the original bytes of signed structures; they are
+    never encoded again.
+  - BLAKE3 (`blake3` crate, 32 bytes) for `prev`, rule-set hashes,
+    content hashes, the fleet fingerprint, the manifest chain and the
+    join code; record it in a golden file.
   - `StreamReader`: keeps the last `seq` per stream; a gap returns "ask
     for the missing events" and applies nothing; a duplicate
     `(stream, seq)` is dropped; a wrong `prev` stops the stream.
@@ -253,10 +258,13 @@ files pass, no behavior change.
     the `seq` it includes.
 - Tests and acceptance: invariant 4 (`seq = previous + 1`, correct
   `prev`) as a property test; gap, duplicate and reorder tests; unknown
-  version tests for both stream kinds; golden files for the envelope.
+  version tests for both stream kinds; golden files for the envelope; a
+  non-canonical encoding (indefinite length, unsorted keys, long integer
+  form) is refused.
 - Proto and versions: `sockowl/event/envelope` v1.
-- Risks: the choice of CBOR crate and hash is permanent for forever
-  streams. Write the choice and the reason into the design.
+- Risks: the CBOR rules and BLAKE3 are permanent for forever streams.
+  `ciborium` does not sort map keys by itself: the encoder wrapper must
+  do it, and the golden files check it.
 
 ### S05 – `sockowl-fleet`: signing with context prefixes, key files
 
@@ -298,11 +306,15 @@ files pass, no behavior change.
   - A state is one bit in a `u16`. `NEXT: [u16; N]` per machine;
     `allowed = NEXT[from.index()] & to.bit() != 0`. `const` tables, no
     loops.
-  - One state word with separate fields: membership (bits 0 to 7),
-    liveness (bits 8 and 9), drift and pending flags (bits 10 and 11).
-    Rule masks, for example `NO_SIGN = SUSPENDED | DORMANT | REMOVED`.
+  - One `u16` state word with separate fields, one bit per state (design
+    "Encoding"): membership bits 0 to 6 (`INVITED`, `PENDING`, `ACTIVE`,
+    `SUSPENDED`, `REMOVED`, `OBJECTING`, `DORMANT`), liveness bits 7 to 9
+    (`ONLINE`, `OFFLINE`, `SLEEPING`), flags bit 10 `DRIFT` and bit 11
+    `PENDING_CHANGE`, bits 12 to 15 reserved and 0. Rule masks, for
+    example `NO_SIGN = SUSPENDED | DORMANT | REMOVED`.
   - `FORBIDDEN` masks checked after every transition (for example
-    `REMOVED` with any other bit). A hit refuses the transition.
+    `REMOVED` with any other bit, more than one membership or liveness
+    bit, a reserved bit). A hit refuses the transition.
   - One `transition(from, event) -> Result<State, Refused>` per machine.
     A reader that finds an illegal transition in a stream marks the
     stream corrupt.
@@ -318,9 +330,9 @@ files pass, no behavior change.
   dormant controller.
 - Proto and versions: the bit layout of the state word is a wire format:
   golden file `sockowl-proto/testdata/state-word/v1`.
-- Risks: the design gives liveness 2 bits for 3 states (Online,
-  Offline, Sleeping). One bit per state does not fit. Settle this in the
-  design before the layout is fixed.
+- Risks: a new state later needs a free bit; 4 bits are reserved. If
+  they run out, the word becomes a `u32` in a new version of the golden
+  file.
 
 ## Phase 1 – Local changes first (migration step 2)
 
@@ -535,9 +547,12 @@ network code. They ship together as release 2.
   name next to a command line).
 - Proto and versions: `sockowl/net/host-to-hub` v1, `hub-to-host` v1,
   `ui-to-hub` v1, `hub-to-ui` v1, `sockowl/net/hello` v1.
-- Risks: the design says the network carries JSON lines with CBOR bytes
-  inside, while event bodies are CBOR. Decide the outer encoding of
-  each message type here and write it into the design.
+  - Framing: each Noise message carries one or more length-prefixed
+    CBOR envelopes (4-byte big-endian length, then the deterministic
+    CBOR envelope). No JSON on the network. The local unix socket keeps
+    JSON lines; the relay converts.
+- Risks: the length prefix is checked against the frame limit before any
+  byte is decoded.
 
 ### S15 – Keys and the static genesis manifest (`fleet init`)
 
@@ -620,21 +635,31 @@ network code. They ship together as release 2.
 - Branch: `feature/minimal-hub`. Depends on: S14, S15. Size: L.
 - Touches: new `sockowl-hub/Cargo.toml`, `sockowl-hub/src/main.rs`,
   `sockowl-hub/src/store.rs`, `sockowl-hub/src/sessions.rs`,
-  `sockowl-hub/src/metrics.rs`; `dist/sockowl-hub.service`; root
+  `sockowl-hub/src/metrics.rs`; `sockowl-fleet/src/store.rs` (new;
+  `fjall`, `chacha20poly1305`); `dist/sockowl-hub.service`; root
   `Cargo.toml`; `sockowl/src/fleet_cli.rs` (`fleet status`).
 - Tasks:
   - Accept relay and UI sessions on TCP 7466 and on a unix socket for
     local UIs (same Noise session on top). Check each key against the
     manifest.
   - Forward per-host deltas to subscribed UIs (`HubToUi`).
-  - Store, encrypted with the hub disk key (Argon2id passphrase or a
-    plain file on LUKS): manifest chain, last TAI64N per member, last
-    state statement and beacon counter per member, open proposals
-    (empty in phase 1). Each file written atomically. No host data.
+  - Event store `sockowl-fleet/src/store.rs` on `fjall` (design
+    "Storage"), shared with the host ledger of S21: one partition per
+    stream kind, key = stream id + big-endian `u64` `seq`, value = the
+    CBOR envelope. On the hub each value is encrypted with
+    ChaCha20-Poly1305 (`chacha20poly1305`, random 96-bit nonce in front)
+    with a key from the hub disk key (Argon2id passphrase or a plain
+    file on LUKS). Writes in batches, one `PersistMode::SyncAll` commit
+    per batch.
+  - Hub store: manifest chain, last TAI64N per member, last state
+    statement and beacon counter per member, open proposals (empty in
+    phase 1). No host data.
   - Fleet metrics of the design; `sockowl fleet status` prints them.
   - Runs as user `sockowl-hub`, no root.
 - Tests and acceptance: proposals, heads and timestamps survive a hub
-  restart; a key not in the manifest is refused.
+  restart; a key not in the manifest is refused; a value with a changed
+  byte fails its tag and is a red problem; a stored key with a wrong
+  format is refused.
 - Proto and versions: uses S14 types.
 - Risks: the hub decodes data from every host. Limits and fuzz targets
   from S14 apply; `cargo fuzz` runs on each PR from S19.
@@ -710,7 +735,10 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     `rule-changed`, `default-set`, `limit-set`, `rules-replaced`,
     `baseline-accepted`, each with class (`control`, `local`, `file`,
     `auto`), origin, and the rule before and after; signed with the host
-    key (`sockowl/ledger/v1`), hash chained, `fsync` on append.
+    key (`sockowl/ledger/v1`), hash chained. Stored with the S18 event
+    store in a fjall directory `/var/lib/sockowl/fleet/ledger/` (root
+    0700), same keys and CBOR envelopes as the hub, values signed but
+    not encrypted; one `SyncAll` commit per append, before the flip.
   - Revision: counter of non-`auto` entries plus the hash of
     (`rules`, `default`, `limits`) as deterministic CBOR. Profiles count:
     `LoadProfile` raises the counter. Every snapshot carries the
@@ -1070,30 +1098,36 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
 
 ## Phase 3 – The hub with history
 
-### S36 – Hub history in SQLite, retention
+### S36 – Hub history as fjall projections, retention
 
-- Goal: the hub stores events with a retention time, encrypted at rest.
+- Goal: the hub stores events with a retention time, encrypted at rest,
+  and builds the history view from them.
 - Branch: `feature/hub-history`. Depends on: S35. Size: M.
-- Touches: `sockowl-hub/src/db.rs` (new), `sockowl-hub/src/store.rs`,
-  `sockowl-hub/Cargo.toml` (`rusqlite`, bundled).
+- Touches: `sockowl-hub/src/history.rs` (new), `sockowl-hub/src/store.rs`,
+  `sockowl-fleet/src/store.rs`.
 - Tasks:
-  - Tables for connections, DNS answers, listeners, alerts, ledger
-    entries and manifest events. Remote strings as raw bytes. No capture
-    data.
-  - Values only through parameters. Retention (default 30 days).
-  - Encryption at rest with the hub disk key: choose the method (the
-    design does not say how SQLite is encrypted).
-- Tests and acceptance: history survives a hub restart; the database is
-  not readable without the disk key passphrase.
+  - Telemetry streams (connections, DNS answers, listeners, alerts) in
+    the S18 event store, next to the ledger copies and the manifest.
+    Remote strings as raw bytes. No capture data.
+  - Projections as separate fjall partitions: the history view and the
+    time steps of the fleet graph. Each names the `seq` per stream it
+    includes and can be deleted and built again from the streams.
+  - Keys only from the checked stream id and `seq`; values only as CBOR
+    envelopes that the strict decoder accepted. Retention (default 30
+    days) removes old telemetry keys by range; forever streams are kept.
+- Tests and acceptance: history survives a hub restart; no stored value
+  is readable without the disk key passphrase; a rebuilt projection
+  equals the old one; a write rate of 5 000 events per second in
+  batches of 1000 holds (design "Storage benchmark").
 - Proto and versions: none on the wire.
-- Risks: the encryption method changes packaging (for example a
-  SQLCipher build). Decide it first in the pull request.
+- Risks: scans decrypt every value (about 75 % slower than plain).
+  Read the history view from projections, not by scanning streams.
 
 ### S37 – History reads, backup and restore, hub budget
 
 - Goal: UIs can read history; backups never roll back the manifest.
 - Branch: `feature/hub-backup`. Depends on: S36. Size: M.
-- Touches: `sockowl-hub/src/db.rs`, `sockowl-hub/src/main.rs`
+- Touches: `sockowl-hub/src/history.rs`, `sockowl-hub/src/main.rs`
   (`backup`, `restore`), `sockowl-proto/src/net.rs`.
 - Tasks:
   - `UiToHub` read requests for history and diffs.
@@ -1400,15 +1434,19 @@ These are in "Later" of the design and come only when needed:
   `sockowld`.
 - Decoding in the hub in a separate child process with a stricter
   sandbox.
+- SQLite as a read-only cache built from the fjall streams, only if SQL
+  queries over the history are wanted.
 
 ## Design points to settle during the steps
 
-These are not settled in the design. Each one is decided in the named
-step and then written into the design:
+All four points are decided (owner, 2026-12-26) and written into the
+design ("Decisions so far"):
 
-- S04: the CBOR crate and the hash function for `prev`, rule-set hashes
-  and content hashes.
-- S06: liveness has 3 states but 2 bits in the state word.
-- S14: the outer encoding of network messages (JSON lines with CBOR
-  inside, or CBOR throughout).
-- S36: how the SQLite database is encrypted at rest.
+- S04: decided: `ciborium` with deterministic CBOR rules, BLAKE3 for all
+  hashes.
+- S06: decided: one bit per liveness state (3 bits); the state word is
+  a `u16` with 12 bits used.
+- S14: decided: length-prefixed CBOR envelopes inside Noise messages, no
+  JSON on the network.
+- S36: decided: fjall with per-value ChaCha20-Poly1305 from the hub disk
+  key; no SQL database.

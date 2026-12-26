@@ -152,7 +152,7 @@ versions only go up.
   | `version` | the version of that type, an integer that only grows |
   | `stream` | the stream id |
   | `seq` | position in the stream, starts at 1, no gaps |
-  | `prev` | hash of the previous event in the stream |
+  | `prev` | BLAKE3 hash of the previous event in the stream |
   | `causation` | the id of the command or event that caused it |
   | `issued_at` | the writer's time (information only; order comes from `seq`) |
   | `body` | the content, encoded as deterministic CBOR |
@@ -172,6 +172,15 @@ versions only go up.
   matters (a write needs a fresh manifest), the event names the `seq` of
   the other stream it depends on (for example a write carries the
   manifest head `seq`).
+- Hashes and encoding: every hash in the fleet is BLAKE3 (32 bytes):
+  event `prev`, rule-set hash, content hashes, the fleet fingerprint, the
+  manifest chain and the join code. Every encoded structure (event
+  envelope, body, signed structure) is deterministic CBOR made with the
+  `ciborium` crate, with these rules from RFC 8949 section 4.2.1:
+  definite lengths only, map keys sorted by their encoded bytes, the
+  shortest form for every integer and length, no duplicate keys, no
+  floats in signed or hashed data. A decoder refuses bytes that break a
+  rule, so one value has exactly one encoding.
 
 ### Versions only go up
 
@@ -231,6 +240,64 @@ versions only go up.
 - Replay test: rebuild a host's rule set from its `ledger` stream and
   compare it with the host's signed rule-set hash.
 
+### Storage
+
+The event streams and everything built from them are stored in fjall, a
+pure Rust LSM key-value store. There is no SQL database and no own
+log file format.
+
+- One fjall partition (keyspace) per stream kind (`manifest`, `ledger`,
+  `alive`, `telemetry`, `findings`, `audit`). The key is the stream id
+  followed by `seq` as a big-endian `u64`, so a prefix scan reads one
+  stream in order and the next `seq` is the last key plus 1.
+- The value is the CBOR event envelope as it was signed and received,
+  never encoded again.
+- On the hub, every value is encrypted on its own with ChaCha20-Poly1305
+  (`chacha20poly1305` crate). A random 96-bit nonce is stored in front of
+  the ciphertext. The key comes from the hub disk key, which a passphrase
+  protects at start (see "Keys and who holds them"). LUKS under the hub
+  state directory is recommended in addition, because keys, sizes and
+  fjall's own metadata are not encrypted.
+- Writes go in batches. Each batch is one atomic fjall batch with one
+  durable commit (`PersistMode::SyncAll`, an `fsync` of the journal). On
+  a host, the ledger event is durable before the kernel table flip; this
+  is the `fsync` of step 4 of the write transaction.
+- Projections are separate fjall partitions built from the streams: the
+  history view, the time steps of the fleet graph, the anomaly features
+  and the findings index. They are caches: they name the `seq` per stream
+  they include, and they can be deleted and built again from the streams.
+- Hosts: the `ledger/<host>` stream on each host is a fjall store in a
+  root-owned directory, `/var/lib/sockowl/fleet/ledger/` (root 0700), with
+  the same keys and the same CBOR envelopes. A host starts without a
+  person, so it has no disk key passphrase; its ledger values are signed,
+  not encrypted, and the directory is readable only by root.
+- Before a value is used, the key format (stream id, 8-byte `seq`) and
+  the CBOR envelope are checked with the strict decoder. A value whose
+  tag does not verify is a red problem for that stream.
+
+### Storage benchmark
+
+Measured on 2026-12-26 to check that the per-value encryption is not too
+slow. Ryzen 7 5800X, btrfs on LUKS, fjall 3.1.13, chacha20poly1305
+0.11.0, 200 000 events of 300 bytes, median of 3 runs. The benchmark
+code was a throwaway program and is not in the repository.
+
+| Setup | Writes per second | p99 commit |
+|---|---|---|
+| fjall, plain, batch 1000 | 97 000 | 19 ms |
+| fjall, encrypted, batch 100, `SyncAll` | 28 000 | 10 ms |
+| fjall, encrypted, batch 1000, `SyncAll` | 94 000 | 22 ms |
+| SQLite WAL, `synchronous=FULL`, batch 1000 (for comparison) | 36 000 | 179 ms |
+
+- Encrypted reads: a scan reads about 500 000 events per second, a point
+  get about 165 000 per second.
+- Cost of the encryption: 2 to 3 % on writes with batch 1000, 22 to 32 %
+  with batch 100, and about 75 % fewer events per second on scans,
+  because every value is decrypted.
+- The target load is under 5 000 events per second for the whole fleet,
+  so there is at least 5 times headroom. The hub writes in batches of up
+  to 1000 events.
+
 ## State machines, transactions and invariants
 
 Every stateful thing in the fleet is a small state machine with an
@@ -243,12 +310,22 @@ transition function. An illegal transition is refused, never repaired.
   `Controller<Active>` has `sign()`, `Controller<Dormant>` does not, so a
   wrong call does not compile.
 - At the boundaries (wire, storage, eBPF maps) a state is one bit in a
-  `u16`, and the allowed transitions are a table of bit masks:
+  `u16` state word, and the allowed transitions are a table of bit masks:
   `allowed = NEXT[from.index()] & to.bit() != 0`. One table lookup and
   one AND, no loops, so it also fits the eBPF verifier.
-- Independent dimensions are separate bit fields of one word:
-  membership (bits 0 to 7), liveness (bits 8 and 9), drift and pending
-  flags (bits 10 and 11). Rules are masks, for example
+- Independent dimensions are separate bit fields of one word, one bit
+  per state, so liveness has 3 bits for its 3 states:
+
+  | Bits | Field | Bit per state |
+  |---|---|---|
+  | 0 to 6 | membership (Member and Controller machines) | 0 `INVITED`, 1 `PENDING`, 2 `ACTIVE`, 3 `SUSPENDED`, 4 `REMOVED`, 5 `OBJECTING`, 6 `DORMANT` |
+  | 7 to 9 | liveness | 7 `ONLINE`, 8 `OFFLINE`, 9 `SLEEPING` |
+  | 10 to 11 | flags | 10 `DRIFT`, 11 `PENDING_CHANGE` |
+  | 12 to 15 | reserved | must be 0 |
+
+  12 bits are used, so the word stays a `u16`. Exactly one membership
+  bit and exactly one liveness bit are set; a reserved bit set is a
+  forbidden combination. Rules are masks, for example
   `NO_SIGN = SUSPENDED | DORMANT | REMOVED`: a member with
   `state & NO_SIGN != 0` cannot sign.
 - After every transition, a mask of forbidden combinations is checked
@@ -383,7 +460,7 @@ signs another kind (see "Signed structures").
 | host key (Ed25519) | ledger entries, signed acks, state statements, join request, local approvals | root | `sockowld`, `sockowl fleet approve` | `/etc/sockowl/fleet/host.key` (root 0600) |
 | aggregator Noise key (X25519) | admission sessions and the outer session to the hub (phase 3b) | root file, given to `sockowl-aggregator` | `sockowl-aggregator` | `/etc/sockowl/fleet/agg-noise.key`, `LoadCredential=` |
 | hub Noise key (X25519) | transport on the hub side | root file, given to `sockowl-hub` | `sockowl-hub` | `/etc/sockowl/fleet/hub-noise.key`, `LoadCredential=` |
-| hub disk key | encrypts the hub store and database at rest; MAC key for model files | root file, given to `sockowl-hub` | `sockowl-hub` | `/etc/sockowl/fleet/hub-disk.key`, encrypted with a passphrase (Argon2id) that a person enters when the hub starts; or a plain file on a LUKS volume |
+| hub disk key | encrypts the values of the hub's fjall store at rest; MAC key for model files | root file, given to `sockowl-hub` | `sockowl-hub` | `/etc/sockowl/fleet/hub-disk.key`, encrypted with a passphrase (Argon2id) that a person enters when the hub starts; or a plain file on a LUKS volume |
 | user Noise key (X25519) | UI session to the hub | the person | UI, `sockowl-notify` | `~/.config/sockowl/fleet/noise.key` (0600) |
 | request key (Ed25519) | signs write requests and head beacons | the controller person | UI | `~/.config/sockowl/fleet/request.key` (0600); may stay unlocked while the UI runs |
 | controller key (Ed25519) | manifest changes, every write that is not narrowing, liveness attestations, fork resolution, vetoes | the controller person | UI, `sockowl fleet` | `~/.config/sockowl/fleet/controller.key`, encrypted with a passphrase (Argon2id) |
@@ -534,10 +611,14 @@ fixed. The size classes and the steady rate are settings.
 
 ### Wire format over the network
 
-- TCP, default port 7466. Each Noise message carries chunks of JSON lines
-  as on the unix socket. Signed structures travel inside as CBOR bytes. A
-  large update is split and joined again.
-- `sockowld` and the local UI protocol do not change for this. The relay
+- TCP, default port 7466. Each Noise message carries one or more
+  length-prefixed CBOR envelopes: a 4-byte big-endian length, then the
+  deterministic CBOR envelope (type, version, body). There is no JSON on
+  the network. Signed structures travel inside as the CBOR bytes that
+  were signed. A large update is split and joined again.
+- The local unix socket keeps JSON lines for now. `sockowld` and the
+  local UI protocol do not change for this; the relay converts between
+  the two. The relay
   reads full snapshots from the daemon, as a local UI does, and computes
   the deltas against the last snapshot it sent. The hub applies the
   deltas. A full snapshot goes out after a connect and after a sequence
@@ -630,7 +711,8 @@ built and tested:
 - a small persistent store in its state directory, encrypted with the
   hub disk key: open proposals, the manifest chain, the last TAI64N
   timestamp per member, the last state statement and beacon counter per
-  member. Each file is written atomically. It holds no host data.
+  member. It is a fjall store as in "Storage", written in batches with one
+  durable commit each. It holds no host data.
 
 It has no database, no history and no analytics. These come in phase 3.
 
@@ -1122,7 +1204,8 @@ decrypts all host data, stores it, runs the analytics and serves the UIs.
   if the hub's static key leaks later.
 - New connections: the hub and every host accept only keys that are in
   the active manifest. A removed member is refused at the handshake.
-- The hub store and database are encrypted at rest with the hub disk key.
+- The values in the hub's fjall store are encrypted at rest with a key from
+  the hub disk key.
   The disk key is encrypted with a passphrase that a person enters when
   the hub starts, or it is on a LUKS volume. A stolen disk without the
   passphrase is not readable. Root on the running hub machine can read
@@ -1416,7 +1499,7 @@ is gone, has moved, or holds them back.
   recover --test` signs a test statement that the controllers check
   against the recovery public key; nothing changes. The UI then proposes
   to rotate the recovery key (all active controllers sign).
-- Dead hub disk: `sockowl-hub backup` writes the database and store
+- Dead hub disk: `sockowl-hub backup` writes the fjall store
   (encrypted with the hub disk key) to a file. Keep the hub disk key with
   its passphrase and the hub Noise key in a separate offline backup.
   Restore both on the same or a new controller machine.
@@ -1477,8 +1560,9 @@ code and animation:
 - `sockowl-hub` runs on a controller's machine as its own user
   `sockowl-hub`, without root.
 - It stores connections, DNS answers, listeners, alerts, ledger entries
-  and manifest events in SQLite, encrypted at rest with the hub disk key,
-  with a retention time (for example 30 days). Capture data is never
+  and manifest events in fjall (see "Storage"), each value encrypted with
+  a key from the hub disk key, with a retention time (for example 30
+  days) for the telemetry streams. The history view is a projection. Capture data is never
   stored.
 - Remote strings are stored as raw bytes. They are cleaned when they are
   shown (see "Untrusted data from hosts").
@@ -1783,7 +1867,7 @@ enough.
   only decode `HostToHub` from a host. A host has no message that asks
   the hub or the UI to do something.
 - No field from a host is ever used as a command, a program argument, a
-  file path, a URL to open, a template, SQL text or a rule. It is only
+  file path, a URL to open, a template, a storage key or a rule. It is only
   shown, counted or stored.
 - Remote strings are held in an opaque wire type (the D1 crate). It can be
   stored and sent back as raw bytes, but it becomes display text only
@@ -1830,8 +1914,9 @@ can be attacked with text alone:
   it. Write URLs without a scheme so the server does not make them links.
   Notifications have no actions that run commands.
 - Logs: newlines are removed before a remote string goes to the journal,
-  so a host cannot fake a log line. SQLite only gets values through
-  parameters.
+  so a host cannot fake a log line. A storage key is built only from the
+  checked stream id and `seq`, never from remote text, and every stored
+  value is a CBOR envelope that the strict decoder accepted.
 
 ### 4. The AI part
 
@@ -1907,7 +1992,7 @@ can be attacked with text alone:
 | 1 | relay and minimal hub pass snapshots between namespaces with the static genesis manifest; replayed message 1 is refused, also after a hub restart; `sockowld` has no listening socket; fleet guard entries keep the session up with a deny-all rule and ask mode; outbound fleet entries are `DIR_OUT` only: an inbound SYN from `hub_ip:7466` to port 8080 is denied; the relay gets no group rights on the socket; the minimal hub keeps proposals, heads and timestamps over a restart; budgets: an idle host sends at most 1.5 KB/s, the relay uses at most 1 % of one core and 30 MB of memory |
 | 1b | unsigned or wrongly signed writes are refused; a write that is not narrowing is refused without the controller key; `RemoveRule` with a wrong hash and an ask answer with another program or destination are refused; a write with a stale head, without a beacon for 10 min, or replayed after a daemon restart is refused; the rate limit holds; two controllers on the same `base_rev` give one `applied` and one `conflict`; two answers to one ask: the first wins; a `rules.toml` edit, a local ask answer and a learned rule show as drift with a diff; the end of a timed rule raises no counter; `AcceptBaseline` raises the counter; the UI flags rules that do not match the state statement; removing the last controller is refused; removing a controller before 24 h of suspension is refused; an objection suspends both; a suspension ends after 48 h by the host clock; the cool-down holds; with 2 controllers a removal waits for every host; a controller without attestation for 30 days is dormant and its signatures are refused; reactivation needs new keys; rebase keeps signatures only while the preconditions hold; a proposal expires after 7 days; a host without answer is red after 7 days; different orders are not a fork; conflicting versions freeze members; an equivocation proof suspends the signer; a frozen member suspends controller-removal targets instead of removing them; recovery: a veto stops it, without veto it applies after 72 h on confirmed hosts, unconfirmed hosts are left out; `fleet apply --file` delivers a hub move; a host that cannot read a newer version applies a removal in the frozen format; replaying a ledger stream gives the host's signed rule-set hash; every golden file of every type and version decodes and upcasts; a lower floor is refused; a gap in a stream is filled before anything is applied; a removed or dormant controller cannot read ledger copies of a later epoch; a hub that swaps keys at registration gives a different code; usability: adding a host takes at most 4 actions plus one signature per other controller, the weekly routine at most 1 action per controller, and a sleeping laptop raises no alert |
 | 2 | UI shows 3 hosts merged and single from per-host `HubToUi` deltas; `copy rule to all hosts` shows per-host results; fleet graph colors match the color table, including sleeping and dormant |
-| 3 | history survives a hub restart; backup and restore never roll back the manifest head; the database is not readable without the disk key passphrase; budget: the hub uses at most 10 % of one core for 50 hosts |
+| 3 | history survives a hub restart; backup and restore never roll back the manifest head; no stored value is readable without the disk key passphrase; deleting the projections and building them again from the streams gives the same history; budget: the hub uses at most 10 % of one core for 50 hosts |
 | 3b | an unlisted host is refused by the aggregator; a channel whose inner key differs from its admission tag is refused; a channel for a host of another aggregator is refused |
 | 4 | each signal has a test with recorded data and a reason text; an `expected` mark works only within its scope and ends at its expiry |
 | 4b | at the shared false-alarm budget: phases 4 and 4b together find at least as many cases as phase 4 alone and at least half of the combination cases; NaN windows are refused; a model with a wrong MAC is not loaded; a large model change waits for a controller |
@@ -1952,11 +2037,12 @@ that the root daemon never listens on the network.
 5. Packaging. New system users `sockowl-relay`, `sockowl-aggregator`,
    `sockowl-hub`, `sockowl-train` and `sockowl-triage`, new units, key
    files in `/etc/sockowl/fleet/`, state in `/var/lib/sockowl/fleet`. New
-   dependencies: `snow`, `ed25519-dalek`, an HPKE crate, a CBOR crate,
-   `argon2`, `zstd` and `rusqlite` (bundled C SQLite). Phase 4b adds no
+   dependencies: `snow`, `ed25519-dalek`, an HPKE crate, `ciborium`
+   (CBOR), `blake3`, `fjall` (storage), `chacha20poly1305` (values at
+   rest), `argon2` and `zstd`. No C database library. Phase 4b adds no
    crate. The arm64 CI build, the .deb and the PKGBUILD must handle them.
-6. `sockowld` links `sockowl-fleet` (CBOR, Ed25519) to verify the manifest
-   and signed writes. The root daemon gets more code, but no network code.
+6. `sockowld` links `sockowl-fleet` (CBOR, BLAKE3, Ed25519) to verify the
+   manifest and signed writes, and `fjall` for its ledger. The root daemon gets more code, but no network code.
 
 ### What changes in behavior
 
@@ -2024,7 +2110,7 @@ that the root daemon never listens on the network.
 | 1 relay, Noise, wire format, guard entries, minimal hub with its store, static genesis manifest | D1 | large |
 | 1b manifest chain, signed writes, control, contests, dormancy, registration, recovery, out-of-band delivery, ledger copies with epoch keys | 1 | large |
 | 2 multi-host UI (`HubToUi`) and fleet graph | 1b | large |
-| 3 hub history (SQLite), backup | 1b | medium |
+| 3 hub history (fjall projections), backup | 1b | medium |
 | 3b site aggregators | 1b | medium |
 | 4 statistical anomalies | 3 | medium |
 | 4b Isolation Forest for anomalies | 4 | small to medium |
@@ -2056,6 +2142,9 @@ These are out of scope now. Each one comes only when it is needed:
   `sockowld`.
 - Decoding in the hub in a separate child process with an even stricter
   sandbox (seccomp with only read, write and exit), like OpenSSH does.
+- SQL queries over the history: SQLite can be added as a read-only cache
+  built from the fjall streams, like any other projection. The streams
+  stay the truth.
 
 ## Decisions so far
 
@@ -2136,6 +2225,21 @@ These are out of scope now. Each one comes only when it is needed:
   `sockowl fleet leave` on each host and a new fleet. A compromised
   controller that also runs the hub can keep one host's manifest head
   behind; that host shows "head lags" after 5 minutes.
+- Hashing and encoding (2026-12-26): BLAKE3 for every hash (event `prev`,
+  rule-set hash, fleet fingerprint, manifest chain, join code), and
+  deterministic CBOR with the `ciborium` crate (definite lengths, sorted
+  map keys, shortest integer form).
+- State word (2026-12-26): one bit per state also for liveness (3 bits).
+  Membership bits 0 to 6, liveness bits 7 to 9, flags bits 10 and 11; it
+  fits a `u16`.
+- Network encoding (2026-12-26): length-prefixed CBOR envelopes inside
+  Noise messages, no JSON on the network. The local unix socket keeps
+  JSON lines for now.
+- Storage (2026-12-26): fjall for the event streams and the projections,
+  on the hub and for the ledger on hosts; per-value ChaCha20-Poly1305 on
+  the hub with a key from the hub disk key; batches with one `SyncAll`
+  commit. No SQL database; an SQL read-only cache is in "Later". See
+  "Storage benchmark".
 
 ## Open questions
 

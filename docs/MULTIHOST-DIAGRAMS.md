@@ -83,7 +83,7 @@ flowchart TD
     S["/run/sockowl/sockowl.sock<br/>0660 root:sockowl"]
     R["sockowl-relay<br/>uid sockowl-relay, sandboxed<br/>only Noise key via LoadCredential"]
     DI["relay drop-in<br/>IPAddressAllow from verified head"]
-    FD["/var/lib/sockowl/fleet<br/>root 0700, verified chain, ledger"]
+    FD["/var/lib/sockowl/fleet<br/>root 0700, verified chain, ledger (fjall)"]
     L["local sockowl UI<br/>user in group sockowl"]
     AP["sockowl fleet approve / apply --file<br/>uid 0 at a TTY"]
     N(("network<br/>Noise over TCP"))
@@ -107,7 +107,7 @@ flowchart TD
     N(("network<br/>Noise over TCP 7466"))
     HUB["sockowl-hub<br/>own user, no root<br/>no execve or execveat, writes only its state dir"]
     PW["disk key passphrase<br/>entered at start, or LUKS"]
-    DB[("store and SQLite<br/>encrypted with the hub disk key<br/>history, findings, ledger")]
+    DB[("fjall event store and projections<br/>values encrypted, key from the hub disk key<br/>history, findings, ledger")]
     AN["anomaly detection<br/>statistics, in the hub"]
     TR["sockowl-train unit<br/>own user, no network<br/>Isolation Forest"]
     AI["sockowl-triage unit, optional<br/>own user, local model, no tools"]
@@ -550,7 +550,7 @@ flowchart LR
     Z --> NET(("TCP"))
     NET --> HUB["sockowl-hub"]
     HUB --> DEC["decode, limit,<br/>stamp receive time"]
-    DEC --> DB[("SQLite, raw bytes,<br/>disk key")]
+    DEC --> DB[("fjall, CBOR envelopes,<br/>raw bytes, disk key")]
     DEC --> MV["HubToUi deltas per host"]
     MV --> SAN["sanitize at display"]
     SAN --> UI["UI and fleet graph"]
