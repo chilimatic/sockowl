@@ -594,6 +594,79 @@ can be attacked with text alone:
   request and manifest change, with the member name.
 - An external review of phase 1 and 1b before a release.
 
+## Compatibility with the current system
+
+All of this is opt-in. A machine that never joins a fleet keeps working
+as today. These parts do not change: the eBPF programs, the rule engine on
+one machine, `--local` mode, and the rule that the root daemon never
+listens on the network.
+
+### What breaks
+
+1. Protocol. D1, `HostToHub` and `HubToHost`, the hello message and
+   deltas raise `proto::VERSION` and rewrite the golden file
+   `sockowl/testdata/wire-requests.jsonl`. An old UI or `sockowl-notify`
+   against a new daemon is refused, as with every version change today.
+   Daemon, UI and notifier must be updated together.
+2. Log and Usage tabs. The UI reads `--log` and `--usage` from local
+   files today. These move into the protocol. The flags stay only for
+   `--local`. Scripts that pass them to the TUI break.
+3. Ids. `RemoveRule(u32)`, the row ids and the graph keys are unique on
+   one machine only. Every request and every key gets a host part. This
+   touches `Client`, `App`, the graph selection and the rule menu.
+4. Rule origin. `Rule` has `comment` but no field for who made it. Add an
+   `origin` field (local user, or fleet member name) for the audit log
+   and for "copy rule to all hosts". `rules.toml` without the field must
+   still load; a missing field means `local`.
+5. Packaging. New system users `sockowl-relay` and `sockowl-hub`, new
+   units, key files in `/etc/sockowl/`, state in `/var/lib/sockowl/fleet`.
+   New dependencies: `snow`, `ed25519-dalek`, `zstd`, `rusqlite` (bundled
+   C SQLite) and, for the TPM, `tss-esapi` (C library `libtss2`). The
+   arm64 CI build, the .deb and the PKGBUILD must handle them. Make the
+   TPM support a cargo feature, so a build without `libtss2` is possible.
+
+### What changes in behavior
+
+6. Local control on a fleet host. Today every member of group `sockowl`
+   can change rules through the local socket. The plan says that only
+   `control` machines may change rules. Open: may a local user on a
+   `view` host still change its rules? See open question 3.
+7. Ask mode. Prompts can come from remote hosts, and more than one
+   `control` machine can answer. The first valid answer wins; the others
+   get "already answered by <member>". The ask timeout runs on the host,
+   so a host never waits for the network: no answer in time means the
+   default action, as today. See open question 4.
+8. Built-in rules. The relay, the aggregator and the hub need allow rules
+   that always come first. Otherwise ask mode or a deny rule cuts off the
+   fleet connection. Each one uses a kernel slot of the 256
+   (`MAX_RULES`). They are shown in the Rules tab as built-in and cannot
+   be removed while the member is in a fleet.
+9. Snapshots. The relay is one of the 16 clients (`MAX_CLIENTS`).
+   With deltas, `Client::apply` merges changes instead of replacing the
+   whole snapshot. A full snapshot is sent after a connect and after a
+   sequence gap.
+10. Time. Snapshot and usage times must be UTC wall clock, so the hub can
+    compare hosts and keep history. Expiry checks need correct clocks
+    (the clock skew problem above).
+
+### What must stay the same, with a test
+
+- M11: the daemon maps a shown (sanitized) program path back to the real
+  path. A rule made on a remote UI sends the shown path, and the daemon
+  on that host maps it back. Moving `sanitize` to the decode step in the
+  hub must keep this working.
+- The root daemon never opens a network socket. A test checks that
+  `sockowld` has no listening TCP or UDP socket.
+- A machine without a fleet config starts no relay and opens no port.
+
+### Migration order
+
+1. Release with D1 and the new wire types, still without network code.
+   The protocol version goes up once.
+2. Logs and usage over the protocol; `origin` field in rules.
+3. Relay, hub and fleet as new packages or a new cargo feature. Existing
+   installs get them only when the admin enables them.
+
 ## Order and size
 
 | Step | Depends on | Size |
@@ -634,3 +707,8 @@ the hub.
 
 1. How many admin keys, and is M of N wanted for `control` changes?
 2. Should `control` members be required to have `tpm` binding?
+3. Local control on a fleet host: may a local user in group `sockowl`
+   still change rules on a `view` host? If yes, local and fleet changes
+   can conflict. If no, joining a fleet takes power from the local admin.
+4. Ask answers with several `control` machines: is "first valid answer
+   wins" right, or should one machine be the ask owner per host?
