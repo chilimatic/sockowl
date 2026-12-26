@@ -628,7 +628,10 @@ stateDiagram-v2
     Suspended --> Removed: fleet remove (manual, controller after 24 h, or recovery)
     Expired --> Removed: fleet remove (manual)
     Dormant --> Removed: (controller) fleet remove (manual), or by recovery
-    Removed --> Active: restore within 24 h (not controllers)
+    Removed --> Active: restore within 24 h to the state before (not controllers)
+    Removed --> Expiring: restore within 24 h to the state before (not controllers)
+    Removed --> Expired: restore within 24 h to the state before (not controllers)
+    Removed --> Suspended: restore within 24 h to the state before (not controllers)
     Removed --> [*]
 ```
 

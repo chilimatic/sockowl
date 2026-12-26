@@ -492,17 +492,21 @@ transition function. An illegal transition is refused, never repaired.
 
 | Machine | States | Transitions (from: to) |
 |---|---|---|
-| Member | Invited, Pending, Active, Expiring, Expired, Suspended, Removed | Invited: Pending, Removed. Pending: Active, Removed. Active: Expiring, Expired (date passed), Suspended, Removed. Expiring: Active (renewal), Expired, Suspended, Removed. Expired: Active (renewal by all active controllers), Removed. Suspended: Active, Pending (registers again with new keys), Removed. Removed: Active (restore within 24 h, by all active controllers). Controllers never take Expiring, Expired or the restore |
+| Member | Invited, Pending, Active, Expiring, Expired, Suspended, Removed | Invited: Pending, Removed. Pending: Active, Removed. Active: Expiring, Expired (date passed), Suspended, Removed. Expiring: Active (renewal), Expired, Suspended, Removed. Expired: Active (renewal by all active controllers), Removed. Suspended: Active, Pending (registers again with new keys), Removed. Removed: Active, Expiring, Expired or Suspended (restore within 24 h, by all active controllers, to the state before the removal; a member removed while Invited or Pending joins again). Controllers never take Expiring, Expired or the restore |
 | Controller (on top of Member) | Active, Suspended, Objecting, Dormant | Active: Suspended, Dormant, Objecting (as the suspender, when its target objects), Removed (by its own removal or by recovery). Suspended: Active (after 48 h, or by recovery), Objecting (by its objection), Pending (registers again with new keys), Removed (by others between 24 h and 48 h, by its own removal, or by recovery). Objecting: Active or Removed only by recovery; no end by time. Dormant: Active (reactivation within 180 days, or by recovery), Pending (after 180 days, as a new controller), Removed (also by recovery). Removed: none. For a controller, these transitions replace the Member transitions from Active, Suspended and Removed |
 | Liveness | Online, Offline, Sleeping | any to any; never changes membership |
 | Proposal | Draft, Signed, Collecting, Ready, Applied, Rebased, Expired, Refused | Draft: Signed. Signed: Collecting. Collecting: Ready, Rebased, Expired, Refused. Rebased: Collecting, Refused. Ready: Applied, Refused. Applied, Expired, Refused: none |
 | Recovery | Started, Waiting, Vetoed, Applied | Started: Waiting. Waiting: Vetoed, Applied (after 72 h). Vetoed, Applied: none |
 | Write transaction | see below | see below |
 
-Expiry is a date, not a state. After a Member moves to Active by Resume
-or Restore, the caller checks its expiry date again at once and moves it
-to Expiring or Expired if the date says so; that is why Active can go
-straight to Expired. The role changes only in Active, and only by a
+A restore returns a member to its state before the removal
+(`RESTORABLE = ACTIVE | EXPIRING | EXPIRED | SUSPENDED`). The removal
+event records that state, and the caller takes it from the stream.
+Expiry is a date, not a state. After a Resume or a restore, the caller
+checks the expiry date again at once and moves the member to Expiring
+or Expired if the date says so; that is why Active can go straight to
+Expired. Right after a restore the caller also computes `DRIFT` and
+`PENDING_CHANGE` again, because the removal cleared them. The role changes only in Active, and only by a
 manifest change: `add-controller` gives a member in Active the
 controller role, and taking the role away again turns a controller in
 Active back into a member. Flags and liveness stay. The design has no

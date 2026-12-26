@@ -1161,6 +1161,11 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     Shown red to everyone; every active controller can veto. Hosts that
     do not confirm are left out and join again. Recovery outranks the
     fork rules.
+  - A frozen controller can veto (state-word rule, PR #18). But a
+    controller that the recovery names, for removal or for
+    reactivation, cannot veto that same recovery. This is checked
+    against the content of the recovery, not the state word (from the
+    S06 review).
   - Yearly test and rotation of the recovery key.
   - `fleet apply --file` and `fleet approve --file` for a local person.
   - `fleet leave` is a local request to `sockowld` (uid 0 only). In

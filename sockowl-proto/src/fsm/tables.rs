@@ -53,7 +53,7 @@ pub const MEMBER_NEXT: [u32; Membership::COUNT] = [
     /* Expiring  */ ACTIVE | EXPIRED | SUSPENDED | REMOVED,
     /* Expired   */ ACTIVE | REMOVED,
     /* Suspended */ ACTIVE | PENDING | REMOVED,
-    /* Removed   */ ACTIVE,
+    /* Removed   */ ACTIVE | EXPIRING | EXPIRED | SUSPENDED,
     /* Objecting */ 0,
     /* Dormant   */ 0,
 ];
@@ -70,7 +70,7 @@ fsm_enum!(events
         /// Renewal signed (by all active controllers when expired).
         Renew,
         /// The expiry date passed. Also from Active: after a Resume or a
-        /// Restore the caller checks the date again at once.
+        /// restore the caller checks the date again at once.
         DatePassed,
         /// Binding changed, same key with two bindings, or controller
         /// suspended.
@@ -81,8 +81,13 @@ fsm_enum!(events
         Reregister,
         /// `fleet remove`, by a person.
         Remove,
-        /// Restore within 24 h, by all active controllers.
-        Restore,
+        /// Restore within 24 h, by all active controllers, to the state
+        /// before the removal. Use [`StateWord::restore`](super::StateWord::restore),
+        /// which picks one of the four restore events.
+        RestoreActive,
+        RestoreExpiring,
+        RestoreExpired,
+        RestoreSuspended,
     }
 );
 
@@ -96,7 +101,10 @@ pub const MEMBER_EVENT_FROM: [u32; MemberEvent::COUNT] = [
     /* Resume     */ SUSPENDED,
     /* Reregister */ SUSPENDED,
     /* Remove     */ MEMBER_STATES & !REMOVED,
-    /* Restore    */ REMOVED,
+    /* RestoreActive    */ REMOVED,
+    /* RestoreExpiring  */ REMOVED,
+    /* RestoreExpired   */ REMOVED,
+    /* RestoreSuspended */ REMOVED,
 ];
 
 pub const MEMBER_EVENT_TO: [Membership; MemberEvent::COUNT] = [
@@ -110,6 +118,9 @@ pub const MEMBER_EVENT_TO: [Membership; MemberEvent::COUNT] = [
     Membership::Pending,
     Membership::Removed,
     Membership::Active,
+    Membership::Expiring,
+    Membership::Expired,
+    Membership::Suspended,
 ];
 
 machine!(MemberFsm, Membership, MemberEvent, mask MEMBER_STATES, next MEMBER_NEXT,
@@ -544,9 +555,12 @@ mod tests {
             ),
             (S::Expired, &[S::Active, S::Removed]),
             (S::Suspended, &[S::Active, S::Pending, S::Removed]),
-            (S::Removed, &[S::Active]),
+            (
+                S::Removed,
+                &[S::Active, S::Expiring, S::Expired, S::Suspended],
+            ),
         ]);
-        assert_eq!(runs, 9 * 10);
+        assert_eq!(runs, 9 * 13);
     }
 
     #[test]

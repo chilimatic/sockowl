@@ -15,10 +15,15 @@
 //!   returns the target or [`Refused`]. Guards that need more than the
 //!   state (who signed, how much time passed) are checked by the caller
 //!   before it gives the event.
-//! - Expiry is a date, not a state: after `Resume` or `Restore` the
+//! - Expiry is a date, not a state: after `Resume` or a restore the
 //!   caller checks the expiry date again at once and gives `NearExpiry`
 //!   or `DatePassed` if it applies. `DatePassed` also starts from Active
 //!   for this reason.
+//! - A restore returns a member to its state before the removal
+//!   ([`StateWord::restore`]). The removal event records that state, and
+//!   the caller takes it from the stream. Right after a restore the
+//!   caller also computes `DRIFT` and `PENDING_CHANGE` again, because the
+//!   removal cleared them.
 //! - The membership, liveness and flag fields of one member share one
 //!   [`StateWord`]. After every change of the word the forbidden masks
 //!   are checked ([`forbidden`]); a hit refuses the change.
@@ -202,6 +207,10 @@ pub const NO_SIGN_FLAGS: u32 = FROZEN;
 /// a change. Otherwise whoever holds the recovery key could freeze every
 /// controller with a fork, so that nobody can veto.
 pub const VETO_STATES: u32 = ACTIVE;
+/// States a removed member can be restored to: its state before the
+/// removal (see [`StateWord::restore`]). Invited and Pending are not in
+/// it; such a member joins again.
+pub const RESTORABLE: u32 = ACTIVE | EXPIRING | EXPIRED | SUSPENDED;
 /// A controller may sign its objection to its suspension, its own
 /// removal, and the removal of another controller only in one of these
 /// states, and only without a bit of [`NO_SIGN_FLAGS`] (see
@@ -249,6 +258,7 @@ const _: () = {
     assert!(SIGN_STATES & !MEMBERSHIP == 0 && NO_SIGN_FLAGS & !FLAGS == 0);
     assert!(OBJECT_OR_REMOVE_STATES & !MEMBERSHIP == 0);
     assert!(VETO_STATES & !MEMBERSHIP == 0);
+    assert!(RESTORABLE == tables::MEMBER_NEXT[Membership::Removed.index()]);
     assert!(FORBIDDEN_WITH_REMOVED & !FLAGS == 0);
     assert!(MEMBER_NEVER == MEMBERSHIP & !tables::MEMBER_STATES);
     assert!(CONTROLLER_NEVER == MEMBERSHIP & !tables::CONTROLLER_STATES);
@@ -379,6 +389,23 @@ impl StateWord {
             return Err(Refused);
         }
         Self::from_bits(self.0 & !CONTROLLER)
+    }
+
+    /// Restores a removed member to `prev`, its state before the removal,
+    /// which the removal event in the stream records. Refused for a
+    /// controller word, a word that is not Removed, and a `prev` outside
+    /// [`RESTORABLE`]. Flags `FROZEN` and `RECOVERY_PENDING` stay. Right
+    /// after it the caller checks the expiry date again and computes
+    /// `DRIFT` and `PENDING_CHANGE` again.
+    pub fn restore(self, prev: Membership) -> Result<Self, Refused> {
+        let event = match prev {
+            Membership::Active => MemberEvent::RestoreActive,
+            Membership::Expiring => MemberEvent::RestoreExpiring,
+            Membership::Expired => MemberEvent::RestoreExpired,
+            Membership::Suspended => MemberEvent::RestoreSuspended,
+            _ => return Err(Refused),
+        };
+        self.on_member(event)
     }
 
     /// Applies a Member event to the membership field. Refused for a
@@ -632,6 +659,7 @@ mod tests {
             ("rule", "NO_SIGN_FLAGS", NO_SIGN_FLAGS),
             ("rule", "OBJECT_OR_REMOVE_STATES", OBJECT_OR_REMOVE_STATES),
             ("rule", "VETO_STATES", VETO_STATES),
+            ("rule", "RESTORABLE", RESTORABLE),
             ("forbidden", "RESERVED", RESERVED),
             ("forbidden", "REMOVED_WITH", FORBIDDEN_WITH_REMOVED),
             ("forbidden", "CONTROLLER_NEVER", CONTROLLER_NEVER),
@@ -798,11 +826,42 @@ mod tests {
     }
 
     #[test]
-    fn expiry_is_checked_again_after_restore() {
-        let w = StateWord::new(Role::Member, Membership::Expired, Liveness::Online).unwrap();
-        let w = w.on_member(MemberEvent::Remove).unwrap();
-        let w = w.on_member(MemberEvent::Restore).unwrap();
-        assert_eq!(w.membership(), Membership::Active);
+    fn restore_returns_to_the_state_before_the_removal() {
+        use Membership as M;
+        for &before in Membership::ALL {
+            let Ok(w) = StateWord::new(Role::Member, before, Liveness::Online) else {
+                continue;
+            };
+            let Ok(removed) = w.on_member(MemberEvent::Remove) else {
+                continue;
+            };
+            for &prev in Membership::ALL {
+                let got = removed.restore(prev).map(StateWord::membership);
+                if RESTORABLE & prev.bit() != 0 {
+                    assert_eq!(got, Ok(prev), "{before:?} {prev:?}");
+                } else {
+                    assert_eq!(got, Err(Refused), "{before:?} {prev:?}");
+                }
+            }
+        }
+        let invited = StateWord::new(Role::Member, M::Invited, Liveness::Online).unwrap();
+        let removed = invited.on_member(MemberEvent::Remove).unwrap();
+        assert_eq!(removed.restore(M::Invited), Err(Refused));
+        assert_eq!(removed.restore(M::Pending), Err(Refused));
+        let suspended = StateWord::new(Role::Member, M::Suspended, Liveness::Online).unwrap();
+        let removed = suspended.on_member(MemberEvent::Remove).unwrap();
+        assert_eq!(removed.restore(M::Suspended), Ok(suspended));
+        let expired = StateWord::new(Role::Member, M::Expired, Liveness::Online).unwrap();
+        let removed = expired.on_member(MemberEvent::Remove).unwrap();
+        assert_eq!(removed.restore(M::Expired), Ok(expired));
+        // Only a removed word is restored.
+        assert_eq!(expired.restore(M::Expired), Err(Refused));
+    }
+
+    #[test]
+    fn expiry_is_checked_again_after_resume() {
+        let w = StateWord::new(Role::Member, Membership::Suspended, Liveness::Online).unwrap();
+        let w = w.on_member(MemberEvent::Resume).unwrap();
         let w = w.on_member(MemberEvent::DatePassed).unwrap();
         assert_eq!(w.membership(), Membership::Expired);
     }
@@ -908,7 +967,7 @@ mod tests {
         assert_eq!(removed.with_flag(Flag::Drift, true), Err(Refused));
         assert_eq!(removed.with_flag(Flag::PendingChange, true), Err(Refused));
         // A restored member is still frozen and cannot sign.
-        let restored = removed.on_member(MemberEvent::Restore).unwrap();
+        let restored = removed.restore(Membership::Active).unwrap();
         assert_eq!(restored.bits(), ACTIVE | SLEEPING | kept);
         assert!(!restored.may_sign());
 
@@ -917,7 +976,7 @@ mod tests {
         assert_eq!(removed.bits(), CONTROLLER | REMOVED | SLEEPING | kept);
         // A removed controller is never restored.
         assert_eq!(removed.on_controller(ControllerEvent::Join), Err(Refused));
-        assert_eq!(removed.on_member(MemberEvent::Restore), Err(Refused));
+        assert_eq!(removed.restore(Membership::Active), Err(Refused));
     }
 
     #[test]
