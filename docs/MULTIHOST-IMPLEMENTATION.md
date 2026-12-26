@@ -366,6 +366,21 @@ network code. They ship together as release 2.
   v1; `proto::VERSION` 16. Release note: scripts that pass `--log` or
   `--usage` to the TUI break.
 - Risks: the log rate on a busy host. Batch per tick and cap the batch.
+- As built: a log event carries the hostname of the remote address (TLS
+  server name or DNS answer); the DNS answers themselves stay in their
+  own `Dns` lines with their own catch-up, so they are not sent twice.
+  The two new `ToClientV1` variants (`Log`, `Usage`) are appended to the
+  golden file `sockowl/local/to-client/v1.jsonl` instead of a
+  `to-client` v2: no release has shipped that file yet, and
+  `proto::VERSION` 16 refuses older peers. A daemon with `--no-log` or
+  `--no-usage` sends no events or usage. The cap is
+  `connlog::MAX_BATCH` (1000 events per tick); the rest are dropped and
+  counted in a status message, at most once per `connlog::DROP_REPORT`
+  (60 s). `--usage` is refused only when the UI connects to sockowld
+  (checked after that choice, so a root UI without sockowld still takes
+  it). `--log` stays allowed: with sockowld it names the file for the
+  rule suggestions, which use the received events only when the file
+  cannot be read.
 
 ### S08 – Rule `origin` field
 

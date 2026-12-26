@@ -482,9 +482,18 @@ Options of the monitor:
 With a daemon, give these options to `sockowld`, not to `sockowl`. `sockowl`
 refuses `--rules` and `--ask` when it connects to a daemon.
 
-Options of the UI: `--socket PATH` (another socket), `--local` (no daemon)
-`--log PATH` (the connection log for the Log tab) and `--usage PATH` (the
-usage file for the Usage tab). Options of the daemon: `--socket PATH`,
+Options of the UI: `--socket PATH` (another socket), `--local` (no daemon),
+`--log PATH` (the connection log: the Log tab in local mode, and the rule
+suggestions) and `--usage PATH` (the usage file for the Usage tab, local
+mode only). With a daemon, the UI gets the Log and Usage tabs from
+`sockowld` over the socket. The suggestions (G) read the log file; if the
+UI cannot read it (for example over an SSH forward of the socket), they
+use the log events that `sockowld` sent.
+
+Changed in protocol version 16: `sockowl --usage PATH` is refused when the
+UI connects to `sockowld`. Scripts that pass it to such a UI must drop it.
+
+Options of the daemon: `--socket PATH`,
 `--group NAME` (the group that can connect, default `sockowl`), `--log PATH`
 (the connection log, default `/var/log/sockowl/connections.log`),
 `--no-log` (no connection log), `--usage PATH` (the usage file, default
@@ -875,10 +884,18 @@ The section [Ask mode](#ask-mode) explains the answers.
 
 ### Log tab
 
-The Log tab shows the newest 5000 lines of the connection log, newest
+The Log tab shows the newest 5000 events of the connection log, newest
 first: time (UTC), event, direction, protocol, remote address, hostname,
-PID and program. Denials are red. `/` filters the lines. The tab reads the
-file every 2 s while it is open.
+PID, bytes and program. Denials are red. `/` filters the lines.
+
+With `sockowld`, the events come over the socket as they happen: `new` for
+every connection, `closed` (gray) with the bytes sent and received when it
+ends or goes idle, and `denied`. The program shows its parent process after
+`<`. A new UI first gets the newest 5000 events that `sockowld` keeps in
+memory. `sockowld` sends at most 1000 events per tick; on a busy host it
+drops the rest and says how many in the status line. With `sockowl --local`
+the tab reads the file every 2 s while it is open, and shows only what the
+file holds.
 
 You can block a destination or a program from a log line. Select the
 line, then push one of these keys:
@@ -947,7 +964,10 @@ the sum of both for yesterday, the last 7 days and the last 30 days. The
 program with the most download today comes first. `s` moves the sort to the
 next column, and `S` reverses the order. An arrow in the header marks the
 sort column. Programs sort from A to Z, byte counts from the largest.
-`/` filters by program. The tab reads the file every 10 s while it is open.
+`/` filters by program. With `sockowld`, a new UI gets the last 30 days
+over the socket, then today's counts every 10 s while they change. The
+windows count from the date of the host that `sockowld` runs on. With
+`sockowl --local` the tab reads the files every 10 s while it is open.
 
 `d` switches between programs and destinations. A destination is the
 registrable domain of the connection's hostname (`whatsapp.net` for
@@ -2200,8 +2220,7 @@ To look around in the demo yourself:
 
 ```sh
 target/release/sockowl-demo /tmp/sockowl-demo &
-target/release/sockowl --socket /tmp/sockowl-demo/demo.sock \
-    --log /tmp/sockowl-demo/connections.log --usage /tmp/sockowl-demo/usage.json
+target/release/sockowl --socket /tmp/sockowl-demo/demo.sock
 ```
 
 The demo ignores every request: blocking, rules and captures change

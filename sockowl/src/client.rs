@@ -219,7 +219,12 @@ impl Client {
                     None => Err("no process selected".into()),
                 }
             }
-            Action::SuggestRules => match crate::learn::read_log(&app.log_path) {
+            Action::SuggestRules => match match crate::learn::read_log(&app.log_path) {
+                // With sockowld the file may be out of reach (an SSH
+                // forward of the socket): the events it sent instead.
+                Err(_) if !app.log_from_file && !app.log.is_empty() => Ok(app.log.clone()),
+                r => r,
+            } {
                 Err(e) => Err(format!("connection log: {e}")),
                 Ok(log) => {
                     let resolv = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
@@ -616,6 +621,9 @@ fn log_block_builds_the_request_for_each_part() {
         pid: 42,
         comm: "curl".into(),
         exe: "/usr/bin/curl".into(),
+        ppid: 0,
+        parent: String::new(),
+        bytes: [0, 0],
     };
     assert_eq!(log_block(&e, LogBlock::Addr), Ok(Request::ToggleBlock(BlockTarget::host(e.remote))));
     assert_eq!(

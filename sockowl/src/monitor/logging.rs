@@ -1,5 +1,6 @@
 //! Feeds the connection log: new connections from the flow table, denied
-//! outbound connections from the kernel's deny events.
+//! outbound connections from the kernel's deny events. The same events,
+//! and the closed connections with their bytes, go to the UIs.
 
 use super::*;
 use crate::connlog::Entry;
@@ -24,7 +25,7 @@ impl<K: Kernel> Monitor<K> {
                 comm = text::sanitize(&String::from_utf8_lossy(&ev.comm[..end]));
             }
             entries.push((
-                true,
+                None,
                 Entry {
                     time: time.clone(),
                     event: "denied".into(),
@@ -36,6 +37,9 @@ impl<K: Kernel> Monitor<K> {
                     pid: ev.tgid,
                     comm,
                     exe,
+                    ppid: 0,
+                    parent: String::new(),
+                    bytes: [0, 0],
                 },
             ));
         }
@@ -43,7 +47,11 @@ impl<K: Kernel> Monitor<K> {
         // without one.
         let mut pending = HashSet::new();
         for (k, f) in &self.collector.flows {
-            if self.log_done.contains(k) || !matches!(k.proto, sockowl_common::IPPROTO_TCP | sockowl_common::IPPROTO_UDP) {
+            if let Some(e) = self.log_done.get_mut(k) {
+                e.bytes = [f.total.tx_bytes, f.total.rx_bytes];
+                continue;
+            }
+            if !matches!(k.proto, sockowl_common::IPPROTO_TCP | sockowl_common::IPPROTO_UDP) {
                 continue;
             }
             if f.owner.is_none() && !self.log_pending.contains(k) {
@@ -69,7 +77,7 @@ impl<K: Kernel> Monitor<K> {
             };
             let remote = crate::collector::addr(k.family, &k.remote_addr, k.remote_port);
             entries.push((
-                false,
+                Some(*k),
                 Entry {
                     time: time.clone(),
                     event: "new".into(),
@@ -81,20 +89,102 @@ impl<K: Kernel> Monitor<K> {
                     pid,
                     comm,
                     exe,
+                    ppid: 0,
+                    parent: String::new(),
+                    bytes: [f.total.tx_bytes, f.total.rx_bytes],
                 },
             ));
-            self.log_done.insert(*k);
         }
         self.log_pending = pending;
-        let flows = &self.collector.flows;
-        self.log_done.retain(|k| flows.contains_key(k));
         let log = self.conn_log.as_mut()?;
         let mut error = None;
-        for (denied, e) in entries {
-            let r = if denied { log.denied(&e, now) } else { log.new_conn(&e) };
+        let mut events = Vec::new();
+        for (flow, mut e) in entries {
+            let r = if flow.is_none() {
+                // A program that retries gets one event per destination and minute.
+                if !log.deny_due(&e, now) {
+                    continue;
+                }
+                log.write(&e)
+            } else {
+                // The file gets the first connection of a program to a
+                // destination, the UIs every connection.
+                let bytes = std::mem::take(&mut e.bytes);
+                let r = log.new_conn(&e);
+                e.bytes = bytes;
+                r
+            };
             error = error.or(r);
+            events.push((flow, e));
+        }
+        // Parents only for the UIs: the file keeps its format.
+        let mut parents = HashMap::new();
+        for (flow, e) in &mut events {
+            (e.ppid, e.parent) = parents.entry(e.pid).or_insert_with(|| parent_of(e.pid)).clone();
+            // The flow keeps its byte counts for the closed event; the
+            // opened event has none.
+            if let Some(k) = flow {
+                let opened = Entry { bytes: [0, 0], ..e.clone() };
+                self.log_done.insert(*k, std::mem::replace(e, opened));
+            }
+        }
+        // Flows that are gone: their last counts.
+        let flows = &self.collector.flows;
+        let closed: Vec<_> = self.log_done.keys().filter(|k| !flows.contains_key(*k)).copied().collect();
+        for k in closed {
+            if let Some(e) = self.log_done.remove(&k) {
+                events.push((Some(k), Entry { time: time.clone(), event: "closed".into(), ..e }));
+            }
+        }
+        // The UIs get one copy of a connection that crosses several
+        // interfaces; the file is deduplicated per program and destination.
+        let c = &self.collector;
+        let shown: Vec<_> = events.into_iter().filter(|(k, _)| k.is_none_or(|k| c.logged(k.ifindex))).map(|(_, e)| e).collect();
+        self.log_dropped.0 += self.queue_log(shown);
+        let (dropped, said) = self.log_dropped;
+        if dropped > 0 && said.is_none_or(|t| now.duration_since(t) >= crate::connlog::DROP_REPORT) {
+            self.log_dropped = (0, Some(now));
+            error = error.or(Some(format!(
+                "connection log: {dropped} events not sent to the UIs (at most {} per tick)",
+                crate::connlog::MAX_BATCH
+            )));
         }
         error
+    }
+
+    /// Queues events for the UIs and keeps the newest for a new UI. Past
+    /// `connlog::MAX_BATCH` per tick they are dropped; returns how many.
+    pub(crate) fn queue_log(&mut self, events: impl IntoIterator<Item = Entry>) -> usize {
+        let mut dropped = 0;
+        for e in events {
+            if self.new_log.len() >= crate::connlog::MAX_BATCH {
+                dropped += 1;
+                continue;
+            }
+            if self.log_recent.len() >= crate::connlog::MAX_ENTRIES {
+                self.log_recent.pop_front();
+            }
+            self.log_recent.push_back(e.clone());
+            self.new_log.push(e);
+        }
+        dropped
+    }
+
+    /// What a new UI gets first, as `Dns` does: the newest DNS answers,
+    /// connection log events, and the usage of the last 30 days.
+    pub(crate) fn catch_up(&self) -> Vec<crate::proto::ToClient> {
+        use crate::proto::ToClient;
+        let mut out = Vec::new();
+        if !self.dns_log.is_empty() {
+            out.push(ToClient::Dns(self.dns_log.iter().cloned().collect()));
+        }
+        if !self.log_recent.is_empty() {
+            out.push(ToClient::Log(self.log_recent.iter().cloned().collect()));
+        }
+        if let Some(u) = &self.usage {
+            out.push(ToClient::Usage(u.recent(&crate::usage::today())));
+        }
+        out
     }
 
     /// Process name and exe of `pid`, empty if unknown or gone.
@@ -107,4 +197,20 @@ impl<K: Kernel> Monitor<K> {
         self.procs.fill(&mut owner, read_details);
         (comm, owner.details.map(|d| d.exe).unwrap_or_default())
     }
+}
+
+/// Pid and exe of the parent of `pid`; (0, "") if unknown or gone.
+fn parent_of(pid: u32) -> (u32, String) {
+    if pid == 0 {
+        return (0, String::new());
+    }
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { return (0, String::new()) };
+    // The name in parentheses can hold spaces and ')': the fields after
+    // the last ')' are state, then ppid.
+    let ppid = stat.rsplit_once(')').and_then(|(_, rest)| rest.split_whitespace().nth(1)).and_then(|p| p.parse::<u32>().ok()).unwrap_or(0);
+    if ppid == 0 {
+        return (0, String::new());
+    }
+    let exe = std::fs::read_link(format!("/proc/{ppid}/exe")).map(|p| text::sanitize(&p.to_string_lossy())).unwrap_or_default();
+    (ppid, exe)
 }

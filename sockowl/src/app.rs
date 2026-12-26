@@ -227,6 +227,8 @@ pub struct App {
     /// destinations instead of programs.
     pub usage_file: crate::usage::UsageFile,
     pub usage_dests: bool,
+    /// sockowld's date, from its last usage update; empty: this host's.
+    pub usage_today: String,
     /// Devices on the LANs (Devices tab), from the monitor.
     pub devices: Vec<crate::devices::Device>,
     /// The DNS log, oldest first, and whether the Log tab shows it.
@@ -235,8 +237,13 @@ pub struct App {
     /// Learning mode (Rules tab, G): suggested allow rules and selection.
     pub suggestions: Vec<crate::learn::Suggestion>,
     pub suggest_sel: usize,
-    /// The connection log, for the Log tab and the suggestions.
+    /// The connection log file, for the suggestions (and the Log tab in
+    /// local mode).
     pub log_path: std::path::PathBuf,
+    /// Local mode: the log file is the only source. With sockowld the
+    /// suggestions fall back to the events it sent (`log`) when the file
+    /// cannot be read, e.g. over an SSH forward of the socket.
+    pub log_from_file: bool,
     /// The profile picker (Rules tab, P): names and selection.
     pub profiles: Vec<String>,
     pub profile_sel: usize,
@@ -279,12 +286,14 @@ impl Default for App {
             usage_error: String::new(),
             usage_file: Default::default(),
             usage_dests: false,
+            usage_today: String::new(),
             devices: Vec::new(),
             dns: Default::default(),
             show_dns: false,
             suggestions: Vec::new(),
             suggest_sel: 0,
             log_path: crate::connlog::DEFAULT_PATH.into(),
+            log_from_file: true,
             profiles: Vec::new(),
             profile_sel: 0,
         }
@@ -953,7 +962,7 @@ impl App {
             .iter()
             .filter(|e| {
                 let (remote, port, pid) = (e.remote.to_string(), e.port.to_string(), e.pid.to_string());
-                self.matches(&[&e.event, &e.dir, &e.proto, &remote, &port, &e.host, &pid, &e.comm, &e.exe, &e.time])
+                self.matches(&[&e.event, &e.dir, &e.proto, &remote, &port, &e.host, &pid, &e.comm, &e.exe, &e.time, &e.parent])
             })
             .map(|e| {
                 let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -982,9 +991,30 @@ impl App {
         self.refresh_usage();
     }
 
+    /// Takes an update from sockowld: its days replace the same days.
+    pub fn add_usage(&mut self, u: crate::usage::UsageUpdate) {
+        self.usage_today = u.today;
+        self.usage_file.replace_days(u.file);
+        self.refresh_usage();
+    }
+
+    /// The day the Usage windows count back from.
+    pub fn usage_day(&self) -> String {
+        if self.usage_today.is_empty() { crate::usage::today() } else { self.usage_today.clone() }
+    }
+
+    /// Adds connection log events from sockowld, oldest first. The tab
+    /// keeps the newest `connlog::MAX_ENTRIES`, newest first.
+    pub fn add_log(&mut self, events: Vec<crate::connlog::Entry>) {
+        let mut log: Vec<_> = events.into_iter().rev().collect();
+        log.append(&mut self.log);
+        log.truncate(crate::connlog::MAX_ENTRIES);
+        self.log = log;
+    }
+
     /// The rows of the shown kind (programs or destinations).
     pub fn refresh_usage(&mut self) {
-        let today = crate::usage::today();
+        let today = self.usage_day();
         self.usage = if self.usage_dests { self.usage_file.dest_rows(&today) } else { self.usage_file.rows(&today) };
     }
 

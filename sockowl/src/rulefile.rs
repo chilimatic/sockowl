@@ -350,7 +350,7 @@ fn convert(r: RawRule) -> Result<(Action, Match, String), String> {
 }
 
 /// A TOML date and time with an offset as seconds since 1970 (UTC).
-fn unix_secs(d: &toml::value::Datetime) -> Result<u64, String> {
+pub(crate) fn unix_secs(d: &toml::value::Datetime) -> Result<u64, String> {
     let bad = || format!("until {d}: use a date and time in UTC, like 2026-11-24T10:00:00Z");
     let (Some(date), Some(time), Some(offset)) = (d.date, d.time, d.offset) else { return Err(bad()) };
     let off_min: i64 = match offset {

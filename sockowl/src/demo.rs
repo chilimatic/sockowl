@@ -3,16 +3,17 @@
 //! host it runs on shows. Build with `--features demo`.
 //!
 //! sockowl-demo [--ask] DIR
-//!   writes DIR/connections.log and DIR/usage.json, listens on DIR/demo.sock.
+//!   listens on DIR/demo.sock; the connection log and the usage go over
+//!   the socket, as from sockowld.
 //!   --ask: a question waits (ask mode).
-//! Then: sockowl --socket DIR/demo.sock --log DIR/connections.log --usage DIR/usage.json
+//! Then: sockowl --socket DIR/demo.sock
 
 use std::{
     collections::HashSet,
     io::{BufRead, BufReader, Write},
     net::{IpAddr, Ipv4Addr},
     os::unix::net::{UnixListener, UnixStream},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime},
 };
@@ -32,7 +33,7 @@ use crate::{
     proto::{self, CaptureInfo, RawPacket, Snapshot, ToClient},
     rulefile,
     rules::Rules,
-    usage::UsageFile,
+    usage::{UsageFile, UsageUpdate},
 };
 
 const LO: u32 = 1;
@@ -440,6 +441,12 @@ fn log_entries() -> Vec<Entry> {
     let now = unix_now();
     let mut v = Vec::new();
     let mut add = |ago: u64, event: &str, dir: &str, proto: &str, remote: Ipv4Addr, port: u16, host: &str, p: &Proc| {
+        // Programs from a terminal have the shell as parent, the rest systemd.
+        let (ppid, parent) = if p.unit.starts_with("vte-spawn") { (4400, "/usr/bin/bash") } else { (1, "/usr/lib/systemd/systemd") };
+        let bytes = match event {
+            "closed" => [u64::from(port) * 37 + 1_800, (now - ago) % 900_000 + 24_000],
+            _ => [0, 0],
+        };
         v.push(Entry {
             time: utc(now - ago),
             event: event.into(),
@@ -451,6 +458,9 @@ fn log_entries() -> Vec<Entry> {
             pid: p.pid,
             comm: p.comm.into(),
             exe: p.exe.into(),
+            ppid,
+            parent: parent.into(),
+            bytes,
         });
     };
     let p = |i: usize| &PROCS[i];
@@ -465,12 +475,15 @@ fn log_entries() -> Vec<Entry> {
     add(500, "new", "out", "tcp", ip(10, 8, 0, 1), 22, "build.vpn", p(3));
     add(450, "new", "out", "tcp", ip(151, 101, 66, 137), 443, "index.crates.io", p(4));
     add(448, "new", "out", "tcp", ip(151, 101, 2, 137), 443, "static.crates.io", p(4));
+    add(430, "closed", "out", "tcp", ip(151, 101, 66, 137), 443, "index.crates.io", p(4));
+    add(420, "closed", "out", "tcp", ip(151, 101, 2, 137), 443, "static.crates.io", p(4));
     add(400, "new", "out", "tcp", ip(142, 250, 185, 78), 443, "www.youtube.com", p(0));
     add(380, "denied", "out", "tcp", ip(142, 250, 186, 34), 443, "stats.g.doubleclick.net", p(0));
     add(300, "new", "out", "tcp", ip(209, 216, 230, 207), 443, "news.ycombinator.com", p(0));
     add(240, "new", "out", "tcp", ip(155, 133, 248, 40), 443, "cache1-fra1.steamcontent.com", p(11));
     add(200, "new", "out", "tcp", ip(155, 133, 248, 34), 27017, "cm1-fra1.steamserver.net", p(11));
     add(120, "denied", "out", "tcp", ip(203, 0, 113, 77), 443, "telemetry.example", p(10));
+    add(90, "closed", "out", "tcp", ip(209, 216, 230, 207), 443, "news.ycombinator.com", p(0));
     add(60, "new", "out", "udp", ip(142, 250, 185, 74), 443, "fonts.gstatic.com", p(0));
     add(20, "new", "out", "tcp", ip(34, 107, 243, 93), 443, "push.services.mozilla.com", p(0));
     v
@@ -736,12 +749,9 @@ impl State {
     }
 }
 
-fn write_files(dir: &Path) -> anyhow::Result<()> {
-    std::fs::create_dir_all(dir)?;
-    let log: String = log_entries().iter().map(proto::line).collect();
-    std::fs::write(dir.join("connections.log"), log)?;
-    std::fs::write(dir.join("usage.json"), serde_json::to_string(&usage())?)?;
-    Ok(())
+/// The usage as sockowld sends it to a new UI: the last 30 days.
+fn usage_update() -> UsageUpdate {
+    UsageUpdate { today: utc(unix_now())[..10].to_string(), file: usage() }
 }
 
 fn serve(stream: UnixStream, state: Arc<Mutex<State>>) -> anyhow::Result<()> {
@@ -762,6 +772,8 @@ fn serve(stream: UnixStream, state: Arc<Mutex<State>>) -> anyhow::Result<()> {
     send(&mut w, &ToClient::Snapshot(Box::new(snap)))?;
     send(&mut w, &ToClient::Packets(packets()))?;
     send(&mut w, &ToClient::Dns(dns()))?;
+    send(&mut w, &ToClient::Log(log_entries()))?;
+    send(&mut w, &ToClient::Usage(usage_update()))?;
     loop {
         std::thread::sleep(Duration::from_secs(1));
         let snap = state.lock().unwrap().snapshot();
@@ -783,7 +795,7 @@ pub fn run() -> anyhow::Result<()> {
         }
     }
     let dir = dir.context("usage: sockowl-demo [--ask] DIR")?;
-    write_files(&dir)?;
+    std::fs::create_dir_all(&dir)?;
     let sock = dir.join("demo.sock");
     let _ = std::fs::remove_file(&sock);
     let listener = UnixListener::bind(&sock).with_context(|| format!("bind {}", sock.display()))?;
@@ -793,13 +805,7 @@ pub fn run() -> anyhow::Result<()> {
         std::thread::sleep(Duration::from_secs(1));
         ticker.lock().unwrap().world.step();
     });
-    println!(
-        "listening on {}\nrun: sockowl --socket {} --log {} --usage {}",
-        sock.display(),
-        sock.display(),
-        dir.join("connections.log").display(),
-        dir.join("usage.json").display()
-    );
+    println!("listening on {}\nrun: sockowl --socket {}", sock.display(), sock.display());
     for s in listener.incoming() {
         let s = s?;
         let st = state.clone();
@@ -833,6 +839,8 @@ mod tests {
                 },
                 ToClient::Packets(p) => client.as_mut().unwrap().add_packets(p),
                 ToClient::Dns(d) => app.add_dns(d),
+                ToClient::Log(l) => app.add_log(l),
+                ToClient::Usage(u) => app.add_usage(u),
                 _ => {}
             }
         }
@@ -851,7 +859,13 @@ mod tests {
     }
 
     fn messages(ask: bool) -> Vec<ToClient> {
-        vec![ToClient::Snapshot(Box::new(state(ask).snapshot())), ToClient::Packets(packets()), ToClient::Dns(dns())]
+        vec![
+            ToClient::Snapshot(Box::new(state(ask).snapshot())),
+            ToClient::Packets(packets()),
+            ToClient::Dns(dns()),
+            ToClient::Log(log_entries()),
+            ToClient::Usage(usage_update()),
+        ]
     }
 
     /// The UI of `sockowl --socket` reads the demo's lines: they must read
@@ -876,6 +890,12 @@ mod tests {
             }
             let screens = screens(read);
             assert!(screens[0].contains("firefox"));
+            let tab = |t: Tab| &screens[Tab::ALL.iter().position(|&x| x == t).unwrap()];
+            let log = tab(Tab::Log);
+            assert!(log.contains("34.107.243.93:443") && log.contains("telemetry.example"), "{log}");
+            assert!(log.contains("closed") && log.contains("/usr/bin/bash"), "closed events and parents: {log}");
+            let usage = tab(Tab::Usage);
+            assert!(usage.contains("/usr/bin/steam") && usage.contains("traffic per day"), "{usage}");
         }
     }
 }

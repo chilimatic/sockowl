@@ -20,7 +20,7 @@ use crate::{
 /// lines a UI sends and the snapshots it gets are the wire structs of
 /// `sockowl_proto::local`; their golden files fail when one changes
 /// without a new version.
-pub const VERSION: u32 = 15;
+pub const VERSION: u32 = 16;
 
 pub use crate::rules::{Place, RuleTime};
 
@@ -54,8 +54,8 @@ pub const MAX_REQUEST_LINE: u64 = 64 * 1024;
 #[derive(Clone, Debug, PartialEq)]
 pub enum ToDaemon {
     /// `light`: the client reads only questions and messages (the
-    /// notifier): its snapshots have no flows, and it gets no packets and
-    /// no DNS log.
+    /// notifier): its snapshots have no flows, and it gets no packets, no
+    /// DNS log, no connection log and no usage.
     Hello { version: u32, light: bool },
     Request(Request),
 }
@@ -87,6 +87,14 @@ pub enum ToClient {
     /// New DNS log entries, oldest first. A new client first gets the
     /// entries the monitor keeps.
     Dns(Vec<crate::dnslog::DnsEntry>),
+    /// New connection log events, oldest first: opened, closed (with the
+    /// bytes) and denied connections. A new client first gets the newest
+    /// events the monitor keeps. Only `sockowld` with its log sends them.
+    Log(Vec<crate::connlog::Entry>),
+    /// Traffic per program and destination: a new client gets the last 30
+    /// days, then today as it grows. Only `sockowld` with its usage count
+    /// sends it.
+    Usage(crate::usage::UsageUpdate),
 }
 
 impl Snapshot {
@@ -427,6 +435,8 @@ impl From<&ToClient> for wire::ToClientV1 {
             ToClient::Listener(l) => W::Listener(l.into()),
             ToClient::Alert(a) => W::Alert(a.as_str().into()),
             ToClient::Dns(d) => W::Dns(d.iter().map(Into::into).collect()),
+            ToClient::Log(l) => W::Log(l.iter().map(Into::into).collect()),
+            ToClient::Usage(u) => W::Usage(u.into()),
         }
     }
 }
@@ -446,6 +456,8 @@ impl From<wire::ToClientV1> for ToClient {
             W::Listener(l) => ToClient::Listener(l.into()),
             W::Alert(a) => ToClient::Alert(kept(a)),
             W::Dns(d) => ToClient::Dns(d.into_iter().map(Into::into).collect()),
+            W::Log(l) => ToClient::Log(l.into_iter().map(Into::into).collect()),
+            W::Usage(u) => ToClient::Usage(u.into()),
         }
     }
 }
@@ -706,8 +718,10 @@ mod tests {
         let hello = <<wire::HelloV1 as ToCurrent>::Current as Versioned>::VERSION;
         let snapshot = <<wire::SnapshotV1 as ToCurrent>::Current as Versioned>::VERSION;
         let to_client = <<wire::ToClientV1 as ToCurrent>::Current as Versioned>::VERSION;
-        let now = (VERSION, request, hello, snapshot, to_client);
-        assert_eq!(now, (15, 1, 1, 1, 1), "a wire type version changed: raise proto::VERSION, then update this table");
+        let log_event = <<wire::LogEventV1 as ToCurrent>::Current as Versioned>::VERSION;
+        let usage = <<wire::UsageV1 as ToCurrent>::Current as Versioned>::VERSION;
+        let now = (VERSION, request, hello, snapshot, to_client, log_event, usage);
+        assert_eq!(now, (16, 1, 1, 1, 1, 1, 1), "a wire type version changed: raise proto::VERSION, then update this table");
     }
 
     #[test]
@@ -741,7 +755,8 @@ mod tests {
 
 
     /// Each golden line from the daemon reads into a `ToClient` and back
-    /// to the same wire struct (the snapshot as above).
+    /// to the same wire struct (the snapshot as above). A log event keeps
+    /// its time as text (`connlog::Entry`), which ends in the year 9999.
     #[test]
     fn golden_to_client_lines_convert_both_ways() {
         let norm = |w: wire::ToClientV1| match w {
@@ -750,10 +765,14 @@ mod tests {
                 s.questions.iter_mut().for_each(|q| q.since = 0);
                 wire::ToClientV1::Snapshot(s)
             }
+            wire::ToClientV1::Log(mut l) => {
+                l.iter_mut().filter(|e| e.time > 253_402_300_799).for_each(|e| e.time = 0);
+                wire::ToClientV1::Log(l)
+            }
             other => other,
         };
         let file = golden("to-client");
-        assert_eq!(file.len(), 9, "one line of each kind");
+        assert_eq!(file.len(), 11, "one line of each kind");
         for l in file {
             let w: wire::ToClientV1 = serde_json::from_str(&l).unwrap();
             let back = wire::ToClientV1::from(&ToClient::from(w.clone()));

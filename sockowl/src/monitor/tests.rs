@@ -421,6 +421,64 @@ fn connection_log_gets_new_flows_and_denials() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The UIs get every connection as it opens and closes (with its bytes)
+/// and the denials, a new UI the newest events, and a tick sends at most
+/// `connlog::MAX_BATCH` of them.
+#[test]
+fn connection_log_events_go_to_the_uis() {
+    let _fs = crate::test_fs_lock();
+    let (mut m, t0) = monitor();
+    let dir = std::env::temp_dir().join(format!("sockowl-connlog-ui-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.join("connections.log");
+    assert!(m.catch_up().is_empty(), "nothing yet, and no usage count");
+    m.probe.flows = vec![(key(40000), tx(100))];
+    m.tick_at(secs(t0, 1));
+    assert!(m.new_log.is_empty(), "no log, no events");
+    m.conn_log = Some(crate::connlog::ConnLog::new(&path, None));
+    // Without an owner: on its second tick.
+    m.tick_at(secs(t0, 2));
+    assert!(m.new_log.is_empty());
+    m.tick_at(secs(t0, 2));
+    let opened = std::mem::take(&mut m.new_log);
+    assert_eq!(opened.len(), 1);
+    assert_eq!((opened[0].event.as_str(), opened[0].port, opened[0].bytes), ("new", 443, [0, 0]));
+    m.probe.flows = vec![(key(40000), tx(300))];
+    m.tick_at(secs(t0, 3));
+    assert!(m.new_log.is_empty(), "an open flow sends nothing");
+    m.probe.flows = Vec::new();
+    m.tick_at(secs(t0, 4));
+    let closed = std::mem::take(&mut m.new_log);
+    assert_eq!(closed.len(), 1);
+    assert_eq!((closed[0].event.as_str(), closed[0].bytes), ("closed", [300, 0]), "the last counts");
+    let file = crate::connlog::tail(&path, 10).unwrap();
+    assert_eq!(file.len(), 1, "the file has the opened flow only: {file:?}");
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("bytes"), "the file keeps its format");
+    // A new UI gets the newest events first.
+    let backlog = m.catch_up();
+    assert!(matches!(backlog.as_slice(), [crate::proto::ToClient::Log(l)] if l.len() == 2 && l[1].event == "closed"));
+    // A flood: the rest of a tick is dropped and counted, never queued.
+    let n = crate::connlog::MAX_BATCH + 5;
+    m.probe.flows = (0..n).map(|i| (key(1000 + i as u16), tx(1))).collect();
+    m.tick_at(secs(t0, 5));
+    let errors = m.tick_at(secs(t0, 6));
+    assert_eq!(m.new_log.len(), crate::connlog::MAX_BATCH);
+    assert!(errors.iter().any(|e| e.contains("5 events not sent to the UIs")), "{errors:?}");
+    assert_eq!(m.log_recent.len(), (2 + crate::connlog::MAX_BATCH).min(crate::connlog::MAX_ENTRIES));
+    // More drops within DROP_REPORT are counted, not reported each tick.
+    m.new_log.clear();
+    m.probe.flows = Vec::new();
+    let errors = m.tick_at(secs(t0, 7));
+    assert_eq!(m.new_log.len(), crate::connlog::MAX_BATCH, "the closed events");
+    assert!(!errors.iter().any(|e| e.contains("not sent")), "{errors:?}");
+    m.new_log.clear();
+    let errors = m.tick_at(secs(t0, 7 + crate::connlog::DROP_REPORT.as_secs()));
+    assert!(errors.iter().any(|e| e.contains("5 events not sent to the UIs")), "{errors:?}");
+    let errors = m.tick_at(secs(t0, 8 + crate::connlog::DROP_REPORT.as_secs()));
+    assert!(!errors.iter().any(|e| e.contains("not sent")), "reported once: {errors:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn timed_rules_end() {
     let (mut m, _) = monitor();
@@ -1236,4 +1294,38 @@ fn blocked_addresses_survive_a_restart() {
     n.load_blocked(&path, t1);
     assert_eq!(n.probe.blocked, HashSet::from(["203.0.113.5".parse().unwrap()]), "only names a pattern still blocks");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn suggestions_use_the_events_from_sockowld() {
+    let (m, _) = monitor();
+    let mut app = App::default();
+    let mut client = Client::new(m.snapshot(), &mut app);
+    let e = crate::connlog::Entry {
+        time: "2026-11-30T10:00:00Z".into(),
+        event: "new".into(),
+        dir: "out".into(),
+        proto: "tcp".into(),
+        remote: "192.0.2.7".parse().unwrap(),
+        port: 443,
+        host: String::new(),
+        pid: 42,
+        comm: "curl".into(),
+        exe: "/usr/bin/curl".into(),
+        ppid: 0,
+        parent: String::new(),
+        bytes: [0, 0],
+    };
+    // With sockowld and no readable file: the events it sent are used.
+    app.log_path = "/nonexistent/sockowl-test/connections.log".into();
+    app.log_from_file = false;
+    app.add_log(vec![e]);
+    assert_eq!(client.action(&mut app, Action::SuggestRules), None);
+    assert!(matches!(app.modal, Some(crate::app::Modal::Suggestions)), "{}", app.status);
+    assert_eq!(app.suggestions.len(), 1);
+    // Local mode reads only the file.
+    app.modal = None;
+    app.log_from_file = true;
+    assert_eq!(client.action(&mut app, Action::SuggestRules), None);
+    assert!(app.status.contains("connection log"), "{}", app.status);
 }
