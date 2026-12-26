@@ -156,7 +156,7 @@ versions only go up.
   | `causation` | the id of the command or event that caused it |
   | `issued_at` | the writer's time (information only; order comes from `seq`) |
   | `body` | the content, encoded as deterministic CBOR |
-  | `sig` | the writer's signature over the envelope (for signed streams) |
+  | `sig` | the writer's signature over the envelope (for signed streams): Ed25519 over the envelope encoded with `sig` null; `body` is then a signed structure, and its `ctx` and `fleet` are checked |
 
 - Commands (write requests, proposals, answers) are not events. A writer
   checks a command and, if it is accepted, appends one or more events. A
@@ -668,9 +668,12 @@ Not chosen:
 ### Signed structures
 
 - Every signed structure is a deterministic CBOR map (RFC 8949, core
-  deterministic encoding). The first two keys are always `ctx` (the
-  context string) and `fleet` (the fleet fingerprint). The signed bytes
-  are stored as they are and never encoded again.
+  deterministic encoding). It always contains the keys `ctx` (the
+  context string) and `fleet` (the fleet fingerprint); like every key
+  they are in canonical order. A reader checks both against the expected
+  context and its pinned fleet before it accepts the structure. The
+  signature is Ed25519 over the exact map bytes. The signed bytes are
+  stored as they are and never encoded again.
 - The exact maps are fixed in golden files. The two most important:
   - write: `{ctx, fleet, host, base_rev, head, issued_at, nonce, expiry,
     request}`. `host` is the target host id, `head` the signer's manifest
