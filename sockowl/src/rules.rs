@@ -16,7 +16,7 @@ use sockowl_common::{
 use crate::procmap::normalize;
 
 /// What the UI blocks with one key: a one-field deny rule.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BlockTarget {
     /// Remote network: address and prefix length.
     Net(IpAddr, u8),
@@ -170,7 +170,7 @@ impl Match {
 }
 
 /// How long a rule from a UI stays: rule menu, questions, learning.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RuleTime {
     /// No end time. `s` in the Rules tab saves them to the rules file.
     #[default]
@@ -211,7 +211,7 @@ impl RuleTime {
 }
 
 /// Where `Rules::upsert` puts a new rule.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Place {
     /// On top: wins over the older rules (rule menu, questions).
     #[default]

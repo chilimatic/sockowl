@@ -48,7 +48,7 @@ impl Remote {
             _ => anyhow::Error::new(e).context(format!("connect {}", path.display())),
         })?;
         let mut remote = Remote { rx: reader(stream.try_clone()?), stream };
-        remote.send_line(&ToDaemon::Hello { version: proto::VERSION, light })?;
+        remote.send_line(ToDaemon::Hello { version: proto::VERSION, light })?;
         let (interval, warnings) = match remote.recv(HANDSHAKE)? {
             ToClient::Hello { version, interval_ms, warnings } if version == proto::VERSION => {
                 (Duration::from_millis(interval_ms), warnings)
@@ -68,7 +68,7 @@ impl Remote {
     }
 
     pub(crate) fn send(&mut self, req: Request) -> anyhow::Result<()> {
-        self.send_line(&ToDaemon::Request(req))
+        self.send_line(ToDaemon::Request(req))
     }
 
     /// Messages that arrived so far. An error when the daemon is gone.
@@ -84,8 +84,10 @@ impl Remote {
         }
     }
 
-    fn send_line(&mut self, msg: &ToDaemon) -> anyhow::Result<()> {
-        self.stream.write_all(proto::line(msg).as_bytes()).context("send to sockowld")
+    /// Sends `msg` as its wire struct.
+    fn send_line(&mut self, msg: ToDaemon) -> anyhow::Result<()> {
+        let msg = sockowl_proto::local::ToDaemonV1::from(msg);
+        self.stream.write_all(proto::line(&msg).as_bytes()).context("send to sockowld")
     }
 
     fn recv(&mut self, timeout: Duration) -> anyhow::Result<ToClient> {

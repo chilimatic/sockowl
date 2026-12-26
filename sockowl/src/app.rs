@@ -531,7 +531,7 @@ pub enum Action {
     AskScope(isize),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Answer {
     /// Only the selected destination's waiting connections.
     Once { allow: bool },
