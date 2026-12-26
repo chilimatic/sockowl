@@ -1022,6 +1022,91 @@ Findings go to a new Anomalies tab, to the fleet graph (the node gets a
 mark) and to `sockowl-notify`. A user can mark a finding as `expected`, and
 the baseline learns it.
 
+## Phase 4b – A small neural network for anomalies
+
+An extra signal next to the statistics of phase 4. It does not replace
+them, and it never blocks anything.
+
+### Model
+
+- An autoencoder, trained without labels. It learns what normal traffic
+  looks like on your own machines. A window that it cannot rebuild well
+  gets a high score.
+- Size: about 30 inputs, layers 30 → 16 → 8 → 16 → 30, a few thousand
+  weights. Training takes seconds on a CPU. Crates: `candle` or `burn`
+  for training, `tract` for running the model.
+- An Isolation Forest is tried next to it. It is not a neural network,
+  but it often does as well on table data and is simpler. The test
+  harness decides which one stays, by the numbers below.
+
+### Input
+
+One vector per program, per host, per window (5 minutes):
+
+- bytes in and out (log scale), number of connections, distinct
+  destinations and ports
+- new destination, new ASN, new country (0 or 1)
+- entropy of the DNS names, share of failed lookups
+- mean and variance of the gaps between connections (beaconing)
+- hour of the day as sine and cosine, number of listeners, parent
+  process changed (0 or 1)
+
+The features are numbers computed by the hub from decoded and checked
+data. No raw string from a host goes into the model.
+
+### Score and reason
+
+- Score: the rebuild error of the window, compared with the error the
+  model has on normal windows of the same program (percentile).
+- Reason: the features with the largest share of the error, as text. For
+  example `bytes_out 40x the learned level, new ASN`. The finding has the
+  same form as a phase 4 finding: score, reason, rows.
+- The Anomalies tab shows the model score next to the statistical score.
+
+### Training
+
+- It runs in the hub, in its own unprivileged process without network
+  access, like the AI triage. No data leaves your machines.
+- One model per host. A fleet model is used only for the signal "this
+  host differs from the others", so a hacked host cannot spoil the
+  models of other hosts.
+- Cold start: the model needs 1 to 2 weeks of data. Until then, only the
+  statistics run, and the tab says so.
+- Retraining once a week. Windows that a person marked `expected` are
+  added to the training data.
+
+### Poisoning and drift
+
+An attacker can try to shift "normal" slowly until the attack looks
+normal. Countermeasures:
+
+- Train only on windows older than 7 days that have no open finding.
+- Limit how much the model may change in one retraining. A larger change
+  is a yellow problem, and the old model stays active until a person
+  accepts the new one.
+- Keep a frozen reference model from the first stable weeks. A window
+  that the current model accepts but the reference model rejects is
+  reported.
+- Updates and new programs cause false alarms at first. A finding
+  marked `expected` stops this for that program.
+
+### Measuring quality
+
+There are no labels, so quality is measured in the test harness:
+
+- Inject made-up anomalies into recorded normal traffic: beaconing, a
+  large upload, a new listener, a DGA-like DNS pattern, a program run
+  from `/tmp`.
+- Measure the share found and the false alarms per host per day.
+- Acceptance: at least the statistics' hit rate on these cases, and at
+  most one false alarm per host per day after the cold start.
+
+### Not in scope
+
+- No blocking and no rule changes from the model.
+- No sequence models (LSTM and similar). Beaconing is found better and
+  more simply by looking at the timing of connections directly.
+
 ## Phase 5 – AI triage
 
 An AI model explains and ranks findings. It does not detect them in real
@@ -1183,6 +1268,7 @@ can be attacked with text alone:
 | 3 | history survives a hub restart; backup and restore never roll back the manifest head; the database is not readable without the disk key |
 | 3b | an unlisted host is refused by the aggregator; a channel for a host of another aggregator is refused by the hub; failover in 10 s |
 | 4 | each signal has a test with recorded data and a reason text |
+| 4b | injected anomalies in the harness: hit rate at least that of the statistics, at most one false alarm per host per day after the cold start; a large model change waits for a person |
 | 5 | model output with escape sequences is shown cleaned; statistical score is shown next to the AI severity |
 
 ### Fleet metrics
@@ -1290,6 +1376,7 @@ that the root daemon never listens on the network.
 | 3 hub history (SQLite), backup, replication | 1b | medium |
 | 3b site aggregators | 1b | medium |
 | 4 statistical anomalies | 3 | medium |
+| 4b neural network for anomalies | 4 | medium |
 | 5 AI triage | 4 | small to medium |
 
 The minimal hub of phase 1 is enough for phases 1b, 2 and 3b. Only

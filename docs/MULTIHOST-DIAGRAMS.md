@@ -533,3 +533,23 @@ Colors, the same as in the plan ("Member states"):
 
 A node shows the worst color of its states and flags. Nothing moves to
 Removed without a person.
+
+### Neural network for anomalies (phase 4b)
+
+```mermaid
+flowchart LR
+    DB[("hub history<br/>checked data")] --> FE["features per program,<br/>host and 5 min window<br/>(numbers only)"]
+    FE --> SEL{"older than 7 days<br/>and no open finding?"}
+    SEL -- yes --> TR["weekly training<br/>own process, no network"]
+    EXP["windows marked expected"] --> TR
+    TR --> CHK{"change larger<br/>than the limit?"}
+    CHK -- no --> M["active model per host"]
+    CHK -- yes --> WAIT["yellow problem:<br/>old model stays until<br/>a person accepts"]
+    REF["frozen reference model"]
+    FE --> M
+    FE --> REF
+    M --> SC["score and reason<br/>(top features)"]
+    REF --> SC
+    SC --> AN["Anomalies tab,<br/>next to statistical score"]
+```
+
