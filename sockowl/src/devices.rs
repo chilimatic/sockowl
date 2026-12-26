@@ -76,6 +76,46 @@ pub struct Device {
     pub other_ips: Vec<Ipv4Addr>,
 }
 
+impl From<&Device> for sockowl_proto::local::Device {
+    fn from(d: &Device) -> Self {
+        Self {
+            mac: d.mac,
+            ip: d.ip,
+            iface: d.iface.as_str().into(),
+            vendor: d.vendor.as_str().into(),
+            name: d.name.as_str().into(),
+            first_seen: d.first_seen,
+            last_seen: d.last_seen,
+            this_host: d.this_host,
+            gateway: d.gateway,
+            ipv6: d.ipv6.clone(),
+            open_ports: d.open_ports.clone(),
+            ports_checked: d.ports_checked,
+            other_ips: d.other_ips.clone(),
+        }
+    }
+}
+
+impl From<sockowl_proto::local::Device> for Device {
+    fn from(w: sockowl_proto::local::Device) -> Self {
+        Device {
+            mac: w.mac,
+            ip: w.ip,
+            iface: w.iface.shown(),
+            vendor: w.vendor.shown(),
+            name: w.name.shown(),
+            first_seen: w.first_seen,
+            last_seen: w.last_seen,
+            this_host: w.this_host,
+            gateway: w.gateway,
+            ipv6: w.ipv6,
+            open_ports: w.open_ports,
+            ports_checked: w.ports_checked,
+            other_ips: w.other_ips,
+        }
+    }
+}
+
 /// IPv6 addresses kept per device.
 const MAX_IPV6: usize = 4;
 /// TCP ports of the port check: remote access, file sharing, printers,

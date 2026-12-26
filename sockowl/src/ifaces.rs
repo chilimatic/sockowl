@@ -16,7 +16,7 @@ pub struct Iface {
 }
 
 /// What an interface is, for counting traffic once.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Kind {
     /// Backed by hardware (or a VM's virtual NIC): traffic on the wire.
     Physical,
@@ -95,8 +95,20 @@ pub fn list() -> Vec<Iface> {
 }
 
 /// ifindex -> name and kind, keeping interfaces that disappeared.
-#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default)]
 pub struct Names(HashMap<u32, (String, Kind)>);
+
+impl From<&Names> for sockowl_proto::local::Names {
+    fn from(n: &Names) -> Self {
+        Self(n.0.iter().map(|(i, (name, kind))| (*i, (name.as_str().into(), (*kind).into()))).collect())
+    }
+}
+
+impl From<sockowl_proto::local::Names> for Names {
+    fn from(w: sockowl_proto::local::Names) -> Self {
+        Names(w.0.into_iter().map(|(i, (name, kind))| (i, (name.shown(), kind.into()))).collect())
+    }
+}
 
 impl Names {
     pub fn update(&mut self, ifaces: &[Iface]) {

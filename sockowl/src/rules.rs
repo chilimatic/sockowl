@@ -13,7 +13,9 @@ use sockowl_common::{
     RULE_EXE, RULE_NET, RULE_PORT, RULE_PROTO, RuleEntry, rule_matches,
 };
 
-use crate::procmap::normalize;
+use sockowl_proto::local as wire;
+
+use crate::{procmap::normalize, proto::kept};
 
 /// What the UI blocks with one key: a one-field deny rule.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,7 +70,7 @@ pub fn proto_name(p: u8) -> &'static str {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Action {
     #[default]
     Allow,
@@ -88,7 +90,7 @@ impl Action {
 }
 
 /// The side that opened a connection.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Dir {
     /// This host.
     Out,
@@ -117,7 +119,7 @@ impl fmt::Display for Action {
 
 /// The conditions of a rule. Unset fields match anything; an empty match
 /// matches all traffic.
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Match {
     /// Remote network: address and prefix length.
     pub net: Option<(IpAddr, u8)>,
@@ -276,7 +278,7 @@ impl fmt::Display for Match {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rule {
     /// Stable id for the UI. Not the kernel slot: that is the position.
     pub id: u32,
@@ -290,7 +292,6 @@ pub struct Rule {
     /// Ends when the monitor stops; never saved to the rules file.
     pub temporary: bool,
     /// The rule ends at this time (seconds since 1970, UTC).
-    #[serde(default)]
     pub until: Option<u64>,
 }
 
@@ -312,6 +313,129 @@ pub fn check_comment(comment: &str) -> Result<(), String> {
 
 pub fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+// Conversions to and from the wire struct of the rule table. Rule text is
+// stored and sent back, so it keeps its bytes.
+
+impl From<&Rules> for wire::Rules {
+    fn from(r: &Rules) -> Self {
+        wire::Rules {
+            rules: r
+                .rules
+                .iter()
+                .map(|r| wire::Rule {
+                    id: r.id,
+                    action: r.action.into(),
+                    m: r.m.clone().into(),
+                    comment: r.comment.as_str().into(),
+                    hits: r.hits,
+                    hits_base: r.hits_base,
+                    temporary: r.temporary,
+                    until: r.until,
+                })
+                .collect(),
+            exe_ids: r.exe_ids.iter().map(|(e, id)| (e.as_str().into(), *id)).collect(),
+            next_exe_id: r.next_exe_id,
+            next_id: r.next_id,
+            default: r.default.into(),
+            hosts: r
+                .hosts
+                .iter()
+                .map(|h| wire::HostBlock { id: h.id, pattern: h.pattern.as_str().into(), comment: h.comment.as_str().into(), addrs: h.addrs.clone(), hits: h.hits })
+                .collect(),
+            blocklists: r
+                .blocklists
+                .iter()
+                .map(|b| wire::Blocklist {
+                    id: b.id,
+                    path: b.path.as_str().into(),
+                    comment: b.comment.as_str().into(),
+                    url: b.url.as_str().into(),
+                    count: b.count as u64,
+                    skipped: b.skipped as u64,
+                    error: b.error.as_str().into(),
+                    addrs: b.addrs as u64,
+                    hits: b.hits,
+                })
+                .collect(),
+            profile: r.profile.as_str().into(),
+            alerts: wire::AlertConfig {
+                rate_mb: r.alerts.rate_mb,
+                rate_seconds: r.alerts.rate_seconds,
+                new_country: r.alerts.new_country,
+                new_device: r.alerts.new_device,
+                device_changes: r.alerts.device_changes,
+            },
+            limits: r
+                .limits
+                .iter()
+                .map(|l| wire::BandwidthLimit { id: l.id, exe: l.exe.as_str().into(), up_mb: l.up_mb, down_mb: l.down_mb, comment: l.comment.as_str().into() })
+                .collect(),
+            profiles_dir: r.profiles_dir.as_str().into(),
+        }
+    }
+}
+
+impl From<wire::Rules> for Rules {
+    fn from(w: wire::Rules) -> Self {
+        let size = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
+        Rules {
+            rules: w
+                .rules
+                .into_iter()
+                .map(|r| Rule {
+                    id: r.id,
+                    action: r.action.into(),
+                    m: r.m.into(),
+                    comment: kept(r.comment),
+                    hits: r.hits,
+                    hits_base: r.hits_base,
+                    temporary: r.temporary,
+                    until: r.until,
+                })
+                .collect(),
+            exe_ids: w.exe_ids.into_iter().map(|(e, id)| (kept(e), id)).collect(),
+            next_exe_id: w.next_exe_id,
+            next_id: w.next_id,
+            default: w.default.into(),
+            hosts: w
+                .hosts
+                .into_iter()
+                .map(|h| HostBlock { id: h.id, pattern: kept(h.pattern), comment: kept(h.comment), addrs: h.addrs, hits: h.hits })
+                .collect(),
+            blocklists: w
+                .blocklists
+                .into_iter()
+                .map(|b| Blocklist {
+                    id: b.id,
+                    path: kept(b.path),
+                    comment: kept(b.comment),
+                    url: kept(b.url),
+                    count: size(b.count),
+                    skipped: size(b.skipped),
+                    error: kept(b.error),
+                    addrs: size(b.addrs),
+                    hits: b.hits,
+                    names: Default::default(),
+                })
+                .collect(),
+            profile: kept(w.profile),
+            alerts: AlertConfig {
+                rate_mb: w.alerts.rate_mb,
+                rate_seconds: w.alerts.rate_seconds,
+                new_country: w.alerts.new_country,
+                new_device: w.alerts.new_device,
+                device_changes: w.alerts.device_changes,
+            },
+            limits: w
+                .limits
+                .into_iter()
+                .map(|l| BandwidthLimit { id: l.id, exe: kept(l.exe), up_mb: l.up_mb, down_mb: l.down_mb, comment: kept(l.comment) })
+                .collect(),
+            profiles_dir: kept(w.profiles_dir),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -343,7 +467,7 @@ impl fmt::Display for Rule {
     }
 }
 
-#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default)]
 pub struct Rules {
     /// In match order.
     pub rules: Vec<Rule>,
@@ -356,29 +480,23 @@ pub struct Rules {
     /// Action for TCP and UDP traffic no rule matches.
     pub default: Action,
     /// Blocked hostnames, in the order they were added.
-    #[serde(default)]
     pub hosts: Vec<HostBlock>,
     /// Host block lists (files with many names).
-    #[serde(default)]
     pub blocklists: Vec<Blocklist>,
     /// Active rule profile; empty: the rules file sockowld started with.
-    #[serde(default)]
     pub profile: String,
     /// When sockowld sends alerts (`[alerts]` in the rules file).
-    #[serde(default)]
     pub alerts: AlertConfig,
     /// Bandwidth limits per exe, in the order they were added.
-    #[serde(default)]
     pub limits: Vec<BandwidthLimit>,
     /// Where the profiles are (next to the rules file sockowld started
     /// with), for the profile picker of the UI.
-    #[serde(default)]
     pub profiles_dir: String,
 }
 
 /// A bandwidth limit for every process of one exe. The kernel drops the
 /// packets above the rate (policing); TCP and QUIC then slow down.
-#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct BandwidthLimit {
     pub id: u32,
     pub exe: String,
@@ -413,7 +531,7 @@ pub fn limit_rate(mb: f64) -> Result<u64, String> {
 }
 
 /// `[alerts]` in the rules file. All off by default.
-#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct AlertConfig {
     /// Alert when a program sends and receives more than this many MB/s
     /// (10^6 bytes) ...
@@ -423,11 +541,9 @@ pub struct AlertConfig {
     /// Alert when a program connects to a country it never used before.
     pub new_country: bool,
     /// Alert when a device that sockowld never saw joins a LAN.
-    #[serde(default)]
     pub new_device: bool,
     /// Alert when a known device changes its address, goes offline (15
     /// minutes not seen) or comes back.
-    #[serde(default)]
     pub device_changes: bool,
 }
 
@@ -445,14 +561,13 @@ impl AlertConfig {
 
 /// A host block list: a file of hostnames, each blocking itself and the
 /// names below it.
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default)]
 pub struct Blocklist {
     pub id: u32,
     /// Absolute path of the file.
     pub path: String,
     pub comment: String,
     /// Download URL for sockowl-blocklist-update, empty if none.
-    #[serde(default)]
     pub url: String,
     /// Names read from the file.
     pub count: usize,
@@ -465,7 +580,6 @@ pub struct Blocklist {
     /// Connections denied for it since the start.
     pub hits: u64,
     /// The names. Not sent to the UI: lists hold up to millions of names.
-    #[serde(skip)]
     pub names: std::sync::Arc<std::collections::HashSet<String>>,
 }
 
@@ -502,7 +616,7 @@ pub const MAX_HOST_BLOCKS: usize = 256;
 /// A blocked hostname: `ads.example.com` blocks that name, `*.example.com`
 /// blocks example.com and every name below it. The addresses come from DNS
 /// answers and TLS server names.
-#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct HostBlock {
     pub id: u32,
     pub pattern: String,

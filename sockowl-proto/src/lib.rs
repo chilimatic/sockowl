@@ -12,9 +12,13 @@
 
 pub mod limits;
 pub mod local;
+pub mod rawstr;
 pub mod version;
 
 #[cfg(test)]
 mod golden;
+#[cfg(test)]
+mod probe;
 
+pub use rawstr::RawStr;
 pub use version::{ToCurrent, Upcast, Versioned};

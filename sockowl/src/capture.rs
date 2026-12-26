@@ -19,7 +19,7 @@ use crate::{
 /// Packets kept in memory. Older ones are dropped first.
 pub const MAX_PACKETS: usize = 20_000;
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
     Interface { index: u32, name: String },
     Process { pid: u32, comm: String },

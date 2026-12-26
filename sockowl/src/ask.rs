@@ -30,7 +30,7 @@ const MAX_DESTS: usize = 64;
 const MAX_CONNS: usize = 256;
 
 /// What a scope answer covers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
     /// The program, any destination.
     Program,
@@ -59,7 +59,7 @@ impl Scope {
 }
 
 /// One remote end a program wants to reach.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Dest {
     pub remote: IpAddr,
     pub port: u16,
@@ -70,7 +70,7 @@ pub struct Dest {
 }
 
 /// One question: a program wants to connect.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Prompt {
     /// Names the question in answers. Never reused.
     pub id: u64,
@@ -82,7 +82,6 @@ pub struct Prompt {
     pub exe: String,
     pub user: String,
     pub dests: Vec<Dest>,
-    #[serde(with = "crate::proto::age")]
     pub since: Instant,
     /// Destination the "once" answers and the destination scope use.
     pub selected: usize,
@@ -210,6 +209,62 @@ impl Asks {
             self.pending.drain(..).partition(|p| now.duration_since(p.since) >= ASK_TIMEOUT);
         self.pending = keep.into();
         old
+    }
+}
+
+// The wire form of a question carries its age, not the `Instant`: an
+// `Instant` means something only inside one process.
+
+impl From<&Prompt> for sockowl_proto::local::Prompt {
+    fn from(p: &Prompt) -> Self {
+        Self {
+            id: p.id,
+            pid: p.pid,
+            comm: p.comm.as_str().into(),
+            exe: p.exe.as_str().into(),
+            user: p.user.as_str().into(),
+            dests: p
+                .dests
+                .iter()
+                .map(|d| sockowl_proto::local::Dest {
+                    remote: d.remote,
+                    port: d.port,
+                    proto: d.proto,
+                    host: d.host.as_deref().map(Into::into),
+                    conns: d.conns.iter().map(crate::collector::conn_key).collect(),
+                })
+                .collect(),
+            since: p.since.elapsed().as_millis() as u64,
+            selected: p.selected as u64,
+            scope: p.scope.into(),
+        }
+    }
+}
+
+impl From<sockowl_proto::local::Prompt> for Prompt {
+    fn from(w: sockowl_proto::local::Prompt) -> Self {
+        let now = Instant::now();
+        Prompt {
+            id: w.id,
+            pid: w.pid,
+            comm: w.comm.shown(),
+            exe: w.exe.shown(),
+            user: w.user.shown(),
+            dests: w
+                .dests
+                .into_iter()
+                .map(|d| Dest {
+                    remote: d.remote,
+                    port: d.port,
+                    proto: d.proto,
+                    host: d.host.map(|h| h.shown()),
+                    conns: d.conns.into_iter().map(crate::collector::from_conn_key).collect(),
+                })
+                .collect(),
+            since: now.checked_sub(Duration::from_millis(w.since)).unwrap_or(now),
+            selected: usize::try_from(w.selected).unwrap_or(usize::MAX),
+            scope: w.scope.into(),
+        }
     }
 }
 
