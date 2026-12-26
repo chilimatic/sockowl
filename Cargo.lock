@@ -1720,6 +1720,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sockowl-proto"
+version = "0.2.1"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "stacker"
 version = "0.1.25"
 source = "registry+https://github.com/rust-lang/crates.io-index"
