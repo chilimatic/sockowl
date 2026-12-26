@@ -307,6 +307,7 @@ person. Every problem stays visible until a person acts:
 | Manifest change still pending | yellow, with the hosts that have not signed |
 | Protocol version too old | yellow; the host is read-only |
 | Clock skew over 60 s (expiry checks need a correct clock) | yellow |
+| Rules differ from the baseline (local change) | yellow, with who and when, and a diff view |
 | `file` binding | grey "weak binding" note |
 
 - The problems are shown in three places: on the node in the fleet graph,
@@ -319,6 +320,72 @@ person. Every problem stays visible until a person acts:
   with `sockowl fleet remove <name>`. This is a manual action, signed by an
   admin, and the removal is shown in the Problems list and the audit log.
   sockowl never removes a host after a timeout.
+
+### Local rule changes and drift
+
+A person on a host may still change its rules locally: in the local UI,
+with `sockowl` on the local socket, or by editing `rules.toml`. The fleet
+must see this, and a `control` member must be able to diff it.
+
+- Baseline: each host keeps the rule set that a `control` member last
+  confirmed. It is stored with its hash, the member name and the time,
+  signed by that member.
+- Every rule change on a host gets an entry in a local change log: time,
+  origin (`local:<user>` or the fleet member), and the rule before and
+  after. The entries form a hash chain, and each one is signed with the
+  host key.
+- The host sends new log entries to the hub at once. The hub stores them.
+  An entry that the hub already has cannot be changed later on the host
+  without the hub noticing a broken chain.
+- An edit of `rules.toml` outside sockowl is found when the daemon loads
+  the file (on start, on reload, and by a file watch). It is logged as
+  `origin: file` with the diff, because the user is not known.
+- When the current rules differ from the baseline, the host is drifted:
+  - a yellow problem: `web2: 3 local rule changes by j since 14:02`
+  - a yellow mark on the node in the fleet graph
+  - an alert through `sockowl-notify` on the `control` machines
+- Diff view: a key on a drifted host in the fleet view, or
+  `sockowl fleet diff web2`. It shows every rule added, removed or changed
+  against the baseline, each with who, when and how (UI, socket, file).
+- A `control` member then decides per change or for all:
+  - accept: the current rules become the new baseline, signed by the
+    member.
+  - revert: the host gets the baseline back. The revert is a normal write
+    request and is logged.
+- Nothing is accepted or reverted automatically. The problem stays until a
+  `control` member acts.
+- Built-in fleet rules are not part of the drift check. A local person
+  cannot remove them (see below).
+
+Limit: a person with root on the host can change the daemon itself and
+send false reports. The hash chain and the copies on the hub show changes
+to entries that were already sent, but not a host that lies from the
+start. This is the same limit as for every host-based monitor.
+
+### Built-in fleet rules
+
+sockowl adds allow rules for its own fleet traffic, so that a deny rule,
+a blocklist entry or ask mode never cuts off the fleet. They come from the
+manifest, are as narrow as `Match` allows (program, address, protocol,
+direction), and change only with a signed manifest change.
+
+| Machine | Rules |
+|---|---|
+| Host with an aggregator | allow `exe=/usr/bin/sockowl-relay`, `net=<aggregator IP>/32`, `proto=tcp`, `ports=7466`, `dir=out`; one more for a standby aggregator |
+| Host without an aggregator | the same with `net=<hub IP>/32` |
+| Aggregator | out: `exe=<aggregator binary>`, `net=<hub IP>/32`, `tcp`, `ports=7466`, `dir=out`; in: one rule per listed host, `net=<host IP>/32`, `tcp`, `dir=in` |
+| Hub | in: one rule per aggregator and per directly connected host, `net=<IP>/32`, `tcp`, `dir=in` |
+
+- They come before all other rules. The Rules tab shows them as
+  `built-in (fleet)`. They cannot be removed while the machine is in the
+  fleet. Leaving the fleet removes them.
+- Each one uses one of the 256 kernel slots (`MAX_RULES`).
+- The manifest stores IP addresses, not names. With names, the relay
+  would need a DNS rule, and a forged DNS answer could redirect it.
+- Gap: `Match.ports` is the remote port. For inbound connections that is
+  the client's random port, so an inbound rule cannot be limited to the
+  local port 7466. It allows TCP from that address and program. Fix: a
+  `local_port` field in `Match` and in the eBPF rule (see Compatibility).
 
 ## Phase 2 – The UI with many hosts
 
@@ -628,9 +695,10 @@ listens on the network.
 ### What changes in behavior
 
 6. Local control on a fleet host. Today every member of group `sockowl`
-   can change rules through the local socket. The plan says that only
-   `control` machines may change rules. Open: may a local user on a
-   `view` host still change its rules? See open question 3.
+   can change rules through the local socket. This stays. Each local
+   change is logged and reported, and the host shows as drifted with a
+   diff until a `control` member accepts or reverts it (see "Local rule
+   changes and drift").
 7. Ask mode. Prompts can come from remote hosts, and more than one
    `control` machine can answer. The first valid answer wins; the others
    get "already answered by <member>". The ask timeout runs on the host,
@@ -645,7 +713,11 @@ listens on the network.
    With deltas, `Client::apply` merges changes instead of replacing the
    whole snapshot. A full snapshot is sent after a connect and after a
    sequence gap.
-10. Time. Snapshot and usage times must be UTC wall clock, so the hub can
+10. Inbound rules cannot match the local port. Add `local_port` to
+    `Match` and to the eBPF rule, for the built-in fleet rules. This
+    changes the kernel rule layout and needs a verifier check on all CI
+    kernels.
+11. Time. Snapshot and usage times must be UTC wall clock, so the hub can
     compare hosts and keep history. Expiry checks need correct clocks
     (the clock skew problem above).
 
@@ -702,13 +774,13 @@ the hub.
   manual, signed admin action. The same holds for every other trust
   problem (expired membership, invalid signature, changed binding): it is
   shown until a person acts, and nothing is fixed automatically.
+- Local rule changes on a fleet host stay allowed. They are logged in a
+  signed hash chain, flagged as drift on the `control` machines, and can
+  be diffed, accepted or reverted there (2026-12-26).
 
 ## Open questions
 
 1. How many admin keys, and is M of N wanted for `control` changes?
 2. Should `control` members be required to have `tpm` binding?
-3. Local control on a fleet host: may a local user in group `sockowl`
-   still change rules on a `view` host? If yes, local and fleet changes
-   can conflict. If no, joining a fleet takes power from the local admin.
-4. Ask answers with several `control` machines: is "first valid answer
+3. Ask answers with several `control` machines: is "first valid answer
    wins" right, or should one machine be the ask owner per host?

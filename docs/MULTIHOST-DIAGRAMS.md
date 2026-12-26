@@ -229,6 +229,31 @@ sequenceDiagram
     Hub-->>UI: status per host
 ```
 
+### Local rule change and drift
+
+```mermaid
+sequenceDiagram
+    actor Local as local user on web2
+    participant D as sockowld (web2)
+    participant Hub as sockowl-hub
+    actor Ctl as control member
+
+    Local->>D: add rule (local UI, socket or rules.toml)
+    D->>D: change log entry, origin local:j, hash chain, host signature
+    D->>Hub: new log entry (through the relay)
+    Hub->>Hub: store copy, compare with baseline
+    Hub-->>Ctl: yellow problem: web2 drifted, 1 local change by j
+    Ctl->>Hub: open diff for web2
+    Hub-->>Ctl: rules added, removed, changed, with who, when, how
+    alt accept
+        Ctl->>Hub: accept, signed by the member
+        Hub->>D: new baseline
+    else revert
+        Ctl->>D: write request: set baseline rules (logged)
+    end
+    Note over Hub: problem stays until accept or revert
+```
+
 ### Granting control
 
 ```mermaid
