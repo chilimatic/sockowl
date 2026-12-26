@@ -5,7 +5,8 @@
 //!
 //! - the next event (`seq = last + 1` and the right `prev`) is applied,
 //! - a gap applies nothing and asks for the missing events,
-//! - a duplicate `(stream, seq)` is dropped,
+//! - a duplicate `(stream, seq)` is dropped; another event at a known
+//!   `seq` is a fork and stops the stream,
 //! - a wrong `prev` stops the stream,
 //! - an event of an unknown type or version stops a forever stream at its
 //!   `seq` and is kept; in the other streams it is dropped and counted.
@@ -13,20 +14,37 @@
 //! State is a fold over the events ([`Fold`]). A [`Snapshot`] is a cache
 //! of that state and names the `seq` it includes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ops::RangeInclusive;
 
 use crate::event::{Event, Hash, StreamId};
+use crate::limits::MAX_GAP;
+
+/// How many hashes of the last events the reader keeps per stream, to
+/// tell a duplicate from a fork.
+///
+/// An event whose `seq` is older than this window is dropped as a
+/// duplicate without a check. Such a fork does not change what the reader
+/// applies: the next events of the stream must chain to the events it
+/// already has, or they stop it with a wrong `prev`.
+pub const FORK_WINDOW: usize = 1024;
 
 /// What the reader did with an event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     /// The next event of its stream: apply it.
     Apply(Event),
-    /// The reader already has this `(stream, seq)`; dropped.
+    /// The reader already has this event (same `(stream, seq)` and same
+    /// hash); dropped.
     Duplicate,
     /// Events are missing. Nothing was applied: ask for `missing`, then
     /// offer them and this event again.
+    ///
+    /// `missing` holds at most [`MAX_GAP`] events, the first ones after
+    /// the reader's head. A larger gap is asked for in parts: the event
+    /// is offered again after each part and names the next part. So an
+    /// event with a huge `seq` never makes a caller loop over a huge
+    /// range.
     Gap {
         stream: StreamId,
         missing: RangeInclusive<u64>,
@@ -48,13 +66,44 @@ pub enum Stop {
     /// An event of a forever stream that this build cannot read. It is
     /// kept, so that a newer build can go on from it.
     UnknownVersion(Box<Event>),
+    /// Two different events at the same `seq`: `have` is the hash of the
+    /// event the reader applied, `got` is the other one. Both are kept as
+    /// evidence.
+    Fork {
+        seq: u64,
+        have: Hash,
+        got: Box<Event>,
+    },
 }
 
 #[derive(Debug)]
 struct Cursor {
     seq: u64,
-    head: Hash,
+    /// Hashes of the last events, up to [`FORK_WINDOW`]; the back one is
+    /// the event at `seq`.
+    recent: VecDeque<Hash>,
     stop: Option<Stop>,
+}
+
+impl Cursor {
+    fn advance(&mut self, seq: u64, hash: Hash) {
+        self.seq = seq;
+        if self.recent.len() == FORK_WINDOW {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(hash);
+    }
+
+    fn head(&self) -> Hash {
+        self.recent.back().copied().unwrap_or(Hash::ZERO)
+    }
+
+    /// The hash of the event at `seq`, if it is in the window.
+    fn hash_at(&self, seq: u64) -> Option<Hash> {
+        let back = usize::try_from(self.seq - seq).ok()?;
+        let i = self.recent.len().checked_sub(1)?.checked_sub(back)?;
+        self.recent.get(i).copied()
+    }
 }
 
 /// Keeps the position of each stream. `known(type, version)` tells
@@ -77,11 +126,16 @@ impl<K: Fn(&str, u16) -> bool> StreamReader<K> {
     /// Goes on after `seq`, whose event has the hash `head`, for example
     /// from a [`Snapshot`].
     pub fn start_at(&mut self, stream: StreamId, seq: u64, head: Hash) {
+        let recent = if seq == 0 {
+            VecDeque::new()
+        } else {
+            VecDeque::from([head])
+        };
         self.streams.insert(
             stream,
             Cursor {
                 seq,
-                head,
+                recent,
                 stop: None,
             },
         );
@@ -93,22 +147,34 @@ impl<K: Fn(&str, u16) -> bool> StreamReader<K> {
         let stream = e.stream.clone();
         let cur = self.streams.entry(stream.clone()).or_insert(Cursor {
             seq: 0,
-            head: Hash::ZERO,
+            recent: VecDeque::new(),
             stop: None,
         });
         if cur.stop.is_some() {
             return Outcome::Stopped(stream);
         }
         if e.seq <= cur.seq {
-            return Outcome::Duplicate;
-        }
-        if e.seq > cur.seq + 1 {
-            return Outcome::Gap {
-                stream,
-                missing: cur.seq + 1..=e.seq - 1,
+            return match cur.hash_at(e.seq) {
+                Some(have) if have != event.hash() => {
+                    cur.stop = Some(Stop::Fork {
+                        seq: e.seq,
+                        have,
+                        got: Box::new(event),
+                    });
+                    Outcome::Stopped(stream)
+                }
+                _ => Outcome::Duplicate,
             };
         }
-        if e.prev != cur.head {
+        if e.seq > cur.seq + 1 {
+            let first = cur.seq + 1;
+            let last = (e.seq - 1).min(first + (MAX_GAP as u64 - 1));
+            return Outcome::Gap {
+                stream,
+                missing: first..=last,
+            };
+        }
+        if e.prev != cur.head() {
             cur.stop = Some(Stop::WrongPrev { seq: e.seq });
             return Outcome::Stopped(stream);
         }
@@ -117,13 +183,11 @@ impl<K: Fn(&str, u16) -> bool> StreamReader<K> {
                 cur.stop = Some(Stop::UnknownVersion(Box::new(event)));
                 return Outcome::Stopped(stream);
             }
-            cur.seq = e.seq;
-            cur.head = event.hash();
+            cur.advance(e.seq, event.hash());
             self.dropped += 1;
             return Outcome::Dropped;
         }
-        cur.seq = e.seq;
-        cur.head = event.hash();
+        cur.advance(e.seq, event.hash());
         Outcome::Apply(event)
     }
 
@@ -134,7 +198,7 @@ impl<K: Fn(&str, u16) -> bool> StreamReader<K> {
 
     /// The hash of the event at [`StreamReader::last_seq`].
     pub fn head(&self, stream: &StreamId) -> Hash {
-        self.streams.get(stream).map_or(Hash::ZERO, |c| c.head)
+        self.streams.get(stream).map_or(Hash::ZERO, Cursor::head)
     }
 
     pub fn stopped(&self, stream: &StreamId) -> Option<&Stop> {
@@ -235,7 +299,7 @@ mod tests {
             seq,
             prev,
             causation: None,
-            issued_at: 1_700_000_000_000 + seq,
+            issued_at: 1_700_000_000_000u64.wrapping_add(seq),
             body: Bytes(cbor::to_vec(&seq).unwrap()),
             sig: None,
         })
@@ -279,6 +343,72 @@ mod tests {
         assert_eq!(r.offer(c[1].clone()), Outcome::Duplicate);
         assert_eq!(r.offer(c[0].clone()), Outcome::Duplicate);
         assert_eq!(seq_of(&r.offer(c[2].clone())), Some(3));
+    }
+
+    #[test]
+    fn same_seq_with_other_bytes_is_a_fork() {
+        let mut r = StreamReader::new(known);
+        let c = chain(&ledger(), 3);
+        for e in &c {
+            r.offer(e.clone());
+        }
+        // Same bytes: a duplicate, also for an older seq.
+        assert_eq!(r.offer(c[2].clone()), Outcome::Duplicate);
+        assert_eq!(r.offer(c[0].clone()), Outcome::Duplicate);
+        // Same seq, other content.
+        let mut other = c[1].envelope().clone();
+        other.issued_at += 1;
+        let other = Event::encode(other).unwrap();
+        assert_eq!(r.offer(other.clone()), Outcome::Stopped(ledger()));
+        assert_eq!(
+            r.stopped(&ledger()),
+            Some(&Stop::Fork {
+                seq: 2,
+                have: c[1].hash(),
+                got: Box::new(other)
+            })
+        );
+        assert_eq!(r.last_seq(&ledger()), 3);
+    }
+
+    #[test]
+    fn a_fork_older_than_the_window_is_dropped() {
+        let mut r = StreamReader::new(known);
+        let c = chain(&telemetry(), FORK_WINDOW as u64 + 2);
+        for e in &c {
+            assert!(matches!(r.offer(e.clone()), Outcome::Apply(_)));
+        }
+        let mut old = c[0].envelope().clone();
+        old.issued_at += 1;
+        assert_eq!(r.offer(Event::encode(old).unwrap()), Outcome::Duplicate);
+        let mut inside = c[2].envelope().clone();
+        inside.issued_at += 1;
+        let inside = Event::encode(inside).unwrap();
+        assert_eq!(r.offer(inside), Outcome::Stopped(telemetry()));
+    }
+
+    #[test]
+    fn a_huge_gap_is_asked_for_in_parts() {
+        let mut r = StreamReader::new(known);
+        let c = chain(&ledger(), 1);
+        r.offer(c[0].clone());
+        let far = event(&ledger(), u64::MAX, Hash([1; 32]), 1);
+        assert_eq!(
+            r.offer(far),
+            Outcome::Gap {
+                stream: ledger(),
+                missing: 2..=MAX_GAP as u64 + 1
+            }
+        );
+        let mut r = StreamReader::new(known);
+        let far = event(&ledger(), u64::MAX, Hash([1; 32]), 1);
+        assert_eq!(
+            r.offer(far),
+            Outcome::Gap {
+                stream: ledger(),
+                missing: 1..=MAX_GAP as u64
+            }
+        );
     }
 
     #[test]

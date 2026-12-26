@@ -86,7 +86,8 @@ pub const MAX_ACTOR_ID: usize = 64;
 /// The id of a host, controller or member in a stream id.
 ///
 /// For now a bounded name: 1 to [`MAX_ACTOR_ID`] bytes of ASCII letters,
-/// digits, `.`, `_` and `-`. Step S05 defines the real key ids; they must
+/// digits, `.`, `_` and `-`, not starting with `.` (so never `.` or
+/// `..`). Step S05 defines the real key ids; they must
 /// fit these rules or replace this type.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct ActorId(String);
@@ -94,6 +95,7 @@ pub struct ActorId(String);
 impl ActorId {
     pub fn new(s: &str) -> Result<ActorId, String> {
         let ok = !s.is_empty()
+            && !s.starts_with('.')
             && s.len() <= MAX_ACTOR_ID
             && s.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
@@ -354,6 +356,10 @@ mod tests {
         }
         assert!(ActorId::new(&"a".repeat(MAX_ACTOR_ID)).is_ok());
         assert!(ActorId::new(&"a".repeat(MAX_ACTOR_ID + 1)).is_err());
+        for bad in [".", "..", ".hidden"] {
+            assert!(ActorId::new(bad).is_err(), "{bad}");
+        }
+        assert!(ActorId::new("web.1").is_ok());
     }
 
     #[test]
@@ -393,7 +399,30 @@ mod tests {
         }
         let mut e = envelopes().remove(0);
         e.seq = 2;
-        let raw = cbor::to_vec(&More { e, extra: 1 }).unwrap();
+        let raw = cbor::to_vec(&More {
+            e: e.clone(),
+            extra: 1,
+        })
+        .unwrap();
         assert!(Event::decode(raw).is_err());
+
+        // A missing key of an `Option` field: it would decode as None and
+        // give a second encoding, with another hash, of the same value.
+        e.sig = None;
+        let ok = cbor::to_vec(&e).unwrap();
+        Event::decode(ok.clone()).unwrap();
+        let ciborium::Value::Map(entries) = ciborium::Value::serialized(&e).unwrap() else {
+            unreachable!()
+        };
+        let without: Vec<_> = entries
+            .into_iter()
+            .filter(|(k, _)| k.as_text() != Some("sig"))
+            .collect();
+        let raw = cbor::to_vec(&ciborium::Value::Map(without)).unwrap();
+        assert_ne!(raw, ok);
+        assert_eq!(
+            Event::decode(raw).unwrap_err(),
+            CborError::NotCanonicalValue
+        );
     }
 }

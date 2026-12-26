@@ -59,6 +59,9 @@ pub enum CborError {
     TooLong,
     /// A text string that is not UTF-8.
     InvalidUtf8,
+    /// The bytes are canonical, but the decoded value encodes to other
+    /// bytes, for example because a key of an `Option` field is missing.
+    NotCanonicalValue,
     /// The bytes are canonical, but do not match the type.
     Decode(String),
     /// The value cannot be encoded (for example it holds a float).
@@ -83,6 +86,7 @@ impl fmt::Display for CborError {
             CborError::TooMany => "too many items",
             CborError::TooLong => "text too long",
             CborError::InvalidUtf8 => "text not UTF-8",
+            CborError::NotCanonicalValue => "value does not encode to the same bytes",
             CborError::Decode(e) => return write!(f, "decode: {e}"),
             CborError::Encode(e) => return write!(f, "encode: {e}"),
         };
@@ -263,10 +267,15 @@ pub struct Signed<T> {
     value: T,
 }
 
-impl<T: DeserializeOwned> Signed<T> {
-    /// Checks and decodes `raw` and keeps it.
+impl<T: Serialize + DeserializeOwned> Signed<T> {
+    /// Checks and decodes `raw` and keeps it. The value must encode to
+    /// exactly `raw` again, so that one value has one encoding and one
+    /// hash: a missing `Option` key or an ignored key is refused.
     pub fn decode(raw: Vec<u8>) -> Result<Self, CborError> {
         let value = from_slice(&raw)?;
+        if to_vec(&value)? != raw {
+            return Err(CborError::NotCanonicalValue);
+        }
         Ok(Signed { raw, value })
     }
 }
@@ -507,6 +516,24 @@ mod tests {
         assert_eq!(s.value().len(), 2);
         assert!(
             Signed::<BTreeMap<String, Value>>::decode(unhex("a2616201616101").unwrap()).is_err()
+        );
+        // Canonical bytes that decode to a value with another encoding: a
+        // key the type ignores, and a missing key of an `Option` field.
+        #[derive(Debug, Serialize, Deserialize)]
+        struct Loose {
+            a: u8,
+            b: Option<u8>,
+        }
+        Signed::<Loose>::decode(unhex("a26161016162f6").unwrap()).unwrap();
+        let extra = unhex("a3616101616202616303").unwrap(); // {"a":1,"b":2,"c":3}
+        assert_eq!(
+            Signed::<Loose>::decode(extra).unwrap_err(),
+            CborError::NotCanonicalValue
+        );
+        let missing = unhex("a1616101").unwrap(); // {"a":1}
+        assert_eq!(
+            Signed::<Loose>::decode(missing).unwrap_err(),
+            CborError::NotCanonicalValue
         );
         let w = Signed::encode(5u8).unwrap();
         assert_eq!(w.into_parts(), (vec![5], 5));
