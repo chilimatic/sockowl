@@ -321,7 +321,7 @@ files pass, no behavior change.
     stream corrupt.
   - Tables for Member, Controller, Liveness, Proposal, Recovery and the
     write transaction (Received, Verified, Prepared, Committed, Applied,
-    Saved, Acked, Refused, Conflict), from the design table.
+    Stuck, Saved, Acked, Refused, Conflict), from the design table.
   - Typestate helpers: `Controller<Active>` has `sign()`,
     `Controller<Dormant>` does not.
   - A macro or generic test that runs all states times all events.
@@ -331,9 +331,9 @@ files pass, no behavior change.
   dormant controller.
 - Proto and versions: the bit layout of the state word is a wire format:
   golden file `sockowl-proto/testdata/state-word/v1`.
-- Risks: a new state later needs a free bit; 4 bits are reserved. If
-  they run out, the word becomes a `u32` in a new version of the golden
-  file.
+- Risks: a new state later needs a free bit; 16 bits (16 to 31) are
+  reserved. If they run out, the word gets a new layout (for example a
+  `u64`) in a new version of the golden file, `state-word/v2`.
 
 ## Phase 1 – Local changes first (migration step 2)
 
@@ -576,6 +576,9 @@ network code. They ship together as release 2.
     the fleet fingerprint.
   - Key generation for every key in the key table, with the paths and
     modes of the design. The recovery key is printed or exported once.
+  - `sockowl_fleet::keyfile::write_locked` refuses an empty or too short
+    passphrase when it writes a controller, data or recovery key file
+    (from the S05 review, PR #17).
 - Tests and acceptance: golden file of a genesis with fixed keys; init
   twice refuses to overwrite keys; key modes checked.
 - Proto and versions: `sockowl/manifest/v1` with the member entry v1.
@@ -815,6 +818,11 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   - On start: replay the ledger and rebuild the kernel table from it.
   - Only on hosts with a fleet config. A machine without it keeps
     `rules.toml` as its only truth.
+  - `sockowl_fleet::sign::verify_event` does not tie the key to the
+    actor of the stream. The ledger reader checks that the host key that
+    signed an event belongs to the host in `ledger/<host>`. Every reader
+    of a per-actor stream (alive, telemetry, audit) applies the same
+    rule (from the S05 review, PR #17).
 - Tests and acceptance: replaying a ledger gives the host's rule-set
   hash; the end of a timed rule raises no counter; a learned rule and a
   local ask answer are `local` entries; invariant 4 on the ledger; no
