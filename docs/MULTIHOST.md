@@ -939,7 +939,10 @@ the minimal hub. The chain, changes and registration come in phase 1b.
   frozen minimal format (`sockowl/remove/v1`: fleet fingerprint, the
   removed or suspended key ids, the proposal id, the signatures). This
   format never changes. Every build decodes it, verifies the signatures
-  against the keys it knows, and applies it.
+  against the keys it knows, and applies it. It acts on keys, not on
+  members: a build refuses (or suspends) exactly the listed keys. A
+  member whose registration key is not listed stays as it is, which is
+  how an older host applies a `drop-controller`.
 - A host that gets a version it cannot decode and that has no removal in
   the frozen format is red ("cannot read manifest vN") and freezes: it
   accepts no write until it is updated.
@@ -1220,7 +1223,7 @@ preconditions and a diff. Who must sign:
 | Remove a controller | all controllers except the target, suspended ones included; the target must be suspended for at least 24 h | only with 2 controllers |
 | Remove the controller whose machine runs the hub | as above; the same change moves the hub | yes (hub move) |
 | A controller removes itself | itself | no |
-| A controller drops its own `control` role (`drop-controller`) | itself; refused if no active controller would be left or its machine runs the hub | no |
+| A controller drops its own `control` role (`drop-controller`) | itself; refused unless another controller may sign (Active, not frozen) and while its machine runs the hub | no |
 | Rotate the recovery key | all active controllers | no |
 | Fork resolution | see "Ordering and forks" | no |
 | Recovery | recovery key, 72 h time lock, no veto | yes; hosts that do not confirm are left out |
@@ -1313,6 +1316,26 @@ confirming it:
 6. Only then is the new controller active. From then on, it must also
    sign every change that gives rights.
 
+What an attacker cannot do with this design:
+
+- With a stolen request key: only narrowing writes, in the controller's
+  name, rate limited and logged. Not widen access, not add a member, not
+  change the manifest. Fix: remove the controller's key (suspend, then
+  remove, or the controller replaces its keys).
+- With a stolen controller key file: nothing without the passphrase. With
+  both: everything that one controller can do. It can suspend one
+  controller (the target can object), remove ordinary members (restorable
+  for 24 h), send all writes. All other active controllers must still sign
+  changes that give rights.
+- With one taken-over controller: it cannot add a controller, a member or
+  a forwarder alone. It cannot remove a controller alone, also not with 2
+  controllers. A suspension is shown at once and can be met with an
+  objection.
+- With one taken-over host: it cannot sign for other machines, it cannot
+  give itself `control`, and it can only delay additions of controllers
+  and forwarders until a controller removes it.
+- With the taken-over hub machine: see "Who can read the data".
+
 ### Taking the controller role away
 
 A controller can step back to a plain user member with
@@ -1324,9 +1347,10 @@ it can then register again as a member.
 - Who signs: the controller itself, with its controller key, while it
   may sign (Active and not frozen). No other signature and no local
   person are needed, the same as a controller that removes itself.
-- Refused if afterwards no active controller is left (dormant controllers
-  do not count), and refused while the controller's machine runs the hub:
-  move the hub first.
+- Refused unless at least one other controller may sign at that moment
+  (Active and not frozen; dormant, suspended and objecting controllers
+  do not count), and refused while the controller's machine runs the
+  hub: move the hub first.
 - What changes: the member entry loses `control`, and its state word
   turns from a controller word in Active into a member word in Active
   (`demote`). Flags and liveness stay.

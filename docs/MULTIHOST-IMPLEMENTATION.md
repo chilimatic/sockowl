@@ -1091,8 +1091,8 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   (new), `sockowl/src/fleet.rs`, `sockowl-hub/src/sessions.rs`.
 - Tasks:
   - `drop-controller` (design "Taking the controller role away"): only
-    the controller itself signs; refused if no active controller would
-    be left or its machine runs the hub; `StateWord::demote()`; its
+    the controller itself signs; refused unless another controller may
+    sign (Active, not frozen) and while its machine runs the hub; `StateWord::demote()`; its
     controller, request and data keys go on the removed list; a new
     epoch; its signatures on pending proposals stop counting; a member
     expiry date of 90 days, checked at once; the frozen
