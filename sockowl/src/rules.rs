@@ -558,6 +558,8 @@ impl From<wire::Rules> for Rules {
                 .map(|l| BandwidthLimit { id: l.id, exe: kept(l.exe), up_mb: l.up_mb, down_mb: l.down_mb, comment: kept(l.comment) })
                 .collect(),
             profiles_dir: kept(w.profiles_dir),
+            // In the snapshot, next to the rules.
+            fleet_guard: Vec::new(),
         }
     }
 }
@@ -616,6 +618,9 @@ pub struct Rules {
     /// Where the profiles are (next to the rules file sockowld started
     /// with), for the profile picker of the UI.
     pub profiles_dir: String,
+    /// The fleet entries of the lockout guard, for the Rules tab. Not
+    /// rules: they use no slot of MAX_RULES. Only the snapshot sets them.
+    pub fleet_guard: Vec<wire::FleetGuard>,
 }
 
 /// A bandwidth limit for every process of one exe. The kernel drops the

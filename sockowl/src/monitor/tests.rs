@@ -79,6 +79,8 @@ struct Fake {
     blocked: HashSet<std::net::IpAddr>,
     limits: Vec<(u32, u64, u64)>,
     sni: HashMap<u64, u8>,
+    /// GUARD as the real kernel would hold it.
+    guard: HashSet<sockowl_common::GuardKey>,
 }
 
 impl Kernel for Fake {
@@ -189,7 +191,8 @@ impl Kernel for Fake {
     fn rule_hits(&self, slot: usize) -> u64 {
         slot as u64 + 100
     }
-    fn set_guard(&mut self, _: &[rules::GuardEndpoint], _: &[u16]) -> anyhow::Result<()> {
+    fn set_guard(&mut self, endpoints: &[rules::GuardEndpoint], ports: &[u16]) -> anyhow::Result<()> {
+        self.guard = crate::probe::guard_keys(endpoints, ports);
         Ok(())
     }
 }
@@ -237,6 +240,7 @@ fn monitor() -> (Monitor<Fake>, Instant) {
         fail_capture: false,
         marked: Vec::new(),
         blocked: HashSet::new(),
+        guard: HashSet::new(),
     };
     let (mut m, _) = Monitor::with_kernel(fake, &args(1000, 30)).unwrap_or_else(|(_, e)| panic!("{e}"));
     let t0 = Instant::now();
@@ -1482,4 +1486,65 @@ fn suggestions_use_the_events_from_sockowld() {
     app.log_from_file = true;
     assert_eq!(client.action(&mut app, Action::SuggestRules), None);
     assert!(app.status.contains("connection log"), "{}", app.status);
+}
+
+/// The kernel's verdict with a deny-all rule: the guard lets the
+/// connection pass, or it is denied. The lookup order is that of the eBPF
+/// program (`sockowl_common::guard_passes`).
+fn passes_deny_all(m: &Monitor<Fake>, remote: &str, local_port: u16, dir: u8) -> bool {
+    let remote: std::net::SocketAddr = remote.parse().unwrap();
+    let (family, remote_addr) = rules::addr_bytes(remote.ip());
+    let c = sockowl_common::ConnKey { remote_addr, local_port, remote_port: remote.port(), family, proto: IPPROTO_TCP, _pad: [0; 2] };
+    sockowl_common::guard_passes(|k| m.probe.guard.contains(k), &c, dir)
+}
+
+#[test]
+fn fleet_guard_entries_have_a_direction() {
+    use sockowl_common::{DIR_IN, DIR_OUT, GuardKey};
+    use sockowl_proto::local::FleetGuard;
+    let (mut m, _) = monitor();
+    let hub: std::net::SocketAddr = "192.0.2.7:7466".parse().unwrap();
+    m.set_fleet_guard(&[(hub, IPPROTO_TCP, DIR_OUT)], &[7466]).unwrap();
+    // The outbound entry with DIR_OUT, the port with the local key.
+    let (family, addr) = rules::addr_bytes(hub.ip());
+    let out = GuardKey { addr, port: 7466, family, proto: IPPROTO_TCP, dir: DIR_OUT, _pad: [0; 3] };
+    assert!(m.probe.guard.contains(&out));
+    assert!(m.probe.guard.contains(&GuardKey::local_tcp(7466)));
+    assert!(!m.probe.guard.iter().any(|k| k.family != 0 && k.dir == 0), "no remote key without a direction");
+    assert_eq!(m.snapshot().rules.fleet_guard, [FleetGuard::Out(hub), FleetGuard::In(7466)]);
+    assert!(m.snapshot().rules.rules.is_empty(), "fleet entries are not rules");
+
+    // With a deny-all rule only the guard lets traffic pass.
+    assert!(passes_deny_all(&m, "192.0.2.7:7466", 40000, DIR_OUT), "out to the hub passes");
+    assert!(passes_deny_all(&m, "198.51.100.9:50000", 7466, DIR_IN), "in to the fleet port passes");
+    assert!(!passes_deny_all(&m, "192.0.2.7:7466", 8080, DIR_IN), "a SYN from the hub port to 8080 is denied");
+    assert!(!passes_deny_all(&m, "198.51.100.9:443", 7466, DIR_OUT), "out from local port 7466 is denied");
+}
+
+#[test]
+fn fleet_guard_refuses_bad_entries() {
+    use sockowl_common::{DIR_IN, DIR_OUT, MAX_GUARD};
+    let (mut m, _) = monitor();
+    let hub = |i: u8| std::net::SocketAddr::from(([192, 0, 2, i], 7466));
+    for dir in [0, DIR_IN] {
+        let e = m.set_fleet_guard(&[(hub(1), IPPROTO_TCP, dir)], &[]).unwrap_err();
+        assert!(e.to_string().contains("not TCP outbound only"), "{e}");
+    }
+    assert!(m.set_fleet_guard(&[(hub(1), sockowl_common::IPPROTO_UDP, DIR_OUT)], &[]).is_err());
+    assert!(m.set_fleet_guard(&[], &[0]).is_err());
+    let four: Vec<_> = (1..=4).map(|i| (hub(i), IPPROTO_TCP, DIR_OUT)).collect();
+    let e = m.set_fleet_guard(&four, &[7466]).unwrap_err();
+    assert!(e.to_string().contains("at most 4"), "{e}");
+    assert!(m.probe.guard.is_empty() && m.guard.fleet().is_empty(), "a refused set changes nothing");
+    m.set_fleet_guard(&four, &[]).unwrap();
+    assert_eq!(m.probe.guard.len(), 4);
+
+    // The whole guard stays within MAX_GUARD: 31 resolvers are 62
+    // entries (UDP and TCP), so 2 fleet entries fit and 3 do not.
+    m.guard.resolv = (0..31).map(|i| format!("nameserver 198.51.100.{i}\n")).collect();
+    let e = m.set_fleet_guard(&four[..2], &[7466]).unwrap_err();
+    assert!(e.to_string().contains(&format!("at most {MAX_GUARD}")), "{e}");
+    assert_eq!(m.probe.guard.len(), 4, "the guard stays as it was");
+    m.set_fleet_guard(&four[..1], &[7466]).unwrap();
+    assert_eq!(m.probe.guard.len(), MAX_GUARD as usize);
 }

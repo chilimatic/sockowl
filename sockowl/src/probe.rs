@@ -649,6 +649,19 @@ pub trait Kernel {
     }
 }
 
+/// The GUARD keys for remote endpoints and local TCP ports (port 0:
+/// none). A local port gets `GuardKey::local_tcp`, which the kernel uses
+/// for inbound connections only.
+pub(crate) fn guard_keys(endpoints: &[GuardEndpoint], local_tcp_ports: &[u16]) -> HashSet<GuardKey> {
+    let mut want = HashSet::new();
+    for (ep, proto, dir) in endpoints {
+        let (family, addr) = addr_bytes(ep.ip());
+        want.insert(GuardKey { addr, port: ep.port(), family, proto: *proto, dir: *dir, _pad: [0; 3] });
+    }
+    want.extend(local_tcp_ports.iter().filter(|p| **p != 0).map(|p| GuardKey::local_tcp(*p)));
+    want
+}
+
 impl Kernel for Probe {
     fn attach_new(&mut self, ifaces: &[Iface]) -> Vec<String> {
         let mut errors = Vec::new();
@@ -915,12 +928,7 @@ impl Kernel for Probe {
     }
 
     fn set_guard(&mut self, endpoints: &[GuardEndpoint], local_tcp_ports: &[u16]) -> anyhow::Result<()> {
-        let mut want = HashSet::new();
-        for (ep, proto, dir) in endpoints {
-            let (family, addr) = addr_bytes(ep.ip());
-            want.insert(GuardKey { addr, port: ep.port(), family, proto: *proto, dir: *dir, _pad: [0; 3] });
-        }
-        want.extend(local_tcp_ports.iter().filter(|p| **p != 0).map(|p| GuardKey::local_tcp(*p)));
+        let want = guard_keys(endpoints, local_tcp_ports);
         for k in want.difference(&self.guard_set) {
             self.guard.insert(k, 1, 0)?;
         }

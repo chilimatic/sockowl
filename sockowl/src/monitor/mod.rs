@@ -235,8 +235,8 @@ impl Monitor {
         let mut probe = Probe::load(pin_dir)?;
         let hook_errors = probe.hook_errors.clone();
         let exec_tracking = probe.exec_tracking;
-        let guard = Guard { ssh: ssh_connection(), ports: args.guard_ports.clone(), resolv: read_resolv() };
-        if let Err(e) = probe.set_guard(&guard.endpoints(), &guard.ports) {
+        let guard = Guard { ssh: ssh_connection(), ports: args.guard_ports.clone(), resolv: read_resolv(), ..Guard::default() };
+        if let Err(e) = probe.set_guard(&guard.endpoints(), &guard.local_ports()) {
             probe.unpin();
             return Err(e);
         }
@@ -326,10 +326,12 @@ impl<K: Kernel> Monitor<K> {
 
     /// Everything a UI shows.
     pub(crate) fn snapshot(&self) -> Snapshot {
+        let mut rules = self.rules.clone();
+        rules.fleet_guard = self.guard.fleet();
         Snapshot {
             collector: self.collector.clone(),
             names: self.names.clone(),
-            rules: self.rules.clone(),
+            rules,
             questions: self.asks.pending.iter().cloned().collect(),
             capture: self.capture.as_ref().map(|c| c.info.clone()),
             devices: self.devices.clone(),
@@ -552,7 +554,7 @@ impl<K: Kernel> Monitor<K> {
             let resolv = read_resolv();
             if resolv != self.guard.resolv {
                 let old = std::mem::replace(&mut self.guard.resolv, resolv);
-                if let Err(e) = self.probe.set_guard(&self.guard.endpoints(), &self.guard.ports) {
+                if let Err(e) = self.probe.set_guard(&self.guard.endpoints(), &self.guard.local_ports()) {
                     self.guard.resolv = old;
                     errors.push(format!("guard update failed: {e:#}"));
                 }

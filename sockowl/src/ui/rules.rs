@@ -3,7 +3,7 @@
 use super::*;
 
 pub(super) fn draw_rules(f: &mut Frame, app: &mut App, rules: &Rules, area: Rect) {
-    if rules.rules.is_empty() {
+    if rules.rules.is_empty() && rules.fleet_guard.is_empty() {
         f.render_widget(
             Paragraph::new(
                 "\n  No rules.\n\n  In Connections, b blocks the selected row's remote address and B its\n  \
@@ -16,21 +16,36 @@ pub(super) fn draw_rules(f: &mut Frame, app: &mut App, rules: &Rules, area: Rect
         );
         return;
     }
+    // Fleet guard rows come last and have no id: they are not rules, so
+    // the selection (d, t) never reaches them.
     let ids: Vec<RowId> = rules.rules.iter().map(|r| RowId::Rule(r.id)).collect();
     let now = crate::rules::unix_now();
+    let fleet = rules.fleet_guard.iter().map(|g| {
+        let what = match g {
+            sockowl_proto::local::FleetGuard::Out(ep) => format!("out tcp {ep}"),
+            sockowl_proto::local::FleetGuard::In(port) => format!("in tcp port {port}"),
+        };
+        Row::new(vec![Cell::from(""), Cell::from("guard (fleet)"), Cell::from(what), Cell::from(""), Cell::from(""), Cell::from("")])
+            .style(Style::new().fg(Color::Cyan))
+    });
     let table = Table::new(
-        rules.rules.iter().enumerate().map(|(i, r)| {
-            let color = if r.action == Action::Deny { Color::Red } else { Color::Green };
-            Row::new(vec![
-                Cell::from((i + 1).to_string()),
-                Cell::from(action_label(r, now)),
-                Cell::from(r.m.to_string()),
-                Cell::from(r.comment.clone()),
-                Cell::from(crate::text::sanitize(&r.origin.to_string())),
-                Cell::from(Line::from(r.hits.to_string()).right_aligned()),
-            ])
-            .style(Style::new().fg(color))
-        }),
+        rules
+            .rules
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let color = if r.action == Action::Deny { Color::Red } else { Color::Green };
+                Row::new(vec![
+                    Cell::from((i + 1).to_string()),
+                    Cell::from(action_label(r, now)),
+                    Cell::from(r.m.to_string()),
+                    Cell::from(r.comment.clone()),
+                    Cell::from(crate::text::sanitize(&r.origin.to_string())),
+                    Cell::from(Line::from(r.hits.to_string()).right_aligned()),
+                ])
+                .style(Style::new().fg(color))
+            })
+            .chain(fleet),
         [
             Constraint::Length(4),
             Constraint::Length(14),
@@ -178,5 +193,28 @@ mod tests {
         println!("{s}");
         assert!(s.contains("deny") && s.contains("host 1.1.1.1") && s.contains("42"));
         assert!(s.contains("Origin") && s.contains("ask:j"), "{s}");
+    }
+
+    /// Fleet guard entries show as `guard (fleet)` rows after the rules,
+    /// and the header does not count them as rules.
+    #[test]
+    fn fleet_guard_rows_are_not_rules() {
+        use sockowl_proto::local::FleetGuard;
+        let c = Collector::new(30);
+        let mut rules = Rules::default();
+        rules.block(crate::rules::BlockTarget::host("1.1.1.1".parse().unwrap())).unwrap();
+        rules.fleet_guard = vec![FleetGuard::Out("192.0.2.7:7466".parse().unwrap()), FleetGuard::In(7466)];
+        let mut app = App { show_graph: false, tab: Tab::Rules, ..App::default() };
+        let mut term = Terminal::new(TestBackend::new(120, 12)).unwrap();
+        term.draw(|f| draw(f, &mut app, &c, &Names::default(), None, &rules)).unwrap();
+        let s = screen(&term);
+        assert!(s.contains("RULES 1"), "{s}");
+        assert!(s.contains("guard (fleet)  out tcp 192.0.2.7:7466"), "{s}");
+        assert!(s.contains("guard (fleet)  in tcp port 7466"), "{s}");
+        // Only the fleet entries: the table, not the "No rules." text.
+        rules.rules.clear();
+        term.draw(|f| draw(f, &mut app, &c, &Names::default(), None, &rules)).unwrap();
+        let s = screen(&term);
+        assert!(!s.contains("No rules.") && s.contains("guard (fleet)"), "{s}");
     }
 }

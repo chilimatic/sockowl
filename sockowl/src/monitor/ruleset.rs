@@ -2,22 +2,45 @@
 
 use std::path::Path;
 
+use sockowl_common::{DIR_OUT, IPPROTO_TCP, MAX_GUARD};
+use sockowl_proto::local as wire;
+
 use super::*;
 
 /// Ticks between two reads of /etc/resolv.conf for the guard.
 pub(super) const GUARD_REFRESH: u64 = 5;
 
+/// At most this many fleet entries in the guard (outbound and inbound).
+pub(super) const MAX_FLEET_GUARD: usize = 4;
+
 /// Inputs of the lockout guard.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Guard {
     pub(super) ssh: Option<String>,
     pub(super) ports: Vec<u16>,
     pub(super) resolv: String,
+    /// Hub or aggregator addresses of the fleet: TCP, DIR_OUT only.
+    pub(super) fleet_out: Vec<rules::GuardEndpoint>,
+    /// Local fleet ports (7466), inbound only: `GuardKey::local_tcp`.
+    pub(super) fleet_ports: Vec<u16>,
 }
 
 impl Guard {
     pub(super) fn endpoints(&self) -> Vec<rules::GuardEndpoint> {
-        guard_endpoints(self.ssh.as_deref(), &self.resolv)
+        let mut out = guard_endpoints(self.ssh.as_deref(), &self.resolv);
+        out.extend(&self.fleet_out);
+        out
+    }
+
+    /// The guarded local TCP ports: --guard-port and the fleet ports.
+    pub(super) fn local_ports(&self) -> Vec<u16> {
+        self.ports.iter().chain(&self.fleet_ports).copied().collect()
+    }
+
+    /// The fleet entries, as the Rules tab shows them.
+    pub(super) fn fleet(&self) -> Vec<wire::FleetGuard> {
+        let out = self.fleet_out.iter().map(|(ep, _, _)| wire::FleetGuard::Out(*ep));
+        out.chain(self.fleet_ports.iter().map(|p| wire::FleetGuard::In(*p))).collect()
     }
 }
 
@@ -39,6 +62,34 @@ impl std::fmt::Display for RulesFileError {
 impl std::error::Error for RulesFileError {}
 
 impl<K: Kernel> Monitor<K> {
+    /// Replaces the fleet entries of the guard and writes the guard to the
+    /// kernel. `out` must be TCP with DIR_OUT: with direction 0 a spoofed
+    /// packet from a hub address would pass every inbound rule. At most
+    /// MAX_FLEET_GUARD entries, and the whole guard fits in GUARD. On an
+    /// error the guard stays as it was.
+    #[cfg_attr(not(test), expect(dead_code, reason = "S16 sets the fleet entries from the verified manifest"))]
+    pub(crate) fn set_fleet_guard(&mut self, out: &[rules::GuardEndpoint], ports: &[u16]) -> anyhow::Result<()> {
+        if out.len() + ports.len() > MAX_FLEET_GUARD {
+            anyhow::bail!("{} fleet guard entries, at most {MAX_FLEET_GUARD}", out.len() + ports.len());
+        }
+        if let Some((ep, _, _)) = out.iter().find(|(_, proto, dir)| *proto != IPPROTO_TCP || *dir != DIR_OUT) {
+            anyhow::bail!("fleet guard entry {ep} is not TCP outbound only");
+        }
+        if ports.contains(&0) {
+            anyhow::bail!("fleet guard port 0");
+        }
+        let mut next = self.guard.clone();
+        next.fleet_out = out.iter().map(|(ep, proto, dir)| (procmap::normalize(*ep), *proto, *dir)).collect();
+        next.fleet_ports = ports.to_vec();
+        let (endpoints, local) = (next.endpoints(), next.local_ports());
+        if endpoints.len() + local.len() > MAX_GUARD as usize {
+            anyhow::bail!("the guard would have {} entries, at most {MAX_GUARD}", endpoints.len() + local.len());
+        }
+        self.probe.set_guard(&endpoints, &local)?;
+        self.guard = next;
+        Ok(())
+    }
+
     /// Adds the rule, or removes it if it exists.
     /// Blocks a hostname pattern. Saved with the rules (s).
     pub(crate) fn block_host(&mut self, pattern: &str, comment: &str) -> String {

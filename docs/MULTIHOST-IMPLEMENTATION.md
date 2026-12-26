@@ -534,6 +534,57 @@ network code. They ship together as release 2.
   packet's direction after direction 0, so no kernel change is needed.
   Test: an outbound connection from local port 7466 to another address
   is denied by a deny-all rule.
+- As built: the inbound entry is not a new `GuardKey::local_tcp_in`. It
+  is the existing `GuardKey::local_tcp(7466)` with direction 0, as in
+  MULTIHOST.md ("Fleet guard entries"), and no eBPF code changed.
+  - eBPF finding: the claim above holds for remote keys only. `decide()`
+    in `sockowl-ebpf/src/main.rs` looks up the remote end with direction
+    0, then with the packet's direction. For a local port it looks up
+    only `GuardKey::local_tcp(port)` (direction 0), and only for inbound
+    TCP. On egress the key is used only for a TCP packet that does not
+    open a connection and has no connection state; such a packet counts
+    as inbound. A key with `DIR_IN` would never be looked up. The
+    direction-0 local key is inbound-only at its lookup site: a program
+    that binds port 7466 and connects out sends a SYN, and the rules
+    decide it. This is the same as for sshd on port 22 today.
+  - `sockowl_common::guard_passes(held, conn, dir)` is the guard part of
+    `decide()` as a pure function, in the same order (local TCP port
+    inbound, remote with direction 0, remote with the packet's
+    direction). It must stay in sync with `decide()`. The eBPF program
+    does not use it yet.
+  - `Guard` (`monitor/ruleset.rs`) has `fleet_out: Vec<GuardEndpoint>`
+    and `fleet_ports: Vec<u16>`. `Monitor::set_fleet_guard(out, ports)`
+    refuses an outbound entry that is not TCP with `DIR_OUT` (direction
+    0 or `DIR_IN`), port 0, more than 4 entries (`MAX_FLEET_GUARD`), and
+    a guard with more than `MAX_GUARD` (64) entries in total. On an
+    error the guard and the kernel stay as they were. Nothing calls it
+    in production; S16 will. `probe::guard_keys` builds the GUARD keys
+    for the real kernel and for the fake one of the tests.
+  - Versions: `sockowl/local/snapshot` v4 and `sockowl/local/to-client`
+    v4 (it carries the snapshot), `proto::VERSION` 19. S08 and S09 had
+    already used snapshot v2 and v3. The new field is
+    `fleet_guard: Vec<FleetGuard>`, with `FleetGuard::Out(SocketAddr)`
+    and `FleetGuard::In(u16)`. Snapshot v3 and to-client v3 upcast with
+    no fleet entries. New golden files `snapshot/v4.jsonl` and
+    `to-client/v4.jsonl`; the old files are unchanged.
+  - The Rules tab shows the entries after the rules as `guard (fleet)`
+    rows ("out tcp 192.0.2.7:7466", "in tcp port 7466"). They have no
+    row id, so `d` and `t` never select them, and `RULES n` does not
+    count them.
+  - Manual root check (the user, later). There is no CLI for fleet
+    entries yet, so write the keys with `bpftool` on a test machine:
+    1. Start `sockowld` with a deny-all rule and ask mode on.
+    2. Run a fake hub on another host: `nc -lk 7466`.
+    3. Find the GUARD map with `bpftool map show name GUARD`. Add the
+       outbound key in the layout of `GuardKey` (24 bytes: address,
+       port, family 4, proto 6, dir 1 = `DIR_OUT`, padding). `nc HUB 7466` must connect, with no question.
+    4. Check that `nc -p 7466 OTHER 443` is denied.
+    5. Run `nc -l 8080` on this host. On the hub, `nc -p 7466 HOST 8080`
+       must be denied (the spoofed-source case).
+    6. Add `GuardKey::local_tcp(7466)` (family 0, dir 0). `nc -l 7466`
+       on this host must accept a connection from another host, and
+       `nc -p 7466 OTHER 443` must still be denied.
+    7. Remove the keys again.
 
 ## Phase 1 – Keys, transport, relay and a minimal hub
 
