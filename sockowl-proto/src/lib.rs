@@ -12,6 +12,7 @@
 
 pub mod cbor;
 pub mod event;
+pub mod fsm;
 pub mod limits;
 pub mod local;
 pub mod rawstr;
