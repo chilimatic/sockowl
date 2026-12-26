@@ -1,0 +1,39 @@
+//! Limits every decoder checks before and while it parses.
+//!
+//! A message that breaks a limit is an error value, never a panic. On the
+//! network it closes the connection and creates a red problem for that
+//! host.
+
+/// Largest Noise transport message, including the 16-byte tag.
+pub const MAX_NOISE_MESSAGE: usize = 65_535;
+
+/// Largest plaintext frame inside one Noise message, padding included.
+/// Frames are padded to 1, 4, 16 or 32 KiB; a larger update is split into
+/// several frames.
+pub const MAX_FRAME: usize = 32 * 1024;
+
+/// Bytes of the length prefix at the start of each frame (`u32`, big
+/// endian). The prefix sits inside the padded frame.
+pub const FRAME_LEN_PREFIX: usize = 4;
+
+/// Largest payload in one frame: the frame without its length prefix.
+pub const MAX_FRAME_PAYLOAD: usize = MAX_FRAME - FRAME_LEN_PREFIX;
+
+/// Largest update made of several frames.
+pub const MAX_UPDATE: usize = 4 * 1024 * 1024;
+
+/// Longest line a local client may send to `sockowld`.
+pub const MAX_LOCAL_LINE: usize = 64 * 1024;
+
+/// Longest string in any message, in bytes.
+pub const MAX_STRING: usize = 4096;
+
+/// Most items in any list or map in a message.
+pub const MAX_LIST: usize = 65_536;
+
+/// Deepest nesting of lists, maps and structs in a message.
+pub const MAX_DEPTH: usize = 32;
+
+const _: () = assert!(MAX_FRAME + 16 <= MAX_NOISE_MESSAGE);
+const _: () = assert!(MAX_STRING <= MAX_FRAME_PAYLOAD);
+const _: () = assert!(MAX_FRAME <= MAX_UPDATE);

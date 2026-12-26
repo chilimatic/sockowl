@@ -1,0 +1,19 @@
+//! Wire types of sockowl.
+//!
+//! Each type on the wire has a name and a version (see [`Versioned`]).
+//! A version only grows and its meaning never changes. Old versions are
+//! read with upcasters ([`Upcast`]), pure functions from version N to
+//! N+1, chained up to the current version in memory ([`ToCurrent`]).
+//!
+//! This crate holds only types, limits and pure conversions. No sockets,
+//! no kernel code, no UI.
+
+#![forbid(unsafe_code)]
+
+pub mod limits;
+pub mod version;
+
+#[cfg(test)]
+mod golden;
+
+pub use version::{ToCurrent, Upcast, Versioned};

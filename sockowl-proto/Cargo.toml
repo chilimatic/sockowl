@@ -1,0 +1,16 @@
+[package]
+name = "sockowl-proto"
+version = "0.2.1"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Wire types of sockowl: versioned structs, limits and pure conversions"
+
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1.0.154"
+
+[lib]
+path = "src/lib.rs"
