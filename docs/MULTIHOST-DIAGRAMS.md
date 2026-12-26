@@ -672,3 +672,25 @@ flowchart LR
     UP --> FOLD["fold into state<br/>(snapshot is only a cache)"]
 ```
 
+### Write transaction on a host
+
+```mermaid
+stateDiagram-v2
+    [*] --> Received
+    Received --> Verified: signatures, role, class, hash, head, nonce ok
+    Received --> Refused: any check fails
+    Verified --> Prepared: new table in inactive kernel half
+    Verified --> Refused: table invalid
+    Prepared --> Committed: lock, base_rev equal, append event, fsync, unlock
+    Prepared --> Conflict: base_rev changed
+    Committed --> Applied: flip CFG_ACTIVE
+    Applied --> Acked: answer applied, new revision
+    Refused --> [*]
+    Conflict --> [*]
+    Acked --> [*]
+    note right of Committed
+        the only atomic window
+        crash after commit: replay rebuilds the table
+    end note
+```
+

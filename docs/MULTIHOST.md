@@ -231,6 +231,104 @@ versions only go up.
 - Replay test: rebuild a host's rule set from its `ledger` stream and
   compare it with the host's signed rule-set hash.
 
+## State machines, transactions and invariants
+
+Every stateful thing in the fleet is a small state machine with an
+explicit transition table. Nothing changes state outside its one
+transition function. An illegal transition is refused, never repaired.
+
+### Encoding
+
+- Inside Rust, states are types (typestate): for example
+  `Controller<Active>` has `sign()`, `Controller<Dormant>` does not, so a
+  wrong call does not compile.
+- At the boundaries (wire, storage, eBPF maps) a state is one bit in a
+  `u16`, and the allowed transitions are a table of bit masks:
+  `allowed = NEXT[from.index()] & to.bit() != 0`. One table lookup and
+  one AND, no loops, so it also fits the eBPF verifier.
+- Independent dimensions are separate bit fields of one word:
+  membership (bits 0 to 7), liveness (bits 8 and 9), drift and pending
+  flags (bits 10 and 11). Rules are masks, for example
+  `NO_SIGN = SUSPENDED | DORMANT | REMOVED`: a member with
+  `state & NO_SIGN != 0` cannot sign.
+- After every transition, a mask of forbidden combinations is checked
+  (for example `REMOVED` together with any other bit). A hit refuses the
+  transition.
+- A writer refuses an illegal transition, so no event is written. A
+  reader that finds an illegal transition in a stream treats the stream
+  as corrupt: red problem, the stream stops at that event.
+
+### The machines
+
+| Machine | States | Transitions (from: to) |
+|---|---|---|
+| Member | Invited, Pending, Active, Suspended, Removed | Invited: Pending, Removed. Pending: Active, Removed. Active: Suspended, Removed. Suspended: Active, Removed. Removed: none |
+| Controller (on top of Member) | Active, Suspended, Objecting, Dormant | Active: Suspended, Dormant. Suspended: Active (after 48 h), Objecting, Removed (between 24 h and 48 h). Objecting: Active or Removed only by recovery. Dormant: Active (reactivation), Removed |
+| Liveness | Online, Offline, Sleeping | any to any; never changes membership |
+| Proposal | Draft, Signed, Collecting, Ready, Applied, Rebased, Expired, Refused | Draft: Signed. Signed: Collecting. Collecting: Ready, Rebased, Expired, Refused. Rebased: Collecting, Refused. Ready: Applied, Refused. Applied, Expired, Refused: none |
+| Recovery | Started, Waiting, Vetoed, Applied | Started: Waiting. Waiting: Vetoed, Applied (after 72 h). Vetoed, Applied: none |
+| Write transaction | see below | see below |
+
+### Transactions: small and local
+
+There are no transactions across machines and no locks across the
+network. Each transaction runs on the single writer of one stream
+(`sockowld` for `ledger/<host>`), and the only atomic step is short.
+
+Write transaction on a host:
+
+| Step | State | What happens | Can fail? |
+|---|---|---|---|
+| 1 | Received | the command arrives from the relay | – |
+| 2 | Verified | signatures, role, allowlist class, content hash, head freshness, nonce, expiry | yes: Refused, nothing changed |
+| 3 | Prepared | the new rule table is built in memory and written into the inactive half of the kernel rule map | yes: Refused, live half untouched |
+| 4 | Committed | lock; compare `base_rev`; append the event and `fsync`; unlock | yes: Conflict, nothing changed |
+| 5 | Applied | flip `CFG_ACTIVE` (one word), the new half is live | no |
+| 6 | Acked | answer `applied` with the new revision | no |
+
+- The transaction window is step 4 only: one compare, one append, one
+  `fsync`. Signature checks and table building happen before it, outside
+  the lock. The kernel already has this double buffer: the daemon writes
+  the inactive half and flips `CFG_ACTIVE`, so a packet never sees a half
+  written table.
+- Order: the event is durable before the flip. A crash after step 4 and
+  before step 5 is repaired by replay at start: the ledger is the truth,
+  the kernel table is rebuilt from it. There is no state where the kernel
+  has a rule that the ledger does not.
+- If `base_rev` changed between step 2 and step 4, step 4 refuses with
+  `conflict`, and the prepared half is thrown away.
+- Manifest changes are one append to `manifest` after the proposal is
+  Ready. Collecting signatures is not a transaction and holds no lock.
+- `copy rule to all hosts` is N independent transactions, one per host.
+  There is no two-phase commit. The UI shows each result.
+
+### Invariants
+
+Checked after every transition in the code, and as properties in the
+model check:
+
+1. At least one active controller exists, or recovery is running.
+2. A member never applies two manifest versions with the same parent.
+3. A removed or dormant key never signs an accepted event.
+4. Every event in a forever stream has `seq = previous + 1` and the
+   correct `prev` hash.
+5. The live kernel rule table equals the fold of the host's ledger.
+6. A recovery ends: applied or vetoed, within 72 h plus the deadline.
+7. A write is applied at most once (nonce, `seq`).
+8. No lock is held across a network call or a person's confirmation.
+
+### Proof
+
+- Exhaustive test per machine: all states times all events through the
+  table; each result is an allowed state or `Refused`, and the forbidden
+  mask never matches.
+- Model check of the fleet protocol (suspension, objection, forks,
+  dormancy, recovery, offline hosts, a hostile hub that drops or reorders
+  messages) with the `stateright` crate, against the invariants above.
+  This is part of the phase 1b acceptance.
+- Crash test: kill `sockowld` at each step of the write transaction; after
+  restart, invariant 5 holds.
+
 ## Phase 1 – Keys, transport, relay and a minimal hub
 
 ### Process layout
@@ -2029,6 +2127,10 @@ These are out of scope now. Each one comes only when it is needed:
 - All communication is event sourced, with a version per message type
   that only grows, a manifest floor that only rises, and upcasters for
   old events (2026-12-26).
+- Every stateful part is a state machine with a bit-mask transition
+  table and typestate in Rust; transactions are local to one stream
+  writer, and the atomic window is one compare, one append and one
+  fsync before the kernel table flip (2026-12-26).
 - Accepted limits (2026-12-26): if an attacker is the only active
   controller left, it can veto every recovery; the way out is
   `sockowl fleet leave` on each host and a new fleet. A compromised
