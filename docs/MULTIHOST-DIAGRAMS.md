@@ -12,23 +12,28 @@ Who may sign what. An arrow means "signs" or "gives rights to".
 
 ```mermaid
 flowchart TD
-    A["Admin keys<br/>hardware token or passphrase<br/>(optional M of N)"]
+    F["First control machine<br/>sockowl fleet init<br/>creates the fleet and the invitations"]
     G["Genesis manifest v1<br/>hash = fleet fingerprint"]
     M["Manifest vN<br/>hash chain to vN-1"]
-    H["Host members<br/>sign approvals for themselves only"]
+    CK["Controller keys<br/>one per control machine<br/>token or passphrase"]
+    H["Host members<br/>own keys, made on the host<br/>sign for themselves only"]
     C["Role: control<br/>may change rules"]
     V["Role: view<br/>data only"]
+    FW["Role: forwarder<br/>aggregator, no data"]
     B1["Binding: tpm"]
     B2["Binding: file<br/>(weak)"]
 
-    A -->|signs| G
+    F -->|signs| G
     G -->|chain| M
-    A -->|signs every change| M
+    CK -->|all controllers sign changes that give rights| M
+    CK -->|one controller signs a removal| M
     H -->|countersign changes that give rights| M
     M -->|names| C
     M -->|names| V
+    M -->|names| FW
     M -->|records| B1
     M -->|records| B2
+    C -->|holds| CK
 ```
 
 ### Site topology with aggregators
@@ -133,25 +138,25 @@ flowchart TD
 
 ```mermaid
 sequenceDiagram
-    actor Admin
+    actor Ctl as controller (person)
     participant Hub as sockowl-hub (your machine)
     participant New as new host (web3)
     participant Others as other hosts
 
-    Admin->>Hub: sockowl fleet invite web3 --role view
-    Hub-->>Admin: one-time token (15 min, single use)
-    Admin->>New: sockowl fleet join hub:7466 token
+    Ctl->>Hub: sockowl fleet invite web3 --role view
+    Hub-->>Ctl: one-time token (15 min, single use)
+    Ctl->>New: sockowl fleet join hub:7466 token
     New->>New: make keys (TPM if present), measure binding
     New->>Hub: Noise handshake + join request (keys, binding, token)
-    Hub-->>Admin: 6-word code from handshake hash
-    New-->>Admin: same 6-word code on its screen
-    Admin->>Admin: compare both codes
-    Admin->>Hub: confirm, sign manifest vN+1 (touch or passphrase)
+    Hub-->>Ctl: 6-word code from handshake hash
+    New-->>Ctl: same 6-word code on its screen
+    Ctl->>Ctl: compare both codes
+    Ctl->>Hub: confirm, sign manifest vN+1 with controller key
     Hub->>Others: proposal vN+1
-    Others->>Others: local person runs sockowl fleet approve
+    Others->>Others: other controllers and local persons confirm
     Others->>Hub: host signatures
     Hub->>New: manifest vN+1 with all signatures
-    Note over Hub,New: web3 is active only when every member signed
+    Note over Hub,New: web3 is active only when all controllers and members signed
 ```
 
 ### Connection and data stream
@@ -254,30 +259,38 @@ sequenceDiagram
     Note over Hub: problem stays until accept or revert
 ```
 
-### Granting control
+### Adding a new controller
 
 ```mermaid
 sequenceDiagram
-    actor Admin
+    participant C1 as controller laptop (first)
+    participant C2 as controller desk
+    participant N as new machine laptop2
     participant Hub as sockowl-hub
     participant H1 as host web1
     participant H2 as host web2 (offline)
 
-    Admin->>Hub: sockowl fleet propose grant-control laptop
-    Hub-->>Admin: diff of manifest vN to vN+1
-    Admin->>Hub: sign (touch or passphrase)
+    N->>Hub: registered as member (token and code comparison)
+    N->>N: make controller key (token or passphrase)
+    C1->>Hub: propose add-controller laptop2, signed by C1
+    Hub->>N: proposal
+    N->>Hub: signature with new controller key (proves the key)
+    Hub->>C2: proposal
+    C2->>C2: person confirms (touch or passphrase)
+    C2->>Hub: signature
     Hub->>H1: proposal
     H1->>H1: local person confirms
     H1->>Hub: signature
     Hub--xH2: not reachable
-    Note over Hub: pending, web2 red: change not active
+    Note over Hub: pending, web2 red: laptop2 not a controller yet
     alt web2 comes back
         Hub->>H2: proposal
         H2->>Hub: signature after local confirmation
-        Hub->>H1: manifest vN+1 active
-    else admin removes web2 by hand
-        Admin->>Hub: sockowl fleet remove web2 (signed)
-        Note over Hub: removal logged and shown
+        Hub->>Hub: all controllers and members signed
+        Note over Hub: manifest vN+1 active, laptop2 is a controller
+    else a controller removes web2 by hand
+        C1->>Hub: fleet remove web2, signed by C1
+        Note over Hub: removal logged and shown, proposal still needs every remaining member
     end
 ```
 
@@ -327,8 +340,8 @@ flowchart TD
 ```mermaid
 stateDiagram-v2
     [*] --> Invited: fleet invite
-    Invited --> Pending: join + code compared + admin signed
-    Pending --> Active: every member signed
+    Invited --> Pending: join + code compared + controller signed
+    Pending --> Active: all controllers and members signed
     Active --> Offline: no data for 10 s
     Offline --> Active: back online
     Active --> Expiring: less than 14 days left

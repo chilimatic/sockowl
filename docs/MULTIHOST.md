@@ -18,7 +18,7 @@ states): [MULTIHOST-DIAGRAMS.md](MULTIHOST-DIAGRAMS.md).
   has secret keys and public keys. Only registered members can connect.
 - Control is explicit. Only machines named in a signed fleet manifest may
   change rules. A change of control, or a new member, must be confirmed and
-  signed by an admin and by every machine in the fleet.
+  signed by every controller and by every machine in the fleet.
 - A machine must register before it may connect. A changed machine, or
   credentials used from somewhere else, must register again.
 
@@ -189,18 +189,27 @@ Rules for the manifest:
 - Every member keeps the chain in `/var/lib/sockowl/fleet/`. A member
   refuses a version that does not extend the chain it has. An attacker
   cannot roll back to an old version or start a second chain.
-- The first version is made by `sockowl fleet init` on your machine. It
-  names the admin keys. Its hash is the fleet fingerprint, and every member
-  pins it when it joins.
+- The first version is made by `sockowl fleet init` on the first control
+  machine. That machine creates the fleet: the genesis manifest, its own
+  controller key, and the invitations for all other members. The genesis
+  manifest names this machine as the only controller. Its hash is the
+  fleet fingerprint, and every member pins it when it joins.
 
-### Admin keys
+### Controllers and their keys
 
-- An admin key is an Ed25519 key that may sign manifest changes.
-- It is never stored in clear on disk. It lives on a hardware token
-  (FIDO2 or TPM) or in a file encrypted with a passphrase.
-- Each signature needs a fresh confirmation: a touch on the token or the
+- A controller is a machine with role `control`. Each controller has an
+  Ed25519 controller key. Only controller keys may sign manifest changes.
+- A controller key is never stored in clear on disk. It lives on a
+  hardware token (FIDO2 or TPM) or in a file encrypted with a passphrase.
+  Each signature needs a fresh confirmation: a touch on the token or the
   passphrase. Normal use of the UI does not unlock it.
-- Optional: M of N admin keys must sign a change that gives `control`.
+- The first control machine creates the fleet and the invitations. Each
+  member still makes its own secret keys on its own machine, so a secret
+  key never travels over the network. The control machine signs the
+  member's public key into the manifest.
+- There is no admin key apart from the controllers. With more than one
+  controller, all controllers sign every change that gives rights (N of
+  N), not a majority.
 
 ### Who may change rules
 
@@ -212,40 +221,67 @@ Rules for the manifest:
   when a new variant has no mark.
 - Every write request is logged on the host with the member name
   (`rule added by laptop-j`).
+- Local changes on a host stay allowed; see "Local rule changes and
+  drift".
 
 ### How a change is confirmed and signed
 
-A change is a new manifest version. Examples: add a member, give or remove
-`control`, renew a member, change a binding.
+A change is a new manifest version. Examples: add a member, add a
+controller, renew a member, change a binding, remove a member.
 
-1. An admin makes the proposal on any `control` machine:
-   `sockowl fleet propose grant-control web2`. The UI shows the change as a
-   diff.
-2. The admin signs the proposal with the admin key (touch or passphrase).
+1. A controller makes the proposal: for example
+   `sockowl fleet propose add-controller laptop2`. The UI shows the change
+   as a diff.
+2. The proposing controller signs it with its controller key (touch or
+   passphrase).
 3. The hub sends the signed proposal to every member.
-4. On each host, a local person confirms: `sockowl fleet approve`, or a
-   prompt in the local UI. It shows the diff, the admin who signed it and
-   the fleet fingerprint. The host then signs the proposal with its own
-   key. A host can only sign for itself.
-5. A change that gives rights (new member, `control`, renewal) becomes
-   active only when every member has signed it. Until then the UI shows it
-   as pending, with the list of hosts that have not signed.
-6. A change that only removes rights (revoke a member, remove `control`)
-   is active on each host as soon as the admin signature arrives. Removing
-   rights never waits, so a stolen key can be shut out at once.
+4. Every other controller confirms and signs with its controller key.
+5. On each host, a local person confirms: `sockowl fleet approve`, or a
+   prompt in the local UI. It shows the diff, the controllers that signed
+   it and the fleet fingerprint. The host then signs with its own key. A
+   host can only sign for itself.
+6. A change that gives rights (new member, new controller, renewal)
+   becomes active only when all controllers and all members have signed
+   it. Until then the UI shows it as pending, with the list of machines
+   that have not signed.
+7. A change that only removes rights (revoke a member, remove a
+   controller) is active on each host as soon as one controller signature
+   arrives. Removing rights never waits, so a stolen key can be shut out
+   at once. The removal is shown as a red problem and logged, so a
+   controller that removes others without reason is seen.
+
+### Adding a new controller
+
+No one can add a controller without every machine confirming it:
+
+1. The new machine registers like every member (token and code
+   comparison) and makes its own controller key on its own token or with
+   its own passphrase.
+2. An existing controller proposes `add-controller <name>` with the new
+   machine's public keys.
+3. The new machine signs the proposal with its new controller key. This
+   proves that it has the key.
+4. Every existing controller signs.
+5. Every other member confirms locally and signs.
+6. Only then is the new controller active. From then on, it must also
+   sign every change that gives rights.
 
 What an attacker cannot do with this design:
 
-- With a stolen `control` key: change rules, but not give `control` to
-  another key, add a member or hide that the key was used. Revoke it.
-- With a stolen admin key file: nothing, without the passphrase or the
-  token. With both: only propose. Every host must still confirm locally.
-- With one taken-over host: it cannot sign for other hosts, and it cannot
-  give itself `control`.
+- With a stolen `control` session key: change rules, but not add a
+  member or a controller, and not hide that the key was used. Revoke it.
+- With a stolen controller key file: nothing without the passphrase or
+  the token. With both: only propose. All other controllers and every
+  host must still confirm.
+- With one taken-over controller: it cannot add a controller or a member
+  alone. It can remove others, and that is shown at once.
+- With one taken-over host: it cannot sign for other machines, and it
+  cannot give itself `control`.
 
-Cost of this strictness: a new member or a new `control` machine needs a
-confirmation on every host. That is intended. A host that is offline holds
-the change in the pending state until it comes back.
+Cost of this strictness: a new member or a new controller needs a
+confirmation on every controller and every host. That is intended. A
+machine that is offline holds the change in the pending state until it
+comes back, or until a controller removes it by hand.
 
 ### Registration of a new machine
 
@@ -256,10 +292,10 @@ the change in the pending state until it comes back.
    its key pairs, in the TPM where one exists, and pins the fleet
    fingerprint.
 3. Both screens show the same short code (6 words), made from the Noise
-   handshake hash. The admin compares the two codes. This stops a
+   handshake hash. The controller compares the two codes. This stops a
    man-in-the-middle and a stolen token: the attacker cannot make the same
    code.
-4. The admin confirms and signs. The change goes through the steps of the
+4. The controller confirms and signs. The change goes through the steps of the
    section above, so every host confirms the new member.
 
 ### Binding and re-registration
@@ -275,20 +311,21 @@ the change in the pending state until it comes back.
     works on another machine only if the attacker also fakes these values,
     so the level is weaker. The fleet graph shows a `file` member with a
     "weak binding" note.
-- A policy setting can require `tpm` for `control` members. It is off by
-  default.
+- The TPM is always optional, also for controllers. A machine uses it
+  when it has one. A controller without a TPM keeps its controller key on
+  a FIDO2 token or in a file encrypted with a passphrase.
 - At each connection, the member proves its keys and its binding. A
   changed binding (new disk, reinstall, keys on another machine) suspends
   the member. It must register again (steps 1 to 4).
 - Membership expires: 90 days for hosts and 30 days for users. Renewal is
   a manifest change and needs the same confirmations.
-- These events suspend a member until an admin confirms it again:
+- These events suspend a member until a controller confirms it again:
   - a connection from a new network (other ASN or country) than before
   - two sessions with the same key from two addresses at the same time
     (a sign of a copied key)
   - many failed handshakes for that member
-- `sockowl fleet revoke <name>` removes a member at once (admin signature
-  only, see above).
+- `sockowl fleet revoke <name>` removes a member at once (one controller
+  signature, see above).
 
 ### Problems are shown, never fixed in silence
 
@@ -303,7 +340,7 @@ person. Every problem stays visible until a person acts:
 | Membership expired | red; the host is read-only until it is renewed |
 | Invalid signature on a manifest or approval | red; the change is refused |
 | Binding changed | red, member suspended until it registers again |
-| Suspicious use (new network, same key twice, failed handshakes) | red, member suspended until an admin confirms |
+| Suspicious use (new network, same key twice, failed handshakes) | red, member suspended until a controller confirms |
 | Manifest change still pending | yellow, with the hosts that have not signed |
 | Protocol version too old | yellow; the host is read-only |
 | Clock skew over 60 s (expiry checks need a correct clock) | yellow |
@@ -316,9 +353,9 @@ person. Every problem stays visible until a person acts:
 - A problem disappears only when its cause is gone. Example: the host is
   back online, or a new membership is signed.
 - An offline host stays in the fleet and stays red. It blocks pending
-  changes that give rights. To continue without it, an admin removes it
-  with `sockowl fleet remove <name>`. This is a manual action, signed by an
-  admin, and the removal is shown in the Problems list and the audit log.
+  changes that give rights. To continue without it, a controller removes it
+  with `sockowl fleet remove <name>`. This is a manual action, signed by a
+  controller, and the removal is shown in the Problems list and the audit log.
   sockowl never removes a host after a timeout.
 
 ### Local rule changes and drift
@@ -478,7 +515,7 @@ How B works:
   hub accepts an inner session only on the aggregator the manifest names
   for that host.
 - Adding an aggregator or moving a host to another one is a manifest
-  change that gives rights, so it needs the admin signature and the
+  change that gives rights, so it needs the signatures of all controllers and the
   confirmation of every member.
 - A `forwarder` has no `view` or `control` rights. It gets no data and
   sends no requests.
@@ -647,7 +684,7 @@ can be attacked with text alone:
 
 ## Security review points
 
-- Threat model: stolen user key, stolen host key, stolen admin key file, a
+- Threat model: stolen user key, stolen host key, stolen controller key file, a
   hostile host in the fleet, a network attacker, and a hostile hub.
 - The hub and the UI treat snapshots from hosts as untrusted input: size
   limits, the same name sanitizing as today, no panics.
@@ -760,18 +797,21 @@ the hub.
 
 - Both the hub and the multi-host UI are wanted (2026-12-26).
 - Control is set explicitly per machine in the signed manifest. Every
-  change that gives rights is signed by an admin and confirmed on every
-  host.
+  change that gives rights is signed by every controller and confirmed
+  on every host. The first control machine creates the fleet; a new
+  controller must be signed by itself, all controllers and all members
+  (2026-12-26).
 - Your machine accepts connections (the hub). Every machine registers
   with a one-time token and a code comparison, and must register again
   when its binding changes or its credentials are used in a suspicious
   way.
 - Not every machine has a TPM. Both binding levels (`tpm` and `file`)
-  are supported, and the level is shown per member.
+  are supported, and the level is shown per member. The TPM is never
+  required, also not for controllers (2026-12-26).
 - Sites get aggregators that forward the hosts' encrypted sessions
   without reading them, so each site has one point of entry (phase 3b).
 - An offline host is shown red and stays in the fleet. Removing it is a
-  manual, signed admin action. The same holds for every other trust
+  manual action signed by a controller. The same holds for every other trust
   problem (expired membership, invalid signature, changed binding): it is
   shown until a person acts, and nothing is fixed automatically.
 - Local rule changes on a fleet host stay allowed. They are logged in a
@@ -780,7 +820,5 @@ the hub.
 
 ## Open questions
 
-1. How many admin keys, and is M of N wanted for `control` changes?
-2. Should `control` members be required to have `tpm` binding?
-3. Ask answers with several `control` machines: is "first valid answer
+1. Ask answers with several `control` machines: is "first valid answer
    wins" right, or should one machine be the ask owner per host?
