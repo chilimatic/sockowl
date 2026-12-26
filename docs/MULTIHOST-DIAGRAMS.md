@@ -653,3 +653,22 @@ flowchart LR
     REF --> SC
     SC --> AN["Anomalies tab,<br/>next to statistical score"]
 ```
+
+### Event streams and versions
+
+```mermaid
+flowchart LR
+    CMD["command<br/>signed write, proposal, answer"] --> W{"single writer<br/>of the stream checks it"}
+    W -- refused --> ERR["error or conflict,<br/>no event"]
+    W -- accepted --> EV["event appended<br/>type, version, stream, seq, prev, sig"]
+    EV --> ST[("stream<br/>manifest, ledger/host, alive,<br/>telemetry, findings, audit")]
+    ST --> RD{"reader:<br/>next seq?"}
+    RD -- gap --> ASK["ask for missing events"]
+    RD -- duplicate --> DROP["drop"]
+    RD -- next --> VER{"version known?"}
+    VER -- no, forever stream --> STOP["stop the stream here,<br/>red problem"]
+    VER -- no, telemetry --> CNT["drop and count,<br/>yellow problem"]
+    VER -- yes --> UP["upcast V1 to V2 ... to current<br/>(in memory, stored bytes unchanged)"]
+    UP --> FOLD["fold into state<br/>(snapshot is only a cache)"]
+```
+

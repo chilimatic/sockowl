@@ -125,6 +125,112 @@ to a host out of band (see "Out-of-band delivery").
 - A fleet with one controller is the default and the simplest case: every
   change needs one passphrase, and no contest rules apply.
 
+## Event model and message versions
+
+All communication is event sourced. State is never sent as "the truth";
+it is computed from events. Every message has a type and a version, and
+versions only go up.
+
+### Streams and events
+
+- A stream is an ordered list of events with exactly one writer:
+
+  | Stream | Writer | Kept |
+  |---|---|---|
+  | `manifest` | controllers (the manifest chain) | forever |
+  | `ledger/<host>` | the host's `sockowld` (rule changes) | forever |
+  | `alive/<controller>` | that controller (liveness attestations) | forever (in the chain) |
+  | `telemetry/<host>` | the host's relay (snapshots, deltas, log lines) | retention time |
+  | `findings` | the hub (phase 4, 4b) | retention time |
+  | `audit/<member>` | each member (connections, write requests) | retention time |
+
+- Every event has an envelope:
+
+  | Field | Meaning |
+  |---|---|
+  | `type` | the event type, for example `sockowl/ledger/rule-added` |
+  | `version` | the version of that type, an integer that only grows |
+  | `stream` | the stream id |
+  | `seq` | position in the stream, starts at 1, no gaps |
+  | `prev` | hash of the previous event in the stream |
+  | `causation` | the id of the command or event that caused it |
+  | `issued_at` | the writer's time (information only; order comes from `seq`) |
+  | `body` | the content, encoded as deterministic CBOR |
+  | `sig` | the writer's signature over the envelope (for signed streams) |
+
+- Commands (write requests, proposals, answers) are not events. A writer
+  checks a command and, if it is accepted, appends one or more events. A
+  refused command appends nothing and gets an error or a `conflict`.
+- State is a fold over the events: the rule set of a host is the fold of
+  `ledger/<host>`, the fleet is the fold of `manifest`. A snapshot of
+  state is only a cache. It names the `seq` it includes, and it can always
+  be built again from the events.
+- Readers keep the last `seq` per stream. A gap means "ask for the
+  missing events" before anything is applied. A duplicate `(stream, seq)`
+  is dropped. So every event is applied exactly once and in order.
+- There is no global order across streams. Where an order across streams
+  matters (a write needs a fresh manifest), the event names the `seq` of
+  the other stream it depends on (for example a write carries the
+  manifest head `seq`).
+
+### Versions only go up
+
+- Each event and command type has its own version number. It starts at 1
+  and only grows. A version number is never reused, and the meaning of an
+  existing version is never changed.
+- A new version may add fields and may change how a field is read. A
+  change that is more than that gets a new type, not a new version.
+- Stored events are never rewritten. Their signed bytes stay as they
+  were. To read an old event, the reader runs an upcaster: a pure
+  function from version N to N+1. Upcasters are chained up to the current
+  version, in memory only.
+- Every build keeps the decoders and upcasters for all versions of the
+  types in forever streams (`manifest`, `ledger`, `alive`). Old versions
+  of telemetry types may be dropped once the retention time has passed.
+- Signatures cover the type and the version, so the version cannot be
+  changed without breaking the signature. The context prefixes
+  (`sockowl/write/v1` and the others in "Signed structures") are these
+  type and version pairs.
+
+### Negotiation and the fleet floor
+
+- In the hello, each side sends, per type, the highest version it can
+  read and write. The sender then writes `min(own, peer)` for that type.
+  The hello is bound to the Noise handshake hash, so an attacker cannot
+  change it to force an old version.
+- The manifest has a field `floor`: per type, the lowest version that
+  members may still write. The floor only rises. Raising it is a manifest
+  change signed by all active controllers. A lower floor is refused, so
+  there is no downgrade.
+- A member that cannot write the floor version of a type is shown
+  "outdated" and becomes read-only for that type until it is updated.
+
+### Unknown versions
+
+- An event in a forever stream with a version the reader does not know:
+  the reader stops applying that stream at that `seq`, keeps the event,
+  and shows red ("ledger/web2 needs version 3 of rule-added"). It never
+  skips the event, because a fold with a gap would be wrong.
+- The frozen removal format `sockowl/remove/v1` stays the one exception
+  that every build can read, so removals and suspensions reach a member
+  that is stuck on a newer version (see "Version skew").
+- An unknown version in a telemetry stream: the event is dropped and
+  counted, and a yellow problem is shown.
+
+### What this means for D1 and the tests
+
+- The D1 crate holds, per type, one struct per version (`RuleAddedV1`,
+  `RuleAddedV2`, ...), the upcasters, and one enum per type for the
+  current in-memory form.
+- The golden file test (today `sockowl/testdata/wire-requests.jsonl`)
+  grows into one golden file per type and version. A golden file is never
+  changed after release. The test decodes every golden file, upcasts it to
+  the current version and compares the result.
+- A test fails when a type changes without a new version (the encoded
+  form of the current version must match its golden file).
+- Replay test: rebuild a host's rule set from its `ledger` stream and
+  compare it with the host's signed rule-set hash.
+
 ## Phase 1 – Keys, transport, relay and a minimal hub
 
 ### Process layout
@@ -260,9 +366,10 @@ Not chosen:
 | `sockowl/expected/v1` | controller key | an `expected` mark for a finding (phase 4 and 4b) |
 | `sockowl/model/v1` | controller key | acceptance of a new model or reference model (phase 4b) |
 
-- The manifest and the wire messages have a schema version. A decoder
-  refuses a schema major it does not know, except the frozen removal
-  format (see "Version skew").
+- Every signed structure is an event or command type with its own
+  version, as in "Event model and message versions". A decoder handles an
+  unknown version as described there; the frozen removal format is the
+  one exception every build reads (see "Version skew").
 
 ### Handshake hardening
 
@@ -363,11 +470,10 @@ fixed. The size classes and the steady rate are settings.
   hello. A difference over 60 s is a yellow clock skew problem. A host
   with a clock problem fails closed for time rules: see "Liveness and
   dormancy" and "Recovery".
-- Versions: every message type carries a major and a minor version.
-  Within one major, a newer minor may add fields, and a decoder ignores
-  fields it does not know (no `deny_unknown_fields` across minors). A new
-  major is a new set of types. The hub decodes the current major and the
-  one before it.
+- Versions: every message carries its type and version (see "Event
+  model and message versions"). A version only grows. Each build decodes
+  every version of the forever streams and upcasts it. Within one version
+  the field set is fixed and unknown fields are refused.
 
 ### Fleet guard entries
 
@@ -437,15 +543,15 @@ the minimal hub. The chain, changes and registration come in phase 1b.
 
 ### Version skew
 
-- Each side sends its version (major, minor) and a feature list in a hello
-  message.
-- A host on the previous major is shown read-only, with a note. An older
-  major is refused.
+- Versions work per message type, as in "Event model and message
+  versions": each side sends the highest version per type in its hello,
+  the manifest floor only rises, and a member below the floor is
+  read-only for that type.
 - Removals must reach every host, also one that cannot decode a newer
-  manifest major. So every removal and suspension is also sent in a
+  manifest version. So every removal and suspension is also sent in a
   frozen minimal format (`sockowl/remove/v1`: fleet fingerprint, the
   removed or suspended key ids, the proposal id, the signatures). This
-  format never changes. Every major decodes it, verifies the signatures
+  format never changes. Every build decodes it, verifies the signatures
   against the keys it knows, and applies it.
 - A host that gets a version it cannot decode and that has no removal in
   the frozen format is red ("cannot read manifest vN") and freezes: it
@@ -693,7 +799,7 @@ Other rules:
   controller key. Every such write is logged with the name, the fleet
   guard entries keep the fleet open, and a controller can revert the
   writes and remove the key.
-- A read-only host (expired, or on the previous major) still accepts
+- A read-only host (expired, or below the manifest floor) still accepts
   narrowing writes and every removal, so an emergency deny always
   reaches it.
 
@@ -1592,8 +1698,9 @@ enough.
 ### 2. Strict parsing
 
 - Rust with no `unsafe` code in the decoder.
-- Unknown fields of a newer minor version are ignored (see "Wire format
-  over the network"). An unknown major is refused.
+- Unknown fields are refused. An unknown version is handled as in
+  "Event model and message versions": a forever stream stops at that
+  event and shows red, telemetry drops it and shows yellow.
 - Limits before and during parsing: frame size, total update size,
   string length, list length, and nesting depth. Numbers are checked for
   range (ports, PIDs, byte counts, ages).
@@ -1700,7 +1807,7 @@ can be attacked with text alone:
 |---|---|
 | D1 | wire types in their own crate; golden files pass; no behavior change |
 | 1 | relay and minimal hub pass snapshots between namespaces with the static genesis manifest; replayed message 1 is refused, also after a hub restart; `sockowld` has no listening socket; fleet guard entries keep the session up with a deny-all rule and ask mode; outbound fleet entries are `DIR_OUT` only: an inbound SYN from `hub_ip:7466` to port 8080 is denied; the relay gets no group rights on the socket; the minimal hub keeps proposals, heads and timestamps over a restart; budgets: an idle host sends at most 1.5 KB/s, the relay uses at most 1 % of one core and 30 MB of memory |
-| 1b | unsigned or wrongly signed writes are refused; a write that is not narrowing is refused without the controller key; `RemoveRule` with a wrong hash and an ask answer with another program or destination are refused; a write with a stale head, without a beacon for 10 min, or replayed after a daemon restart is refused; the rate limit holds; two controllers on the same `base_rev` give one `applied` and one `conflict`; two answers to one ask: the first wins; a `rules.toml` edit, a local ask answer and a learned rule show as drift with a diff; the end of a timed rule raises no counter; `AcceptBaseline` raises the counter; the UI flags rules that do not match the state statement; removing the last controller is refused; removing a controller before 24 h of suspension is refused; an objection suspends both; a suspension ends after 48 h by the host clock; the cool-down holds; with 2 controllers a removal waits for every host; a controller without attestation for 30 days is dormant and its signatures are refused; reactivation needs new keys; rebase keeps signatures only while the preconditions hold; a proposal expires after 7 days; a host without answer is red after 7 days; different orders are not a fork; conflicting versions freeze members; an equivocation proof suspends the signer; a frozen member suspends controller-removal targets instead of removing them; recovery: a veto stops it, without veto it applies after 72 h on confirmed hosts, unconfirmed hosts are left out; `fleet apply --file` delivers a hub move; a host on the old major applies a removal in the frozen format; a removed or dormant controller cannot read ledger copies of a later epoch; a hub that swaps keys at registration gives a different code; usability: adding a host takes at most 4 actions plus one signature per other controller, the weekly routine at most 1 action per controller, and a sleeping laptop raises no alert |
+| 1b | unsigned or wrongly signed writes are refused; a write that is not narrowing is refused without the controller key; `RemoveRule` with a wrong hash and an ask answer with another program or destination are refused; a write with a stale head, without a beacon for 10 min, or replayed after a daemon restart is refused; the rate limit holds; two controllers on the same `base_rev` give one `applied` and one `conflict`; two answers to one ask: the first wins; a `rules.toml` edit, a local ask answer and a learned rule show as drift with a diff; the end of a timed rule raises no counter; `AcceptBaseline` raises the counter; the UI flags rules that do not match the state statement; removing the last controller is refused; removing a controller before 24 h of suspension is refused; an objection suspends both; a suspension ends after 48 h by the host clock; the cool-down holds; with 2 controllers a removal waits for every host; a controller without attestation for 30 days is dormant and its signatures are refused; reactivation needs new keys; rebase keeps signatures only while the preconditions hold; a proposal expires after 7 days; a host without answer is red after 7 days; different orders are not a fork; conflicting versions freeze members; an equivocation proof suspends the signer; a frozen member suspends controller-removal targets instead of removing them; recovery: a veto stops it, without veto it applies after 72 h on confirmed hosts, unconfirmed hosts are left out; `fleet apply --file` delivers a hub move; a host that cannot read a newer version applies a removal in the frozen format; replaying a ledger stream gives the host's signed rule-set hash; every golden file of every type and version decodes and upcasts; a lower floor is refused; a gap in a stream is filled before anything is applied; a removed or dormant controller cannot read ledger copies of a later epoch; a hub that swaps keys at registration gives a different code; usability: adding a host takes at most 4 actions plus one signature per other controller, the weekly routine at most 1 action per controller, and a sleeping laptop raises no alert |
 | 2 | UI shows 3 hosts merged and single from per-host `HubToUi` deltas; `copy rule to all hosts` shows per-host results; fleet graph colors match the color table, including sleeping and dormant |
 | 3 | history survives a hub restart; backup and restore never roll back the manifest head; the database is not readable without the disk key passphrase; budget: the hub uses at most 10 % of one core for 50 hosts |
 | 3b | an unlisted host is refused by the aggregator; a channel whose inner key differs from its admission tag is refused; a channel for a host of another aggregator is refused |
@@ -1919,6 +2026,9 @@ These are out of scope now. Each one comes only when it is needed:
 - Scope: standby aggregator, MLS, TPM, FIDO2, cookie and `mac2`, and
   history replication are in "Later". Phase 4b starts with an Isolation
   Forest only (2026-12-26).
+- All communication is event sourced, with a version per message type
+  that only grows, a manifest floor that only rises, and upcasters for
+  old events (2026-12-26).
 - Accepted limits (2026-12-26): if an attacker is the only active
   controller left, it can veto every recovery; the way out is
   `sockowl fleet leave` on each host and a new fleet. A compromised
