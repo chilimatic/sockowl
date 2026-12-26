@@ -3,6 +3,8 @@
 Diagrams for [MULTIHOST.md](MULTIHOST.md), including the site aggregators
 of phase 3b. Status: plan only. GitHub renders the Mermaid blocks; other
 viewers show the source. Terms are as in the glossary of the plan.
+"Controllers" always means active controllers (not suspended, not
+dormant), with the exceptions stated for suspended ones.
 
 ## Hierarchy
 
@@ -13,30 +15,33 @@ Who may sign what. An arrow means "signs" or "gives rights to".
 ```mermaid
 flowchart TD
     F["First controller<br/>sockowl fleet init<br/>creates the fleet, the hub and the recovery key"]
-    RK["Recovery key<br/>offline, only adds a new controller"]
+    RK["Recovery key<br/>offline, 72 h time lock,<br/>any active controller can veto"]
     G["Genesis manifest v1<br/>hash = fleet fingerprint"]
     M["Manifest vN<br/>hash chain to vN-1"]
-    CK["Controller keys<br/>one per controller<br/>FIDO2 token or passphrase"]
-    RQ["Request keys<br/>one per controller<br/>sign every write"]
+    CK["Controller keys<br/>one per controller<br/>passphrase file"]
+    RQ["Request keys<br/>one per controller<br/>alone: narrowing writes only"]
+    AT["Liveness attestation<br/>every 30 days, else dormant"]
     LP["Local person on every host<br/>uid 0 at a TTY, fleet approve"]
-    D["sockowld on each host<br/>verifies manifest and writes itself"]
+    D["sockowld on each host<br/>verifies manifest, writes,<br/>dormancy and time locks itself"]
     C["Role: control<br/>writes rules, signs changes"]
     V["Role: view<br/>reads fleet data"]
     FW["Role: forwarder<br/>aggregator, no data"]
 
     F -->|signs| G
     G -->|chain| M
-    CK -->|all controllers: changes that give rights| M
-    CK -->|one controller: remove a member, suspend a controller 24 h| M
-    CK -->|all except target: remove a controller| M
-    LP -->|confirms only: add controller, add or move forwarder| M
+    CK -->|all active controllers: changes that give rights| M
+    CK -->|one controller: remove a member, suspend a controller| M
+    CK -->|all except target, after 24 h suspension: remove a controller| M
+    CK -->|signs| AT
+    AT -->|chain entry| M
+    LP -->|confirms: add controller, forwarder, hub key move,<br/>removal with 2 controllers, recovery| M
     RK -->|recovery, with local confirmation| M
     M -->|names| C
     M -->|names| V
     M -->|names| FW
     C -->|holds| CK
     C -->|holds| RQ
-    RQ -->|signed write| D
+    RQ -->|signed write, plus controller key unless narrowing| D
     M -->|verified head| D
 ```
 
@@ -45,29 +50,27 @@ flowchart TD
 One point of entry per site. Thick lines: one outer Noise connection per
 aggregator. Inside it, each host keeps its own inner session with the hub.
 Each host first proves its key to the aggregator in an admission session.
+A standby aggregator is in "Later".
 
 ```mermaid
 flowchart LR
     subgraph SA["site-a (LAN, no internet for hosts)"]
-        W1["web1"] -->|admission + inner session| AA["aggregator-a<br/>role forwarder<br/>checks host list"]
+        W1["web1"] -->|admission + inner session| AA["aggregator-a<br/>role forwarder<br/>checks host list, tags channels"]
         W2["web2"] --> AA
         DB1["db1"] --> AA
-        AB["aggregator-a2<br/>standby"]
-        W1 -.->|failover| AB
     end
     subgraph SB["site-b (home)"]
         NAS["nas"] --> AG["aggregator-b"]
         PI["pi"] --> AG
     end
     subgraph YOU["controller machine (desk)"]
-        HUB["sockowl-hub<br/>guarded local port 7466<br/>Noise auth for every peer"]
+        HUB["sockowl-hub<br/>guarded local port 7466 (DIR_IN)<br/>Noise auth for every peer"]
         UI["sockowl UI<br/>Noise session"]
         UI --> HUB
     end
     LAP["laptop<br/>no aggregator, roams"] --> HUB
     UI2["UI of a 2nd controller"] -->|Noise UI session| HUB
     AA ==> HUB
-    AB -.-> HUB
     AG ==> HUB
 ```
 
@@ -75,24 +78,25 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-    K["Kernel: eBPF programs and maps<br/>GUARD keeps fleet port open"]
+    K["Kernel: eBPF programs and maps<br/>GUARD: fleet entries DIR_OUT only"]
     D["sockowld<br/>root, no network listener<br/>verifies manifest and signed writes<br/>host key: /etc/sockowl/fleet/host.key"]
     S["/run/sockowl/sockowl.sock<br/>0660 root:sockowl"]
     R["sockowl-relay<br/>uid sockowl-relay, sandboxed<br/>only Noise key via LoadCredential"]
-    SP["/var/lib/sockowl/fleet-spool<br/>received manifest versions"]
+    DI["relay drop-in<br/>IPAddressAllow from verified head"]
     FD["/var/lib/sockowl/fleet<br/>root 0700, verified chain, ledger"]
     L["local sockowl UI<br/>user in group sockowl"]
-    AP["sockowl fleet approve<br/>uid 0 at a TTY"]
+    AP["sockowl fleet approve / apply --file<br/>uid 0 at a TTY"]
     N(("network<br/>Noise over TCP"))
 
     K --- D
     D --- S
-    S ---|"peer uid check: reads + signed writes only"| R
+    S ---|"uid check before group check:<br/>reads, manifest data, signed writes only"| R
     S --- L
-    R -->|writes| SP
-    SP -->|"read, verify"| D
+    R -->|"manifest data as bytes on the socket"| D
+    D -->|"verified head (read request)"| R
     D --> FD
-    AP -->|host key signs approval| FD
+    D -->|writes, restarts relay| DI
+    AP -->|"host key signs approval,<br/>imports signed changes"| FD
     R --- N
 ```
 
@@ -102,18 +106,23 @@ flowchart TD
 flowchart TD
     N(("network<br/>Noise over TCP 7466"))
     HUB["sockowl-hub<br/>own user, no root<br/>no execve or execveat, writes only its state dir"]
-    DB[("SQLite<br/>encrypted with the hub disk key<br/>history, findings, ledger")]
-    AN["anomaly detection<br/>statistics"]
-    AI["AI triage, optional<br/>separate process, local model, no tools"]
+    PW["disk key passphrase<br/>entered at start, or LUKS"]
+    DB[("store and SQLite<br/>encrypted with the hub disk key<br/>history, findings, ledger")]
+    AN["anomaly detection<br/>statistics, in the hub"]
+    TR["sockowl-train unit<br/>own user, no network<br/>Isolation Forest"]
+    AI["sockowl-triage unit, optional<br/>own user, local model, no tools"]
     HS["hub unix socket<br/>Noise UI sessions"]
     UI["sockowl UI"]
     NO["sockowl-notify"]
-    REP["copies for other controllers<br/>encrypted with the epoch key"]
+    REP["ledger copies for controllers<br/>encrypted with the epoch key"]
 
     N --> HUB
+    PW --> HUB
     HUB --> DB
     DB --> AN
-    AN --> AI
+    HUB -->|"unix socket, read-only snapshot"| TR
+    TR -->|"model with MAC"| HUB
+    HUB -->|"unix socket, read-only snapshot"| AI
     HUB --> HS
     HS --> UI
     HS --> NO
@@ -125,31 +134,35 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    P["sockowl-proto (D1)<br/>wire types, HostToHub, HubToHost,<br/>versions, limits, raw string type"]
-    F["sockowl-fleet<br/>manifest, CBOR, signatures,<br/>binding, write checks"]
-    T["sockowl-transport<br/>Noise, cookie, frames, padding"]
+    P["sockowl-proto (D1)<br/>wire types, HostToHub, HubToHost,<br/>UiToHub, HubToUi, versions, limits, raw string type"]
+    F["sockowl-fleet<br/>manifest, CBOR, signatures,<br/>binding, write checks, dormancy"]
+    T["sockowl-transport<br/>Noise, mac1, frames, padding"]
     C["sockowl-common<br/>no_std kernel types, GuardKey"]
     E["sockowl-ebpf"]
     D["sockowl: sockowld, UI, notify"]
     R["sockowl-relay"]
+    A["sockowl-aggregator"]
     H["sockowl-hub"]
 
     C --> E
     C --> D
     P --> D
     P --> R
+    P --> A
     P --> H
     F --> R
+    F --> A
     F --> H
     F --> D
     T --> R
+    T --> A
     T --> H
     T --> D
 ```
 
-`sockowl-relay` and `sockowl-hub` do not depend on aya or ratatui. In
-`sockowl`, the transport is used only by the UI and `sockowl-notify`,
-never by `sockowld`.
+`sockowl-relay`, `sockowl-aggregator` and `sockowl-hub` do not depend on
+aya or ratatui. In `sockowl`, the transport is used only by the UI and
+`sockowl-notify`, never by `sockowld`.
 
 ## Communication
 
@@ -165,23 +178,24 @@ sequenceDiagram
     Ctl->>Hub: sockowl fleet invite web3
     Hub-->>Ctl: token fleet_fp:hub_noise_pub:secret (15 min, single use)
     Ctl->>New: sockowl fleet join hub:7466, token on stdin
-    New->>New: make keys (sealed to TPM if present), measure binding
+    New->>New: make keys, measure binding, temporary DIR_OUT guard entry
     New->>Hub: IK message 1 (mac1, timestamp only)
     Hub->>Hub: open invitation? accept unknown key for join only
     Hub->>New: IK message 2
-    New->>Hub: join request: keys, binding, token proof bound to handshake hash
+    New->>Hub: join request: keys, binding, token proof, signed by the new key
     Hub->>New: commit: hash of hub nonce
     New->>Hub: new host nonce
     Hub->>New: reveal hub nonce
-    Hub-->>Ctl: 6 words from handshake hash and both nonces
-    New-->>Ctl: same 6 words on its screen
-    Ctl->>Ctl: compare both codes
+    New->>New: code = 6 words from H(fleet_fp, own public keys, nonces)
+    Hub-->>Ctl: proposal with the public keys and both nonces
+    Ctl->>Ctl: UI computes the code itself from the keys it will sign
+    Ctl->>Ctl: compare with the code on web3's screen
     Ctl->>Hub: confirm, sign new member with controller key
     Hub->>C2: proposal
-    C2->>Hub: signatures
-    Hub->>Hub: all controllers signed: build manifest vN+1
+    C2->>Hub: signatures (each UI checks the keys too)
+    Hub->>Hub: all active controllers signed: build manifest vN+1
     Hub->>New: manifest vN+1
-    Note over Hub,New: no host confirms a new member, only all controllers
+    Note over Hub,New: no host confirms a new member, only all active controllers
 ```
 
 ### Connection and data stream
@@ -193,27 +207,31 @@ sequenceDiagram
     participant Hub as sockowl-hub
     participant UI as sockowl UI
 
-    Relay->>Hub: IK message 1 (mac1, TAI64N timestamp only)
-    Hub->>Hub: mac1 ok? timestamp newer? (cookie under load)
+    Relay->>D: read request: verified head (hub addresses and key)
+    D-->>Relay: verified head
+    Relay->>Hub: IK message 1 (mac1, TAI64N timestamp, at least last sent + 1)
+    Hub->>Hub: mac1 ok? timestamp newer than the stored one?
     Hub->>Hub: key in manifest? not suspended or removed?
     Hub->>Relay: IK message 2
     Relay->>Hub: hello (version major.minor, features, manifest head)
     Hub->>Relay: hello (manifest head)
     opt heads differ
         Hub->>Relay: missing manifest versions
-        Relay->>D: drop versions into the spool dir
-        D->>D: verify chain and signatures, update guard entries
+        Relay->>D: manifest data as bytes on the socket
+        D->>D: verify chain and signatures, update guard entries and relay drop-in
         D-->>Relay: signed ack with new head
         Relay->>Hub: signed ack
     end
     loop every second
         D-->>Relay: full snapshot (unchanged local protocol)
         Relay->>Relay: delta, compress numbers only, pad
-        Relay->>Hub: delta (ages, flows every 5 s, encrypted)
+        Relay->>Hub: delta, connection log events, signed state statement
         Hub->>Hub: decode, limit, stamp receive time, store raw
-        Hub->>UI: merged view, cleaned at display
+        Hub->>UI: HubToUi delta for this host, cleaned at display
     end
-    Note over Relay,Hub: no data for 10 s: host shown red, offline
+    Hub->>Relay: head beacons of the controllers (every minute)
+    Relay->>D: beacons on the socket
+    Note over Relay,Hub: no data for 10 s: red offline, unless the host said it goes to sleep (grey)
 ```
 
 ### Nested sessions through an aggregator
@@ -230,9 +248,9 @@ sequenceDiagram
     Hub->>Hub: aggregator in manifest with role forwarder?
     H->>A: admission session, light Noise IK (host key)
     A->>A: web1 in my host list of the verified manifest?
-    A->>Hub: open channel 7
+    A->>Hub: open channel 7, tagged with web1's key
     H->>Hub: inner Noise handshake on channel 7 (host key)
-    Hub->>Hub: identity from inner key, not from channel 7
+    Hub->>Hub: inner key = channel tag? identity from inner key
     Hub->>Hub: manifest lists web1 for aggregator-a? channels within list?
     loop every second
         H->>Hub: update, encrypted end to end, sequence n
@@ -256,17 +274,20 @@ sequenceDiagram
     participant D as sockowld (web2)
 
     User->>UI: block curl to example.org on web2
-    UI->>UI: sign with request key: ctx, fleet_fp, web2, base_rev, nonce, expiry
-    opt write widens access
-        UI->>UI: touch: controller key signs the same bytes
+    UI->>UI: rules shown match web2's signed state statement?
+    UI->>UI: sign write map with request key: host, base_rev, head, issued_at, nonce, expiry
+    opt write is not narrowing
+        UI->>UI: separate dialog with decoded content, passphrase: controller key signs the same map
     end
     UI->>Hub: signed write for web2 (Noise UI session)
     Hub->>Hub: member has control? signature ok? (drop junk early)
     Hub->>Relay: signed write (encrypted)
     Relay->>D: signed write on the unix socket
     D->>D: peer uid sockowl-relay: only reads and signed writes
-    D->>D: verify signature against own manifest head, host id, expiry, nonce
-    D->>D: base_rev = current? apply, ledger entry, log "rule added by laptop-j"
+    D->>D: signature, active controller, host id, issued_at, expiry, nonce
+    D->>D: signer head not older? beacon within 10 min?
+    D->>D: class by variant and diff, content hash, rate limit
+    D->>D: base_rev = counter? apply, ledger entry, log "rule added by laptop-j"
     D-->>Relay: signed ack: applied, new rev, manifest head
     Relay-->>Hub: signed ack
     Hub-->>UI: status per host
@@ -274,8 +295,9 @@ sequenceDiagram
 
 ### Local rule change and drift
 
-All writes, also accept and revert, take the path UI, hub, relay,
-`sockowld`, and `sockowld` checks the signature.
+All writes from a remote controller, also accept and revert, take the
+path UI, hub, relay, `sockowld`, and `sockowld` checks the signature. A
+controller may accept drift on its own machine over the local socket.
 
 ```mermaid
 sequenceDiagram
@@ -285,8 +307,8 @@ sequenceDiagram
     participant Hub as sockowl-hub
     actor Ctl as controller (UI)
 
-    Local->>D: add rule (local UI, socket or rules.toml)
-    D->>D: ledger entry class local, origin local:j, hash chain, host signature
+    Local->>D: add rule (local UI, socket, ask answer, learn mode or rules.toml)
+    D->>D: ledger entry class local or file, origin local:j, counter +1, host signature
     D->>Relay: new ledger entry
     Relay->>Hub: new ledger entry
     Hub->>Hub: store copy, local entries since baseline
@@ -294,12 +316,12 @@ sequenceDiagram
     Ctl->>Hub: open diff for web2
     Hub-->>Ctl: rules added, removed, changed, with who, when, how
     alt accept
-        Ctl->>Hub: AcceptBaseline rev, signed with request key
+        Ctl->>Hub: AcceptBaseline rev, request key and controller key
         Hub->>Relay: signed write
         Relay->>D: signed write
-        D->>D: verify, rev still current? sign new baseline
+        D->>D: verify, rev still current? sign new baseline, counter +1
     else revert
-        Ctl->>Hub: ReplaceRules base_rev + baseline rules, signed
+        Ctl->>Hub: ReplaceRules base_rev + baseline rules, request key and controller key
         Hub->>Relay: signed write
         Relay->>D: signed write
         D->>D: verify, base_rev current? apply, ledger entry
@@ -313,7 +335,7 @@ sequenceDiagram
 ### Two controllers change the same host
 
 Short form: every request and answer here goes through the hub and the
-relay as in the diagram above.
+relay as in the diagram above. Revisions are shown as the counter.
 
 ```mermaid
 sequenceDiagram
@@ -332,26 +354,52 @@ sequenceDiagram
     C2->>C2: check signatures and hash chain, show what changed
     C2->>H: add rule Y again, base_rev 42 (after a person decides)
     H-->>C2: applied, rev 43
-    Note over H: timer expiry, learn mode, local ask answers: class auto, no new rev
+    Note over H: only the end of a timed rule and a blocklist reload are auto: counter unchanged, rule-set hash updated
 ```
 
-### Epoch keys for copies on controllers
+### Out-of-band delivery
+
+When the hub cannot deliver a signed change, a local person brings it.
+
+```mermaid
+sequenceDiagram
+    actor Ctl as controller
+    actor LP as local person on web1
+    participant D as sockowld (web1)
+
+    Ctl->>Ctl: sockowl fleet export --head (signed chain, hub move or recovery)
+    Ctl->>LP: file over SSH
+    LP->>D: sockowl fleet apply --file change.cbor (uid 0 at a TTY)
+    D->>D: verify against own chain, as if from the relay
+    D->>D: new hub key or address: rewrite guard entries and relay drop-in
+    opt change needs a local person
+        LP->>D: sockowl fleet approve --file proposal.cbor
+        D-->>LP: approval or rejection, signed with the host key, as a file
+        LP->>Ctl: file back over SSH
+    end
+```
+
+### Epoch keys for ledger copies on controllers
 
 The hub is a trusted reader and keeps its own database under the hub disk
-key. Epoch keys protect only the copies that are replicated to the other
-controllers.
+key. Epoch keys protect only the ledger copies on the controllers. A new
+epoch starts when a controller is added, removed, becomes dormant or is
+reactivated.
 
 ```mermaid
 flowchart LR
     V5["manifest v5<br/>controllers A, B"] --> E1["epoch 1 key<br/>HPKE to data keys of A and B"]
     V6["manifest v6<br/>B removed"] --> E2["epoch 2 key<br/>HPKE to data key of A"]
     V7["manifest v7<br/>C added"] --> E3["epoch 3 key<br/>HPKE to data keys of A and C"]
+    DM["C dormant<br/>(no attestation 30 days)"] --> E4["epoch 4 key<br/>HPKE to data key of A"]
     E1 --> D1[("copies written<br/>in epoch 1")]
     E2 --> D2[("copies written<br/>in epoch 2")]
     E3 --> D3[("copies written<br/>in epoch 3")]
+    E4 --> D4[("copies written<br/>in epoch 4")]
     B["removed B"] -. "can read" .-> D1
     B -. "cannot read" .-x D2
     B -. "cannot read" .-x D3
+    CD["dormant C, old keys"] -. "cannot read" .-x D4
 ```
 
 ### Adding a new controller
@@ -367,14 +415,14 @@ sequenceDiagram
 
     N->>Hub: registered as user member (token and code comparison)
     N->>N: make controller, request and data keys
-    C1->>Hub: propose add-controller laptop2 on parent vN, signed by C1
+    C1->>Hub: propose add-controller laptop2 (id, expiry, preconditions), signed by C1
     Hub->>N: proposal
     N->>Hub: signature with new controller key (proves the key)
     Hub->>C2: proposal
-    C2->>C2: person confirms (touch or passphrase)
+    C2->>C2: person confirms (passphrase dialog with decoded change)
     C2->>Hub: signature
     Hub->>H1: proposal
-    H1->>H1: local person: uid 0 at a TTY, sockowl fleet approve
+    H1->>H1: local person: uid 0 at a TTY, sockowl fleet approve (yes or no)
     H1->>Hub: approval signed with host key
     Hub--xH2: not reachable
     Note over Hub: pending, laptop2 not a controller yet
@@ -387,7 +435,7 @@ sequenceDiagram
         Note over Hub: web2 red: deadline passed
         C1->>Hub: fleet remove web2, signed by C1 (logged, shown)
         Hub->>Hub: vN+1 = web2 removed, proposal rebased onto vN+1
-        Hub->>Hub: diff unchanged: signatures kept, web2 no longer needed
+        Hub->>Hub: preconditions still hold: signatures kept, web2 no longer needed
         Note over Hub: vN+2 active, laptop2 is a controller
     end
 ```
@@ -402,22 +450,31 @@ sequenceDiagram
     participant Hub as sockowl-hub
     participant H as hosts
 
-    A->>Hub: suspend B for 24 h, signed by A
+    A->>Hub: suspend B (48 h), signed by A
     Hub->>H: manifest vN+1
-    H->>H: refuse B's signatures and writes, show B red
+    H->>H: refuse B's signatures and writes, except removals and an objection, show B red
     Note over H: changes that give rights still wait for B
-    alt removal
+    alt B objects
+        B->>Hub: objection, signed with B's controller key
+        Hub->>H: manifest vN+2
+        H->>H: A and B both suspended, red, until recovery
+    else removal after at least 24 h
         A->>Hub: remove B, signed by A
         C->>Hub: remove B, signed by C
         Hub->>H: manifest vN+2: all controllers except B signed
-        H->>H: B removed, key on the removed list
-    else 24 h pass without a removal
-        H->>H: suspension ends, B active again, logged
+        H->>H: suspension at least 24 h old? B removed, key on the removed list
+        Note over H: with only 2 controllers: also a local person on every host
+    else 48 h pass without a removal
+        H->>H: suspension ends by the host clock, B active again, logged
+        Note over H: B cannot be suspended again for 7 days
     end
     Note over A,C: a controller can always remove itself alone, never the last controller
 ```
 
 ### Fork detection
+
+Different orders of changes that do not conflict are not a fork. This
+shows two conflicting changes, each fully signed, on the same parent.
 
 ```mermaid
 sequenceDiagram
@@ -427,21 +484,55 @@ sequenceDiagram
     participant C as controllers
 
     Hub->>H1: version X on parent vN
-    Hub->>H2: version Y on parent vN
-    H1-->>C: signed head statement: X
-    H2-->>C: signed head statement: Y
-    C->>C: two signed versions on parent vN: red fork problem
+    Hub->>H2: version Y on parent vN (conflicts with X)
+    H1-->>C: signed state statement: head X
+    H2-->>C: signed state statement: head Y
+    C->>C: two conflicting signed versions on vN: red fork problem
     C->>Hub: fork proof (X and Y) for every member
     Hub->>H1: fork proof
     Hub->>H2: fork proof
-    H1->>H1: freeze, apply removals of both branches
-    H2->>H2: freeze, apply removals of both branches
-    C->>Hub: resolution: X wins, signed by every controller of vN except a removal target
-    Hub->>H1: resolution
-    Hub->>H2: resolution
-    H2->>H2: drop Y, take X, unfreeze
-    H1->>H1: unfreeze
-    Note over C,H2: a hub that holds back the proof stays visible: the head statements differ
+    H1->>H1: freeze, apply member removals and suspensions of both branches
+    H2->>H2: freeze, controller removals: suspend the targets instead
+    opt one key signed both X and Y
+        C->>C: equivocation proof: signer suspended, excluded
+    end
+    alt resolution signers left
+        C->>Hub: resolution: X wins, signed by active controllers of vN except excluded ones
+        Hub->>H1: resolution
+        Hub->>H2: resolution
+        H2->>H2: drop Y, take X, unfreeze
+        H1->>H1: unfreeze
+    else no signer left
+        Note over C,H2: only recovery resolves, recovery outranks the fork rules
+    end
+```
+
+### Recovery
+
+```mermaid
+sequenceDiagram
+    actor RK as holder of the recovery key
+    participant Hub as sockowl-hub (or files over SSH)
+    participant AC as active controllers
+    participant H1 as host web1
+    participant H2 as host web2
+
+    RK->>Hub: recovery change: add controller N, remove or reactivate named controllers, hub addresses
+    Hub->>AC: recovery pending, red, 72 h left
+    Hub->>H1: recovery change
+    Hub->>H2: recovery change
+    H1->>H1: store, start 72 h on own clock, red
+    H1->>H1: local person confirms (fleet approve or approve --file)
+    H2->>H2: no local person confirms
+    alt an active controller vetoes
+        AC->>Hub: veto, signed with controller key
+        Hub->>H1: veto
+        H1->>H1: recovery ended, logged
+    else 72 h pass without a veto
+        H1->>H1: confirmed, 72 h passed, no veto: apply, unfreeze if frozen
+        H2->>H2: not confirmed: does not apply, left out
+        Note over H2: N removes web2, a local person runs fleet leave and joins again
+    end
 ```
 
 ## Flow
@@ -460,7 +551,7 @@ flowchart LR
     NET --> HUB["sockowl-hub"]
     HUB --> DEC["decode, limit,<br/>stamp receive time"]
     DEC --> DB[("SQLite, raw bytes,<br/>disk key")]
-    DEC --> MV["merged view"]
+    DEC --> MV["HubToUi deltas per host"]
     MV --> SAN["sanitize at display"]
     SAN --> UI["UI and fleet graph"]
     DB --> AN["anomaly detection"]
@@ -488,8 +579,8 @@ flowchart TD
 
 ### Member states
 
-A member has two independent states. Drift and pending change are flags,
-not states.
+A member has two independent states. Drift, pending change, frozen and
+recovery pending are flags, not states.
 
 Liveness:
 
@@ -498,6 +589,9 @@ stateDiagram-v2
     [*] --> Offline
     Offline --> Online: session up, data arrives
     Online --> Offline: no data for 10 s
+    Online --> Sleeping: going to sleep, or marked expected offline
+    Sleeping --> Online: session up, data arrives
+    Sleeping --> Offline: expected offline time ended
 ```
 
 Membership:
@@ -506,18 +600,23 @@ Membership:
 stateDiagram-v2
     [*] --> Invited: fleet invite
     Invited --> Pending: join, code compared, controller signed
-    Pending --> Active: all controllers signed
-    Active --> Expiring: less than 14 days left
-    Expiring --> Active: renewal signed by all controllers
+    Pending --> Active: all active controllers signed
+    Active --> Expiring: less than 14 days left (not controllers)
+    Expiring --> Active: weekly renewal batch signed
     Expiring --> Expired: date passed
-    Expired --> Active: renewal signed by all controllers
-    Active --> Suspended: binding changed, same key twice, or controller suspended 24 h
-    Suspended --> Active: controller confirms, new binding signed, or 24 h passed
+    Expired --> Active: renewal signed by all active controllers
+    Active --> Suspended: binding changed, same key with two bindings, or controller suspended
+    Suspended --> Active: controller confirms, new binding signed, or 48 h passed
     Suspended --> Pending: registers again with new keys
+    Active --> Dormant: controller without attestation for 30 days
+    Dormant --> Active: within 180 days: sync, new keys, all active controllers confirm
+    Dormant --> Pending: after 180 days: as a new controller
     Active --> Removed: fleet remove (manual)
     Expiring --> Removed: fleet remove (manual)
-    Suspended --> Removed: fleet remove (manual)
+    Suspended --> Removed: fleet remove (manual, controller after 24 h)
     Expired --> Removed: fleet remove (manual)
+    Dormant --> Removed: fleet remove (manual)
+    Removed --> Active: restore within 24 h (not controllers)
     Removed --> [*]
 ```
 
@@ -526,30 +625,31 @@ Colors, the same as in the plan ("Member states"):
 | State or flag | Color |
 |---|---|
 | online, active | green |
-| pending, expiring, drift, pending change, clock skew, new network, old version, head lags | yellow |
-| offline, expired, suspended, deadline passed, fork, invalid signature, ledger rolled back | red |
-| invited, weak binding | grey |
+| pending, expiring, drift, pending change, clock skew, new network, old version, head lags, sleeping for more than 7 days, write rate limit hit | yellow |
+| offline, expired, suspended, objection, deadline passed, rejected, fork or frozen, invalid signature, ledger rolled back, rules do not match statement, no head beacon, recovery pending, cannot read manifest | red |
+| invited, sleeping, dormant | grey |
 | removed | not in the graph; in the audit log only |
 
-A node shows the worst color of its states and flags. Nothing moves to
-Removed without a person.
+A node shows the worst color of its states and flags, in this order: red,
+yellow, grey, green. Nothing moves to Removed without a person.
 
-### Neural network for anomalies (phase 4b)
+### Isolation Forest for anomalies (phase 4b)
 
 ```mermaid
 flowchart LR
-    DB[("hub history<br/>checked data")] --> FE["features per program,<br/>host and 5 min window<br/>(numbers only)"]
+    LOG[("hub history<br/>connection log events")] --> GEO["ASN and country<br/>hub's own geoip lookup"]
+    GEO --> FE["features per program (top 50 + other),<br/>host and 5 min window<br/>clamped, NaN refused"]
     FE --> SEL{"older than 7 days<br/>and no open finding?"}
-    SEL -- yes --> TR["weekly training<br/>own process, no network"]
-    EXP["windows marked expected"] --> TR
-    TR --> CHK{"change larger<br/>than the limit?"}
-    CHK -- no --> M["active model per host"]
-    CHK -- yes --> WAIT["yellow problem:<br/>old model stays until<br/>a person accepts"]
-    REF["frozen reference model"]
+    SEL -- yes --> TR["weekly training<br/>sockowl-train unit, no network"]
+    EXP["expected marks<br/>controller-signed, scoped, expiring"] --> TR
+    TR --> CHK{"score shift on the<br/>held-out set over the limit?"}
+    CHK -- no --> MAC["model file with MAC<br/>from the hub disk key"]
+    MAC --> M["active model per host"]
+    CHK -- yes --> WAIT["yellow problem:<br/>old model stays until<br/>a controller accepts"]
+    REF["frozen reference model<br/>first 21 days, refresh only<br/>with controller sign-off"]
     FE --> M
     FE --> REF
     M --> SC["score and reason<br/>(top features)"]
     REF --> SC
     SC --> AN["Anomalies tab,<br/>next to statistical score"]
 ```
-
