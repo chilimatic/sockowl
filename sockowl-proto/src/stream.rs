@@ -47,10 +47,10 @@ pub enum Outcome {
     /// range.
     ///
     /// A stream that is not kept forever may have lost the missing events
-    /// to retention. If the writer no longer has them and the reader has
-    /// applied nothing in that stream, the caller joins in the middle with
-    /// [`StreamReader::start_at`]`(stream, seq - 1, prev)` of this event
-    /// and offers it again. A forever stream never joins in the middle.
+    /// to retention. If the writer no longer has them, the caller skips
+    /// forward with [`StreamReader::start_at`]`(stream, seq - 1, prev)` of
+    /// this event, offers it again, and starts its fold with
+    /// [`Snapshot::at`]. A forever stream never joins in the middle.
     Gap {
         stream: StreamId,
         missing: RangeInclusive<u64>,
@@ -132,20 +132,23 @@ impl<K: Fn(&str, u16) -> bool> StreamReader<K> {
     /// Goes on after `seq`, whose event has the hash `head`, for example
     /// from a [`Snapshot`].
     ///
-    /// Only for a stream that has applied nothing yet. For any other stream it changes
+    /// Allowed for a stream that has applied nothing yet, and for a stream
+    /// that is not kept forever when `seq` is ahead of the reader (it fell
+    /// behind retention and skips the lost events). Otherwise it changes
     /// nothing and refuses: moving back would hand out applied events
-    /// again, and a stopped stream must keep its [`Stop`] evidence.
+    /// again, a forever stream never skips events, and a stopped stream
+    /// must keep its [`Stop`] evidence.
     pub fn start_at(
         &mut self,
         stream: StreamId,
         seq: u64,
         head: Hash,
     ) -> Result<(), AlreadyStarted> {
-        if self
-            .streams
-            .get(&stream)
-            .is_some_and(|c| c.seq != 0 || !c.recent.is_empty() || c.stop.is_some())
-        {
+        if self.streams.get(&stream).is_some_and(|c| {
+            let fresh = c.seq == 0 && c.recent.is_empty();
+            let forward = !stream.is_forever() && seq > c.seq;
+            c.stop.is_some() || !(fresh || forward)
+        }) {
             return Err(AlreadyStarted);
         }
         let recent = if seq == 0 {
@@ -295,8 +298,36 @@ impl<S: Fold> Snapshot<S> {
         }
     }
 
+    /// State that already includes the events up to `seq`, for example
+    /// after a reader joined a retention stream in the middle.
+    pub fn at(stream: StreamId, seq: u64, head: Hash, state: S) -> Self {
+        Snapshot {
+            stream,
+            seq,
+            head,
+            state,
+        }
+    }
+
     /// Folds the next event into the state.
     pub fn apply(&mut self, event: &Event) -> Result<(), NotNext> {
+        self.next(event)?;
+        self.state.apply(event);
+        self.seq = event.envelope().seq;
+        self.head = event.hash();
+        Ok(())
+    }
+
+    /// Steps over the next event without folding it: for an event the
+    /// reader answered with [`Outcome::Dropped`].
+    pub fn skip(&mut self, event: &Event) -> Result<(), NotNext> {
+        self.next(event)?;
+        self.seq = event.envelope().seq;
+        self.head = event.hash();
+        Ok(())
+    }
+
+    fn next(&self, event: &Event) -> Result<(), NotNext> {
         let e = event.envelope();
         if e.stream != self.stream {
             return Err(NotNext::WrongStream);
@@ -312,9 +343,6 @@ impl<S: Fold> Snapshot<S> {
         if e.prev != self.head {
             return Err(NotNext::WrongPrev);
         }
-        self.state.apply(event);
-        self.seq = e.seq;
-        self.head = event.hash();
         Ok(())
     }
 }
@@ -566,6 +594,49 @@ mod tests {
         r.start_at(s.clone(), e.seq - 1, e.prev).unwrap();
         assert!(matches!(r.offer(c[4].clone()), Outcome::Apply(_)));
         assert!(matches!(r.offer(c[5].clone()), Outcome::Apply(_)));
+    }
+
+    #[test]
+    fn a_retention_stream_skips_forward_after_falling_behind() {
+        let s: StreamId = "telemetry/web1".parse().unwrap();
+        let c = chain(&s, 8);
+        let mut r = StreamReader::new(known);
+        assert!(matches!(r.offer(c[0].clone()), Outcome::Apply(_)));
+        assert!(matches!(r.offer(c[6].clone()), Outcome::Gap { .. }));
+        // Back or to the same seq is refused, forward works.
+        assert_eq!(r.start_at(s.clone(), 1, c[0].hash()), Err(AlreadyStarted));
+        let e = c[6].envelope();
+        r.start_at(s.clone(), e.seq - 1, e.prev).unwrap();
+        assert!(matches!(r.offer(c[6].clone()), Outcome::Apply(_)));
+        let mut snap = Snapshot::at(s, e.seq - 1, e.prev, Seqs::default());
+        snap.apply(&c[6]).unwrap();
+        assert_eq!(snap.state.0, [7]);
+    }
+
+    #[test]
+    fn a_forever_stream_never_skips_forward() {
+        let c = chain(&ledger(), 3);
+        let mut r = StreamReader::new(known);
+        assert!(matches!(r.offer(c[0].clone()), Outcome::Apply(_)));
+        assert_eq!(r.start_at(ledger(), 2, c[1].hash()), Err(AlreadyStarted));
+    }
+
+    #[test]
+    fn a_snapshot_skips_a_dropped_event() {
+        let s: StreamId = "telemetry/web1".parse().unwrap();
+        let mut c = chain(&s, 1);
+        c.push(event(&s, 2, c[0].hash(), 99));
+        c.push(event(&s, 3, c[1].hash(), 1));
+        let mut r = StreamReader::new(known);
+        let mut snap = Snapshot::new(s, Seqs::default());
+        for e in &c {
+            match r.offer(e.clone()) {
+                Outcome::Apply(e) => snap.apply(&e).unwrap(),
+                Outcome::Dropped => snap.skip(e).unwrap(),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!((snap.seq, snap.state.0.as_slice()), (3, &[1, 3][..]));
     }
 
     #[test]
