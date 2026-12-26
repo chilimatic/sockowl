@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["sockowl", "sockowl-common", "sockowl-ebpf", "sockowl-proto"]
-default-members = ["sockowl", "sockowl-common", "sockowl-proto"]
+members = ["sockowl", "sockowl-common", "sockowl-ebpf", "sockowl-fleet", "sockowl-proto"]
+default-members = ["sockowl", "sockowl-common", "sockowl-fleet", "sockowl-proto"]
 
 [workspace.package]
 edition = "2024"
