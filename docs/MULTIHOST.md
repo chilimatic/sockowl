@@ -258,7 +258,9 @@ log file format.
   random nonces, one key would pass the safe limit of about 2^32 values
   in about 10 days at 5 000 events/s; with 192-bit nonces a collision is
   not a practical risk, so no key rotation is needed for nonce reasons.
-  The extra cost is one HChaCha20 per value. The store key is derived from
+  The extra cost is one HChaCha20 per value. The associated data of each
+  value is the partition name and the fjall key (stream id and `seq`), so
+  a valid ciphertext cannot be moved to another key or another store. The store key is derived from
   the hub disk key (see "Keys and who holds them"), which a passphrase
   protects at start. LUKS under the hub
   state directory is recommended in addition, because keys, sizes and
@@ -278,7 +280,16 @@ log file format.
   front), with a store key derived from the host ledger key. Every other
   host store in `/var/lib/sockowl/fleet/` that holds rule history or ask
   answers (projections, the counter of state statements, seen beacons) is
-  encrypted the same way, each with its own derived store key.
+  encrypted the same way, each with its own derived store key, and with
+  the partition name and the key as associated data.
+- Rollback: a person with root write access to a powered-off disk can
+  put back an older copy of a whole store; associated data does not stop
+  that. Counters that must never go down (the last TAI64N per member on
+  the hub, the state-statement counter on a host) are also known to the
+  other side: a host that sends a lower counter than the hub has, or a
+  hub that accepts an older TAI64N than a member last sent, shows the red
+  problem "store rolled back". Full protection (a TPM NV counter) is in
+  "Later".
 - The host ledger key is 32 random bytes. `sockowld` makes it on a fleet
   host only when `/etc/sockowl/fleet/ledger.cred` does not exist and
   every fleet store in `/var/lib/sockowl/fleet/` is empty, so genesis
@@ -311,7 +322,12 @@ log file format.
   `/etc/systemd/system/sockowld.service.d/fleet.conf` sets
   `PrivateDevices=no`, `DevicePolicy=closed` and
   `DeviceAllow=/dev/tpmrm0 rw`, so only the TPM resource manager is
-  reachable, and `ExecStartPre=-+/usr/bin/systemd-creds setup`, which
+  reachable, `Wants=tpm2.target` and `After=tpm2.target`, so the TPM
+  device exists before `sockowld` starts (still before
+  `network-pre.target`), `SupplementaryGroups=` with the group of
+  `/dev/tpmrm0` when it is not `root` (for example `tss` on distributions
+  that give the node `tss:tss 0660`; `sockowld` has no
+  `CAP_DAC_OVERRIDE`), and `ExecStartPre=-+/usr/bin/systemd-creds setup`, which
   makes the host secret outside the sandbox if it does not exist yet.
   The `-` lets `sockowld` start even when this step fails; the missing
   key is then a red problem, not a host without a firewall.
@@ -332,12 +348,14 @@ log file format.
 - `sockowld` opens the key itself at start with
   `systemd-creds decrypt --name=sockowl-ledger /etc/sockowl/fleet/ledger.cred -`
   and reads it from the pipe into locked memory (`mlock`, zeroed on
-  drop). The unit does not use `LoadCredentialEncrypted=`, because
+  drop). A failed decrypt is tried again 5 times within 30 s before the
+  red problem shows, in case the TPM answers late at boot. The unit does
+  not use `LoadCredentialEncrypted=`, because
   systemd would then refuse to start the whole unit when the credential
   cannot be opened, and the host would lose its firewall UI, ask mode and
   the red problem. A failed decrypt only makes the fleet part degraded.
-  A host without `systemd-creds` (systemd older than 250) refuses to join
-  a fleet.
+  A host with systemd older than 252 refuses to join a fleet: 252 is
+  the first version with the `--tpm2-public-key` options used above.
 - What this protects: other local users, a copied data directory, a
   backup or image without the host secret, and, with a TPM2, a stolen
   disk. What it does not protect: root on the running host (`sockowld`
@@ -422,7 +440,7 @@ transition function. An illegal transition is refused, never repaired.
   `Controller<Active>` has `sign()`, `Controller<Dormant>` does not, so a
   wrong call does not compile.
 - At the boundaries (wire, storage, eBPF maps) a state is one bit in a
-  `u16` state word, and the allowed transitions are a table of bit masks:
+  `u32` state word, and the allowed transitions are a table of bit masks:
   `allowed = NEXT[from.index()] & to.bit() != 0`. One table lookup and
   one AND, no loops, so it also fits the eBPF verifier.
 - Independent dimensions are separate bit fields of one word, one bit
@@ -430,12 +448,14 @@ transition function. An illegal transition is refused, never repaired.
 
   | Bits | Field | Bit per state |
   |---|---|---|
-  | 0 to 6 | membership (Member and Controller machines) | 0 `INVITED`, 1 `PENDING`, 2 `ACTIVE`, 3 `SUSPENDED`, 4 `REMOVED`, 5 `OBJECTING`, 6 `DORMANT` |
-  | 7 to 9 | liveness | 7 `ONLINE`, 8 `OFFLINE`, 9 `SLEEPING` |
-  | 10 to 11 | flags | 10 `DRIFT`, 11 `PENDING_CHANGE` |
-  | 12 to 15 | reserved | must be 0 |
+  | 0 to 8 | membership (Member and Controller machines) | 0 `INVITED`, 1 `PENDING`, 2 `ACTIVE`, 3 `EXPIRING`, 4 `EXPIRED`, 5 `SUSPENDED`, 6 `REMOVED`, 7 `OBJECTING`, 8 `DORMANT` |
+  | 9 to 11 | liveness | 9 `ONLINE`, 10 `OFFLINE`, 11 `SLEEPING` |
+  | 12 to 15 | flags | 12 `DRIFT`, 13 `PENDING_CHANGE`, 14 `FROZEN` (fork), 15 `RECOVERY_PENDING` |
+  | 16 to 31 | reserved | must be 0 |
 
-  12 bits are used, so the word stays a `u16`. Exactly one membership
+  16 bits are used. All states and flags that the UI shows (see "Status
+  and problems") have a bit; with them a `u16` would have no room left,
+  so the word is a `u32` with 16 reserved bits. Exactly one membership
   bit and exactly one liveness bit are set; a reserved bit set is a
   forbidden combination. Rules are masks, for example
   `NO_SIGN = SUSPENDED | DORMANT | REMOVED`: a member with
@@ -451,8 +471,8 @@ transition function. An illegal transition is refused, never repaired.
 
 | Machine | States | Transitions (from: to) |
 |---|---|---|
-| Member | Invited, Pending, Active, Suspended, Removed | Invited: Pending, Removed. Pending: Active, Removed. Active: Suspended, Removed. Suspended: Active, Removed. Removed: none |
-| Controller (on top of Member) | Active, Suspended, Objecting, Dormant | Active: Suspended, Dormant, Objecting (as the suspender, when its target objects), Removed (only by its own removal). Suspended: Active (after 48 h), Objecting (by its objection), Removed (by others between 24 h and 48 h, or by its own removal). Objecting: Active or Removed only by recovery; no end by time. Dormant: Active (reactivation), Removed. For a controller, these transitions replace the Member transitions from Active and Suspended |
+| Member | Invited, Pending, Active, Expiring, Expired, Suspended, Removed | Invited: Pending, Removed. Pending: Active, Removed. Active: Expiring, Suspended, Removed. Expiring: Active (renewal), Expired, Suspended, Removed. Expired: Active (renewal by all active controllers), Removed. Suspended: Active, Pending (registers again with new keys), Removed. Removed: Active (restore within 24 h, by all active controllers). Controllers never take Expiring, Expired or the restore |
+| Controller (on top of Member) | Active, Suspended, Objecting, Dormant | Active: Suspended, Dormant, Objecting (as the suspender, when its target objects), Removed (by its own removal or by recovery). Suspended: Active (after 48 h), Objecting (by its objection), Pending (registers again with new keys), Removed (by others between 24 h and 48 h, by its own removal, or by recovery). Objecting: Active or Removed only by recovery; no end by time. Dormant: Active (reactivation within 180 days), Pending (after 180 days, as a new controller), Removed. Removed: none. For a controller, these transitions replace the Member transitions from Active, Suspended and Removed |
 | Liveness | Online, Offline, Sleeping | any to any; never changes membership |
 | Proposal | Draft, Signed, Collecting, Ready, Applied, Rebased, Expired, Refused | Draft: Signed. Signed: Collecting. Collecting: Ready, Rebased, Expired, Refused. Rebased: Collecting, Refused. Ready: Applied, Refused. Applied, Expired, Refused: none |
 | Recovery | Started, Waiting, Vetoed, Applied | Started: Waiting. Waiting: Vetoed, Applied (after 72 h). Vetoed, Applied: none |
@@ -472,8 +492,8 @@ Write transaction on a host:
 | 2 | Verified | signatures, role, allowlist class, content hash, head freshness, nonce, expiry | yes: Refused, nothing changed |
 | 3 | Prepared | the new rule table is built and checked in memory only (size, matches, encoding) | yes: Refused, nothing changed |
 | 4 | Committed | lock; compare `base_rev`; append the event and `fsync` | yes: Conflict, unlock, nothing changed |
-| 5 | Applied | still under the lock: write the committed table into the inactive half of the kernel rule map, flip `CFG_ACTIVE` (one word); unlock | no |
-| 6 | Saved | after unlock: `rules.toml` is written from the fold (temp file, `fsync`, rename), with a first line `# sockowl revision <n> <hash>` | no: a crash before it is repaired at start |
+| 5 | Applied | still under the lock: wait until the flip grace time since the last flip has passed, write the committed table into the inactive half of the kernel rule map, flip `CFG_ACTIVE` (one word); unlock | yes, rarely (a map write error): Stuck |
+| 6 | Saved | after unlock, under a separate small file lock: `rules.toml` is written from the fold (temp file, `fsync`, rename), with a first line `# sockowl revision <n> <hash>`; a save whose revision is lower than the one already in the file is skipped | no: a crash before it is repaired at start |
 | 7 | Acked | answer `applied` with the new revision | no |
 
 - The transaction window is steps 4 and 5: one compare, one append, one
@@ -486,6 +506,13 @@ Write transaction on a host:
   this one lock. The kernel already has this double buffer: the daemon
   writes the inactive half and flips `CFG_ACTIVE`, so a packet never sees
   a half written table.
+- Stuck: if a kernel map write fails after the commit, the live half
+  stays as it was (the flip happens only after a complete write).
+  `sockowld` keeps the lock, tries again from the fold every 10 s, shows
+  the red problem "kernel table differs from the ledger", refuses new
+  writes, and answers the write with `committed, not applied`. When a
+  retry succeeds, it flips, unlocks and sends `applied`. Invariant 5
+  holds except while this red problem is shown.
 - Order: the event is durable before the flip. A crash after step 4 and
   before step 5 is repaired by replay at start: the ledger is the truth,
   the kernel table is rebuilt from it. There is no state where the kernel
@@ -502,12 +529,16 @@ Write transaction on a host:
 Checked after every transition in the code, and as properties in the
 model check:
 
-1. At least one active controller exists, or recovery is running.
+1. At least one active controller exists, or recovery is running, or no
+   controller can act (all are objecting or dormant): then the fleet is
+   red with "only recovery can continue", and every change except
+   recovery is refused.
 2. A member never applies two manifest versions with the same parent.
 3. A removed or dormant key never signs an accepted event.
 4. Every event in a forever stream has `seq = previous + 1` and the
    correct `prev` hash.
-5. The live kernel rule table equals the fold of the host's ledger.
+5. The live kernel rule table equals the fold of the host's ledger, except
+   while the host shows the red problem Stuck (see "Transactions").
 6. A recovery ends: applied or vetoed, within 72 h plus the deadline.
 7. A write is applied at most once (nonce, `seq`).
 8. No lock is held across a network call or a person's confirmation.
@@ -2067,8 +2098,10 @@ can be attacked with text alone:
   `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`,
   `MemoryDenyWriteExecute`, `RestrictAddressFamilies=AF_UNIX AF_INET
   AF_INET6`, `SystemCallFilter=@system-service`, and
-  `SystemCallFilter=~execve ~execveat` so the hub can never start a
-  program. It may write only to its state directory.
+  `SystemCallFilter=~execve execveat` (one `~` for the whole list; a
+  second `~` would name an unknown syscall that systemd skips) so the hub
+  can never start a program. A test checks that `execveat` is blocked in
+  the hub unit. It may write only to its state directory.
 - AI triage and the 4b trainer are separate units (`sockowl-triage`,
   `sockowl-train`) that systemd starts, not the hub. Each has its own user
   and sandbox, gets read-only snapshots over a unix socket, and cannot
@@ -2366,9 +2399,11 @@ These are out of scope now. Each one comes only when it is needed:
   rule-set hash, fleet fingerprint, manifest chain, join code), and
   deterministic CBOR with the `ciborium` crate (definite lengths, sorted
   map keys, shortest integer form).
-- State word (2026-12-26): one bit per state also for liveness (3 bits).
-  Membership bits 0 to 6, liveness bits 7 to 9, flags bits 10 and 11; it
-  fits a `u16`.
+- State word (2026-12-26, widened after review round 3): one bit per
+  state also for liveness (3 bits). Membership bits 0 to 8 (with
+  `EXPIRING` and `EXPIRED`), liveness bits 9 to 11, flags bits 12 to 15
+  (`DRIFT`, `PENDING_CHANGE`, `FROZEN`, `RECOVERY_PENDING`); a `u32`
+  with 16 reserved bits.
 - Network encoding (2026-12-26): length-prefixed CBOR envelopes inside
   Noise messages, no JSON on the network. The local unix socket keeps
   JSON lines for now.

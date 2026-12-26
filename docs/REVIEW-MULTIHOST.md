@@ -514,3 +514,31 @@ All round-2 findings are resolved in `docs/MULTIHOST.md` and
    history replication are in "Later". Now: `file` binding, passphrases,
    `mac1`, ledger replication. Phase 4b starts with an Isolation Forest
    only; the autoencoder comes only if it fails the harness; no ML crate.
+
+## Round 3: code review of PR #11
+
+The `code-review` skill (medium) ran 5 times on PR #11 on 2026-12-26.
+Rounds 3a to 3d found 6, 4, 6 and 8 points; each was fixed in the
+design and the implementation plan before the next run (commits
+3ddebc3, 7f917c0, 3a09cef, b01b0c1). They covered the encrypted host
+ledger (key made by `sockowld`, explicit seal source, no PCR binding,
+`fleet leave`), XChaCha20-Poly1305 and derived subkeys, the write lock
+and the relay address filter, restarts that keep the rules, and
+`rules.toml` in the write transaction.
+
+Round 3e found 11 points. The owner decided to fix them and merge the
+plan without a further run; later code PRs are reviewed per step.
+
+| # | Finding | Fix | Where |
+|---|---|---|---|
+| 3e-1 | `--tpm2-public-key` options need systemd 252, the floor was 250 | floor 252 | Storage; S21 |
+| 3e-2 | TPM node may not exist yet at boot | `Wants=`/`After=tpm2.target`, decrypt retried 5 times in 30 s | Storage; S21 |
+| 3e-3 | invariant 1 broken by an objection or by all controllers dormant | "only recovery can continue" state, red, only recovery allowed | Invariants |
+| 3e-4 | transition tables miss restore, expiry, dormant after 180 days, re-registration, removal by recovery | tables aligned with the membership diagram | The machines |
+| 3e-5 | state word has no bits for `EXPIRING`, `EXPIRED`, `FROZEN`, `RECOVERY_PENDING` | `u32` state word, 16 bits used | Encoding; S06 |
+| 3e-6 | ciphertexts not bound to their key; store rollback | partition and key as associated data; counters checked by the other side; TPM NV counter in "Later" | Storage |
+| 3e-7 | `/dev/tpmrm0` may be `tss:tss 0660`, no `CAP_DAC_OVERRIDE` | `SupplementaryGroups=` from the node's group; live checks on 3 distributions | Storage; S21 |
+| 3e-8 | `~execve ~execveat` does not block `execveat` | `~execve execveat`, test | Hub sandbox |
+| 3e-9 | S10 kept direction 0 for port 7466 | `DIR_IN` with `GuardKey::local_tcp_in` | S10 |
+| 3e-10 | kernel write after the commit can fail | state Stuck: retry from the fold, red, new writes refused, `committed, not applied` | Transactions; S22 |
+| 3e-11 | flip grace waited outside the lock; `rules.toml` saves unordered | grace checked inside the lock; file lock and revision check for saves | Transactions; S22 |

@@ -303,14 +303,15 @@ files pass, no behavior change.
 - Branch: `feature/state-machines`. Depends on: S01. Size: M.
 - Touches: new `sockowl-proto/src/fsm.rs`, `sockowl-proto/src/fsm/tables.rs`.
 - Tasks:
-  - A state is one bit in a `u16`. `NEXT: [u16; N]` per machine;
+  - A state is one bit in a `u32`. `NEXT: [u32; N]` per machine;
     `allowed = NEXT[from.index()] & to.bit() != 0`. `const` tables, no
     loops.
-  - One `u16` state word with separate fields, one bit per state (design
-    "Encoding"): membership bits 0 to 6 (`INVITED`, `PENDING`, `ACTIVE`,
-    `SUSPENDED`, `REMOVED`, `OBJECTING`, `DORMANT`), liveness bits 7 to 9
-    (`ONLINE`, `OFFLINE`, `SLEEPING`), flags bit 10 `DRIFT` and bit 11
-    `PENDING_CHANGE`, bits 12 to 15 reserved and 0. Rule masks, for
+  - One `u32` state word with separate fields, one bit per state (design
+    "Encoding"): membership bits 0 to 8 (`INVITED`, `PENDING`, `ACTIVE`,
+    `EXPIRING`, `EXPIRED`, `SUSPENDED`, `REMOVED`, `OBJECTING`,
+    `DORMANT`), liveness bits 9 to 11 (`ONLINE`, `OFFLINE`, `SLEEPING`),
+    flags bits 12 to 15 (`DRIFT`, `PENDING_CHANGE`, `FROZEN`,
+    `RECOVERY_PENDING`), bits 16 to 31 reserved and 0. Rule masks, for
     example `NO_SIGN = SUSPENDED | DORMANT | REMOVED`.
   - `FORBIDDEN` masks checked after every transition (for example
     `REMOVED` with any other bit, more than one membership or liveness
@@ -438,9 +439,13 @@ network code. They ship together as release 2.
 - Proto and versions: the snapshot shows guard entries: part of
   `sockowl/local/snapshot` v2 (same release as S08).
 - Risks: kernel-facing. Live root check: deny-all rule, ask mode, and a
-  test connection to a fake hub port. The design writes the inbound
-  entry as `DIR_IN` but `GuardKey::local_tcp` uses direction 0 today;
-  keep direction 0 for local ports, as for SSH.
+  test connection to a fake hub port. The inbound fleet entry is
+  `DIR_IN`, as in the design: a new `GuardKey::local_tcp_in(7466)`. With
+  direction 0 a program could bind source port 7466 and connect out to
+  any address past a deny-all rule. The eBPF lookup already tries the
+  packet's direction after direction 0, so no kernel change is needed.
+  Test: an outbound connection from local port 7466 to another address
+  is denied by a deny-all rule.
 
 ## Phase 1 – Keys, transport, relay and a minimal hub
 
@@ -767,11 +772,14 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   - At each start `sockowld` runs
     `systemd-creds decrypt --name=sockowl-ledger /etc/sockowl/fleet/ledger.cred -`
     and reads the key from the pipe into `mlock`ed memory that is zeroed
-    on drop. No `LoadCredentialEncrypted=` in the unit, so a bad
+    on drop; a failed decrypt is retried 5 times within 30 s before
+    the red problem. No `LoadCredentialEncrypted=` in the unit, so a bad
     credential never stops `sockowld`.
   - `dist/sockowld-fleet.conf`: the drop-in for `sockowld` on fleet
     hosts: `PrivateDevices=no`, `DevicePolicy=closed`,
-    `DeviceAllow=/dev/tpmrm0 rw`,
+    `DeviceAllow=/dev/tpmrm0 rw`, `Wants=`/`After=tpm2.target`,
+    `SupplementaryGroups=` with the group of `/dev/tpmrm0` if it is not
+    `root` (`fleet init`/`join` read it from the node),
     `ExecStartPre=-+/usr/bin/systemd-creds setup` (the `-` keeps
     `sockowld` starting when the step fails). `fleet init` (S15) and
     `fleet join` (S27)
@@ -785,15 +793,16 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     table stays in force (live root check).
   - A ledger that cannot be opened is a red problem; `sockowld` keeps
     running as a local firewall (kernel table, `rules.toml`, ask mode,
-    UI) and refuses fleet writes. Without `systemd-creds` (systemd < 250)
-    the fleet part does not start.
+    UI) and refuses fleet writes. With systemd older than 252 (no
+    `--tpm2-public-key` options) the fleet part does not start.
   - On a fleet host `rules.toml`, the profile files and the
     active-profile file are written with mode 0600, and so are the
     connection log, `usage.json`, `devices.json`, `host-addrs.json` and
     `countries.json` (the UI reads logs and usage over the socket since
     S07; the GeoIP files stay 0644).
   - Live checks: on a TPM2 host the first `fleet init` or `fleet join`
-    gives a `host+tpm2` credential; with the TPM hidden the key is not
+    gives a `host+tpm2` credential, on Arch, Debian and Fedora (TPM node
+    owner and group differ); the key opens on the next boot; with the TPM hidden the key is not
     made and a red problem shows; with `systemd-creds setup` failing,
     `sockowld` still starts.
   - Revision: counter of non-`auto` entries plus the hash of
@@ -851,9 +860,13 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
 - Tests and acceptance (more): two writes prepared at the same time
   give one applied and one conflict, and the live kernel table equals
   the ledger fold after both.
-- Risks: `probe.rs` waits a grace time after a flip before the old half
-  is written again; that wait must happen before the lock is taken (wait
-  for the grace time, then lock), so the window stays short. Live root check of the flip under traffic.
+- Risks: `probe.rs` waits a grace time (`FLIP_GRACE`, 20 ms) after a
+  flip before the old half is written again. The check is made inside
+  the lock, right before `write_inactive`, because another transaction
+  may flip between an earlier wait and the lock; the wait is at most
+  20 ms, so the window stays short. A failed map write moves the
+  transaction to Stuck (retry from the fold, red problem, new writes
+  refused); test it with an injected map error. Live root check of the flip under traffic.
 
 ### S23 – Signed writes: checks, classes, content binding
 
@@ -1534,7 +1547,7 @@ design ("Decisions so far"):
 - S04: decided: `ciborium` with deterministic CBOR rules, BLAKE3 for all
   hashes.
 - S06: decided: one bit per liveness state (3 bits); the state word is
-  a `u16` with 12 bits used.
+  a `u32` with 16 bits used (widened after review round 3).
 - S14: decided: length-prefixed CBOR envelopes inside Noise messages, no
   JSON on the network.
 - S36: decided: fjall with per-value XChaCha20-Poly1305 from a subkey of the hub disk
