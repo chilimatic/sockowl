@@ -259,6 +259,42 @@ sequenceDiagram
     Note over Hub: problem stays until accept or revert
 ```
 
+### Two controllers change the same host
+
+```mermaid
+sequenceDiagram
+    participant C1 as controller laptop
+    participant C2 as controller desk
+    participant H as host web2 (only writer of its rules)
+
+    H-->>C1: snapshot, rules rev 41
+    H-->>C2: snapshot, rules rev 41
+    C1->>H: add rule X, base_rev 41
+    H->>H: 41 = 41: apply, ledger entry, rev 42
+    H-->>C1: applied, rev 42
+    C2->>H: add rule Y, base_rev 41
+    H->>H: 41 is not 42: apply nothing
+    H-->>C2: conflict: rev 42, current rule set, entries 41 to 42, signed
+    C2->>C2: check signatures and hash chain, show what changed
+    C2->>H: add rule Y again, base_rev 42 (after a person decides)
+    H-->>C2: applied, rev 43
+```
+
+### Epoch keys for stored data
+
+```mermaid
+flowchart LR
+    V5["manifest v5<br/>controllers A, B"] --> E1["epoch 1 key<br/>wrapped for A and B"]
+    V6["manifest v6<br/>B removed"] --> E2["epoch 2 key<br/>wrapped for A only"]
+    V7["manifest v7<br/>C added"] --> E3["epoch 3 key<br/>wrapped for A and C"]
+    E1 --> D1[("history written<br/>in epoch 1")]
+    E2 --> D2[("history written<br/>in epoch 2")]
+    E3 --> D3[("history written<br/>in epoch 3")]
+    B["removed B"] -. "can read" .-> D1
+    B -. "cannot read" .-x D2
+    B -. "cannot read" .-x D3
+```
+
 ### Adding a new controller
 
 ```mermaid

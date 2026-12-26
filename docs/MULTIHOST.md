@@ -283,6 +283,70 @@ confirmation on every controller and every host. That is intended. A
 machine that is offline holds the change in the pending state until it
 comes back, or until a controller removes it by hand.
 
+### The ledger and concurrent changes
+
+The fleet keeps a ledger: the manifest chain, and for each host the
+hash-chained change log of its rules. Every controller holds a copy and can
+check it.
+
+Each host is the only writer of its own rules, so the host decides the
+order of changes. Changes use optimistic concurrency, as in MVCC:
+
+- Each host's rule set has a revision: a counter and the hash of the last
+  ledger entry. Every snapshot carries the current revision.
+- Every write request from a controller carries `base_rev`: the revision
+  the controller saw when it made the change.
+- The host applies the request only if `base_rev` equals its current
+  revision. Then it writes a ledger entry, raises the revision and answers
+  `applied` with the new revision.
+- Otherwise it applies nothing and answers `conflict`, with the current
+  revision, the full current rule set and the ledger entries since
+  `base_rev`, each signed by the host.
+- The second controller sees "did not work", checks the signatures and the
+  hash chain, sees what the other controller (or a local user) changed, and
+  decides again. It sends a new request on the new revision. Nothing is
+  merged automatically.
+- Local changes also raise the revision, so a controller that works on an
+  old state always gets a conflict and sees the drift.
+- `copy rule to all hosts` is one request per host, each with its own
+  `base_rev`. The UI shows the result per host: applied or conflict.
+  There is no transaction across hosts.
+- Ask answers use the same check, with the ask id instead of the revision.
+  The first valid answer wins. Every other controller gets `conflict`
+  with the answer and the rule that it made.
+- Manifest proposals work the same way: each proposal names its parent
+  version. When another proposal on the same parent becomes active first,
+  the second one is refused and must be made again on the new version.
+
+### Who can read the data
+
+All current controllers can read the data of all hosts. A removed
+controller cannot read anything new, and an old key cannot read old
+traffic.
+
+- In transit: every connection is a Noise session with fresh ephemeral
+  keys (forward secrecy). A recorded session cannot be decrypted later,
+  even with the static key of a controller or host.
+- New connections: the hub and every host accept only keys that are in
+  the active manifest. A removed controller is refused at the handshake.
+- Stored data (the hub's history, and the ledger copies on each
+  controller) is encrypted with an epoch key:
+  - Each manifest version that adds or removes a controller starts a new
+    epoch with a new random epoch key.
+  - The epoch key is encrypted for each current controller's public key
+    (HPKE, RFC 9180) and stored with the manifest version.
+  - A removed controller never gets the key of a later epoch. Even with a
+    copy of the stored data, it cannot read anything written after its
+    removal.
+  - For a small number of controllers this per-controller encryption is
+    enough. With many controllers, MLS (RFC 9420) does the same job with
+    less work per change.
+- Re-entry: a key that was removed is put on a list in the manifest and
+  is never accepted again. A machine that comes back must register with a
+  new key, with all the confirmations of a new controller.
+- Limit: a controller can keep what it could read while it was a
+  controller. No design can take that back.
+
 ### Registration of a new machine
 
 1. On your machine: `sockowl fleet invite web3 --role view`. This prints a
@@ -737,10 +801,10 @@ listens on the network.
    diff until a `control` member accepts or reverts it (see "Local rule
    changes and drift").
 7. Ask mode. Prompts can come from remote hosts, and more than one
-   `control` machine can answer. The first valid answer wins; the others
-   get "already answered by <member>". The ask timeout runs on the host,
-   so a host never waits for the network: no answer in time means the
-   default action, as today. See open question 4.
+   controller can answer. The first valid answer wins, by the revision
+   check in "The ledger and concurrent changes". The ask timeout runs on
+   the host, so a host never waits for the network: no answer in time
+   means the default action, as today.
 8. Built-in rules. The relay, the aggregator and the hub need allow rules
    that always come first. Otherwise ask mode or a deny rule cuts off the
    fleet connection. Each one uses a kernel slot of the 256
@@ -817,8 +881,13 @@ the hub.
 - Local rule changes on a fleet host stay allowed. They are logged in a
   signed hash chain, flagged as drift on the `control` machines, and can
   be diffed, accepted or reverted there (2026-12-26).
+- Concurrent changes: optimistic concurrency per host with `base_rev`. The
+  second controller gets a conflict with the current signed rule set and
+  decides again. The first valid ask answer wins.
+- All current controllers can read all host data. Removed controllers
+  cannot read new data (epoch keys) and nobody can read recorded traffic
+  (forward secrecy). A removed key is never accepted again.
 
 ## Open questions
 
-1. Ask answers with several `control` machines: is "first valid answer
-   wins" right, or should one machine be the ask owner per host?
+None at the moment.
