@@ -483,13 +483,15 @@ With a daemon, give these options to `sockowld`, not to `sockowl`. `sockowl`
 refuses `--rules` and `--ask` when it connects to a daemon.
 
 Options of the UI: `--socket PATH` (another socket), `--local` (no daemon),
-and with `--local` only: `--log PATH` (the connection log for the Log tab)
-and `--usage PATH` (the usage file for the Usage tab). With a daemon, the
-UI gets the Log and Usage tabs from `sockowld` over the socket.
+`--log PATH` (the connection log: the Log tab in local mode, and the rule
+suggestions) and `--usage PATH` (the usage file for the Usage tab, local
+mode only). With a daemon, the UI gets the Log and Usage tabs from
+`sockowld` over the socket. The suggestions (G) read the log file; if the
+UI cannot read it (for example over an SSH forward of the socket), they
+use the log events that `sockowld` sent.
 
-Changed in protocol version 16: `sockowl --log PATH` and `sockowl --usage
-PATH` without `--local` are refused. Scripts that pass them to a UI that
-connects to `sockowld` must drop them.
+Changed in protocol version 16: `sockowl --usage PATH` is refused when the
+UI connects to `sockowld`. Scripts that pass it to such a UI must drop it.
 
 Options of the daemon: `--socket PATH`,
 `--group NAME` (the group that can connect, default `sockowl`), `--log PATH`

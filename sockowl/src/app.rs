@@ -237,9 +237,13 @@ pub struct App {
     /// Learning mode (Rules tab, G): suggested allow rules and selection.
     pub suggestions: Vec<crate::learn::Suggestion>,
     pub suggest_sel: usize,
-    /// The connection log file for the suggestions (local mode). None
-    /// with sockowld: the suggestions use the events it sent (`log`).
-    pub log_path: Option<std::path::PathBuf>,
+    /// The connection log file, for the suggestions (and the Log tab in
+    /// local mode).
+    pub log_path: std::path::PathBuf,
+    /// Local mode: the log file is the only source. With sockowld the
+    /// suggestions fall back to the events it sent (`log`) when the file
+    /// cannot be read, e.g. over an SSH forward of the socket.
+    pub log_from_file: bool,
     /// The profile picker (Rules tab, P): names and selection.
     pub profiles: Vec<String>,
     pub profile_sel: usize,
@@ -288,7 +292,8 @@ impl Default for App {
             show_dns: false,
             suggestions: Vec::new(),
             suggest_sel: 0,
-            log_path: None,
+            log_path: crate::connlog::DEFAULT_PATH.into(),
+            log_from_file: true,
             profiles: Vec::new(),
             profile_sel: 0,
         }

@@ -37,15 +37,16 @@ struct TuiArgs {
     /// Monitor in this process (needs root), even if sockowld runs.
     #[arg(long)]
     local: bool,
-    /// Connection log that sockowld writes, for the Log tab (only with
-    /// --local: else the Log tab comes from sockowld). Default
+    /// Connection log that sockowld writes. In local mode the Log tab
+    /// reads it; with sockowld the Log tab comes over the socket and the
+    /// file is used only for the suggestions (G). Default
     /// /var/log/sockowl/connections.log.
-    #[arg(long, value_name = "PATH", requires = "local")]
+    #[arg(long, value_name = "PATH")]
     log: Option<PathBuf>,
-    /// Usage file that sockowld writes, for the Usage tab (only with
-    /// --local: else the Usage tab comes from sockowld). Default
+    /// Usage file that sockowld writes, for the Usage tab in local mode
+    /// (with sockowld the Usage tab comes over the socket). Default
     /// /var/lib/sockowl/usage.json.
-    #[arg(long, value_name = "PATH", requires = "local")]
+    #[arg(long, value_name = "PATH")]
     usage: Option<PathBuf>,
     /// Directory with the DB-IP Lite files dbip-country-lite.mmdb and
     /// dbip-asn-lite.mmdb, for the Geo column.
@@ -123,6 +124,7 @@ pub fn run() -> anyhow::Result<()> {
         let interval = engine.interval();
         return run_tui(Backend::Local { engine, out: Vec::new() }, snapshot, interval, errors.join("; "), &args);
     }
+    remote_flags(&args)?;
     let m = &args.monitor;
     if m.rules.is_some() || m.ask {
         bail!("--rules and --ask set up sockowld: give them to sockowld, or use --local");
@@ -135,6 +137,14 @@ pub fn run() -> anyhow::Result<()> {
         return print_remote_once(remote, welcome.snapshot, secs);
     }
     run_tui(Backend::Remote(remote), welcome.snapshot, welcome.interval, welcome.warnings.join("; "), &args)
+}
+
+/// Flags that only local mode uses: refused with sockowld.
+fn remote_flags(args: &TuiArgs) -> anyhow::Result<()> {
+    if args.usage.is_some() {
+        bail!("--usage is for local mode: with sockowld the Usage tab comes over the socket (use --local)");
+    }
+    Ok(())
 }
 
 fn print_once(mon: &mut Monitor, secs: u64) -> anyhow::Result<()> {
@@ -212,7 +222,7 @@ fn run_tui(
     let usage = args.usage.clone().unwrap_or_else(|| crate::usage::DEFAULT_PATH.into());
     // Local mode reads the files; sockowld sends the log and the usage.
     let files = matches!(backend, Backend::Local { .. });
-    let mut app = App { interval_secs: interval.as_secs_f64(), status, log_path: files.then(|| log.clone()), ..App::default() };
+    let mut app = App { interval_secs: interval.as_secs_f64(), status, log_path: log.clone(), log_from_file: files, ..App::default() };
     app.geo = crate::geo::Geo::open(&args.geoip);
     if !app.geo.error.is_empty() {
         app.status = format!("geo databases: {}", app.geo.error);
@@ -351,18 +361,16 @@ fn map_key(k: KeyEvent) -> Option<Key> {
 mod tests {
     use super::*;
 
-    /// `--log` and `--usage` name files for local mode; with sockowld the
-    /// tabs come over the socket.
+    /// `--usage` names a file for local mode (with --local, or as root
+    /// without sockowld): with sockowld it is refused after the choice.
+    /// `--log` also names the file for the suggestions with sockowld.
     #[test]
-    fn log_and_usage_files_only_with_local() {
-        for flag in ["--log", "--usage"] {
-            let e = TuiArgs::try_parse_from(["sockowl", flag, "/tmp/x"]).err().unwrap_or_else(|| panic!("{flag} without --local"));
-            assert!(e.to_string().contains("--local"), "{e}");
-            let a = TuiArgs::try_parse_from(["sockowl", "--local", flag, "/tmp/x"]).unwrap();
-            assert!(a.local);
-        }
-        let a = TuiArgs::try_parse_from(["sockowl", "--local", "--log", "/l", "--usage", "/u"]).unwrap();
-        assert_eq!((a.log, a.usage), (Some("/l".into()), Some("/u".into())));
+    fn log_and_usage_files() {
+        let a = TuiArgs::try_parse_from(["sockowl", "--log", "/l", "--usage", "/u"]).unwrap();
+        assert_eq!((a.log.clone(), a.usage.clone()), (Some("/l".into()), Some("/u".into())));
+        assert!(remote_flags(&a).unwrap_err().to_string().contains("--usage"));
+        let a = TuiArgs::try_parse_from(["sockowl", "--log", "/l"]).unwrap();
+        assert!(remote_flags(&a).is_ok());
         let a = TuiArgs::try_parse_from(["sockowl"]).unwrap();
         assert_eq!((a.log, a.usage), (None, None));
     }

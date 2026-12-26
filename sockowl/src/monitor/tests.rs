@@ -1316,15 +1316,16 @@ fn suggestions_use_the_events_from_sockowld() {
         parent: String::new(),
         bytes: [0, 0],
     };
-    // With sockowld there is no file: the events it sent are used.
-    app.log_path = None;
+    // With sockowld and no readable file: the events it sent are used.
+    app.log_path = "/nonexistent/sockowl-test/connections.log".into();
+    app.log_from_file = false;
     app.add_log(vec![e]);
     assert_eq!(client.action(&mut app, Action::SuggestRules), None);
     assert!(matches!(app.modal, Some(crate::app::Modal::Suggestions)), "{}", app.status);
     assert_eq!(app.suggestions.len(), 1);
-    // Local mode reads the file.
+    // Local mode reads only the file.
     app.modal = None;
-    app.log_path = Some("/nonexistent/sockowl-test/connections.log".into());
+    app.log_from_file = true;
     assert_eq!(client.action(&mut app, Action::SuggestRules), None);
     assert!(app.status.contains("connection log"), "{}", app.status);
 }

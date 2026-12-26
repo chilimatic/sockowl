@@ -219,7 +219,12 @@ impl Client {
                     None => Err("no process selected".into()),
                 }
             }
-            Action::SuggestRules => match app.log_path.as_deref().map_or_else(|| Ok(app.log.clone()), crate::learn::read_log) {
+            Action::SuggestRules => match match crate::learn::read_log(&app.log_path) {
+                // With sockowld the file may be out of reach (an SSH
+                // forward of the socket): the events it sent instead.
+                Err(_) if !app.log_from_file && !app.log.is_empty() => Ok(app.log.clone()),
+                r => r,
+            } {
                 Err(e) => Err(format!("connection log: {e}")),
                 Ok(log) => {
                     let resolv = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
