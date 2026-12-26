@@ -2,7 +2,8 @@
 //!
 //! For a type `sockowl/local/request` in version 1 and the JSON codec the
 //! file is `testdata/sockowl/local/request/v1.jsonl`, one sample per line.
-//! Other codecs (CBOR from step S04) use their own file extension.
+//! The CBOR codec ([`Cbor`]) writes one sample per line as hex, in
+//! `v1.cborhex`.
 //!
 //! - [`decodes`] reads the file of any version. Each sample must encode
 //!   back to the same bytes, so a released version that was edited in
@@ -57,6 +58,33 @@ impl Codec for Json {
         text.lines()
             .enumerate()
             .map(|(i, line)| serde_json::from_str(line).map_err(|e| format!("line {}: {e}", i + 1)))
+            .collect()
+    }
+}
+
+/// Deterministic CBOR, one sample per line as lowercase hex.
+pub(crate) struct Cbor;
+
+impl Codec for Cbor {
+    const EXT: &'static str = "cborhex";
+
+    fn write_all<T: Serialize>(samples: &[T]) -> Result<Vec<u8>, String> {
+        let mut out = String::new();
+        for s in samples {
+            out += &crate::cbor::hex(&crate::cbor::to_vec(s).map_err(|e| e.to_string())?);
+            out.push('\n');
+        }
+        Ok(out.into_bytes())
+    }
+
+    fn read_all<T: DeserializeOwned>(bytes: &[u8]) -> Result<Vec<T>, String> {
+        let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+        text.lines()
+            .enumerate()
+            .map(|(i, line)| {
+                let raw = crate::cbor::unhex(line).ok_or(format!("line {}: not hex", i + 1))?;
+                crate::cbor::from_slice(&raw).map_err(|e| format!("line {}: {e}", i + 1))
+            })
             .collect()
     }
 }
@@ -144,9 +172,44 @@ where
         return Err(format!("{} v{}: no samples", C::TYPE, C::VERSION));
     }
     let now = K::write_all(samples)?;
-    let p = path::<K>(C::TYPE, C::VERSION);
+    let file = format!("v{}.{}", C::VERSION, K::EXT);
+    if !same_as_file(C::TYPE, &file, &now, may_write)? {
+        return Err(format!(
+            "{} v{} changed without a new version: add a new version and an upcaster, \
+             never edit {}",
+            C::TYPE,
+            C::VERSION,
+            path::<K>(C::TYPE, C::VERSION).display()
+        ));
+    }
+    Ok(())
+}
+
+/// Compares `now` with the file `file_name` in the directory of
+/// `type_name`, for known answers that are not samples of a type (for
+/// example hashes). `UPDATE_GOLDEN=1` creates a missing file, as in
+/// [`encodes`].
+pub(crate) fn fixed_file(type_name: &str, file_name: &str, now: &[u8]) -> Result<(), String> {
+    let may_write = std::env::var_os("UPDATE_GOLDEN").is_some_and(|v| v == "1")
+        && std::env::var_os("CI").is_none();
+    if !same_as_file(type_name, file_name, now, may_write)? {
+        return Err(format!(
+            "{}: the known answer changed, never edit this file",
+            dir(type_name).join(file_name).display()
+        ));
+    }
+    Ok(())
+}
+
+fn same_as_file(
+    type_name: &str,
+    file_name: &str,
+    now: &[u8],
+    may_write: bool,
+) -> Result<bool, String> {
+    let p = dir(type_name).join(file_name);
     if may_write {
-        std::fs::create_dir_all(dir(C::TYPE)).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(dir(type_name)).map_err(|e| e.to_string())?;
         // `create_new`: an existing file is never replaced, also not by a
         // test that runs at the same time.
         if let Ok(mut f) = std::fs::OpenOptions::new()
@@ -154,20 +217,11 @@ where
             .create_new(true)
             .open(&p)
         {
-            f.write_all(&now).map_err(|e| e.to_string())?;
+            f.write_all(now).map_err(|e| e.to_string())?;
         }
     }
-    let file = read::<K>(C::TYPE, C::VERSION)?;
-    if file != now {
-        return Err(format!(
-            "{} v{} changed without a new version: add a new version and an upcaster, \
-             never edit {}",
-            C::TYPE,
-            C::VERSION,
-            p.display()
-        ));
-    }
-    Ok(())
+    let file = std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+    Ok(file == now)
 }
 
 /// The versions that have a golden file, sorted.

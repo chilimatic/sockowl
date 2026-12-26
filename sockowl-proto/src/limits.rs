@@ -31,6 +31,10 @@ pub const MAX_STRING: usize = 4096;
 /// Most items in any list or map in a message.
 pub const MAX_LIST: usize = 65_536;
 
+/// Most missing events a stream reader asks for at once. A larger gap is
+/// asked for in parts of this size.
+pub const MAX_GAP: usize = 4096;
+
 /// Deepest nesting of lists, maps and structs in a message.
 pub const MAX_DEPTH: usize = 32;
 
