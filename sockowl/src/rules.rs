@@ -222,6 +222,28 @@ pub enum Place {
     Bottom,
 }
 
+/// Where the rules of an `AddRules` request come from. The daemon adds
+/// the user and makes the `Origin` of the new rules from it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RuleSource {
+    /// A user's choice in a UI, for example the rule menu.
+    #[default]
+    Local,
+    /// Suggestions of learning mode.
+    Learn,
+}
+
+impl RuleSource {
+    /// The origin of a rule from this source, added by `user`.
+    pub fn origin(self, user: &str) -> Origin {
+        let user = user.to_string();
+        match self {
+            RuleSource::Local => Origin::Local { user },
+            RuleSource::Learn => Origin::Learn { user },
+        }
+    }
+}
+
 /// What `Rules::upsert` did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Upserted {

@@ -405,9 +405,11 @@ network code. They ship together as release 2.
 - As built: `rules::Origin` with the six variants. The user is the name
   of the socket peer's uid (SO_PEERCRED, looked up in `/etc/passwd` once
   per connection), or the uid as a number if it has no name; in local
-  mode the effective user of the UI. `AddRules` on top is `local:<user>`,
-  at the end (`Place::Bottom`, used only by learning mode) it is
-  `learn:<user>`, so the request did not change. `ToggleBlock` is
+  mode the effective user of the UI. `AddRules` names its source
+  (`RuleSource::Local` or `Learn`, open for more such as an import); the
+  daemon adds the user: `local:<user>` or `learn:<user>`. The client never
+  sends a user. Place and source are independent: learning mode sends
+  `Learn` at the end, the rule menu `Local` on top. `ToggleBlock` is
   `local:<user>`, `Answer` with a rule `ask:<user>`. A rule that
   `upsert` keeps keeps its origin. In `rules.toml` the field is text:
   `local`, `local:j`, `ask:j`, `learn:j`, `file`, `controller:<name>`,
@@ -418,10 +420,19 @@ network code. They ship together as release 2.
   edit outside sockowl (the origin of that ledger entry, not of a rule
   that sockowl itself wrote or loaded), the other two for the fleet steps.
   Wire: enum `Origin` in `sockowl_proto::local`, `sockowl/local/snapshot`
-  v2 and, because a `to-client` line carries the snapshot,
-  `sockowl/local/to-client` v2, each with an upcaster from v1 (origin
-  `Local` with an empty user); the v1 files stay. `proto::VERSION` 17.
-  The Rules tab shows an Origin column.
+  v2 and, because a `to-client` line carries the snapshot and the reply
+  carries the request, `sockowl/local/to-client` v2, each with an
+  upcaster from v1 (origin `Local` with an empty user). The request is
+  `sockowl/local/request` v2 with `AddRules.source` (enum `RuleSource`);
+  its v1 upcasts to `Local`. The line type is now `ToDaemonV2`. The v1
+  files stay. `proto::VERSION` 17, one raise for all wire changes of this
+  step: no build with 17 was released between them. The Rules tab shows
+  an Origin column.
+  Release note: `rules.toml` files saved by this version contain `origin`
+  lines, and older sockowl builds (0.2.1) refuse them, because they read
+  the file with `deny_unknown_fields`. Before a downgrade, or before you
+  copy a file or profile to a host with an older build, remove the
+  `origin` lines, for example with `sed -i '/^origin = /d' rules.toml`.
 
 ### S09 – Ask ids with boot nonce, content-bound answers and removals
 

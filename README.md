@@ -493,8 +493,13 @@ use the log events that `sockowld` sent.
 Changed in protocol version 16: `sockowl --usage PATH` is refused when the
 UI connects to `sockowld`. Scripts that pass it to such a UI must drop it.
 
-Changed in protocol version 17: snapshots carry the origin of each rule.
-UI and `sockowld` must both be of this version.
+Changed in protocol version 17: snapshots carry the origin of each rule,
+and a request that adds rules names its source (rule menu or learning
+mode). UI and `sockowld` must both be of this version. `rules.toml` files
+saved by this version contain `origin` lines, and older sockowl builds
+refuse those lines. Before a downgrade, or before you copy a file or
+profile to a host with an older build, remove the `origin` lines, for
+example with `sed -i '/^origin = /d' rules.toml`.
 
 Options of the daemon: `--socket PATH`,
 `--group NAME` (the group that can connect, default `sockowl`), `--log PATH`
@@ -1351,6 +1356,10 @@ until = 2026-12-01T18:00:00Z   # TOML date and time; Z is UTC
   writes it with `s`. A rule without it is `local`, so older files load
   unchanged. Values: `local`, `ask` and `learn`, each with an optional
   `:<user>`; `file`; `controller:<name>`; `auto:<cause>`.
+  Older sockowl builds refuse a file with `origin` lines. Before a
+  downgrade, or before you copy a file or profile to a host with an older
+  build, remove them, for example with
+  `sed -i '/^origin = /d' rules.toml`.
 - `until` is an optional end time with a time zone offset (`Z` or
   `+02:00`). At start, the monitor leaves out the rules whose end time
   passed, and the status line counts them. `s` writes the end time in UTC.

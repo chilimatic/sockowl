@@ -618,7 +618,7 @@ fn read_request(r: &mut BufReader<UnixStream>) -> anyhow::Result<Option<ToDaemon
     if buf.last() != Some(&b'\n') {
         bail!("line too long or cut off");
     }
-    let msg: sockowl_proto::local::ToDaemonV1 = serde_json::from_slice(&buf).context("malformed line")?;
+    let msg: sockowl_proto::local::ToDaemonV2 = serde_json::from_slice(&buf).context("malformed line")?;
     Ok(Some(msg.into()))
 }
 
@@ -833,7 +833,7 @@ mod tests {
     fn light_clients_only_answer_and_save() {
         assert!(light_may_send(&Request::SaveRules));
         assert!(!light_may_send(&Request::ReloadBlocklists));
-        assert!(!light_may_send(&Request::AddRules { action: crate::rules::Action::Allow, rules: vec![], time: Default::default(), place: Default::default() }));
+        assert!(!light_may_send(&Request::AddRules { action: crate::rules::Action::Allow, rules: vec![], time: Default::default(), place: Default::default(), source: Default::default() }));
     }
 
     #[test]

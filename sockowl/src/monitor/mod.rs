@@ -345,11 +345,12 @@ impl<K: Kernel> Monitor<K> {
             Request::ToggleBlock(BlockTarget::Exe(e)) => Request::ToggleBlock(BlockTarget::Exe(self.procs.raw_exe(&e))),
             Request::ToggleBlock(BlockTarget::Quic(e)) => Request::ToggleBlock(BlockTarget::Quic(self.procs.raw_exe(&e))),
             Request::SetLimit { exe, up_mb, down_mb } => Request::SetLimit { exe: self.procs.raw_exe(&exe), up_mb, down_mb },
-            Request::AddRules { action, rules, time, place } => Request::AddRules {
+            Request::AddRules { action, rules, time, place, source } => Request::AddRules {
                 action,
                 rules: rules.into_iter().map(|(m, c)| (self.real_exe(m), c)).collect(),
                 time,
                 place,
+                source,
             },
             other => other,
         }
@@ -385,7 +386,7 @@ impl<K: Kernel> Monitor<K> {
                 Err(e) => format!("capture failed: {e:#}"),
             },
             Request::StopCapture => self.stop_capture(),
-            Request::AddRules { action, rules, time, place } => self.add_rules(action, rules, time, place, user),
+            Request::AddRules { action, rules, time, place, source } => self.add_rules(action, rules, time, place, source.origin(user)),
             Request::SetLimit { exe, up_mb, down_mb } => self.change_rules(|r| r.set_limit(&exe, up_mb, down_mb, "")),
             Request::WakeDevice(mac) => match &self.discovery {
                 Some(d) => d.wake(mac),
@@ -403,23 +404,19 @@ impl<K: Kernel> Monitor<K> {
     }
 
     /// Rules of a rule menu (on top, in the given order) or of learning
-    /// (at the end). Rules like ones in the table: see `Rules::upsert`.
-    /// Only learning adds at the end, so the place gives the origin.
+    /// (at the end), of origin `origin`. Rules like ones in the table: see
+    /// `Rules::upsert`.
     fn add_rules(
         &mut self,
         action: rules::Action,
         list: Vec<(rules::Match, String)>,
         time: rules::RuleTime,
         place: rules::Place,
-        user: &str,
+        origin: rules::Origin,
     ) -> String {
         if list.is_empty() {
             return "no rule to add".into();
         }
-        let origin = match place {
-            rules::Place::Top => rules::Origin::Local { user: user.to_string() },
-            rules::Place::Bottom => rules::Origin::Learn { user: user.to_string() },
-        };
         let now = rules::unix_now();
         self.change_rules(|r| {
             let names: Vec<String> = list.iter().map(|(_, c)| c.clone()).filter(|c| !c.is_empty()).collect();

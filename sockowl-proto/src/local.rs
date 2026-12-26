@@ -1,7 +1,7 @@
 //! Lines between a UI and `sockowld` on the local socket.
 //!
-//! Each line is one JSON object. A UI sends first a [`ToDaemonV1::Hello`],
-//! then [`ToDaemonV1::Request`]s. The daemon sends snapshots ([`SnapshotV2`])
+//! Each line is one JSON object. A UI sends first a [`ToDaemonV2::Hello`],
+//! then [`ToDaemonV2::Request`]s. The daemon sends snapshots ([`SnapshotV2`])
 //! and the other messages to the UI ([`ToClientV2`]). These structs are only the wire
 //! format; each side converts them to its own types after it reads a line.
 //!
@@ -18,10 +18,11 @@ use crate::RawStr;
 use crate::version::{Upcast, Versioned};
 
 /// One line from a UI to the daemon. The first must be `Hello`.
+/// Version 2: the request is a [`RequestV2`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum ToDaemonV1 {
+pub enum ToDaemonV2 {
     Hello(HelloV1),
-    Request(RequestV1),
+    Request(RequestV2),
 }
 
 /// The first line of a client.
@@ -46,7 +47,7 @@ impl Versioned for HelloV1 {
 }
 crate::versions!(HelloV1);
 
-/// A change the UI asks for. Rows are named by what they are (address,
+/// A change the UI asks for, without the source of added rules. Rows are named by what they are (address,
 /// exe, rule id, question id), never by their position on the screen.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -105,7 +106,133 @@ impl Versioned for RequestV1 {
     const TYPE: &'static str = "sockowl/local/request";
     const VERSION: u16 = 1;
 }
-crate::versions!(RequestV1);
+
+/// A change the UI asks for. Version 2: `AddRules` names its source. Rows are named by what they are (address,
+/// exe, rule id, question id), never by their position on the screen.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum RequestV2 {
+    /// Block, or remove the block rule if it exists.
+    ToggleBlock(BlockTarget),
+    RemoveRule(u32),
+    /// Rule `id` ends `secs` from now; None: it never ends.
+    SetRuleTimer {
+        id: u32,
+        secs: Option<u64>,
+    },
+    /// Block a hostname pattern (`name` or `*.domain`).
+    BlockHost {
+        pattern: RawStr,
+        comment: RawStr,
+    },
+    /// Remove a host block or a host block list.
+    RemoveHost(u32),
+    /// Read the host block lists again.
+    ReloadBlocklists,
+    /// Switch to a rule profile ("default": the rules file).
+    LoadProfile(RawStr),
+    SaveRules,
+    /// Answer a question for one of its destinations.
+    Answer {
+        question: u64,
+        dest: DestId,
+        scope: Scope,
+        answer: Answer,
+    },
+    StartCapture(Target),
+    StopCapture,
+    /// Send ARP requests to every address of the LANs now.
+    ScanDevices,
+    /// Send a Wake-on-LAN packet to a device, by MAC address.
+    WakeDevice([u8; 6]),
+    /// Check common TCP ports of a device.
+    CheckPorts([u8; 6]),
+    /// Sets or (both None) removes the bandwidth limit of an exe, in MB/s.
+    SetLimit {
+        exe: RawStr,
+        up_mb: Option<f64>,
+        down_mb: Option<f64>,
+    },
+    /// Adds rules with their comments, on top of the table or at its end.
+    AddRules {
+        action: Action,
+        rules: Vec<(Match, RawStr)>,
+        time: RuleTime,
+        place: Place,
+        /// Where the rules come from. The daemon adds the user.
+        source: RuleSource,
+    },
+}
+
+/// Where the rules of an `AddRules` come from.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum RuleSource {
+    /// A user's choice in a UI, for example the rule menu.
+    Local,
+    /// Suggestions of learning mode.
+    Learn,
+}
+
+impl Versioned for RequestV2 {
+    const TYPE: &'static str = "sockowl/local/request";
+    const VERSION: u16 = 2;
+}
+
+/// Version 1 did not say where added rules come from: `Local`.
+impl Upcast for RequestV1 {
+    type Next = RequestV2;
+    fn upcast(self) -> RequestV2 {
+        use RequestV2 as N;
+        match self {
+            RequestV1::ToggleBlock(t) => N::ToggleBlock(t),
+            RequestV1::RemoveRule(id) => N::RemoveRule(id),
+            RequestV1::SetRuleTimer { id, secs } => N::SetRuleTimer { id, secs },
+            RequestV1::BlockHost { pattern, comment } => N::BlockHost { pattern, comment },
+            RequestV1::RemoveHost(id) => N::RemoveHost(id),
+            RequestV1::ReloadBlocklists => N::ReloadBlocklists,
+            RequestV1::LoadProfile(p) => N::LoadProfile(p),
+            RequestV1::SaveRules => N::SaveRules,
+            RequestV1::Answer {
+                question,
+                dest,
+                scope,
+                answer,
+            } => N::Answer {
+                question,
+                dest,
+                scope,
+                answer,
+            },
+            RequestV1::StartCapture(t) => N::StartCapture(t),
+            RequestV1::StopCapture => N::StopCapture,
+            RequestV1::ScanDevices => N::ScanDevices,
+            RequestV1::WakeDevice(m) => N::WakeDevice(m),
+            RequestV1::CheckPorts(m) => N::CheckPorts(m),
+            RequestV1::SetLimit {
+                exe,
+                up_mb,
+                down_mb,
+            } => N::SetLimit {
+                exe,
+                up_mb,
+                down_mb,
+            },
+            RequestV1::AddRules {
+                action,
+                rules,
+                time,
+                place,
+            } => N::AddRules {
+                action,
+                rules,
+                time,
+                place,
+                source: RuleSource::Local,
+            },
+        }
+    }
+}
+crate::versions!(RequestV1 => RequestV2);
 
 /// What the UI blocks with one key: a one-field deny rule.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -226,7 +353,7 @@ pub enum ToClientV1 {
     Snapshot(Box<SnapshotV1>),
     Packets(Vec<RawPacket>),
     /// Result of this client's request.
-    Reply(Reply),
+    Reply(ReplyV1),
     /// A problem while running, for every client.
     Status(RawStr),
     /// A program bound a port that other hosts can reach.
@@ -286,7 +413,10 @@ impl Upcast for ToClientV1 {
             ToClientV1::Error(e) => N::Error(e),
             ToClientV1::Snapshot(s) => N::Snapshot(Box::new(s.upcast())),
             ToClientV1::Packets(p) => N::Packets(p),
-            ToClientV1::Reply(r) => N::Reply(r),
+            ToClientV1::Reply(r) => N::Reply(Reply {
+                req: r.req.upcast(),
+                msg: r.msg,
+            }),
             ToClientV1::Status(s) => N::Status(s),
             ToClientV1::Listener(l) => N::Listener(l),
             ToClientV1::Alert(a) => N::Alert(a),
@@ -318,6 +448,14 @@ pub struct DaemonHello {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Reply {
+    pub req: RequestV2,
+    pub msg: RawStr,
+}
+
+/// The reply of [`ToClientV1`], to a [`RequestV1`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplyV1 {
     pub req: RequestV1,
     pub msg: RawStr,
 }
@@ -993,11 +1131,12 @@ mod tests {
         ]
     }
 
-    /// One request of each kind, in the order of the golden file. The
-    /// first 17 are the samples of the old `wire-requests.jsonl`. The
-    /// match has no wildcard arm: a new request does not compile until it
-    /// has a sample here.
-    fn requests() -> Vec<RequestV1> {
+    /// The samples of the version 1 file, as the current version: one
+    /// request of each kind. The first 17 are the samples of the old
+    /// `wire-requests.jsonl`. Their rules come from `Local`. The match has
+    /// no wildcard arm: a new request does not compile until it has a
+    /// sample here.
+    fn requests_v1() -> Vec<RequestV2> {
         let ip: IpAddr = "192.0.2.1".parse().unwrap();
         let m = Match {
             net: Some((ip, 32)),
@@ -1009,21 +1148,21 @@ mod tests {
         let mut addr = [0; 16];
         addr[..4].copy_from_slice(&[192, 0, 2, 1]);
         let all = vec![
-            RequestV1::ToggleBlock(BlockTarget::Net(ip, 32)),
-            RequestV1::RemoveRule(1),
-            RequestV1::SetRuleTimer {
+            RequestV2::ToggleBlock(BlockTarget::Net(ip, 32)),
+            RequestV2::RemoveRule(1),
+            RequestV2::SetRuleTimer {
                 id: 1,
                 secs: Some(60),
             },
-            RequestV1::BlockHost {
+            RequestV2::BlockHost {
                 pattern: "*.example.com".into(),
                 comment: "c".into(),
             },
-            RequestV1::RemoveHost(2),
-            RequestV1::ReloadBlocklists,
-            RequestV1::LoadProfile("work".into()),
-            RequestV1::SaveRules,
-            RequestV1::Answer {
+            RequestV2::RemoveHost(2),
+            RequestV2::ReloadBlocklists,
+            RequestV2::LoadProfile("work".into()),
+            RequestV2::SaveRules,
+            RequestV2::Answer {
                 question: 3,
                 dest: DestId {
                     remote: ip,
@@ -1036,41 +1175,43 @@ mod tests {
                     time: RuleTime::Hour,
                 },
             },
-            RequestV1::StartCapture(Target::Interface {
+            RequestV2::StartCapture(Target::Interface {
                 index: 2,
                 name: "eth0".into(),
             }),
-            RequestV1::StopCapture,
-            RequestV1::ScanDevices,
-            RequestV1::WakeDevice([1, 2, 3, 4, 5, 6]),
-            RequestV1::CheckPorts([1, 2, 3, 4, 5, 6]),
-            RequestV1::SetLimit {
+            RequestV2::StopCapture,
+            RequestV2::ScanDevices,
+            RequestV2::WakeDevice([1, 2, 3, 4, 5, 6]),
+            RequestV2::CheckPorts([1, 2, 3, 4, 5, 6]),
+            RequestV2::SetLimit {
                 exe: "/usr/bin/curl".into(),
                 up_mb: Some(1.5),
                 down_mb: None,
             },
-            RequestV1::AddRules {
+            RequestV2::AddRules {
                 action: Action::Deny,
                 rules: vec![(m.clone(), "c".into())],
                 time: RuleTime::Hour,
                 place: Place::Top,
+                source: RuleSource::Local,
             },
-            RequestV1::AddRules {
+            RequestV2::AddRules {
                 action: Action::Allow,
                 rules: vec![(m, "c".into())],
                 time: RuleTime::Always,
                 place: Place::Bottom,
+                source: RuleSource::Local,
             },
             // The shapes the old samples did not use.
-            RequestV1::ToggleBlock(BlockTarget::Port(17, u16::MAX)),
-            RequestV1::ToggleBlock(BlockTarget::Exe("/usr/bin/curl".into())),
-            RequestV1::ToggleBlock(BlockTarget::Quic("/usr/bin/firefox".into())),
-            RequestV1::ToggleBlock(BlockTarget::Net("2001:db8::".parse().unwrap(), 128)),
-            RequestV1::SetRuleTimer {
+            RequestV2::ToggleBlock(BlockTarget::Port(17, u16::MAX)),
+            RequestV2::ToggleBlock(BlockTarget::Exe("/usr/bin/curl".into())),
+            RequestV2::ToggleBlock(BlockTarget::Quic("/usr/bin/firefox".into())),
+            RequestV2::ToggleBlock(BlockTarget::Net("2001:db8::".parse().unwrap(), 128)),
+            RequestV2::SetRuleTimer {
                 id: u32::MAX,
                 secs: None,
             },
-            RequestV1::Answer {
+            RequestV2::Answer {
                 question: u64::MAX,
                 dest: DestId {
                     remote: "2001:db8::1".parse().unwrap(),
@@ -1080,7 +1221,7 @@ mod tests {
                 scope: Scope::Program,
                 answer: Answer::Once { allow: false },
             },
-            RequestV1::Answer {
+            RequestV2::Answer {
                 question: 4,
                 dest: DestId {
                     remote: ip,
@@ -1093,11 +1234,11 @@ mod tests {
                     time: RuleTime::Day,
                 },
             },
-            RequestV1::StartCapture(Target::Process {
+            RequestV2::StartCapture(Target::Process {
                 pid: u32::MAX,
                 comm: "curl".into(),
             }),
-            RequestV1::StartCapture(Target::Connection {
+            RequestV2::StartCapture(Target::Connection {
                 key: FlowKey {
                     local_addr: addr,
                     remote_addr: [255; 16],
@@ -1110,12 +1251,12 @@ mod tests {
                 },
                 label: "curl 192.0.2.1:443".into(),
             }),
-            RequestV1::SetLimit {
+            RequestV2::SetLimit {
                 exe: "/usr/bin/curl".into(),
                 up_mb: None,
                 down_mb: Some(0.25),
             },
-            RequestV1::AddRules {
+            RequestV2::AddRules {
                 action: Action::Ask,
                 rules: vec![
                     (
@@ -1141,26 +1282,49 @@ mod tests {
                 ],
                 time: RuleTime::Session,
                 place: Place::Top,
+                source: RuleSource::Local,
             },
         ];
         for r in &all {
             match r {
-                RequestV1::ToggleBlock(_)
-                | RequestV1::RemoveRule(_)
-                | RequestV1::SetRuleTimer { .. }
-                | RequestV1::BlockHost { .. }
-                | RequestV1::RemoveHost(_)
-                | RequestV1::ReloadBlocklists
-                | RequestV1::LoadProfile(_)
-                | RequestV1::SaveRules
-                | RequestV1::Answer { .. }
-                | RequestV1::StartCapture(_)
-                | RequestV1::StopCapture
-                | RequestV1::ScanDevices
-                | RequestV1::WakeDevice(_)
-                | RequestV1::CheckPorts(_)
-                | RequestV1::SetLimit { .. }
-                | RequestV1::AddRules { .. } => {}
+                RequestV2::ToggleBlock(_)
+                | RequestV2::RemoveRule(_)
+                | RequestV2::SetRuleTimer { .. }
+                | RequestV2::BlockHost { .. }
+                | RequestV2::RemoveHost(_)
+                | RequestV2::ReloadBlocklists
+                | RequestV2::LoadProfile(_)
+                | RequestV2::SaveRules
+                | RequestV2::Answer { .. }
+                | RequestV2::StartCapture(_)
+                | RequestV2::StopCapture
+                | RequestV2::ScanDevices
+                | RequestV2::WakeDevice(_)
+                | RequestV2::CheckPorts(_)
+                | RequestV2::SetLimit { .. }
+                | RequestV2::AddRules { .. } => {}
+            }
+        }
+        all
+    }
+
+    /// The samples of the current version: those of version 1, with the
+    /// second `AddRules` from learning mode. The match has no wildcard arm:
+    /// a new source does not compile until it has a sample here.
+    fn requests() -> Vec<RequestV2> {
+        let mut all = requests_v1();
+        let learn = all
+            .iter_mut()
+            .filter_map(|r| match r {
+                RequestV2::AddRules { source, .. } => Some(source),
+                _ => None,
+            })
+            .nth(1)
+            .unwrap();
+        *learn = RuleSource::Learn;
+        for s in [RuleSource::Local, RuleSource::Learn] {
+            match s {
+                RuleSource::Local | RuleSource::Learn => {}
             }
         }
         all
@@ -1622,7 +1786,7 @@ mod tests {
     #[test]
     fn every_local_version_has_a_file() {
         every_version_has_a_file::<Json>(HelloV1::TYPE, HelloV1::VERSION).unwrap();
-        every_version_has_a_file::<Json>(RequestV1::TYPE, RequestV1::VERSION).unwrap();
+        every_version_has_a_file::<Json>(RequestV2::TYPE, RequestV2::VERSION).unwrap();
         every_version_has_a_file::<Json>(SnapshotV2::TYPE, SnapshotV2::VERSION).unwrap();
         every_version_has_a_file::<Json>(ToClientV2::TYPE, ToClientV2::VERSION).unwrap();
         every_version_has_a_file::<Json>(LogEventV1::TYPE, LogEventV1::VERSION).unwrap();
@@ -1632,7 +1796,8 @@ mod tests {
     #[test]
     fn local_files_decode() {
         decodes::<Json, HelloV1, _>(&hellos()).unwrap();
-        decodes::<Json, RequestV1, _>(&requests()).unwrap();
+        decodes::<Json, RequestV1, _>(&requests_v1()).unwrap();
+        decodes::<Json, RequestV2, _>(&requests()).unwrap();
         decodes::<Json, SnapshotV1, _>(&snapshots_v1()).unwrap();
         decodes::<Json, SnapshotV2, _>(&snapshots()).unwrap();
         decodes::<Json, ToClientV1, _>(&to_clients_with(snapshots_v1().remove(0))).unwrap();
@@ -1664,10 +1829,10 @@ mod tests {
 
     #[test]
     fn a_hello_without_light_is_a_full_client() {
-        let line: ToDaemonV1 = serde_json::from_str(r#"{"Hello":{"version":14}}"#).unwrap();
+        let line: ToDaemonV2 = serde_json::from_str(r#"{"Hello":{"version":14}}"#).unwrap();
         assert_eq!(
             line,
-            ToDaemonV1::Hello(HelloV1 {
+            ToDaemonV2::Hello(HelloV1 {
                 version: 14,
                 light: false
             })
@@ -1676,12 +1841,12 @@ mod tests {
 
     #[test]
     fn lines_wrap_hello_and_request() {
-        let hello = ToDaemonV1::Hello(hellos().remove(0));
+        let hello = ToDaemonV2::Hello(hellos().remove(0));
         assert_eq!(
             serde_json::to_string(&hello).unwrap(),
             r#"{"Hello":{"version":14,"light":false}}"#
         );
-        let save = ToDaemonV1::Request(RequestV1::SaveRules);
+        let save = ToDaemonV2::Request(RequestV2::SaveRules);
         assert_eq!(
             serde_json::to_string(&save).unwrap(),
             r#"{"Request":"SaveRules"}"#
@@ -1691,10 +1856,10 @@ mod tests {
     #[test]
     fn a_hello_with_unknown_fields_still_gives_the_version() {
         let line = r#"{"Hello":{"version":15,"light":false,"host":"x"}}"#;
-        let msg: ToDaemonV1 = serde_json::from_str(line).unwrap();
+        let msg: ToDaemonV2 = serde_json::from_str(line).unwrap();
         assert_eq!(
             msg,
-            ToDaemonV1::Hello(HelloV1 {
+            ToDaemonV2::Hello(HelloV1 {
                 version: 15,
                 light: false
             })
@@ -1711,7 +1876,7 @@ mod tests {
             r#"{"Request":{"AddRules":{"action":"Deny","rules":[[{"dir":"Out","x":1},"c"]],"time":"Hour","place":"Top"}}}"#,
         ] {
             assert!(
-                serde_json::from_str::<ToDaemonV1>(line).is_err(),
+                serde_json::from_str::<ToDaemonV2>(line).is_err(),
                 "accepted {line}"
             );
         }
@@ -1763,6 +1928,31 @@ mod tests {
                 user: RawStr::default()
             }
         );
+    }
+
+    #[test]
+    fn a_version_1_add_rules_comes_from_local() {
+        let v1 = r#"{"AddRules":{"action":"Allow","rules":[],"time":"Always","place":"Bottom"}}"#;
+        let old: RequestV1 = serde_json::from_str(v1).unwrap();
+        assert!(matches!(
+            old.to_current(),
+            RequestV2::AddRules {
+                place: Place::Bottom,
+                source: RuleSource::Local,
+                ..
+            }
+        ));
+        assert!(
+            serde_json::from_str::<RequestV2>(v1).is_err(),
+            "version 2 needs the source"
+        );
+        let v2 = r#"{"AddRules":{"action":"Allow","rules":[],"time":"Always","place":"Top","source":"Learn"}}"#;
+        assert!(serde_json::from_str::<RequestV2>(v2).is_ok());
+        assert!(
+            serde_json::from_str::<RequestV1>(v2).is_err(),
+            "version 1 has no source"
+        );
+        assert!(serde_json::from_str::<RequestV2>(&v2.replace("Learn", "Import")).is_err());
     }
 
     #[test]

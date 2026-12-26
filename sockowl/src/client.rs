@@ -248,6 +248,7 @@ impl Client {
                         rules: list,
                         time: crate::rules::RuleTime::Always,
                         place: crate::rules::Place::Bottom,
+                        source: crate::rules::RuleSource::Learn,
                     })
                 }
             }
@@ -300,7 +301,13 @@ impl Client {
                 }
                 Err(e) => Err(e),
             },
-            Action::AddRules { action, rules, time } => Ok(Request::AddRules { action, rules, time, place: crate::rules::Place::Top }),
+            Action::AddRules { action, rules, time } => Ok(Request::AddRules {
+                action,
+                rules,
+                time,
+                place: crate::rules::Place::Top,
+                source: crate::rules::RuleSource::Local,
+            }),
             Action::BlockGraphNode => match app.graph.nodes.get(app.graph_sel).map(|n| &n.target) {
                 Some(crate::graph::Target::Exe(e)) => Ok(Request::ToggleBlock(BlockTarget::Exe(e.clone()))),
                 Some(crate::graph::Target::Host(h)) => Ok(Request::BlockHost { pattern: h.clone(), comment: String::new() }),
