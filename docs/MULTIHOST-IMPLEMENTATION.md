@@ -1090,6 +1090,12 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
 - Touches: `sockowl-fleet/src/remove.rs`, `sockowl-fleet/src/suspend.rs`
   (new), `sockowl/src/fleet.rs`, `sockowl-hub/src/sessions.rs`.
 - Tasks:
+  - `drop-controller <name>` (design "Taking the controller role
+    away"): the manifest change, the same signatures, wait and objection
+    as a controller removal, `StateWord::demote()`, revoking the
+    controller and data keys, a new epoch, and refusing to drop
+    the last controller. Tests for each rule. (Added after the
+    S06 review, PR #18.)
   - Controller state machine: suspension (48 h by the host clock),
     objection (suspends both, only recovery settles it), removal after
     at least 24 h of suspension by all controllers except the target,

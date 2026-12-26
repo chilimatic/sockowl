@@ -515,9 +515,8 @@ Expired. Right after a restore the caller also computes `DRIFT` and
 `PENDING_CHANGE` again, because the removal cleared them. The role changes only in Active, and only by a
 manifest change: `add-controller` gives a member in Active the
 controller role, and taking the role away again turns a controller in
-Active back into a member. Flags and liveness stay. The design has no
-own action for taking the role away yet; a controller normally leaves
-by removal.
+Active back into a member with `drop-controller` (see "Taking the
+controller role away"). Flags and liveness stay.
 
 ### Transactions: small and local
 
@@ -1310,6 +1309,26 @@ confirming it:
 5. A local person on every host confirms with `sockowl fleet approve`.
 6. Only then is the new controller active. From then on, it must also
    sign every change that gives rights.
+
+### Taking the controller role away
+
+`drop-controller <name>` is the opposite of `add-controller`. The host
+stays a member; only the controller role and that person's controller
+key and data key go:
+
+1. An active controller proposes `drop-controller <name>`. The target may
+   propose it for itself.
+2. The proposal needs the same signatures and waiting time as the removal
+   of a controller (see "Suspending and removing a controller"). The
+   target can object in the same way, unless it proposed the change
+   itself.
+3. A local person on every host confirms with `sockowl fleet approve`.
+4. When the change applies, the word turns from a controller word in
+   Active into a member word in Active (`demote`). The controller key and
+   the data key of that person are revoked; its request key and the
+   host's keys stay. A new epoch starts, as for a controller removal.
+5. The last controller cannot be dropped, the same as it cannot be
+   removed.
 
 What an attacker cannot do with this design:
 
