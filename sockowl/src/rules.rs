@@ -293,6 +293,95 @@ pub struct Rule {
     pub temporary: bool,
     /// The rule ends at this time (seconds since 1970, UTC).
     pub until: Option<u64>,
+    /// Who made the rule.
+    pub origin: Origin,
+}
+
+/// Who made a rule. The rules file has it as text (`origin = "ask:j"`, see
+/// `Display`); a rule without it is `local` with an empty user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Origin {
+    /// A user of a UI on this host: rule menu, block keys. `user` is the
+    /// user name of the UI's socket peer (its uid if it has no name);
+    /// empty: not known.
+    Local { user: String },
+    /// The user who answered a question.
+    Ask { user: String },
+    /// The user who added suggestions of learning mode.
+    Learn { user: String },
+    /// An edit of the rules file outside sockowl. Nothing sets it yet: the
+    /// ledger will.
+    File,
+    /// A controller, by its name. Set by the fleet steps.
+    Controller { name: String },
+    /// sockowl itself, for example the end of a timed rule. Set by the
+    /// ledger steps.
+    Auto { cause: String },
+}
+
+impl Default for Origin {
+    fn default() -> Self {
+        Origin::Local { user: String::new() }
+    }
+}
+
+impl Origin {
+    /// Reads the text of `Display`: `local`, `local:j`, `ask:j`, `learn:j`,
+    /// `file`, `controller:<name>`, `auto:<cause>`.
+    pub fn parse(s: &str) -> Result<Origin, String> {
+        let (kind, value) = s.split_once(':').unwrap_or((s, ""));
+        let value = value.to_string();
+        check_comment(&value).map_err(|e| format!("origin {s:?}: {}", e.trim_start_matches("comment: ")))?;
+        Ok(match kind {
+            "local" => Origin::Local { user: value },
+            "ask" => Origin::Ask { user: value },
+            "learn" => Origin::Learn { user: value },
+            "file" if value.is_empty() => Origin::File,
+            "controller" => Origin::Controller { name: value },
+            "auto" => Origin::Auto { cause: value },
+            _ => return Err(format!("origin {s:?}: use local, ask, learn, file, controller or auto, with \":name\"")),
+        })
+    }
+}
+
+impl fmt::Display for Origin {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let (kind, value) = match self {
+            Origin::Local { user } => ("local", user),
+            Origin::Ask { user } => ("ask", user),
+            Origin::Learn { user } => ("learn", user),
+            Origin::File => return f.write_str("file"),
+            Origin::Controller { name } => ("controller", name),
+            Origin::Auto { cause } => ("auto", cause),
+        };
+        if value.is_empty() { f.write_str(kind) } else { write!(f, "{kind}:{value}") }
+    }
+}
+
+impl From<&Origin> for wire::Origin {
+    fn from(o: &Origin) -> Self {
+        match o {
+            Origin::Local { user } => wire::Origin::Local { user: user.as_str().into() },
+            Origin::Ask { user } => wire::Origin::Ask { user: user.as_str().into() },
+            Origin::Learn { user } => wire::Origin::Learn { user: user.as_str().into() },
+            Origin::File => wire::Origin::File,
+            Origin::Controller { name } => wire::Origin::Controller { name: name.as_str().into() },
+            Origin::Auto { cause } => wire::Origin::Auto { cause: cause.as_str().into() },
+        }
+    }
+}
+
+impl From<wire::Origin> for Origin {
+    fn from(o: wire::Origin) -> Self {
+        match o {
+            wire::Origin::Local { user } => Origin::Local { user: kept(user) },
+            wire::Origin::Ask { user } => Origin::Ask { user: kept(user) },
+            wire::Origin::Learn { user } => Origin::Learn { user: kept(user) },
+            wire::Origin::File => Origin::File,
+            wire::Origin::Controller { name } => Origin::Controller { name: kept(name) },
+            wire::Origin::Auto { cause } => Origin::Auto { cause: kept(cause) },
+        }
+    }
 }
 
 /// Seconds since 1970, UTC.
@@ -333,6 +422,7 @@ impl From<&Rules> for wire::Rules {
                     hits_base: r.hits_base,
                     temporary: r.temporary,
                     until: r.until,
+                    origin: (&r.origin).into(),
                 })
                 .collect(),
             exe_ids: r.exe_ids.iter().map(|(e, id)| (e.as_str().into(), *id)).collect(),
@@ -393,6 +483,7 @@ impl From<wire::Rules> for Rules {
                     hits_base: r.hits_base,
                     temporary: r.temporary,
                     until: r.until,
+                    origin: r.origin.into(),
                 })
                 .collect(),
             exe_ids: w.exe_ids.into_iter().map(|(e, id)| (kept(e), id)).collect(),
@@ -769,7 +860,8 @@ impl Rules {
         Some(self.blocklists.remove(i).path)
     }
 
-    /// Inserts a rule at position `at` (clamped). Returns its id.
+    /// Inserts a rule at position `at` (clamped), of origin `local` without
+    /// a user (`set_origin` names it). Returns its id.
     pub fn insert(&mut self, at: usize, action: Action, m: Match, comment: &str) -> Result<u32, String> {
         if action == Action::Ask {
             return Err("ask is only a default action, not a rule action".into());
@@ -788,7 +880,8 @@ impl Rules {
         }
         let id = self.next_id;
         self.next_id += 1;
-        let rule = Rule { id, action, m, comment: comment.to_string(), hits: 0, hits_base: 0, temporary: false, until: None };
+        let rule =
+            Rule { id, action, m, comment: comment.to_string(), hits: 0, hits_base: 0, temporary: false, until: None, origin: Origin::default() };
         self.rules.insert(at.min(self.rules.len()), rule);
         Ok(id)
     }
@@ -804,7 +897,19 @@ impl Rules {
     ///   added: a timed rule must not end it.
     /// - `Place::Bottom` never removes a rule of the other action: the
     ///   older rule decided first and still does.
-    pub fn upsert(&mut self, action: Action, m: Match, comment: &str, time: RuleTime, place: Place, now: u64) -> Result<Upserted, String> {
+    ///
+    /// A rule that is kept keeps its origin; a new one gets `origin`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert(
+        &mut self,
+        action: Action,
+        m: Match,
+        comment: &str,
+        time: RuleTime,
+        place: Place,
+        now: u64,
+        origin: Origin,
+    ) -> Result<Upserted, String> {
         let mut replaced = false;
         if place == Place::Top && time == RuleTime::Always {
             let same: Vec<u32> = self.rules.iter().filter(|r| r.m == m).map(|r| r.id).collect();
@@ -822,6 +927,7 @@ impl Rules {
         }
         let at = if place == Place::Top { 0 } else { usize::MAX };
         let id = self.insert(at, action, m, comment)?;
+        self.set_origin(id, origin);
         if time == RuleTime::Session {
             self.set_temporary(id);
         }
@@ -840,6 +946,12 @@ impl Rules {
     pub fn find_block(&self, target: &BlockTarget) -> Option<&Rule> {
         let m = Match::from(target.clone());
         self.rules.iter().find(|r| r.action == Action::Deny && r.m == m)
+    }
+
+    pub fn set_origin(&mut self, id: u32, origin: Origin) {
+        if let Some(r) = self.rules.iter_mut().find(|r| r.id == id) {
+            r.origin = origin;
+        }
     }
 
     pub fn set_temporary(&mut self, id: u32) {
@@ -1268,28 +1380,56 @@ mod tests {
         let mut r = Rules::default();
         r.insert(0, Action::Allow, other.clone(), "").unwrap();
         // Session rule, then a timed one like it: the time wins, on top.
-        let a = r.upsert(Action::Deny, m(), "", RuleTime::Session, Place::Top, 100).unwrap();
+        let a = r.upsert(Action::Deny, m(), "", RuleTime::Session, Place::Top, 100, Origin::default()).unwrap();
         assert!(matches!(a, Upserted::Added(_)));
-        let b = r.upsert(Action::Deny, m(), "", RuleTime::Hour, Place::Top, 100).unwrap();
+        let b = r.upsert(Action::Deny, m(), "", RuleTime::Hour, Place::Top, 100, Origin::default()).unwrap();
         assert!(matches!(b, Upserted::Replaced(_)));
         assert_eq!((r.rules.len(), r.rules[0].until, r.rules[0].temporary), (2, Some(3700), false));
         // Always replaces it, and an allow always replaces a deny too.
-        r.upsert(Action::Deny, m(), "", RuleTime::Always, Place::Top, 100).unwrap();
+        r.upsert(Action::Deny, m(), "", RuleTime::Always, Place::Top, 100, Origin::default()).unwrap();
         assert_eq!((r.rules.len(), r.rules[0].until), (2, None));
-        r.upsert(Action::Allow, m(), "", RuleTime::Always, Place::Top, 100).unwrap();
+        r.upsert(Action::Allow, m(), "", RuleTime::Always, Place::Top, 100, Origin::default()).unwrap();
         assert_eq!((r.rules.len(), r.rules[0].action), (2, Action::Allow));
         // A timed rule does not end one without an end.
-        let k = r.upsert(Action::Allow, m(), "", RuleTime::Day, Place::Top, 100).unwrap();
+        let k = r.upsert(Action::Allow, m(), "", RuleTime::Day, Place::Top, 100, Origin::default()).unwrap();
         assert!(!k.added());
         assert_eq!((r.rules.len(), r.rules[0].until), (2, None));
         // Learning: at the end, a rule like an older one is kept.
-        assert!(!r.upsert(Action::Allow, other.clone(), "", RuleTime::Always, Place::Bottom, 100).unwrap().added());
+        assert!(!r.upsert(Action::Allow, other.clone(), "", RuleTime::Always, Place::Bottom, 100, Origin::default()).unwrap().added());
         let p80 = Match { ports: Some((80, 80)), ..Match::default() };
-        r.upsert(Action::Allow, p80.clone(), "", RuleTime::Always, Place::Bottom, 100).unwrap();
+        r.upsert(Action::Allow, p80.clone(), "", RuleTime::Always, Place::Bottom, 100, Origin::default()).unwrap();
         assert_eq!(r.rules.last().unwrap().m, p80);
         // At the end, the other action's rule stays: it decided first.
-        r.upsert(Action::Deny, p80.clone(), "", RuleTime::Always, Place::Bottom, 100).unwrap();
+        r.upsert(Action::Deny, p80.clone(), "", RuleTime::Always, Place::Bottom, 100, Origin::default()).unwrap();
         assert_eq!(r.rules.iter().filter(|x| x.m == p80).count(), 2);
+    }
+
+    #[test]
+    fn origins_read_their_text_and_a_kept_rule_keeps_its_origin() {
+        let all = [
+            (Origin::default(), "local"),
+            (Origin::Local { user: "j".into() }, "local:j"),
+            (Origin::Ask { user: "1000".into() }, "ask:1000"),
+            (Origin::Learn { user: "j".into() }, "learn:j"),
+            (Origin::File, "file"),
+            (Origin::Controller { name: "admin:laptop".into() }, "controller:admin:laptop"),
+            (Origin::Auto { cause: "timer".into() }, "auto:timer"),
+        ];
+        for (o, text) in all {
+            assert_eq!(o.to_string(), text);
+            assert_eq!(Origin::parse(text), Ok(o.clone()), "{text}");
+            assert_eq!(Origin::from(wire::Origin::from(&o)), o, "wire");
+        }
+        assert!(Origin::parse("file:x").is_err());
+        assert!(Origin::parse("remote:j").unwrap_err().contains("use local, ask"));
+        assert!(Origin::parse("local:a\u{202e}b").unwrap_err().contains("control or format"));
+        let m = Match { ports: Some((22, 22)), ..Match::default() };
+        let mut r = Rules::default();
+        let ask = Origin::Ask { user: "j".into() };
+        r.upsert(Action::Allow, m.clone(), "", RuleTime::Always, Place::Top, 100, ask.clone()).unwrap();
+        let k = r.upsert(Action::Allow, m, "", RuleTime::Day, Place::Top, 100, Origin::Local { user: "root".into() }).unwrap();
+        assert!(!k.added());
+        assert_eq!(r.rules[0].origin, ask);
     }
 
     #[test]

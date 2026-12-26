@@ -1,8 +1,8 @@
 //! Lines between a UI and `sockowld` on the local socket.
 //!
 //! Each line is one JSON object. A UI sends first a [`ToDaemonV1::Hello`],
-//! then [`ToDaemonV1::Request`]s. The daemon sends snapshots ([`SnapshotV1`])
-//! and the other messages to the UI. These structs are only the wire
+//! then [`ToDaemonV1::Request`]s. The daemon sends snapshots ([`SnapshotV2`])
+//! and the other messages to the UI ([`ToClientV2`]). These structs are only the wire
 //! format; each side converts them to its own types after it reads a line.
 //!
 //! Every string in these structs is a [`RawStr`]: it can come from a
@@ -15,7 +15,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::SystemTime;
 
 use crate::RawStr;
-use crate::version::Versioned;
+use crate::version::{Upcast, Versioned};
 
 /// One line from a UI to the daemon. The first must be `Hello`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -216,7 +216,7 @@ pub struct FlowKey {
     pub _pad: [u8; 2],
 }
 
-/// One line from the daemon to a UI.
+/// One line from the daemon to a UI, with a [`SnapshotV1`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ToClientV1 {
     /// First line after the client's hello.
@@ -245,7 +245,58 @@ impl Versioned for ToClientV1 {
     const TYPE: &'static str = "sockowl/local/to-client";
     const VERSION: u16 = 1;
 }
-crate::versions!(ToClientV1);
+
+/// One line from the daemon to a UI. Version 2: the snapshot is a
+/// [`SnapshotV2`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ToClientV2 {
+    /// First line after the client's hello.
+    Hello(DaemonHello),
+    /// The connection ends: wrong version or not allowed.
+    Error(RawStr),
+    Snapshot(Box<SnapshotV2>),
+    Packets(Vec<RawPacket>),
+    /// Result of this client's request.
+    Reply(Reply),
+    /// A problem while running, for every client.
+    Status(RawStr),
+    /// A program bound a port that other hosts can reach.
+    Listener(NewListener),
+    /// A rate, new-country or new-device alert.
+    Alert(RawStr),
+    /// New DNS log entries, oldest first.
+    Dns(Vec<DnsEntry>),
+    /// New connection log events, oldest first.
+    Log(Vec<LogEventV1>),
+    /// Traffic per program and destination for some days.
+    Usage(UsageV1),
+}
+
+impl Versioned for ToClientV2 {
+    const TYPE: &'static str = "sockowl/local/to-client";
+    const VERSION: u16 = 2;
+}
+
+impl Upcast for ToClientV1 {
+    type Next = ToClientV2;
+    fn upcast(self) -> ToClientV2 {
+        use ToClientV2 as N;
+        match self {
+            ToClientV1::Hello(h) => N::Hello(h),
+            ToClientV1::Error(e) => N::Error(e),
+            ToClientV1::Snapshot(s) => N::Snapshot(Box::new(s.upcast())),
+            ToClientV1::Packets(p) => N::Packets(p),
+            ToClientV1::Reply(r) => N::Reply(r),
+            ToClientV1::Status(s) => N::Status(s),
+            ToClientV1::Listener(l) => N::Listener(l),
+            ToClientV1::Alert(a) => N::Alert(a),
+            ToClientV1::Dns(d) => N::Dns(d),
+            ToClientV1::Log(l) => N::Log(l),
+            ToClientV1::Usage(u) => N::Usage(u),
+        }
+    }
+}
+crate::versions!(ToClientV1 => ToClientV2);
 
 /// The daemon's first line.
 ///
@@ -493,13 +544,14 @@ fn decode_base64(text: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Everything a UI shows, taken after each change.
+/// Everything a UI shows, taken after each change. Its rules have no
+/// origin.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SnapshotV1 {
     pub collector: Collector,
     pub names: Names,
-    pub rules: Rules,
+    pub rules: RulesV1,
     /// Open questions, oldest first.
     pub questions: Vec<Prompt>,
     pub capture: Option<CaptureInfo>,
@@ -511,7 +563,42 @@ impl Versioned for SnapshotV1 {
     const TYPE: &'static str = "sockowl/local/snapshot";
     const VERSION: u16 = 1;
 }
-crate::versions!(SnapshotV1);
+
+/// Everything a UI shows, taken after each change. Version 2: each rule
+/// has its [`Origin`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotV2 {
+    pub collector: Collector,
+    pub names: Names,
+    pub rules: Rules,
+    /// Open questions, oldest first.
+    pub questions: Vec<Prompt>,
+    pub capture: Option<CaptureInfo>,
+    /// Devices on the LANs, by interface and address.
+    pub devices: Vec<Device>,
+}
+
+impl Versioned for SnapshotV2 {
+    const TYPE: &'static str = "sockowl/local/snapshot";
+    const VERSION: u16 = 2;
+}
+
+/// A rule of version 1 was made by a local user that is not known.
+impl Upcast for SnapshotV1 {
+    type Next = SnapshotV2;
+    fn upcast(self) -> SnapshotV2 {
+        SnapshotV2 {
+            collector: self.collector,
+            names: self.names,
+            rules: self.rules.into(),
+            questions: self.questions,
+            capture: self.capture,
+            devices: self.devices,
+        }
+    }
+}
+crate::versions!(SnapshotV1 => SnapshotV2);
 
 /// The traffic: flows and interfaces with their rates.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -686,6 +773,97 @@ pub struct Rule {
     pub temporary: bool,
     /// Unix seconds when the rule ends.
     pub until: Option<u64>,
+    pub origin: Origin,
+}
+
+/// Who made a rule.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum Origin {
+    /// A user of a UI on the host: rule menu, block key, `AddRules`.
+    /// Empty user: not known (a rule of an older sockowl).
+    Local { user: RawStr },
+    /// The user who answered a question.
+    Ask { user: RawStr },
+    /// The user who added suggestions of learning mode.
+    Learn { user: RawStr },
+    /// An edit of the rules file outside sockowl.
+    File,
+    /// A controller, by its name.
+    Controller { name: RawStr },
+    /// sockowl itself, for example the end of a timed rule.
+    Auto { cause: RawStr },
+}
+
+/// The rules of [`SnapshotV1`]: [`Rules`] without the origin of each rule.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RulesV1 {
+    pub rules: Vec<RuleV1>,
+    /// Number of each exe path in the kernel's rule table.
+    pub exe_ids: BTreeMap<RawStr, u32>,
+    pub next_exe_id: u32,
+    pub next_id: u32,
+    pub default: Action,
+    pub hosts: Vec<HostBlock>,
+    pub blocklists: Vec<Blocklist>,
+    /// Name of the loaded profile.
+    pub profile: RawStr,
+    pub alerts: AlertConfig,
+    pub limits: Vec<BandwidthLimit>,
+    pub profiles_dir: RawStr,
+}
+
+/// One rule of [`RulesV1`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuleV1 {
+    pub id: u32,
+    pub action: Action,
+    pub m: Match,
+    pub comment: RawStr,
+    pub hits: u64,
+    pub hits_base: u64,
+    pub temporary: bool,
+    /// Unix seconds when the rule ends.
+    pub until: Option<u64>,
+}
+
+impl From<RulesV1> for Rules {
+    fn from(r: RulesV1) -> Self {
+        Rules {
+            rules: r.rules.into_iter().map(Into::into).collect(),
+            exe_ids: r.exe_ids,
+            next_exe_id: r.next_exe_id,
+            next_id: r.next_id,
+            default: r.default,
+            hosts: r.hosts,
+            blocklists: r.blocklists,
+            profile: r.profile,
+            alerts: r.alerts,
+            limits: r.limits,
+            profiles_dir: r.profiles_dir,
+        }
+    }
+}
+
+/// Origin `Local` with an empty user: version 1 did not say who.
+impl From<RuleV1> for Rule {
+    fn from(r: RuleV1) -> Self {
+        Rule {
+            id: r.id,
+            action: r.action,
+            m: r.m,
+            comment: r.comment,
+            hits: r.hits,
+            hits_base: r.hits_base,
+            temporary: r.temporary,
+            until: r.until,
+            origin: Origin::Local {
+                user: RawStr::default(),
+            },
+        }
+    }
 }
 
 /// A blocked hostname pattern.
@@ -800,6 +978,7 @@ pub struct Device {
 mod tests {
     use super::*;
     use crate::golden::{Json, decodes, encodes, every_version_has_a_file};
+    use crate::version::ToCurrent;
 
     fn hellos() -> Vec<HelloV1> {
         vec![
@@ -987,10 +1166,10 @@ mod tests {
         all
     }
 
-    /// A snapshot that sets every field, with large numbers, and one that
-    /// is empty. The matches have no wildcard arm: a new variant does not
-    /// compile until it has a sample here.
-    fn snapshots() -> Vec<SnapshotV1> {
+    /// The samples of the version 1 file, as the current version: a
+    /// snapshot that sets every field, with large numbers, and one that is
+    /// empty. Their rule has the origin of an upcast rule.
+    fn snapshots_v1() -> Vec<SnapshotV2> {
         let ip: IpAddr = "192.0.2.1".parse().unwrap();
         let v6: IpAddr = "2001:db8::1".parse().unwrap();
         let mut addr = [0; 16];
@@ -1055,7 +1234,7 @@ mod tests {
             host_source: "tls".into(),
             trusted_host: Some("www.example.com".into()),
         };
-        let full = SnapshotV1 {
+        let full = SnapshotV2 {
             collector: Collector {
                 flows: vec![flow],
                 ifaces: BTreeMap::from([(
@@ -1094,6 +1273,9 @@ mod tests {
                     hits_base: u64::MAX - 1,
                     temporary: true,
                     until: Some(u64::MAX),
+                    origin: Origin::Local {
+                        user: RawStr::default(),
+                    },
                 }],
                 exe_ids: BTreeMap::from([("/usr/bin/curl".into(), u32::MAX)]),
                 next_exe_id: u32::MAX,
@@ -1176,7 +1358,7 @@ mod tests {
                 other_ips: vec!["192.0.2.8".parse().unwrap()],
             }],
         };
-        let empty = SnapshotV1 {
+        let empty = SnapshotV2 {
             collector: Collector {
                 flows: vec![],
                 ifaces: BTreeMap::new(),
@@ -1233,39 +1415,87 @@ mod tests {
         vec![full, empty]
     }
 
+    /// The samples of the current version: those of version 1, with one
+    /// rule of each origin. The match has no wildcard arm: a new origin
+    /// does not compile until it has a sample here.
+    fn snapshots() -> Vec<SnapshotV2> {
+        let mut all = snapshots_v1();
+        let origins = [
+            Origin::Local {
+                user: "root".into(),
+            },
+            Origin::Ask {
+                user: "ünïcode \"quoted\"".into(),
+            },
+            Origin::Learn {
+                user: "alice".into(),
+            },
+            Origin::File,
+            Origin::Controller {
+                name: "admin-laptop".into(),
+            },
+            Origin::Auto {
+                cause: "timer".into(),
+            },
+        ];
+        let rules = &mut all[0].rules.rules;
+        let first = rules.remove(0);
+        for (i, origin) in origins.into_iter().enumerate() {
+            match origin {
+                Origin::Local { .. }
+                | Origin::Ask { .. }
+                | Origin::Learn { .. }
+                | Origin::File
+                | Origin::Controller { .. }
+                | Origin::Auto { .. } => {}
+            }
+            rules.push(Rule {
+                id: u32::MAX - i as u32,
+                origin,
+                ..first.clone()
+            });
+        }
+        all
+    }
+
     /// One line of each kind, in the order of the golden file. The match
     /// has no wildcard arm: a new kind does not compile until it has a
     /// sample here.
-    fn to_clients() -> Vec<ToClientV1> {
+    fn to_clients() -> Vec<ToClientV2> {
+        to_clients_with(snapshots().remove(0))
+    }
+
+    /// The lines of [`to_clients`] with this snapshot.
+    fn to_clients_with(snapshot: SnapshotV2) -> Vec<ToClientV2> {
         let all = vec![
-            ToClientV1::Hello(DaemonHello {
+            ToClientV2::Hello(DaemonHello {
                 version: u32::MAX,
                 interval_ms: u64::MAX,
                 warnings: vec!["rules file: line 3".into()],
             }),
-            ToClientV1::Error("protocol 14 not supported".into()),
-            ToClientV1::Snapshot(Box::new(snapshots().remove(0))),
-            ToClientV1::Packets(vec![RawPacket {
+            ToClientV2::Error("protocol 14 not supported".into()),
+            ToClientV2::Snapshot(Box::new(snapshot)),
+            ToClientV2::Packets(vec![RawPacket {
                 time: SystemTime::UNIX_EPOCH + std::time::Duration::new(1_700_000_000, 999_999_999),
                 ifindex: u32::MAX,
                 egress: true,
                 orig_len: u32::MAX,
                 data: Bytes(vec![0, 1, 2, 0xfe, 0xff]),
             }]),
-            ToClientV1::Reply(Reply {
+            ToClientV2::Reply(Reply {
                 req: requests().pop().unwrap(),
                 msg: "added 2 rules".into(),
             }),
-            ToClientV1::Status("capture stopped".into()),
-            ToClientV1::Listener(NewListener {
+            ToClientV2::Status("capture stopped".into()),
+            ToClientV2::Listener(NewListener {
                 proto: 6,
                 addr: "[2001:db8::1]:65535".parse().unwrap(),
                 pid: u32::MAX,
                 comm: "python3".into(),
                 exe: "/usr/bin/python3.14".into(),
             }),
-            ToClientV1::Alert("curl sends 12.5 MB/s".into()),
-            ToClientV1::Dns(vec![DnsEntry {
+            ToClientV2::Alert("curl sends 12.5 MB/s".into()),
+            ToClientV2::Dns(vec![DnsEntry {
                 time: u64::MAX,
                 program: "firefox".into(),
                 pid: Some(u32::MAX),
@@ -1276,22 +1506,22 @@ mod tests {
                 answers: vec!["2001:db8::1".into(), "cdn.example.net".into()],
                 blocked: true,
             }]),
-            ToClientV1::Log(vec![log_events().remove(0)]),
-            ToClientV1::Usage(usages().remove(0)),
+            ToClientV2::Log(vec![log_events().remove(0)]),
+            ToClientV2::Usage(usages().remove(0)),
         ];
         for m in &all {
             match m {
-                ToClientV1::Hello(_)
-                | ToClientV1::Error(_)
-                | ToClientV1::Snapshot(_)
-                | ToClientV1::Packets(_)
-                | ToClientV1::Reply(_)
-                | ToClientV1::Status(_)
-                | ToClientV1::Listener(_)
-                | ToClientV1::Alert(_)
-                | ToClientV1::Dns(_)
-                | ToClientV1::Log(_)
-                | ToClientV1::Usage(_) => {}
+                ToClientV2::Hello(_)
+                | ToClientV2::Error(_)
+                | ToClientV2::Snapshot(_)
+                | ToClientV2::Packets(_)
+                | ToClientV2::Reply(_)
+                | ToClientV2::Status(_)
+                | ToClientV2::Listener(_)
+                | ToClientV2::Alert(_)
+                | ToClientV2::Dns(_)
+                | ToClientV2::Log(_)
+                | ToClientV2::Usage(_) => {}
             }
         }
         all
@@ -1393,8 +1623,8 @@ mod tests {
     fn every_local_version_has_a_file() {
         every_version_has_a_file::<Json>(HelloV1::TYPE, HelloV1::VERSION).unwrap();
         every_version_has_a_file::<Json>(RequestV1::TYPE, RequestV1::VERSION).unwrap();
-        every_version_has_a_file::<Json>(SnapshotV1::TYPE, SnapshotV1::VERSION).unwrap();
-        every_version_has_a_file::<Json>(ToClientV1::TYPE, ToClientV1::VERSION).unwrap();
+        every_version_has_a_file::<Json>(SnapshotV2::TYPE, SnapshotV2::VERSION).unwrap();
+        every_version_has_a_file::<Json>(ToClientV2::TYPE, ToClientV2::VERSION).unwrap();
         every_version_has_a_file::<Json>(LogEventV1::TYPE, LogEventV1::VERSION).unwrap();
         every_version_has_a_file::<Json>(UsageV1::TYPE, UsageV1::VERSION).unwrap();
     }
@@ -1403,8 +1633,10 @@ mod tests {
     fn local_files_decode() {
         decodes::<Json, HelloV1, _>(&hellos()).unwrap();
         decodes::<Json, RequestV1, _>(&requests()).unwrap();
-        decodes::<Json, SnapshotV1, _>(&snapshots()).unwrap();
-        decodes::<Json, ToClientV1, _>(&to_clients()).unwrap();
+        decodes::<Json, SnapshotV1, _>(&snapshots_v1()).unwrap();
+        decodes::<Json, SnapshotV2, _>(&snapshots()).unwrap();
+        decodes::<Json, ToClientV1, _>(&to_clients_with(snapshots_v1().remove(0))).unwrap();
+        decodes::<Json, ToClientV2, _>(&to_clients()).unwrap();
         decodes::<Json, LogEventV1, _>(&log_events()).unwrap();
         decodes::<Json, UsageV1, _>(&usages()).unwrap();
     }
@@ -1491,9 +1723,9 @@ mod tests {
             r#"{"Hello":{"version":16,"interval_ms":500,"warnings":[],"host":"x"}}"#,
             r#"{"Hello":{"version":16}}"#,
         ] {
-            let msg: ToClientV1 = serde_json::from_str(line).unwrap();
+            let msg: ToClientV2 = serde_json::from_str(line).unwrap();
             assert!(
-                matches!(msg, ToClientV1::Hello(h) if h.version == 16),
+                matches!(msg, ToClientV2::Hello(h) if h.version == 16),
                 "{line}"
             );
         }
@@ -1512,10 +1744,56 @@ mod tests {
             r#"{"Usage":{"today":"2026-12-26","days":[{"day":"2026-12-26","programs":[{"name":"a","up":1,"down":2,"x":1}],"dests":[]}]}}"#,
         ] {
             assert!(
-                serde_json::from_str::<ToClientV1>(line).is_err(),
+                serde_json::from_str::<ToClientV2>(line).is_err(),
                 "accepted {line}"
             );
         }
+    }
+
+    #[test]
+    fn a_version_1_rule_becomes_local_without_a_user() {
+        let line =
+            std::fs::read_to_string(crate::golden::path::<Json>(SnapshotV1::TYPE, 1)).unwrap();
+        let old: SnapshotV1 = serde_json::from_str(line.lines().next().unwrap()).unwrap();
+        let rules = old.to_current().rules.rules;
+        assert_eq!(rules.len(), 1);
+        assert_eq!(
+            rules[0].origin,
+            Origin::Local {
+                user: RawStr::default()
+            }
+        );
+    }
+
+    #[test]
+    fn origins_refuse_unknown_fields_and_variants() {
+        for (line, ok) in [
+            (r#"{"Local":{"user":"j"}}"#, true),
+            (r#""File""#, true),
+            (r#"{"Controller":{"name":"hq"}}"#, true),
+            (r#"{"Local":{"user":"j","x":1}}"#, false),
+            (r#"{"Local":{}}"#, false),
+            (r#""Local""#, false),
+            (r#""Remote""#, false),
+            (r#"{"Auto":{"reason":"timer"}}"#, false),
+        ] {
+            assert_eq!(serde_json::from_str::<Origin>(line).is_ok(), ok, "{line}");
+        }
+        let rule = |origin: &str| {
+            format!(
+                r#"{{"id":1,"action":"Deny","m":{{"net":null,"proto":null,"ports":null,"exe":null,"dir":null}},"comment":"","hits":0,"hits_base":0,"temporary":false,"until":null{origin}}}"#
+            )
+        };
+        assert!(serde_json::from_str::<Rule>(&rule(r#","origin":"File""#)).is_ok());
+        assert!(
+            serde_json::from_str::<Rule>(&rule("")).is_err(),
+            "origin is required in version 2"
+        );
+        assert!(serde_json::from_str::<RuleV1>(&rule("")).is_ok());
+        assert!(
+            serde_json::from_str::<RuleV1>(&rule(r#","origin":"File""#)).is_err(),
+            "version 1 has no origin"
+        );
     }
 
     #[test]
@@ -1529,7 +1807,7 @@ mod tests {
             r#"{"Usage":{"today":"2026-12-26","days":[{"day":"2026-12-26","programs":[{"name":"a","up":-1,"down":2}],"dests":[]}]}}"#,
         ] {
             assert!(
-                serde_json::from_str::<ToClientV1>(line).is_err(),
+                serde_json::from_str::<ToClientV2>(line).is_err(),
                 "accepted {line}"
             );
         }

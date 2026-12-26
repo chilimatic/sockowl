@@ -402,6 +402,26 @@ network code. They ship together as release 2.
 - Proto and versions: new field in the rule wire struct: `sockowl/local/snapshot`
   v2 with an upcaster from v1 (origin `local`).
 - Risks: none beyond the rules file format.
+- As built: `rules::Origin` with the six variants. The user is the name
+  of the socket peer's uid (SO_PEERCRED, looked up in `/etc/passwd` once
+  per connection), or the uid as a number if it has no name; in local
+  mode the effective user of the UI. `AddRules` on top is `local:<user>`,
+  at the end (`Place::Bottom`, used only by learning mode) it is
+  `learn:<user>`, so the request did not change. `ToggleBlock` is
+  `local:<user>`, `Answer` with a rule `ask:<user>`. A rule that
+  `upsert` keeps keeps its origin. In `rules.toml` the field is text:
+  `local`, `local:j`, `ask:j`, `learn:j`, `file`, `controller:<name>`,
+  `auto:<cause>`; `s` always writes it. "File load" keeps the origin
+  from the file, and a rule without one is `local` with an empty user
+  (shown as `local`), as the acceptance asks. Nothing sets `File`,
+  `Controller` or `Auto` yet: `file` is for the ledger's detection of an
+  edit outside sockowl (the origin of that ledger entry, not of a rule
+  that sockowl itself wrote or loaded), the other two for the fleet steps.
+  Wire: enum `Origin` in `sockowl_proto::local`, `sockowl/local/snapshot`
+  v2 and, because a `to-client` line carries the snapshot,
+  `sockowl/local/to-client` v2, each with an upcaster from v1 (origin
+  `Local` with an empty user); the v1 files stay. `proto::VERSION` 17.
+  The Rules tab shows an Origin column.
 
 ### S09 – Ask ids with boot nonce, content-bound answers and removals
 

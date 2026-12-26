@@ -59,15 +59,16 @@ const REMOTE_POLL: Duration = Duration::from_millis(50);
 
 /// Where the UI's data comes from.
 enum Backend {
-    Local { engine: Box<Engine>, out: Vec<ToClient> },
+    /// `user`: who runs local mode, for the origin of new rules.
+    Local { engine: Box<Engine>, out: Vec<ToClient>, user: String },
     Remote(Remote),
 }
 
 impl Backend {
     fn send(&mut self, req: Request) -> anyhow::Result<()> {
         match self {
-            Backend::Local { engine, out } => {
-                out.extend(engine.request(req));
+            Backend::Local { engine, out, user } => {
+                out.extend(engine.request(req, user));
                 Ok(())
             }
             Backend::Remote(r) => r.send(req),
@@ -77,7 +78,7 @@ impl Backend {
     /// Messages ready now. Local mode does the monitor's due work here.
     fn poll(&mut self) -> anyhow::Result<Vec<ToClient>> {
         match self {
-            Backend::Local { engine, out } => {
+            Backend::Local { engine, out, .. } => {
                 let mut msgs = std::mem::take(out);
                 msgs.extend(engine.step(Instant::now()));
                 Ok(msgs)
@@ -89,7 +90,7 @@ impl Backend {
     /// Longest wait for a key before the next poll.
     fn wait(&self) -> Duration {
         match self {
-            Backend::Local { engine, out } if out.is_empty() => engine.wait(),
+            Backend::Local { engine, out, .. } if out.is_empty() => engine.wait(),
             Backend::Local { .. } => Duration::ZERO,
             Backend::Remote(_) => REMOTE_POLL,
         }
@@ -122,7 +123,9 @@ pub fn run() -> anyhow::Result<()> {
         let engine = Box::new(Engine::new(mon, args.monitor.interval()));
         let snapshot = engine.mon.snapshot();
         let interval = engine.interval();
-        return run_tui(Backend::Local { engine, out: Vec::new() }, snapshot, interval, errors.join("; "), &args);
+        // SAFETY: geteuid has no preconditions.
+        let user = crate::procmap::user_name(unsafe { libc::geteuid() });
+        return run_tui(Backend::Local { engine, out: Vec::new(), user }, snapshot, interval, errors.join("; "), &args);
     }
     remote_flags(&args)?;
     let m = &args.monitor;

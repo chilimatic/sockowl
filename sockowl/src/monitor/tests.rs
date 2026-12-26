@@ -4,6 +4,13 @@ use crate::{
     client::Client,
 };
 
+impl<K: Kernel> Monitor<K> {
+    /// A request of root's UI.
+    fn request(&mut self, req: Request) -> String {
+        self.request_as(req, "root")
+    }
+}
+
 /// One key action of a UI, as the TUI loop runs it.
 fn act(m: &mut Monitor<Fake>, app: &mut App, action: Action) {
     let mut client = Client::new(m.snapshot(), app);
@@ -511,11 +518,12 @@ fn profiles_replace_the_file_rules_and_keep_temporary_ones() {
     std::fs::create_dir_all(dir.join("profiles")).unwrap();
     let base = dir.join("rules.toml");
     std::fs::write(&base, "[[rule]]\naction = \"deny\"\nport = 25\n\n[[host]]\nname = \"ads.example\"\n").unwrap();
-    std::fs::write(dir.join("profiles/home.toml"), "default = \"deny\"\n\n[[rule]]\naction = \"allow\"\nport = 443\n").unwrap();
+    std::fs::write(dir.join("profiles/home.toml"), "default = \"deny\"\n\n[[rule]]\naction = \"allow\"\nport = 443\norigin = \"ask:alice\"\n").unwrap();
     std::fs::write(dir.join("profiles/broken.toml"), "[[rule]]\naction = \"maybe\"\n").unwrap();
     let (mut m, _) = monitor();
     let a = Args { rules: Some(base.clone()), ..args(1000, 30) };
     assert!(m.load_rules_file(&a).unwrap().unwrap().starts_with("1 rules from"));
+    assert_eq!(m.rules.rules[0].origin, rules::Origin::default(), "a rule without origin is local");
     m.request(Request::ToggleBlock(rules::BlockTarget::Port(IPPROTO_TCP, 9)));
     m.rules.set_temporary(m.rules.rules[0].id);
     // A session rule like a rule of the profile, and a timed rule.
@@ -528,6 +536,8 @@ fn profiles_replace_the_file_rules_and_keep_temporary_ones() {
     assert!(msg.ends_with(", 1 timed rules of before removed, 1 session rules like file rules removed"), "{msg}");
     let shown: Vec<String> = m.rules.rules.iter().map(|r| r.to_string()).collect();
     assert_eq!(shown, ["deny tcp port 9", "allow port 443"], "temporary rule stays on top");
+    let origins: Vec<String> = m.rules.rules.iter().map(|r| r.origin.to_string()).collect();
+    assert_eq!(origins, ["local:root", "ask:alice"], "the block key's user, the file's origin");
     assert_eq!((m.rules.default, m.rules.hosts.len(), m.rules.profile.as_str()), (rules::Action::Deny, 0, "home"));
     assert_eq!(std::fs::read_to_string(dir.join("profile")).unwrap(), "home\n");
     assert_eq!(m.rules_path, dir.join("profiles/home.toml"), "s saves into the profile");
@@ -543,6 +553,28 @@ fn profiles_replace_the_file_rules_and_keep_temporary_ones() {
     assert_eq!(crate::client::list_profiles(&dir.join("profiles")), ["default", "broken", "home"]);
     rulefile::TRUST_OWN_FILES.with(|t| t.set(false));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn each_request_names_its_user_in_the_rule_origin() {
+    let (mut m, _) = monitor();
+    let port = |p| rules::Match { ports: Some((p, p)), ..Default::default() };
+    let add = |p, place| Request::AddRules {
+        action: rules::Action::Allow,
+        rules: vec![(port(p), String::new())],
+        time: crate::proto::RuleTime::Always,
+        place,
+    };
+    m.request_as(Request::ToggleBlock(BlockTarget::Port(IPPROTO_TCP, 25)), "j");
+    m.request_as(add(443, crate::proto::Place::Top), "1001");
+    m.request_as(add(80, crate::proto::Place::Bottom), "alice");
+    let got: Vec<(String, String)> = m.rules.rules.iter().map(|r| (r.to_string(), r.origin.to_string())).collect();
+    let want = [("allow port 443", "local:1001"), ("deny tcp port 25", "local:j"), ("allow port 80", "learn:alice")];
+    assert_eq!(got, want.map(|(a, b)| (a.to_string(), b.to_string())));
+    // The snapshot carries it to the UIs; the rules file saves it.
+    let snap = m.snapshot();
+    assert_eq!(snap.rules.rules[2].origin, rules::Origin::Learn { user: "alice".into() });
+    assert!(rulefile::render(&m.rules).contains("\norigin = \"learn:alice\"\n"));
 }
 
 #[test]
@@ -782,6 +814,7 @@ fn ask_answers_once_or_by_rule() {
     assert!(m.asks.pending.is_empty(), "{}", app.status);
     let r = &m.rules.rules[0];
     assert_eq!((r.action, r.temporary, r.m.ports), (rules::Action::Deny, true, Some((80, 80))));
+    assert_eq!(r.origin, rules::Origin::Ask { user: "root".into() }, "the user who answered");
     assert_eq!(m.probe.table.len(), 1, "rule in the kernel");
     assert!(!rulefile::render(&m.rules).contains("[[rule]]"), "temporary rules are not saved");
 
@@ -860,7 +893,7 @@ fn snapshot_and_requests_survive_json() {
     f.state = "ESTAB";
     f.host = Some("example.com".into());
     f.host_source = "tls";
-    m.toggle_block(BlockTarget::Exe("/usr/bin/curl".into()));
+    m.toggle_block(BlockTarget::Exe("/usr/bin/curl".into()), "root");
     let k = sockowl_common::ConnKey::from_flow(&key(50001));
     m.probe.asks.push_back(sockowl_common::AskEvent { key: k, tgid: std::process::id(), _pad: 0 });
     m.poll_asks(t0);
@@ -932,7 +965,7 @@ fn engine_orders_messages_and_ticks_on_time() {
             .collect::<Vec<_>>()
     };
     let req = Request::ToggleBlock(BlockTarget::Port(6, 25));
-    let out = e.request(req.clone());
+    let out = e.request(req.clone(), "root");
     assert_eq!(kinds(&out), ["snapshot", "reply"]);
     match &out[1] {
         ToClient::Reply { req: r, msg } => assert_eq!((r, msg.starts_with("blocked")), (&req, true), "{msg}"),
@@ -991,7 +1024,7 @@ fn failed_rule_edit_leaves_nothing_behind() {
     assert_eq!(m.rules.default, rules::Action::Allow, "and the default too");
     assert!(m.probe.table.is_empty());
     // The next change does not carry the failed edit into the kernel.
-    m.toggle_block(BlockTarget::Port(17, 53));
+    m.toggle_block(BlockTarget::Port(17, 53), "root");
     assert_eq!((m.rules.rules.len(), m.probe.default), (1, sockowl_common::ACTION_ALLOW));
 }
 

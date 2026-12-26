@@ -26,13 +26,21 @@ pub(super) fn draw_rules(f: &mut Frame, app: &mut App, rules: &Rules, area: Rect
                 Cell::from(action_label(r, now)),
                 Cell::from(r.m.to_string()),
                 Cell::from(r.comment.clone()),
+                Cell::from(crate::text::sanitize(&r.origin.to_string())),
                 Cell::from(Line::from(r.hits.to_string()).right_aligned()),
             ])
             .style(Style::new().fg(color))
         }),
-        [Constraint::Length(4), Constraint::Length(14), Constraint::Fill(2), Constraint::Fill(1), Constraint::Length(12)],
+        [
+            Constraint::Length(4),
+            Constraint::Length(14),
+            Constraint::Fill(2),
+            Constraint::Fill(1),
+            Constraint::Length(16),
+            Constraint::Length(12),
+        ],
     )
-    .header(header_row(&["#", "Action", "Match", "Comment", "Hits"]));
+    .header(header_row(&["#", "Action", "Match", "Comment", "Origin", "Hits"]));
     render_table(f, app, table, &ids, area);
 }
 
@@ -121,7 +129,8 @@ mod tests {
         k.remote_addr[..4].copy_from_slice(&[1, 1, 1, 1]);
         c.ingest([(k, FlowStats { tx_bytes: 5, ..Default::default() })], 1.0);
         let mut rules = Rules::default();
-        rules.block(BlockTarget::host("1.1.1.1".parse().unwrap())).unwrap();
+        let id = rules.block(BlockTarget::host("1.1.1.1".parse().unwrap())).unwrap();
+        rules.set_origin(id, crate::rules::Origin::Ask { user: "j".into() });
         rules.rules[0].hits = 42;
         let mut app = App { show_graph: false, ..App::default() };
         let mut term = Terminal::new(TestBackend::new(120, 12)).unwrap();
@@ -168,5 +177,6 @@ mod tests {
         let s = screen(&term);
         println!("{s}");
         assert!(s.contains("deny") && s.contains("host 1.1.1.1") && s.contains("42"));
+        assert!(s.contains("Origin") && s.contains("ask:j"), "{s}");
     }
 }

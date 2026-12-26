@@ -168,7 +168,8 @@ impl Outbox {
 
 enum Incoming {
     Joined { id: u64, out: Arc<Outbox>, light: bool },
-    Request { id: u64, req: Request },
+    /// `user`: the user name of the client's socket peer (SO_PEERCRED).
+    Request { id: u64, req: Request, user: Arc<str> },
     Left(u64),
 }
 
@@ -318,9 +319,9 @@ fn serve(engine: &mut Engine, rx: &Receiver<Incoming>, warnings: &[String]) -> a
                     welcome(&out, light, &hello, engine.mon.snapshot(), &backlog);
                     clients.insert(id, Client { out, light });
                 }
-                Ok(Incoming::Request { id, req }) => {
+                Ok(Incoming::Request { id, req, user }) => {
                     changed = true;
-                    for m in engine.request_quiet(req) {
+                    for m in engine.request_quiet(req, &user) {
                         let to = matches!(m, ToClient::Reply { .. }).then_some(id);
                         send(&mut clients, to, &m);
                     }
@@ -550,7 +551,8 @@ fn client(stream: UnixStream, id: u64, gid: Option<u32>, tx: &SyncSender<Incomin
         refuse(&stream, "too many clients");
         bail!("refused: too many clients");
     }
-    let result = session(stream, id, tx);
+    let user: Arc<str> = crate::procmap::user_name(cred.uid).into();
+    let result = session(stream, id, tx, &user);
     count.fetch_sub(1, Ordering::SeqCst);
     let _ = tx.send(Incoming::Left(id));
     result
@@ -560,7 +562,7 @@ fn light_may_send(req: &Request) -> bool {
     matches!(req, Request::Answer { .. } | Request::SaveRules)
 }
 
-fn session(stream: UnixStream, id: u64, tx: &SyncSender<Incoming>) -> anyhow::Result<()> {
+fn session(stream: UnixStream, id: u64, tx: &SyncSender<Incoming>, user: &Arc<str>) -> anyhow::Result<()> {
     let mut lines = BufReader::new(stream.try_clone()?);
     stream.set_read_timeout(Some(HELLO_TIMEOUT))?;
     let light = match read_request(&mut lines)? {
@@ -584,7 +586,7 @@ fn session(stream: UnixStream, id: u64, tx: &SyncSender<Incoming>) -> anyhow::Re
             // A light client (the notifier) answers questions and saves the
             // rules of an "always" answer; nothing else.
             ToDaemon::Request(req) if light && !light_may_send(&req) => bail!("request not allowed for a light client"),
-            ToDaemon::Request(req) => tx.send(Incoming::Request { id, req })?,
+            ToDaemon::Request(req) => tx.send(Incoming::Request { id, req, user: user.clone() })?,
             ToDaemon::Hello { .. } => bail!("second hello"),
         }
     }

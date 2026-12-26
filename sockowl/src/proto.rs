@@ -20,7 +20,7 @@ use crate::{
 /// lines a UI sends and the snapshots it gets are the wire structs of
 /// `sockowl_proto::local`; their golden files fail when one changes
 /// without a new version.
-pub const VERSION: u32 = 16;
+pub const VERSION: u32 = 17;
 
 pub use crate::rules::{Place, RuleTime};
 
@@ -61,7 +61,7 @@ pub enum ToDaemon {
 }
 
 /// One line from the monitor to a UI. On the socket it is a
-/// `wire::ToClientV1`.
+/// `wire::ToClientV2`.
 #[derive(Clone)]
 pub enum ToClient {
     /// First line after the client's hello.
@@ -169,7 +169,7 @@ pub struct DestId {
 }
 
 /// Everything a UI shows, taken after each change. On the wire it is a
-/// `wire::SnapshotV1`.
+/// `wire::SnapshotV2`.
 #[derive(Clone)]
 pub struct Snapshot {
     pub collector: Collector,
@@ -414,9 +414,9 @@ pub(crate) fn kept(r: sockowl_proto::RawStr) -> String {
     String::from_utf8(r.into_bytes()).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
-impl From<&ToClient> for wire::ToClientV1 {
+impl From<&ToClient> for wire::ToClientV2 {
     fn from(m: &ToClient) -> Self {
-        use wire::ToClientV1 as W;
+        use wire::ToClientV2 as W;
         match m {
             ToClient::Hello { version, interval_ms, warnings } => W::Hello(wire::DaemonHello {
                 version: *version,
@@ -441,9 +441,9 @@ impl From<&ToClient> for wire::ToClientV1 {
     }
 }
 
-impl From<wire::ToClientV1> for ToClient {
-    fn from(w: wire::ToClientV1) -> Self {
-        use wire::ToClientV1 as W;
+impl From<wire::ToClientV2> for ToClient {
+    fn from(w: wire::ToClientV2) -> Self {
+        use wire::ToClientV2 as W;
         match w {
             W::Hello(h) => ToClient::Hello { version: h.version, interval_ms: h.interval_ms, warnings: h.warnings.into_iter().map(kept).collect() },
             W::Error(e) => ToClient::Error(kept(e)),
@@ -465,19 +465,19 @@ impl From<wire::ToClientV1> for ToClient {
 /// Written from a reference, like the snapshot inside it.
 impl serde::Serialize for ToClient {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        wire::ToClientV1::from(self).serialize(s)
+        wire::ToClientV2::from(self).serialize(s)
     }
 }
 
 impl<'de> serde::Deserialize<'de> for ToClient {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        wire::ToClientV1::deserialize(d).map(Into::into)
+        wire::ToClientV2::deserialize(d).map(Into::into)
     }
 }
 
-impl From<&Snapshot> for wire::SnapshotV1 {
+impl From<&Snapshot> for wire::SnapshotV2 {
     fn from(s: &Snapshot) -> Self {
-        wire::SnapshotV1 {
+        wire::SnapshotV2 {
             collector: (&s.collector).into(),
             names: (&s.names).into(),
             rules: (&s.rules).into(),
@@ -488,8 +488,8 @@ impl From<&Snapshot> for wire::SnapshotV1 {
     }
 }
 
-impl From<wire::SnapshotV1> for Snapshot {
-    fn from(w: wire::SnapshotV1) -> Self {
+impl From<wire::SnapshotV2> for Snapshot {
+    fn from(w: wire::SnapshotV2) -> Self {
         Snapshot {
             collector: w.collector.into(),
             names: w.names.into(),
@@ -501,17 +501,17 @@ impl From<wire::SnapshotV1> for Snapshot {
     }
 }
 
-/// On the wire a snapshot is a `wire::SnapshotV1`. Written from a
+/// On the wire a snapshot is a `wire::SnapshotV2`. Written from a
 /// reference: a snapshot is large and goes out after each change.
 impl serde::Serialize for Snapshot {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        wire::SnapshotV1::from(self).serialize(s)
+        wire::SnapshotV2::from(self).serialize(s)
     }
 }
 
 impl<'de> serde::Deserialize<'de> for Snapshot {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        wire::SnapshotV1::deserialize(d).map(Into::into)
+        wire::SnapshotV2::deserialize(d).map(Into::into)
     }
 }
 
@@ -582,8 +582,8 @@ mod tests {
 
     const GOLDEN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../sockowl-proto/testdata/sockowl/local");
 
-    fn golden(name: &str) -> Vec<String> {
-        let path = format!("{GOLDEN}/{name}/v1.jsonl");
+    fn golden(name: &str, version: u16) -> Vec<String> {
+        let path = format!("{GOLDEN}/{name}/v{version}.jsonl");
         std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}")).lines().map(String::from).collect()
     }
 
@@ -685,7 +685,7 @@ mod tests {
     /// `ToClient::Reply` carries it with the same bytes.
     #[test]
     fn requests_keep_their_bytes() {
-        let file = golden("request");
+        let file = golden("request", 1);
         let all = samples();
         assert_eq!(all.len(), file.len(), "one sample per line of the golden file");
         for (r, want) in all.into_iter().zip(&file) {
@@ -697,7 +697,7 @@ mod tests {
 
     #[test]
     fn hellos_keep_their_bytes() {
-        let file = golden("hello");
+        let file = golden("hello", 1);
         let hellos = [ToDaemon::Hello { version: 14, light: false }, ToDaemon::Hello { version: u32::MAX, light: true }];
         assert_eq!(hellos.len(), file.len());
         for (h, want) in hellos.into_iter().zip(&file) {
@@ -721,12 +721,12 @@ mod tests {
         let log_event = <<wire::LogEventV1 as ToCurrent>::Current as Versioned>::VERSION;
         let usage = <<wire::UsageV1 as ToCurrent>::Current as Versioned>::VERSION;
         let now = (VERSION, request, hello, snapshot, to_client, log_event, usage);
-        assert_eq!(now, (16, 1, 1, 1, 1, 1, 1), "a wire type version changed: raise proto::VERSION, then update this table");
+        assert_eq!(now, (17, 1, 1, 2, 2, 1, 1), "a wire type version changed: raise proto::VERSION, then update this table");
     }
 
     #[test]
     fn golden_requests_convert_both_ways() {
-        for l in golden("request") {
+        for l in golden("request", 1) {
             let w: wire::RequestV1 = serde_json::from_str(&l).unwrap();
             let back = wire::RequestV1::from(Request::from(w.clone()));
             assert_eq!(back, w, "{l}");
@@ -741,14 +741,14 @@ mod tests {
     /// `Instant` on this side) may change.
     #[test]
     fn golden_snapshots_convert_both_ways() {
-        let norm = |mut w: wire::SnapshotV1| {
+        let norm = |mut w: wire::SnapshotV2| {
             w.collector.counted.sort_unstable();
             w.questions.iter_mut().for_each(|q| q.since = 0);
             w
         };
-        for l in golden("snapshot") {
-            let w: wire::SnapshotV1 = serde_json::from_str(&l).unwrap();
-            let back = wire::SnapshotV1::from(&Snapshot::from(w.clone()));
+        for l in golden("snapshot", 2) {
+            let w: wire::SnapshotV2 = serde_json::from_str(&l).unwrap();
+            let back = wire::SnapshotV2::from(&Snapshot::from(w.clone()));
             assert_eq!(norm(back), norm(w), "{l}");
         }
     }
@@ -759,23 +759,23 @@ mod tests {
     /// its time as text (`connlog::Entry`), which ends in the year 9999.
     #[test]
     fn golden_to_client_lines_convert_both_ways() {
-        let norm = |w: wire::ToClientV1| match w {
-            wire::ToClientV1::Snapshot(mut s) => {
+        let norm = |w: wire::ToClientV2| match w {
+            wire::ToClientV2::Snapshot(mut s) => {
                 s.collector.counted.sort_unstable();
                 s.questions.iter_mut().for_each(|q| q.since = 0);
-                wire::ToClientV1::Snapshot(s)
+                wire::ToClientV2::Snapshot(s)
             }
-            wire::ToClientV1::Log(mut l) => {
+            wire::ToClientV2::Log(mut l) => {
                 l.iter_mut().filter(|e| e.time > 253_402_300_799).for_each(|e| e.time = 0);
-                wire::ToClientV1::Log(l)
+                wire::ToClientV2::Log(l)
             }
             other => other,
         };
-        let file = golden("to-client");
+        let file = golden("to-client", 2);
         assert_eq!(file.len(), 11, "one line of each kind");
         for l in file {
-            let w: wire::ToClientV1 = serde_json::from_str(&l).unwrap();
-            let back = wire::ToClientV1::from(&ToClient::from(w.clone()));
+            let w: wire::ToClientV2 = serde_json::from_str(&l).unwrap();
+            let back = wire::ToClientV2::from(&ToClient::from(w.clone()));
             assert_eq!(norm(back), norm(w), "{l}");
         }
     }

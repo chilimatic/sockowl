@@ -46,10 +46,11 @@ impl<K: Kernel> Engine<K> {
         t
     }
 
-    /// Carries out a request. The messages are, in order: new packets, a
-    /// snapshot for every client, the reply for the asking client.
-    pub(crate) fn request(&mut self, req: Request) -> Vec<ToClient> {
-        let mut out = self.request_quiet(req);
+    /// Carries out a request of `user`. The messages are, in order: new
+    /// packets, a snapshot for every client, the reply for the asking
+    /// client.
+    pub(crate) fn request(&mut self, req: Request, user: &str) -> Vec<ToClient> {
+        let mut out = self.request_quiet(req, user);
         let reply = out.pop();
         out.push(self.snapshot());
         out.extend(reply);
@@ -58,8 +59,8 @@ impl<K: Kernel> Engine<K> {
 
     /// Like `request`, without the snapshot: sockowld sends one snapshot
     /// for a batch of requests. In order: new packets, the reply.
-    pub(crate) fn request_quiet(&mut self, req: Request) -> Vec<ToClient> {
-        let msg = self.mon.request(req.clone());
+    pub(crate) fn request_quiet(&mut self, req: Request, user: &str) -> Vec<ToClient> {
+        let msg = self.mon.request_as(req.clone(), user);
         let mut out = self.packets();
         out.push(ToClient::Reply { req, msg });
         out
