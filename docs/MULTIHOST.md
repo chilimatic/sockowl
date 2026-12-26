@@ -178,7 +178,7 @@ member:
 
 - name and kind (`host`, `hub`, `user`)
 - Noise public key and Ed25519 public key
-- role: `view` or `control`
+- role: `view`, `control` or `forwarder` (an aggregator, phase 3b)
 - binding: a fingerprint of the machine (see below)
 - valid until
 
@@ -362,6 +362,90 @@ code and animation:
 - It forwards write requests from a `control` member to the target host.
   The host checks the role again; it does not trust the hub for that.
 
+## Phase 3b – Site aggregators: one point of entry
+
+Machines in one network (a site: an office, a rack, a home network) do not
+each connect to the hub. They connect to one aggregator in their own
+network. The aggregator keeps one connection to the hub.
+
+```
+ site-a (LAN)                         your machine
+ web1 --+
+ web2 --+--> aggregator-a  ==one Noise connection==>  sockowl-hub
+ db1  --+
+```
+
+### The aggregator forwards, it does not read
+
+There are two ways to build an aggregator:
+
+- A: it decrypts the host data, merges it and encrypts it again. Then it
+  can read and fake everything, so it must be fully trusted and becomes a
+  prime target.
+- B: it forwards the hosts' encrypted sessions without the keys. It cannot
+  read or change anything. It can only drop or delay messages, and the hub
+  sees that.
+
+Choose B. The aggregator gives one point of entry, but no new trust.
+
+How B works:
+
+- Each host has its own Noise session with the hub, as in phase 1. The
+  session runs inside the aggregator's connection on its own channel
+  number. The aggregator sees only the channel number and the padded size
+  of each message.
+- Outer layer: aggregator to hub, Noise, authenticated with the
+  aggregator's key. Inner layer: host to hub, Noise, authenticated with
+  the host's key. The overhead is about 20 bytes per message.
+- Rule changes from a `control` member go from the hub to the host inside
+  the host's own session. The aggregator cannot add or change requests.
+- Each inner session has sequence numbers and a heartbeat every second.
+  When the aggregator drops, holds back or reorders messages, the hub
+  creates a red problem for that host.
+
+### The aggregator in the manifest
+
+- New role `forwarder`. The manifest lists for each aggregator the hosts
+  it may forward, and for each host the aggregator it uses.
+- A host connects only to the aggregator the manifest names for it. The
+  hub accepts an inner session only on the aggregator the manifest names
+  for that host.
+- Adding an aggregator or moving a host to another one is a manifest
+  change that gives rights, so it needs the admin signature and the
+  confirmation of every member.
+- A `forwarder` has no `view` or `control` rights. It gets no data and
+  sends no requests.
+- An aggregator registers like a host (token, code comparison, binding).
+
+### Network rules this allows
+
+- Hosts need no internet access. They can be limited to their local
+  network, with one allowed address: the aggregator.
+- The hub accepts connections only from the aggregators' addresses
+  (`IPAddressAllow` in the hub unit) and from hosts that have no
+  aggregator.
+- sockowl adds implicit rules for these connections, shown in the Rules
+  tab, so it never blocks its own traffic.
+
+### When an aggregator fails
+
+- Aggregator offline: all its hosts show red with the cause
+  `via aggregator-a offline`. The Problems list shows one grouped problem,
+  not one problem per host.
+- One entry point per site is also one point of failure per site. A site
+  can have a second aggregator. The manifest lists both, in order. A host
+  switches to the second one when the first does not answer for 10 s, and
+  the switch is shown as a yellow problem.
+- A host on the second aggregator stays there until a person moves it
+  back, or until the second one fails. It does not move back and forth.
+
+### In the fleet graph
+
+- An aggregator is a node. Its hosts are grouped around it.
+- The aggregator's link to the hub is one thick line. The host links to
+  the aggregator are thin lines.
+- Enter on the aggregator collapses or expands its group.
+
 ## Phase 4 – Anomaly detection without AI
 
 Plain statistics first. They are cheap, explainable and run offline. Each
@@ -520,6 +604,7 @@ can be attacked with text alone:
 | 1b manifest, control, registration | 1 | large |
 | 3 hub with SQLite | 1b | medium |
 | 2 multi-host UI and fleet graph | 3 | large |
+| 3b site aggregators | 3 | medium |
 | 4 statistical anomalies | 3 | medium |
 | 5 AI triage | 4 | small to medium |
 
@@ -538,6 +623,8 @@ the hub.
   way.
 - Not every machine has a TPM. Both binding levels (`tpm` and `file`)
   are supported, and the level is shown per member.
+- Sites get aggregators that forward the hosts' encrypted sessions
+  without reading them, so each site has one point of entry (phase 3b).
 - An offline host is shown red and stays in the fleet. Removing it is a
   manual, signed admin action. The same holds for every other trust
   problem (expired membership, invalid signature, changed binding): it is

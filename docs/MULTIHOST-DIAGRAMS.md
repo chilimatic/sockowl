@@ -1,6 +1,7 @@
 # Diagrams for the many-hosts plan
 
-Diagrams for [MULTIHOST.md](MULTIHOST.md). Status: plan only. GitHub renders
+Diagrams for [MULTIHOST.md](MULTIHOST.md), including the site aggregators
+of phase 3b. Status: plan only. GitHub renders
 the Mermaid blocks; other viewers show the source.
 
 ## Hierarchy
@@ -28,6 +29,35 @@ flowchart TD
     M -->|names| V
     M -->|records| B1
     M -->|records| B2
+```
+
+### Site topology with aggregators
+
+One point of entry per site. Thick lines: one outer Noise connection per
+aggregator. Inside it, each host keeps its own inner session with the hub.
+
+```mermaid
+flowchart LR
+    subgraph SA["site-a (LAN, no internet for hosts)"]
+        W1["web1"] --> AA["aggregator-a<br/>role forwarder"]
+        W2["web2"] --> AA
+        DB1["db1"] --> AA
+        AB["aggregator-a2<br/>standby"]
+        W1 -.->|failover| AB
+    end
+    subgraph SB["site-b (home)"]
+        NAS["nas"] --> AG["aggregator-b"]
+        PI["pi"] --> AG
+    end
+    subgraph YOU["your machine"]
+        HUB["sockowl-hub<br/>accepts aggregator addresses only"]
+        UI["sockowl UI"]
+        HUB --> UI
+    end
+    LAP["laptop<br/>no aggregator"] --> HUB
+    AA ==> HUB
+    AB -.-> HUB
+    AG ==> HUB
 ```
 
 ### Process and privilege hierarchy on one host
@@ -147,6 +177,34 @@ sequenceDiagram
         Hub->>UI: merged view
     end
     Note over Relay,Hub: no data for 10 s: host shown red, offline
+```
+
+### Nested sessions through an aggregator
+
+The aggregator carries the inner sessions without their keys.
+
+```mermaid
+sequenceDiagram
+    participant H as host web1
+    participant A as aggregator-a (forwarder)
+    participant Hub as sockowl-hub
+
+    A->>Hub: outer Noise handshake (aggregator key)
+    Hub->>Hub: aggregator in manifest with role forwarder?
+    H->>A: connect (LAN only)
+    A->>A: web1 listed for this aggregator?
+    A->>Hub: open channel 7 for web1
+    H->>Hub: inner Noise handshake on channel 7 (host key)
+    Hub->>Hub: web1 uses aggregator-a in manifest?
+    loop every second
+        H->>Hub: snapshot, encrypted end to end, sequence n
+        Note over A: sees channel 7 and padded size only
+    end
+    Hub->>H: signed rule change, inside the inner session
+    alt aggregator drops or holds back messages
+        Hub->>Hub: sequence gap or missing heartbeat
+        Note over Hub: red problem for web1, cause via aggregator-a
+    end
 ```
 
 ### A rule change from a control machine
