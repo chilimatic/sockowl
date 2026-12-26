@@ -515,8 +515,9 @@ Expired. Right after a restore the caller also computes `DRIFT` and
 `PENDING_CHANGE` again, because the removal cleared them. The role changes only in Active, and only by a
 manifest change: `add-controller` gives a member in Active the
 controller role, and taking the role away again turns a controller in
-Active back into a member with `drop-controller` (see "Taking the
-controller role away"). Flags and liveness stay.
+Active back into a member with `drop-controller`, which only the
+controller itself can do (see "Taking the controller role away"). Flags
+and liveness stay.
 
 ### Transactions: small and local
 
@@ -574,7 +575,8 @@ model check:
    red with "only recovery can continue", and every change except
    recovery is refused.
 2. A member never applies two manifest versions with the same parent.
-3. A removed or dormant key never signs an accepted event.
+3. A removed or dormant key never signs an accepted event. The keys
+   that `drop-controller` removes count as removed.
 4. Every event in a forever stream has `seq = previous + 1` and the
    correct `prev` hash.
 5. The live kernel rule table equals the fold of the host's ledger, except
@@ -1218,6 +1220,7 @@ preconditions and a diff. Who must sign:
 | Remove a controller | all controllers except the target, suspended ones included; the target must be suspended for at least 24 h | only with 2 controllers |
 | Remove the controller whose machine runs the hub | as above; the same change moves the hub | yes (hub move) |
 | A controller removes itself | itself | no |
+| A controller drops its own `control` role (`drop-controller`) | itself; refused if no active controller would be left or its machine runs the hub | no |
 | Rotate the recovery key | all active controllers | no |
 | Fork resolution | see "Ordering and forks" | no |
 | Recovery | recovery key, 72 h time lock, no veto | yes; hosts that do not confirm are left out |
@@ -1251,8 +1254,8 @@ preconditions and a diff. Who must sign:
   rebases every pending proposal onto the new head. The signatures stay
   valid if the preconditions still hold on the new head. If the new head
   changed a member entry that the change reads or changes, the proposal
-  must be signed again. A signature of a removed or dormant signer no
-  longer counts. The chain records each proposal id, so a signed change is
+  must be signed again. A signature of a removed, dropped or dormant
+  signer no longer counts. The chain records each proposal id, so a signed change is
   applied only once. A proposal past its expiry is dropped.
 
 ### Suspending and removing a controller
@@ -1312,43 +1315,33 @@ confirming it:
 
 ### Taking the controller role away
 
-`drop-controller <name>` is the opposite of `add-controller`. The host
-stays a member; only the controller role and that person's controller
-key and data key go:
+A controller can step back to a plain user member with
+`drop-controller`. Only the controller itself can do this; it is the
+opposite of `add-controller`. To take the role from a controller that
+does not agree, remove it (see "Suspending and removing a controller");
+it can then register again as a member.
 
-1. An active controller proposes `drop-controller <name>`. The target may
-   propose it for itself.
-2. The proposal needs the same signatures and waiting time as the removal
-   of a controller (see "Suspending and removing a controller"). The
-   target can object in the same way, unless it proposed the change
-   itself.
-3. A local person on every host confirms with `sockowl fleet approve`.
-4. When the change applies, the word turns from a controller word in
-   Active into a member word in Active (`demote`). The controller key and
-   the data key of that person are revoked; its request key and the
-   host's keys stay. A new epoch starts, as for a controller removal.
-5. The last controller cannot be dropped, the same as it cannot be
-   removed.
-
-What an attacker cannot do with this design:
-
-- With a stolen request key: only narrowing writes, in the controller's
-  name, rate limited and logged. Not widen access, not add a member, not
-  change the manifest. Fix: remove the controller's key (suspend, then
-  remove, or the controller replaces its keys).
-- With a stolen controller key file: nothing without the passphrase. With
-  both: everything that one controller can do. It can suspend one
-  controller (the target can object), remove ordinary members (restorable
-  for 24 h), send all writes. All other active controllers must still sign
-  changes that give rights.
-- With one taken-over controller: it cannot add a controller, a member or
-  a forwarder alone. It cannot remove a controller alone, also not with 2
-  controllers. A suspension is shown at once and can be met with an
-  objection.
-- With one taken-over host: it cannot sign for other machines, it cannot
-  give itself `control`, and it can only delay additions of controllers
-  and forwarders until a controller removes it.
-- With the taken-over hub machine: see "Who can read the data".
+- Who signs: the controller itself, with its controller key, while it
+  may sign (Active and not frozen). No other signature and no local
+  person are needed, the same as a controller that removes itself.
+- Refused if afterwards no active controller is left (dormant controllers
+  do not count), and refused while the controller's machine runs the hub:
+  move the hub first.
+- What changes: the member entry loses `control`, and its state word
+  turns from a controller word in Active into a member word in Active
+  (`demote`). Flags and liveness stay.
+- Keys: its controller key, request key and data key go on the list of
+  removed keys at once and for good. The member's own registration keys
+  stay. Its signatures on pending proposals no longer count.
+- A new epoch starts, as for a controller removal, so it cannot read
+  later ledger copies.
+- Expiry: the new member gets the expiry date of a member without
+  `control` (90 days from the change) and is checked against it at once.
+- Version skew: the change also goes out in the frozen minimal format
+  (`sockowl/remove/v1`) with the three removed key ids, so a host that
+  cannot decode the new manifest version still stops accepting them.
+- A drop is not the tool for a lost or stolen key: use a removal, a
+  self-removal or recovery.
 
 ### Manual actions
 
@@ -1443,12 +1436,13 @@ decrypts all host data, stores it, runs the analytics and serves the UIs.
 - Ledger copies on controllers (phase 1b): the hub sends each active
   controller a copy of the ledger, encrypted with the epoch key.
   - Each change of the set of controllers that may read starts a new
-    epoch: a controller is added, removed, becomes dormant or is
-    reactivated. The hub makes a new random epoch key.
+    epoch: a controller is added, removed or dropped, becomes dormant or
+    is reactivated. The hub makes a new random epoch key.
   - The epoch key is encrypted with HPKE for each active controller's
     data key and stored with the copy. The data key is a separate X25519
     key, never the Noise key.
-  - A removed or dormant controller never gets the key of a later epoch.
+  - A removed, dropped or dormant controller never gets the key of a
+    later epoch.
     Even with old copies, it cannot read anything written after it left.
     An old controller that comes back after it was compromised gets new
     keys first (see "Liveness and dormancy").
