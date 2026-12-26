@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 pub mod limits;
+pub mod local;
 pub mod version;
 
 #[cfg(test)]
