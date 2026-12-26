@@ -297,7 +297,10 @@ impl Usage {
     /// since the last update. After midnight the update also holds the
     /// day before, with its last counts.
     pub fn update(&mut self, now: Instant, today: &str) -> Option<UsageUpdate> {
-        if !self.unsent || self.sent.is_some_and(|t| now.duration_since(t) < SEND_EVERY) {
+        // A new day is sent even without traffic, so the UIs move Today
+        // to Yesterday at midnight.
+        let new_day = !self.sent_day.is_empty() && today != self.sent_day;
+        if !(self.unsent || new_day) || self.sent.is_some_and(|t| now.duration_since(t) < SEND_EVERY) {
             return None;
         }
         self.unsent = false;
@@ -311,6 +314,10 @@ impl Usage {
     /// interfaces (empty: all but loopback), so traffic that passes a
     /// bridge, a veth and the uplink counts once.
     pub fn count(&mut self, flows: &HashMap<FlowKey, Flow>, counted: &HashSet<u32>, day: &str) {
+        // The day the UIs got with their catch-up: a change is sent.
+        if self.sent_day.is_empty() {
+            self.sent_day = day.to_string();
+        }
         let mut seen = HashMap::with_capacity(flows.len());
         for (k, f) in flows {
             let counts = if counted.is_empty() { k.ifindex != LOOPBACK_IFINDEX } else { counted.contains(&k.ifindex) };
@@ -571,6 +578,11 @@ mod tests {
         assert_eq!(u.update(t0 + SEND_EVERY / 2, "2026-11-24"), None, "not due yet");
         let up = u.update(t0 + SEND_EVERY, "2026-11-24").unwrap();
         assert_eq!(up.file.days.keys().collect::<Vec<_>>(), ["2026-11-23", "2026-11-24"], "the day before once more");
+        // Midnight without traffic: the new day is still sent, once.
+        assert_eq!(u.update(t0 + SEND_EVERY * 2, "2026-11-24"), None, "nothing new");
+        let up2 = u.update(t0 + SEND_EVERY * 2, "2026-11-25").expect("the new day");
+        assert_eq!(up2.today, "2026-11-25");
+        assert_eq!(u.update(t0 + SEND_EVERY * 3, "2026-11-25"), None, "sent once");
         let wire = sockowl_proto::local::UsageV1::from(&up);
         assert_eq!(wire.days.len(), 2);
         let back = UsageUpdate::from(wire);

@@ -81,6 +81,15 @@ pub fn addr(family: u8, raw: &[u8; 16], port: u16) -> SocketAddr {
 }
 
 impl Collector {
+    /// Whether the connection log shows flows on `ifindex`: one copy per
+    /// connection, like the usage. A connection that crosses a veth, a
+    /// bridge and the uplink is a flow per interface; only the `counted`
+    /// ones are shown. Loopback has no copies and is always shown. Empty
+    /// `counted`: all interfaces.
+    pub fn logged(&self, ifindex: u32) -> bool {
+        self.counted.is_empty() || ifindex == LOOPBACK_IFINDEX || self.counted.contains(&ifindex)
+    }
+
     pub fn new(expire_ticks: u32) -> Self {
         Collector {
             flows: HashMap::new(),
@@ -444,6 +453,16 @@ pub(crate) fn from_conn_key(w: wire::ConnKey) -> ConnKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_log_shows_one_copy_per_connection() {
+        let mut c = Collector::new(30);
+        assert!(c.logged(7) && c.logged(LOOPBACK_IFINDEX), "no counted interfaces: all");
+        c.counted = HashSet::from([2]);
+        assert!(c.logged(2), "the uplink");
+        assert!(!c.logged(7), "a veth or bridge copy");
+        assert!(c.logged(LOOPBACK_IFINDEX), "loopback has no copies");
+    }
 
     #[test]
     fn kernel_owned_flows_need_no_proc_scan() {

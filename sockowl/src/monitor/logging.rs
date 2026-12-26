@@ -133,10 +133,14 @@ impl<K: Kernel> Monitor<K> {
         let closed: Vec<_> = self.log_done.keys().filter(|k| !flows.contains_key(*k)).copied().collect();
         for k in closed {
             if let Some(e) = self.log_done.remove(&k) {
-                events.push((None, Entry { time: time.clone(), event: "closed".into(), ..e }));
+                events.push((Some(k), Entry { time: time.clone(), event: "closed".into(), ..e }));
             }
         }
-        self.log_dropped.0 += self.queue_log(events.into_iter().map(|(_, e)| e));
+        // The UIs get one copy of a connection that crosses several
+        // interfaces; the file is deduplicated per program and destination.
+        let c = &self.collector;
+        let shown: Vec<_> = events.into_iter().filter(|(k, _)| k.is_none_or(|k| c.logged(k.ifindex))).map(|(_, e)| e).collect();
+        self.log_dropped.0 += self.queue_log(shown);
         let (dropped, said) = self.log_dropped;
         if dropped > 0 && said.is_none_or(|t| now.duration_since(t) >= crate::connlog::DROP_REPORT) {
             self.log_dropped = (0, Some(now));
