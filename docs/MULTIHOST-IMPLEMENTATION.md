@@ -735,7 +735,8 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   `ledger/<host>`, and the rule set is the fold of it.
 - Branch: `feature/host-ledger`. Depends on: S08, S20. Size: L.
 - Touches: new `sockowl/src/ledger.rs`, `sockowl/src/ledgerkey.rs`,
-  `dist/sockowld-fleet.conf`; `sockowl/src/monitor/ruleset.rs`,
+  `dist/sockowld-fleet.conf`; `sockowl/src/fleet_cli.rs` (drop-in and
+  restart at `fleet init`); `sockowl/src/monitor/ruleset.rs`,
   `sockowl/src/rulefile.rs`, `sockowl/src/profile.rs`,
   `sockowl/src/learn.rs`, `sockowl/src/monitor/asks.rs`,
   `sockowl-proto/src/ledger.rs` (new).
@@ -753,27 +754,37 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     before the flip.
   - Host ledger key (`sockowl/src/ledgerkey.rs`, new): `sockowld` makes
     32 random bytes the first time it opens an empty ledger on a fleet
-    host (genesis hosts from S15 and joined hosts from S27 alike) and
-    seals them with
+    host (genesis hosts from S15 and joined hosts from S27 alike). TPM2
+    check by `sockowld` itself: `/sys/class/tpm/tpm0/tpm_version_major`
+    is `2` and `/dev/tpmrm0` exists. Seal with
     `systemd-creds encrypt --name=sockowl-ledger --with-key=host+tpm2 --tpm2-pcrs= - /etc/sockowl/fleet/ledger.cred`
-    (root 0600) when `systemd-creds has-tpm2` reports a usable TPM2, else
-    with `--with-key=host`; never `auto`, and the UI shows which one.
-  - `dist/sockowld-fleet.conf`: the drop-in that `fleet init` and
-    `fleet join` install for `sockowld`: `PrivateDevices=no`,
-    `DevicePolicy=closed`, `DeviceAllow=/dev/tpmrm0 rw`,
-    `ExecStartPre=+/usr/bin/systemd-creds setup`. Live check on a host
-    with a TPM2: the credential header says `host+tpm2`. At each start it runs
+    (root 0600) on a TPM2 host, `--with-key=host` otherwise; never
+    `auto`, no fallback from `host+tpm2` to `host`, and the UI shows the
+    source. It never makes a new key while the ledger directory holds
+    data.
+  - At each start `sockowld` runs
     `systemd-creds decrypt --name=sockowl-ledger /etc/sockowl/fleet/ledger.cred -`
     and reads the key from the pipe into `mlock`ed memory that is zeroed
     on drop. No `LoadCredentialEncrypted=` in the unit, so a bad
-    credential never stops `sockowld`. It never makes a new key while
-    the ledger directory holds data.
+    credential never stops `sockowld`.
+  - `dist/sockowld-fleet.conf`: the drop-in for `sockowld` on fleet
+    hosts: `PrivateDevices=no`, `DevicePolicy=closed`,
+    `DeviceAllow=/dev/tpmrm0 rw`,
+    `ExecStartPre=-+/usr/bin/systemd-creds setup` (the `-` keeps
+    `sockowld` starting when the step fails). `fleet init` (S15) and
+    `fleet join` (S27) write it, run `systemctl daemon-reload`, restart
+    `sockowld`, and only then ask it to open the fleet stores, so the
+    first key is made inside the fleet sandbox.
   - A ledger that cannot be opened is a red problem; `sockowld` keeps
     running as a local firewall (kernel table, `rules.toml`, ask mode,
-    UI) and refuses fleet writes. Without systemd-creds (systemd < 250)
+    UI) and refuses fleet writes. Without `systemd-creds` (systemd < 250)
     the fleet part does not start.
-  - On a fleet host `rules.toml` is written from the fold with mode
-    0600.
+  - On a fleet host `rules.toml`, the profile files and the
+    active-profile file are written with mode 0600.
+  - Live checks: on a TPM2 host the first `fleet init` or `fleet join`
+    gives a `host+tpm2` credential; with the TPM hidden the key is not
+    made and a red problem shows; with `systemd-creds setup` failing,
+    `sockowld` still starts.
   - Revision: counter of non-`auto` entries plus the hash of
     (`rules`, `default`, `limits`) as deterministic CBOR. Profiles count:
     `LoadProfile` raises the counter. Every snapshot carries the
@@ -1115,15 +1126,19 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   - Yearly test and rotation of the recovery key.
   - `fleet apply --file` and `fleet approve --file` for a local person.
   - `fleet leave` is a local request to `sockowld` (uid 0 only). In
-    one step `sockowld` closes the fleet stores, zeroes the ledger key in
-    memory, removes the guard entries and the relay address filter,
-    moves `/var/lib/sockowl/fleet/ledger/` to `ledger.lost-<time>/`,
-    removes `/etc/sockowl/fleet/ledger.cred` and the fleet config. If
-    `sockowld` does not run, the CLI does the same itself while it holds
-    the fjall directory lock. The next `fleet join` starts an empty
-    ledger with a new key. Tests: leave then join after a changed key
-    opens a fresh ledger without a red problem; leave while `sockowld`
-    runs leaves no open handle on `ledger.lost-*`.
+    one step `sockowld` closes every fleet store, zeroes the ledger key
+    in memory, removes the guard entries and the relay address filter,
+    and moves the whole `/var/lib/sockowl/fleet/` to
+    `/var/lib/sockowl/fleet.lost-<time>/`. The CLI then removes
+    `/etc/sockowl/fleet/ledger.cred`, the fleet config and the fleet
+    drop-in, runs `systemctl daemon-reload` and restarts `sockowld` with
+    today's sandbox. If `sockowld` does not run, the CLI does the store
+    part itself while it holds the fjall directory lock. The next
+    `fleet join` is a new membership with new host keys and empty
+    stores. Tests: leave then join after a changed key opens fresh stores
+    without a red problem (ledger, projections, state-statement counter,
+    seen beacons); leave while `sockowld` runs leaves no open handle on
+    `fleet.lost-*`; after leave the unit has no fleet drop-in.
   - Hub move by a manifest change with up to 3 hub addresses.
 - Tests and acceptance: a veto stops recovery; without veto it applies
   after 72 h on confirmed hosts; unconfirmed hosts are left out;

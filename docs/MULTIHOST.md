@@ -286,26 +286,34 @@ log file format.
   case is the red problem below, never a silent new start.
 - A host starts without a person, so the key uses no passphrase. It is
   sealed with
-  `systemd-creds encrypt --name=sockowl-ledger --with-key=host+tpm2 --tpm2-pcrs=`
+  `systemd-creds encrypt --name=sockowl-ledger --with-key=<source> --tpm2-pcrs=`
   into `/etc/sockowl/fleet/ledger.cred` (root 0600). `--name` is fixed, so
   the name inside the credential always matches when it is opened.
   `--tpm2-pcrs=` (empty) binds the credential to the TPM itself and to no
   PCR, so a firmware, Secure Boot `db`/`dbx` or boot loader update does
-  not lock the key. With a TPM2 the credential needs both the TPM and the
-  host secret `/var/lib/systemd/credential.secret`; without a TPM only
-  the host secret (root 0600). `sockowld` picks the key source
-  explicitly, never `auto`: `--with-key=host+tpm2` when
-  `systemd-creds has-tpm2` reports a usable TPM2, else `--with-key=host`,
-  and it shows which one was used. So a hidden TPM never turns silently
-  into a host-only key.
-- The `sockowld` sandbox allows this on fleet hosts: the fleet drop-in
-  (`/etc/systemd/system/sockowld.service.d/fleet.conf`, written by
-  `fleet init` or `fleet join` as root) sets `PrivateDevices=no`,
-  `DevicePolicy=closed` and `DeviceAllow=/dev/tpmrm0 rw`, so only the TPM
-  resource manager is reachable, and
-  `ExecStartPre=+/usr/bin/systemd-creds setup`, which makes the host
-  secret outside the sandbox if it does not exist yet. A machine without
-  a fleet has no drop-in and keeps today's sandbox.
+  not lock the key.
+- The source is chosen explicitly, never `auto`. `sockowld` checks for a
+  TPM2 itself, without a systemd verb that differs between versions:
+  `/sys/class/tpm/tpm0/tpm_version_major` is `2` and `/dev/tpmrm0`
+  exists. Then it uses `host+tpm2`: the credential needs both the TPM and
+  the host secret `/var/lib/systemd/credential.secret`. Without a TPM2 it
+  uses `host`: only the host secret (root 0600). If a TPM2 is found but
+  sealing with it fails, the key is not made and the fleet part shows a
+  red problem; there is no fallback to `host`. The UI shows which source
+  a host uses.
+- The `sockowld` sandbox allows this on fleet hosts. The fleet drop-in
+  `/etc/systemd/system/sockowld.service.d/fleet.conf` sets
+  `PrivateDevices=no`, `DevicePolicy=closed` and
+  `DeviceAllow=/dev/tpmrm0 rw`, so only the TPM resource manager is
+  reachable, and `ExecStartPre=-+/usr/bin/systemd-creds setup`, which
+  makes the host secret outside the sandbox if it does not exist yet.
+  The `-` lets `sockowld` start even when this step fails; the missing
+  key is then a red problem, not a host without a firewall.
+- Order at `fleet init` and `fleet join` (CLI, as root): write the
+  drop-in, `systemctl daemon-reload`, restart `sockowld`, and only then
+  ask `sockowld` to open the fleet stores. So the first key is always
+  made inside the fleet sandbox and sees the TPM. A machine without a
+  fleet has no drop-in and keeps today's sandbox.
 - `sockowld` opens the key itself at start with
   `systemd-creds decrypt --name=sockowl-ledger /etc/sockowl/fleet/ledger.cred -`
   and reads it from the pipe into locked memory (`mlock`, zeroed on
@@ -313,7 +321,7 @@ log file format.
   systemd would then refuse to start the whole unit when the credential
   cannot be opened, and the host would lose its firewall UI, ask mode and
   the red problem. A failed decrypt only makes the fleet part degraded.
-  A host without systemd-creds (systemd older than 250) refuses to join
+  A host without `systemd-creds` (systemd older than 250) refuses to join
   a fleet.
 - What this protects: other local users, a copied data directory, a
   backup or image without the host secret, and, with a TPM2, a stolen
@@ -321,8 +329,9 @@ log file format.
   holds the key in memory), and a stolen disk of a host without TPM2 and
   without LUKS, because the host secret is on the same disk. LUKS is
   recommended on hosts without TPM2.
-- The kernel tables and `rules.toml` hold only the current rules, never
-  the history. On a fleet host, `rules.toml` is written from the fold with
+- The kernel tables, `rules.toml` and the rule profiles hold only the
+  current rules, never the history. On a fleet host, `rules.toml`, every
+  profile file and the active-profile file next to it are written with
   mode 0600 (today 0644), so other users cannot read the current rules
   either.
 - A lost or unusable ledger key is a red problem "ledger cannot be
@@ -331,14 +340,18 @@ log file format.
   version that cannot read a credential made by a newer one (for example
   a newer TPM binding). `sockowld` keeps running as a local firewall: it
   keeps its last kernel table and `rules.toml`, ask mode and the UI work,
-  and it refuses fleet writes. The way out is to rejoin: `fleet leave`
-  asks `sockowld` to close the fleet stores and drop the key, then
-  moves the old ledger directory to
-  `/var/lib/sockowl/fleet/ledger.lost-<time>/` and removes
-  `ledger.cred`; the next `fleet join` starts an empty ledger with a new
-  key. The old history stays in the controllers' encrypted copies. A
-  `ledger.lost-*` directory can be deleted by hand; it cannot be read
-  without the old key.
+  and it refuses fleet writes. The way out is to rejoin. `fleet leave`
+  asks `sockowld` to close every fleet store and drop the key, then moves
+  the whole fleet state directory `/var/lib/sockowl/fleet/` (ledger,
+  projections, state-statement counter, seen beacons, all keyed from
+  the ledger key) to `/var/lib/sockowl/fleet.lost-<time>/`, removes
+  `ledger.cred`, the fleet config and the fleet drop-in, runs
+  `systemctl daemon-reload` and restarts `sockowld` with today's sandbox.
+  The next `fleet join` is a new membership with new host keys, so old
+  state statements of the old membership cannot be replayed; it starts
+  with empty stores and a new ledger key. The old history stays in the
+  controllers' encrypted copies. A `fleet.lost-*` directory can be
+  deleted by hand; it cannot be read without the old key.
 - Before a value is used, the key format (stream id, 8-byte `seq`) and
   the CBOR envelope are checked with the strict decoder. A value whose
   tag does not verify is a red problem for that stream.
