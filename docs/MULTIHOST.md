@@ -498,7 +498,7 @@ transition function. An illegal transition is refused, never repaired.
 | Machine | States | Transitions (from: to) |
 |---|---|---|
 | Member | Invited, Pending, Active, Expiring, Expired, Suspended, Removed | Invited: Pending, Removed. Pending: Active, Removed. Active: Expiring, Expired (date passed), Suspended, Removed. Expiring: Active (renewal), Expired, Suspended, Removed. Expired: Active (renewal by all active controllers), Removed. Suspended: Active, Pending (registers again with new keys), Removed. Removed: Active, Expiring, Expired or Suspended (restore within 24 h, by all active controllers, to the state before the removal; a member removed while Invited or Pending joins again). Controllers never take Expiring, Expired or the restore |
-| Controller (on top of Member) | Active, Suspended, Objecting, Dormant | Active: Suspended, Dormant, Objecting (as the suspender, when its target objects), Removed (by its own removal or by recovery). Suspended: Active (after 48 h, or by recovery), Suspended (a further suspension, an equivocation proof, or a frozen member instead of a removal; it stays suspended), Objecting (by its objection), Pending (registers again with new keys), Removed (by others between 24 h and 48 h, by its own removal, or by recovery). Objecting: Active or Removed only by recovery; no end by time. Dormant: Active (reactivation within 180 days, or by recovery), Pending (after 180 days, as a new controller), Removed (also by recovery). Removed: none. For a controller, these transitions replace the Member transitions from Active, Suspended and Removed |
+| Controller (on top of Member) | Active, Suspended, Objecting, Dormant | Active: Suspended, Dormant, Objecting (as the suspender, when its target objects), Removed (by its own removal or by recovery), Member Active (by its own `drop-controller`). Suspended: Active (after 48 h, or by recovery), Suspended (a further suspension, an equivocation proof, or a frozen member instead of a removal; it stays suspended), Objecting (by its objection), Pending (registers again with new keys), Removed (by others between 24 h and 48 h, by its own removal, or by recovery). Objecting: Active or Removed only by recovery; no end by time. Dormant: Active (reactivation within 180 days, or by recovery), Pending (after 180 days, as a new controller), Removed (also by recovery). Removed: none. For a controller, these transitions replace the Member transitions from Active, Suspended and Removed |
 | Liveness | Online, Offline, Sleeping | any to any; never changes membership |
 | Proposal | Draft, Signed, Collecting, Ready, Applied, Rebased, Expired, Refused | Draft: Signed. Signed: Collecting. Collecting: Ready, Rebased, Expired, Refused. Rebased: Collecting, Refused. Ready: Applied, Refused. Applied, Expired, Refused: none |
 | Recovery | Started, Waiting, Vetoed, Applied | Started: Waiting. Waiting: Vetoed, Applied (after 72 h). Vetoed, Applied: none |
@@ -1223,7 +1223,7 @@ preconditions and a diff. Who must sign:
 | Remove a controller | all controllers except the target, suspended ones included; the target must be suspended for at least 24 h | only with 2 controllers |
 | Remove the controller whose machine runs the hub | as above; the same change moves the hub | yes (hub move) |
 | A controller removes itself | itself | no |
-| A controller drops its own `control` role (`drop-controller`) | itself; refused unless another controller may sign (Active, not frozen) and while its machine runs the hub | no |
+| A controller drops its own `control` role (`drop-controller`) | itself; refused unless another controller may sign (Active, not frozen), while its machine runs the hub, and while it is the suspender of a running suspension | only when afterwards one controller may sign |
 | Rotate the recovery key | all active controllers | no |
 | Fork resolution | see "Ordering and forks" | no |
 | Recovery | recovery key, 72 h time lock, no veto | yes; hosts that do not confirm are left out |
@@ -1345,18 +1345,28 @@ does not agree, remove it (see "Suspending and removing a controller");
 it can then register again as a member.
 
 - Who signs: the controller itself, with its controller key, while it
-  may sign (Active and not frozen). No other signature and no local
-  person are needed, the same as a controller that removes itself.
+  may sign (Active and not frozen). No other controller signs. No local
+  person is needed, except when afterwards only one controller may sign:
+  then a local person on every host confirms, the same as a controller
+  removal with 2 controllers, so a stolen key cannot leave one
+  controller in sole control without a person seeing it.
 - Refused unless at least one other controller may sign at that moment
   (Active and not frozen; dormant, suspended and objecting controllers
-  do not count), and refused while the controller's machine runs the
-  hub: move the hub first.
-- What changes: the member entry loses `control`, and its state word
-  turns from a controller word in Active into a member word in Active
-  (`demote`). Flags and liveness stay.
+  do not count). Refused while the controller's machine runs the hub
+  (move the hub first), and while it is the suspender of a suspension
+  that is still running (the target's objection must still be able to
+  move it to Objecting).
+- What changes: the member entry loses `control` and gets the role
+  `view`; the `capture` right is removed. Any later role or right is a
+  normal change. Its state word turns from a controller word in Active
+  into a member word in Active (`demote`). Flags and liveness stay.
 - Keys: its controller key, request key and data key go on the list of
   removed keys at once and for good. The member's own registration keys
-  stay. Its signatures on pending proposals no longer count.
+  stay.
+- Pending proposals: its signatures no longer count, and every pending
+  proposal that still needs its signature is dropped and must be
+  proposed again. So stepping down never lets a proposal through that
+  was waiting for this controller.
 - A new epoch starts, as for a controller removal, so it cannot read
   later ledger copies.
 - Expiry: the new member gets the expiry date of a member without

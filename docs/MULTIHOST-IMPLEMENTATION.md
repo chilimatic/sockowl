@@ -1091,13 +1091,19 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   (new), `sockowl/src/fleet.rs`, `sockowl-hub/src/sessions.rs`.
 - Tasks:
   - `drop-controller` (design "Taking the controller role away"): only
-    the controller itself signs; refused unless another controller may
-    sign (Active, not frozen) and while its machine runs the hub; `StateWord::demote()`; its
+    the controller itself signs, plus a local person on every host when
+    only one controller could sign afterwards; refused unless another
+    controller may sign (Active, not frozen), while its machine runs the
+    hub, and while it is the suspender of a running suspension; role
+    `view` and no `capture` afterwards; pending proposals that still
+    need its signature are dropped; `StateWord::demote()`; its
     controller, request and data keys go on the removed list; a new
     epoch; its signatures on pending proposals stop counting; a member
     expiry date of 90 days, checked at once; the frozen
     `sockowl/remove/v1` copy with the three key ids. New manifest diff
-    type `controller-dropped` v1 with a golden file. Tests for each rule.
+    type `controller-dropped` v1 with a golden file. Applying
+    `sockowl/remove/v1` acts only on the listed keys, never on the
+    member that owns them (design "Version skew"); test it with a drop. Tests for each rule.
     (Added after the S06 review, PR #18.)
   - Controller state machine: suspension (48 h by the host clock),
     objection (suspends both, only recovery settles it), removal after
