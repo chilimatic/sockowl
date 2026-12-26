@@ -647,9 +647,11 @@ network code. They ship together as release 2.
     "Storage"), shared with the host ledger of S21: one partition per
     stream kind, key = stream id + big-endian `u64` `seq`, value = the
     CBOR envelope. On the hub each value is encrypted with
-    ChaCha20-Poly1305 (`chacha20poly1305`, random 96-bit nonce in front)
-    with a key from the hub disk key (Argon2id passphrase or a plain
-    file on LUKS). Writes in batches, one `PersistMode::SyncAll` commit
+    XChaCha20-Poly1305 (`chacha20poly1305::XChaCha20Poly1305`, random
+    192-bit nonce in front) with the subkey `sockowl hub store v1`
+    derived (BLAKE3 `derive_key`) from the hub disk key (Argon2id
+    passphrase or a plain file on LUKS). The model MAC key is a second
+    subkey, never the store key. Writes in batches, one `PersistMode::SyncAll` commit
     per batch.
   - Hub store: manifest chain, last TAI64N per member, last state
     statement and beacon counter per member, open proposals (empty in
@@ -726,7 +728,8 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
 - Goal: every rule change on a fleet host is a signed event in
   `ledger/<host>`, and the rule set is the fold of it.
 - Branch: `feature/host-ledger`. Depends on: S08, S20. Size: L.
-- Touches: new `sockowl/src/ledger.rs`; `sockowl/src/monitor/ruleset.rs`,
+- Touches: new `sockowl/src/ledger.rs`, `sockowl/src/ledgerkey.rs`;
+  `sockowl/src/monitor/ruleset.rs`,
   `sockowl/src/rulefile.rs`, `sockowl/src/profile.rs`,
   `sockowl/src/learn.rs`, `sockowl/src/monitor/asks.rs`,
   `sockowl-proto/src/ledger.rs` (new).
@@ -738,16 +741,25 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     key (`sockowl/ledger/v1`), hash chained. Stored with the S18 event
     store in a fjall directory `/var/lib/sockowl/fleet/ledger/` (root
     0700), same keys and CBOR envelopes as the hub, values signed and
-    encrypted with the host ledger key (ChaCha20-Poly1305 per value, as
-    on the hub); one `SyncAll` commit per append, before the flip.
-  - Host ledger key: 32 random bytes made at `fleet join`, sealed with
-    `systemd-creds encrypt --with-key=auto` into
-    `/etc/sockowl/fleet/ledger.cred`; the unit drop-in adds
-    `LoadCredentialEncrypted=`. `sockowld` reads it from
-    `$CREDENTIALS_DIRECTORY` and never writes it to disk in plain. Join
-    is refused without systemd-creds. A ledger that cannot be opened is a
-    red problem; the host keeps its kernel table and refuses fleet
-    writes.
+    encrypted with XChaCha20-Poly1305 per value (as on the hub) with the
+    subkey `sockowl host ledger v1` of the host ledger key; other host
+    fleet stores use their own subkeys. One `SyncAll` commit per append,
+    before the flip.
+  - Host ledger key (`sockowl/src/ledgerkey.rs`, new): `sockowld` makes
+    32 random bytes the first time it opens an empty ledger on a fleet
+    host (genesis hosts from S15 and joined hosts from S27 alike) and
+    seals them with
+    `systemd-creds encrypt --name=sockowl-ledger --with-key=auto --tpm2-pcrs= - /etc/sockowl/fleet/ledger.cred`
+    (root 0600). At each start it runs
+    `systemd-creds decrypt --name=sockowl-ledger /etc/sockowl/fleet/ledger.cred -`
+    and reads the key from the pipe into `mlock`ed memory that is zeroed
+    on drop. No `LoadCredentialEncrypted=` in the unit, so a bad
+    credential never stops `sockowld`. It never makes a new key while
+    the ledger directory holds data.
+  - A ledger that cannot be opened is a red problem; `sockowld` keeps
+    running as a local firewall (kernel table, `rules.toml`, ask mode,
+    UI) and refuses fleet writes. Without systemd-creds (systemd < 250)
+    the fleet part does not start.
   - On a fleet host `rules.toml` is written from the fold with mode
     0600.
   - Revision: counter of non-`auto` entries plus the hash of
@@ -765,7 +777,10 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   local ask answer are `local` entries; invariant 4 on the ledger; no
   rule text, exe path or address appears in plain in the ledger files
   (grep the fjall directory in a test); a wrong key or a changed value
-  is a red problem, never a panic; `rules.toml` on a fleet host is 0600.
+  is a red problem, never a panic; with a missing or broken credential
+  `sockowld` starts, the UI and ask mode work, and fleet writes are
+  refused; a ledger directory with data and no key never gets a new key;
+  `rules.toml` on a fleet host is 0600.
 - Proto and versions: the ledger event types v1, golden file per type.
 - Risks: two truths (`rules.toml` and the ledger) on a fleet host. The
   ledger wins; the file is written from the fold.
@@ -1080,7 +1095,11 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     fork rules.
   - Yearly test and rotation of the recovery key.
   - `fleet apply --file` and `fleet approve --file` for a local person.
-  - `fleet leave` removes the fleet config and the guard entries.
+  - `fleet leave` removes the fleet config and the guard entries, moves
+    `/var/lib/sockowl/fleet/ledger/` to `ledger.lost-<time>/` and
+    removes `/etc/sockowl/fleet/ledger.cred`, so the next `fleet join`
+    starts an empty ledger with a new key. Test: leave then join after a
+    changed key opens a fresh ledger without a red problem.
   - Hub move by a manifest change with up to 3 hub addresses.
 - Tests and acceptance: a veto stops recovery; without veto it applies
   after 72 h on confirmed hosts; unconfirmed hosts are left out;
@@ -1462,8 +1481,9 @@ design ("Decisions so far"):
   a `u16` with 12 bits used.
 - S14: decided: length-prefixed CBOR envelopes inside Noise messages, no
   JSON on the network.
-- S36: decided: fjall with per-value ChaCha20-Poly1305 from the hub disk
+- S36: decided: fjall with per-value XChaCha20-Poly1305 from a subkey of the hub disk
   key; no SQL database.
 - S21: decided: the host ledger is encrypted with a host ledger key
-  sealed by `systemd-creds` (TPM2 if present, else the host secret);
-  no passphrase at boot, no network unlock.
+  sealed by `systemd-creds --name=sockowl-ledger --tpm2-pcrs=` (TPM2 if
+  present, else the host secret) and decrypted by `sockowld` itself; no
+  passphrase at boot, no network unlock.

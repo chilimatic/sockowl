@@ -252,10 +252,15 @@ log file format.
   stream in order and the next `seq` is the last key plus 1.
 - The value is the CBOR event envelope as it was signed and received,
   never encoded again.
-- On the hub, every value is encrypted on its own with ChaCha20-Poly1305
-  (`chacha20poly1305` crate). A random 96-bit nonce is stored in front of
-  the ciphertext. The key comes from the hub disk key, which a passphrase
-  protects at start (see "Keys and who holds them"). LUKS under the hub
+- On the hub, every value is encrypted on its own with
+  XChaCha20-Poly1305 (`chacha20poly1305` crate, `XChaCha20Poly1305`). A
+  random 192-bit nonce is stored in front of the ciphertext. With 96-bit
+  random nonces, one key would pass the safe limit of about 2^32 values
+  in about 10 days at 5 000 events/s; with 192-bit nonces a collision is
+  not a practical risk, so no key rotation is needed for nonce reasons.
+  The extra cost is one HChaCha20 per value. The store key is derived from
+  the hub disk key (see "Keys and who holds them"), which a passphrase
+  protects at start. LUKS under the hub
   state directory is recommended in addition, because keys, sizes and
   fjall's own metadata are not encrypted.
 - Writes go in batches. Each batch is one atomic fjall batch with one
@@ -269,20 +274,35 @@ log file format.
 - Hosts: the `ledger/<host>` stream on each host is a fjall store in a
   root-owned directory, `/var/lib/sockowl/fleet/ledger/` (root 0700), with
   the same keys and the same CBOR envelopes. Each value is signed and also
-  encrypted on its own with ChaCha20-Poly1305 (random 96-bit nonce in
-  front), with the host ledger key. The same key encrypts every other
+  encrypted on its own with XChaCha20-Poly1305 (random 192-bit nonce in
+  front), with a store key derived from the host ledger key. Every other
   host store in `/var/lib/sockowl/fleet/` that holds rule history or ask
-  answers (projections, the counter of state statements, seen beacons).
-- The host ledger key is 32 random bytes, made at `fleet join`. A host
-  starts without a person, so it uses no passphrase. The key is sealed
-  with `systemd-creds encrypt --with-key=auto`: with a TPM2 the
-  credential needs both the TPM and the host secret
-  `/var/lib/systemd/credential.secret`; without a TPM only the host
-  secret (root 0600). The sealed file is
-  `/etc/sockowl/fleet/ledger.cred`; the unit loads it with
-  `LoadCredentialEncrypted=`, so the plain key exists only in memory and
-  in the unit's credential directory (not swapped). A host without
-  systemd-creds (systemd older than 250) refuses to join a fleet.
+  answers (projections, the counter of state statements, seen beacons) is
+  encrypted the same way, each with its own derived store key.
+- The host ledger key is 32 random bytes. `sockowld` makes it the first
+  time it opens an empty ledger on a fleet host, so genesis hosts
+  (`fleet init`) and joined hosts (`fleet join`) get it the same way. It
+  never makes a new key while a ledger directory with data exists: that
+  case is the red problem below, never a silent new start.
+- A host starts without a person, so the key uses no passphrase. It is
+  sealed with
+  `systemd-creds encrypt --name=sockowl-ledger --with-key=auto --tpm2-pcrs=`
+  into `/etc/sockowl/fleet/ledger.cred` (root 0600). `--name` is fixed, so
+  the name inside the credential always matches when it is opened.
+  `--tpm2-pcrs=` (empty) binds the credential to the TPM itself and to no
+  PCR, so a firmware, Secure Boot `db`/`dbx` or boot loader update does
+  not lock the key. With a TPM2 the credential needs both the TPM and the
+  host secret `/var/lib/systemd/credential.secret`; without a TPM only
+  the host secret (root 0600).
+- `sockowld` opens the key itself at start with
+  `systemd-creds decrypt --name=sockowl-ledger /etc/sockowl/fleet/ledger.cred -`
+  and reads it from the pipe into locked memory (`mlock`, zeroed on
+  drop). The unit does not use `LoadCredentialEncrypted=`, because
+  systemd would then refuse to start the whole unit when the credential
+  cannot be opened, and the host would lose its firewall UI, ask mode and
+  the red problem. A failed decrypt only makes the fleet part degraded.
+  A host without systemd-creds (systemd older than 250) refuses to join
+  a fleet.
 - What this protects: other local users, a copied data directory, a
   backup or image without the host secret, and, with a TPM2, a stolen
   disk. What it does not protect: root on the running host (`sockowld`
@@ -293,11 +313,19 @@ log file format.
   the history. On a fleet host, `rules.toml` is written from the fold with
   mode 0600 (today 0644), so other users cannot read the current rules
   either.
-- A lost or unusable ledger key (new TPM, lost host secret, broken
-  credential) is a red problem "ledger cannot be opened". The host keeps
-  its last kernel table, refuses fleet writes, and rejoins: `fleet leave`,
-  then a new `fleet join` with a new ledger key. The old history stays in
-  the controllers' encrypted copies.
+- A lost or unusable ledger key is a red problem "ledger cannot be
+  opened". Causes: the TPM was cleared or replaced, the host secret was
+  lost, the credential file is damaged, or systemd was downgraded to a
+  version that cannot read a credential made by a newer one (for example
+  a newer TPM binding). `sockowld` keeps running as a local firewall: it
+  keeps its last kernel table and `rules.toml`, ask mode and the UI work,
+  and it refuses fleet writes. The way out is to rejoin: `fleet leave`
+  moves the old ledger directory to
+  `/var/lib/sockowl/fleet/ledger.lost-<time>/` and removes
+  `ledger.cred`; the next `fleet join` starts an empty ledger with a new
+  key. The old history stays in the controllers' encrypted copies. A
+  `ledger.lost-*` directory can be deleted by hand; it cannot be read
+  without the old key.
 - Before a value is used, the key format (stream id, 8-byte `seq`) and
   the CBOR envelope are checked with the strict decoder. A value whose
   tag does not verify is a red problem for that stream.
@@ -324,6 +352,10 @@ code was a throwaway program and is not in the repository.
 - The target load is under 5 000 events per second for the whole fleet,
   so there is at least 5 times headroom. The hub writes in batches of up
   to 1000 events.
+- The benchmark used ChaCha20-Poly1305 with 96-bit nonces. The store now
+  uses XChaCha20-Poly1305 (see "Storage"), which adds one HChaCha20 block
+  per value, small next to the cost of `SyncAll`. Step S18 measures it
+  again and records the numbers here.
 
 ## State machines, transactions and invariants
 
@@ -479,16 +511,21 @@ hub --Noise over TCP--> sockowl-relay --unix socket--> sockowld (root)
 ### Keys and who holds them
 
 Every key has one purpose. A key that signs one kind of structure never
-signs another kind (see "Signed structures").
+signs another kind (see "Signed structures"). A root key that serves more
+than one use (the hub disk key, the host ledger key) is never used
+directly: each use gets its own subkey, derived with BLAKE3 `derive_key`
+and a fixed context string, for example `sockowl hub store v1`,
+`sockowl hub model-mac v1`, `sockowl host ledger v1`,
+`sockowl host projections v1`.
 
 | Key | Purpose | Owner uid | Process | Path |
 |---|---|---|---|---|
 | host Noise key (X25519) | transport host to hub | root file, given to `sockowl-relay` | `sockowl-relay` | `/etc/sockowl/fleet/relay-noise.key` (root 0600), passed with systemd `LoadCredential=` |
 | host key (Ed25519) | ledger entries, signed acks, state statements, join request, local approvals | root | `sockowld`, `sockowl fleet approve` | `/etc/sockowl/fleet/host.key` (root 0600) |
-| host ledger key (32 bytes) | encrypts the values of the host's ledger and its other fleet stores at rest | root | `sockowld` | `/etc/sockowl/fleet/ledger.cred`, sealed with `systemd-creds` (TPM2 plus host secret if a TPM2 exists, else host secret), passed with `LoadCredentialEncrypted=` |
+| host ledger key (32 bytes) | root of the subkeys that encrypt the host's ledger and its other fleet stores at rest | root | `sockowld` | `/etc/sockowl/fleet/ledger.cred`, sealed with `systemd-creds --name=sockowl-ledger --tpm2-pcrs=` (TPM2 plus host secret if a TPM2 exists, else host secret); `sockowld` decrypts it itself at start |
 | aggregator Noise key (X25519) | admission sessions and the outer session to the hub (phase 3b) | root file, given to `sockowl-aggregator` | `sockowl-aggregator` | `/etc/sockowl/fleet/agg-noise.key`, `LoadCredential=` |
 | hub Noise key (X25519) | transport on the hub side | root file, given to `sockowl-hub` | `sockowl-hub` | `/etc/sockowl/fleet/hub-noise.key`, `LoadCredential=` |
-| hub disk key | encrypts the values of the hub's fjall store at rest; MAC key for model files | root file, given to `sockowl-hub` | `sockowl-hub` | `/etc/sockowl/fleet/hub-disk.key`, encrypted with a passphrase (Argon2id) that a person enters when the hub starts; or a plain file on a LUKS volume |
+| hub disk key | root of two derived subkeys: one encrypts the values of the hub's fjall store at rest, one is the MAC key for model files | root file, given to `sockowl-hub` | `sockowl-hub` | `/etc/sockowl/fleet/hub-disk.key`, encrypted with a passphrase (Argon2id) that a person enters when the hub starts; or a plain file on a LUKS volume |
 | user Noise key (X25519) | UI session to the hub | the person | UI, `sockowl-notify` | `~/.config/sockowl/fleet/noise.key` (0600) |
 | request key (Ed25519) | signs write requests and head beacons | the controller person | UI | `~/.config/sockowl/fleet/request.key` (0600); may stay unlocked while the UI runs |
 | controller key (Ed25519) | manifest changes, every write that is not narrowing, liveness attestations, fork resolution, vetoes | the controller person | UI, `sockowl fleet` | `~/.config/sockowl/fleet/controller.key`, encrypted with a passphrase (Argon2id) |
@@ -2265,15 +2302,18 @@ These are out of scope now. Each one comes only when it is needed:
   Noise messages, no JSON on the network. The local unix socket keeps
   JSON lines for now.
 - Storage (2026-12-26): fjall for the event streams and the projections,
-  on the hub and for the ledger on hosts; per-value ChaCha20-Poly1305 on
-  the hub with a key from the hub disk key; batches with one `SyncAll`
+  on the hub and for the ledger on hosts; per-value XChaCha20-Poly1305
+  (192-bit random nonce) on the hub with a subkey of the hub disk key;
+  batches with one `SyncAll`
   commit. No SQL database; an SQL read-only cache is in "Later". See
   "Storage benchmark".
 - Host ledger encryption (2026-12-26): the ledger on each host is
   encrypted, not only signed, so no one can read the rule history from
   the disk. The key is sealed with `systemd-creds` (TPM2 if present, else
-  the root-only host secret), so hosts start unattended and offline. No
-  passphrase at boot and no network unlock. On fleet hosts `rules.toml`
+  the root-only host secret, no PCR binding), so hosts start unattended
+  and offline. `sockowld` decrypts it itself, so a broken key leaves a
+  working local firewall. No passphrase at boot and no network unlock.
+  On fleet hosts `rules.toml`
   becomes 0600. Accepted limit: root on the running host can read it, and
   without TPM2 and LUKS a stolen disk exposes it.
 

@@ -2015,7 +2015,7 @@ working as today: no new port, no new process. These decisions are taken:
   without a network. Root on the running host can still read it, and on
   a host without TPM2 and without LUKS a stolen disk exposes it.
 - The hub stores its events in fjall, with each value encrypted
-  (ChaCha20-Poly1305). Hashes are BLAKE3; signed data is deterministic
+  (XChaCha20-Poly1305). Hashes are BLAKE3; signed data is deterministic
   CBOR. Every message type has a version that only grows.
 - Anomaly detection runs on the hub: statistics first, then a small
   local model (Isolation Forest). An optional local AI model explains
