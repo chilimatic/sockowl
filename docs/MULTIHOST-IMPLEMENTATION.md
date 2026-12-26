@@ -651,8 +651,10 @@ network code. They ship together as release 2.
     192-bit nonce in front) with the subkey `sockowl hub store v1`
     derived (BLAKE3 `derive_key`) from the hub disk key (Argon2id
     passphrase or a plain file on LUKS). The model MAC key is a second
-    subkey, never the store key. Writes in batches, one `PersistMode::SyncAll` commit
-    per batch.
+    subkey, never the store key. Writes in batches, one
+    `PersistMode::SyncAll` commit per batch.
+  - Run the storage benchmark again with XChaCha20-Poly1305 and record
+    the numbers in the design ("Storage benchmark").
   - Hub store: manifest chain, last TAI64N per member, last state
     statement and beacon counter per member, open proposals (empty in
     phase 1). No host data.
