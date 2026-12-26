@@ -13,12 +13,18 @@
 //!   cannot be changed without the tag failing.
 //!
 //! Reading refuses a symlink (`O_NOFOLLOW`), anything that is not a
-//! regular file, a file that the group or others may read or write, and a
-//! file in a directory that the group or others may write (they could
-//! replace the file). Only the file and its own directory are checked.
+//! regular file, a file that the group or others may read or write, a
+//! file that the effective user does not own, and a file in a directory
+//! that the group or others may write or that is owned by another user
+//! than the effective user or root (they could replace the file). Only
+//! the file and its own directory are checked.
 //!
-//! Writing is atomic: a new temporary file with mode 0600 in the same
-//! directory, fsync, rename, fsync of the directory.
+//! Writing is atomic: a new temporary file `.<name>.<16 hex>.tmp` with
+//! mode 0600 in the same directory, fsync, rename, fsync of the
+//! directory. A crash before the rename can leave a temporary file with
+//! the secret, so every write first removes the stale temporary files of
+//! the same key name: only names of exactly that pattern, and only
+//! regular files owned by the effective user.
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::{AeadInOut, KeyInit, Tag, XChaCha20Poly1305, XNonce};
@@ -26,7 +32,8 @@ use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use zeroize::Zeroizing;
 
@@ -75,6 +82,15 @@ pub enum KeyFileError {
     DirOpenToOthers {
         mode: u32,
     },
+    /// The file is owned by `uid`, not by the effective user.
+    NotOwner {
+        uid: u32,
+    },
+    /// The directory is owned by `uid`, neither the effective user nor
+    /// root.
+    DirNotOwned {
+        uid: u32,
+    },
     /// Not a key file of a known format and version.
     Format,
     /// A key file of another kind.
@@ -85,6 +101,10 @@ pub enum KeyFileError {
     BadCost,
     /// Wrong passphrase, or the file was changed.
     BadPassphrase,
+    /// The rename succeeded, so the new key is in place and the old one
+    /// is gone, but the fsync of the directory failed: the rename may be
+    /// lost on a crash.
+    ReplacedNotSynced(io::Error),
 }
 
 impl fmt::Display for KeyFileError {
@@ -107,6 +127,18 @@ impl fmt::Display for KeyFileError {
             KeyFileError::NeedsPassphrase => f.write_str("this key needs a passphrase file"),
             KeyFileError::BadCost => f.write_str("passphrase cost out of range"),
             KeyFileError::BadPassphrase => f.write_str("wrong passphrase or changed file"),
+            KeyFileError::NotOwner { uid } => {
+                write!(f, "key file owned by uid {uid}, not by this user")
+            }
+            KeyFileError::DirNotOwned { uid } => {
+                write!(
+                    f,
+                    "key file directory owned by uid {uid}, not by this user or root"
+                )
+            }
+            KeyFileError::ReplacedNotSynced(e) => {
+                write!(f, "key file replaced, but the directory sync failed: {e}")
+            }
         }
     }
 }
@@ -149,9 +181,9 @@ const MIN_COST: Cost = Cost {
 };
 
 /// The highest cost a file may ask for, so a crafted file cannot make a
-/// reader use all memory: 4 GiB, 64 iterations, 64 lanes.
+/// reader use all memory: 1 GiB, 64 iterations, 64 lanes.
 const MAX_COST: Cost = Cost {
-    m_kib: 4 * 1024 * 1024,
+    m_kib: 1024 * 1024,
     t: 64,
     p: 64,
 };
@@ -307,6 +339,31 @@ fn check_head(data: &[u8], magic: &[u8; 8], len: usize, kind: KeyKind) -> Result
 /// Opens `path` without following a symlink, checks the file and its
 /// directory, and reads at most `max` + 1 bytes.
 fn read_secret_file(path: &Path, max: usize) -> Result<Zeroizing<Vec<u8>>, KeyFileError> {
+    read_secret_file_as(path, max, euid())
+}
+
+/// The effective uid of this process.
+fn euid() -> u32 {
+    rustix::process::geteuid().as_raw()
+}
+
+/// The file must be owned by `uid`, its directory by `uid` or root.
+fn check_owner(file_uid: u32, dir_uid: u32, uid: u32) -> Result<(), KeyFileError> {
+    if file_uid != uid {
+        return Err(KeyFileError::NotOwner { uid: file_uid });
+    }
+    if dir_uid != uid && dir_uid != 0 {
+        return Err(KeyFileError::DirNotOwned { uid: dir_uid });
+    }
+    Ok(())
+}
+
+/// [`read_secret_file`] for the user `uid`.
+fn read_secret_file_as(
+    path: &Path,
+    max: usize,
+    uid: u32,
+) -> Result<Zeroizing<Vec<u8>>, KeyFileError> {
     // O_NONBLOCK: opening a FIFO does not wait for a writer; it is then
     // refused as not a regular file.
     let f = OpenOptions::new()
@@ -328,10 +385,12 @@ fn read_secret_file(path: &Path, max: usize) -> Result<Zeroizing<Vec<u8>>, KeyFi
     if mode & 0o077 != 0 {
         return Err(KeyFileError::OpenToOthers { mode });
     }
-    let dir_mode = fs::metadata(parent(path))?.permissions().mode() & 0o7777;
+    let dir = fs::metadata(parent(path))?;
+    let dir_mode = dir.permissions().mode() & 0o7777;
     if dir_mode & 0o022 != 0 {
         return Err(KeyFileError::DirOpenToOthers { mode: dir_mode });
     }
+    check_owner(meta.uid(), dir.uid(), uid)?;
     let mut data = Zeroizing::new(Vec::with_capacity(max + 1));
     f.take(max as u64 + 1).read_to_end(&mut data)?;
     Ok(data)
@@ -346,8 +405,19 @@ fn parent(path: &Path) -> &Path {
 
 /// Writes `data` to `path` atomically with mode 0600.
 fn write_atomic(path: &Path, data: &[u8]) -> Result<(), KeyFileError> {
+    write_atomic_with(path, data, |dir| File::open(dir)?.sync_all())
+}
+
+/// [`write_atomic`] with the directory fsync as a parameter, so a test
+/// can make it fail.
+fn write_atomic_with(
+    path: &Path,
+    data: &[u8],
+    sync_dir: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<(), KeyFileError> {
     let name = path.file_name().ok_or(KeyFileError::NotAFile)?;
     let dir = parent(path);
+    remove_stale_temps(dir, name.as_bytes(), euid());
     let mut rnd = [0u8; 8];
     getrandom::fill(&mut rnd).map_err(io::Error::other)?;
     let mut tmp_name = OsString::from(".");
@@ -364,13 +434,52 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<(), KeyFileError> {
     let done = (|| {
         f.write_all(data)?;
         f.sync_all()?;
-        fs::rename(&tmp, path)?;
-        File::open(dir)?.sync_all()
+        fs::rename(&tmp, path)
     })();
-    if done.is_err() {
+    if let Err(e) = done {
         let _ = fs::remove_file(&tmp);
+        return Err(e.into());
     }
-    Ok(done?)
+    sync_dir(dir).map_err(KeyFileError::ReplacedNotSynced)
+}
+
+/// True for `.<name>.<16 lowercase hex>.tmp`, the temporary files of
+/// [`write_atomic`] for the key `name`.
+fn is_temp_of(file: &[u8], name: &[u8]) -> bool {
+    let Some(rest) = file.strip_prefix(b".") else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix(name) else {
+        return false;
+    };
+    match rest
+        .strip_prefix(b".")
+        .and_then(|r| r.strip_suffix(b".tmp"))
+    {
+        Some(hex) => hex.len() == 16 && hex.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        None => false,
+    }
+}
+
+/// Removes the temporary files a crash left for the key `name` in `dir`:
+/// only regular files (not followed through a symlink) owned by `uid`.
+/// Best effort: errors are ignored, the write goes on.
+fn remove_stale_temps(dir: &Path, name: &[u8], uid: u32) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        if !is_temp_of(e.file_name().as_bytes(), name) {
+            continue;
+        }
+        let p = e.path();
+        if let Ok(m) = fs::symlink_metadata(&p)
+            && m.file_type().is_file()
+            && m.uid() == uid
+        {
+            let _ = fs::remove_file(&p);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -611,6 +720,70 @@ mod tests {
             read_locked(&p, KeyKind::Controller, b"pw"),
             Err(KeyFileError::BadCost)
         ));
+    }
+
+    #[test]
+    fn a_file_of_another_user_is_refused() {
+        let d = TempDir::new("owner");
+        let p = d.0.join("host.key");
+        write_plain(&p, KeyKind::Host, &secret()).unwrap();
+        let me = euid();
+        read_secret_file_as(&p, PLAIN_LEN, me).unwrap();
+        assert!(matches!(
+            read_secret_file_as(&p, PLAIN_LEN, me + 1),
+            Err(KeyFileError::NotOwner { uid }) if uid == me
+        ));
+        // The directory may be owned by the user or by root only.
+        check_owner(1000, 1000, 1000).unwrap();
+        check_owner(1000, 0, 1000).unwrap();
+        assert!(matches!(
+            check_owner(1000, 1001, 1000),
+            Err(KeyFileError::DirNotOwned { uid: 1001 })
+        ));
+        assert!(matches!(
+            check_owner(0, 0, 1000),
+            Err(KeyFileError::NotOwner { uid: 0 })
+        ));
+    }
+
+    #[test]
+    fn a_failed_dir_sync_says_the_key_was_replaced() {
+        let d = TempDir::new("sync");
+        let p = d.0.join("host.key");
+        write_plain(&p, KeyKind::Host, &secret()).unwrap();
+        let got = write_atomic_with(&p, b"new", |_| Err(io::Error::other("injected")));
+        assert!(matches!(got, Err(KeyFileError::ReplacedNotSynced(_))));
+        assert_eq!(fs::read(&p).unwrap(), b"new");
+        assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn stale_temp_files_are_removed() {
+        let d = TempDir::new("stale");
+        let p = d.0.join("host.key");
+        let stale = d.0.join(".host.key.0123456789abcdef.tmp");
+        let keep = [
+            ".other.key.0123456789abcdef.tmp",
+            ".host.key.0123456789abcde.tmp",
+            ".host.key.0123456789ABCDEF.tmp",
+            "host.key.0123456789abcdef.tmp",
+            "notes.txt",
+        ];
+        fs::write(&stale, b"old secret").unwrap();
+        for k in keep {
+            fs::write(d.0.join(k), b"x").unwrap();
+        }
+        // A symlink with the pattern is not followed and not removed.
+        let link = d.0.join(".host.key.fedcba9876543210.tmp");
+        symlink(d.0.join("notes.txt"), &link).unwrap();
+        write_plain(&p, KeyKind::Host, &secret()).unwrap();
+        assert!(!stale.exists());
+        for k in keep {
+            assert!(d.0.join(k).exists(), "{k}");
+        }
+        assert!(fs::symlink_metadata(&link).is_ok());
+        assert!(is_temp_of(b".host.key.0123456789abcdef.tmp", b"host.key"));
+        assert!(!is_temp_of(b".host.key..tmp", b"host.key"));
     }
 
     #[test]
