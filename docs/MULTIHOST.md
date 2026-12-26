@@ -1919,6 +1919,11 @@ These are out of scope now. Each one comes only when it is needed:
 - Scope: standby aggregator, MLS, TPM, FIDO2, cookie and `mac2`, and
   history replication are in "Later". Phase 4b starts with an Isolation
   Forest only (2026-12-26).
+- Accepted limits (2026-12-26): if an attacker is the only active
+  controller left, it can veto every recovery; the way out is
+  `sockowl fleet leave` on each host and a new fleet. A compromised
+  controller that also runs the hub can keep one host's manifest head
+  behind; that host shows "head lags" after 5 minutes.
 
 ## Open questions
 
