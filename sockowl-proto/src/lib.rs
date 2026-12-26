@@ -26,4 +26,4 @@ mod probe;
 
 pub use event::{Event, Hash, StreamId};
 pub use rawstr::RawStr;
-pub use version::{ToCurrent, Upcast, Versioned};
+pub use version::{Refused, ToCurrent, Upcast, Versioned};

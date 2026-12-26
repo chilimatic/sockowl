@@ -1411,7 +1411,7 @@ mod tests {
         assert_eq!(app.on_key(Key::Enter), Some(Action::LoadProfile("home".into())));
         assert!(app.modal.is_none());
         let p = crate::ask::Prompt {
-            id: 1,
+            id: crate::ask::AskId { boot: 1, n: 1 },
             pid: 1,
             comm: "x".into(),
             exe: String::new(),
@@ -1485,7 +1485,7 @@ mod tests {
     #[test]
     fn an_open_modal_comes_before_the_question_and_the_tab() {
         let p = crate::ask::Prompt {
-            id: 1,
+            id: crate::ask::AskId { boot: 1, n: 1 },
             pid: 1,
             comm: "x".into(),
             exe: String::new(),

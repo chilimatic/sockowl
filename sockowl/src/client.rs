@@ -268,16 +268,21 @@ impl Client {
                     None => Err("no process selected".into()),
                 }
             }
+            // Both carry the hash of the rule as this snapshot shows it: the
+            // monitor refuses them if the rule with that id changed.
             Action::RemoveRule => {
                 let rules = &self.snap.rules.rules;
                 let ids: Vec<_> = rules.iter().map(|r| crate::app::RowId::Rule(r.id)).collect();
-                app.selected_in(&ids).map(|i| Request::RemoveRule(rules[i].id)).ok_or_else(|| "no rule selected".into())
+                match app.selected_in(&ids).map(|i| &rules[i]) {
+                    Some(r) => rule_hash(r).map(|hash| Request::RemoveRule { id: r.id, hash }),
+                    None => Err("no rule selected".into()),
+                }
             }
             Action::CycleRuleTimer => {
                 let rules = &self.snap.rules.rules;
                 let ids: Vec<_> = rules.iter().map(|r| crate::app::RowId::Rule(r.id)).collect();
                 match app.selected_in(&ids).map(|i| &rules[i]) {
-                    Some(r) => Ok(Request::SetRuleTimer { id: r.id, secs: next_timer(r.until, crate::rules::unix_now()) }),
+                    Some(r) => rule_hash(r).map(|hash| Request::SetRuleTimer { id: r.id, hash, secs: next_timer(r.until, crate::rules::unix_now()) }),
                     None => Err("no rule selected".into()),
                 }
             }
@@ -365,7 +370,7 @@ impl Client {
             Action::Answer(answer) => match &app.ask {
                 Some((p, _)) => {
                     let d = p.selected_dest()?;
-                    Ok(Request::Answer { question: p.id, dest: dest_id(d), scope: p.scope, answer })
+                    Ok(Request::Answer { question: p.id, exe: p.exe.clone(), dest: dest_id(d), scope: p.scope, answer })
                 }
                 None => return None,
             },
@@ -574,6 +579,11 @@ fn timer_steps_hour_day_never() {
 
 fn dest_id(d: &crate::ask::Dest) -> DestId {
     DestId::from(d)
+}
+
+/// The hash of a rule of the snapshot, for `RemoveRule` and `SetRuleTimer`.
+fn rule_hash(r: &crate::rules::Rule) -> Result<sockowl_proto::Hash, String> {
+    r.hash().map_err(|e| format!("rule {} has no hash: {e}", r.id))
 }
 
 /// The limit steps of `L` in MB/s, both directions: off, 1, 5, 20, off.

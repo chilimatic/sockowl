@@ -313,8 +313,14 @@ impl<K: Kernel> Monitor<K> {
         names.update(&ifs);
         let mut collector = Collector::new(args.expire_ticks());
         collector.counted = names.physical();
+        // Every start, also local mode, gets a new nonce: an answer to a
+        // question of an earlier run never hits a question of this one.
+        let boot = match ask::boot_nonce() {
+            Ok(b) => b,
+            Err(e) => return Err((probe, anyhow::anyhow!("no random boot nonce for questions: {e}"))),
+        };
         let (containers_tx, containers_rx) = container_reader();
-        let mon = Monitor { probe, collector, names, last: Instant::now(), ticks: 0, capture: None, packets: Vec::new(), owners: OwnerCache::default(), procs: ProcCache::default(), rules: Rules::default(), links: None, rules_path: rulefile::DEFAULT_PATH.into(), base_rules_path: rulefile::DEFAULT_PATH.into(), hosts: Default::default(), asks: Default::default(), containers: Vec::new(), containers_asked: None, containers_tx, containers_rx, sni: HashMap::new(), hello_parts: HashMap::new(), prof: crate::profile::Profile::from_env(), containers_tried: HashSet::new(), asks_tried: HashSet::new(), exe_scan_every: 1, guard: Guard::default(), blocked: HashMap::new(), kernel_blocked: HashSet::new(), trusted_hosts: Default::default(), tcp_dns_seen: HashSet::new(), sni_sig: None, listen_watch: Default::default(), new_listeners: Vec::new(), conn_log: None, usage: None, discovery: None, devices: Vec::new(), dns_log: Default::default(), new_dns: Vec::new(), dns_pending: Vec::new(), alerts: Default::default(), new_alerts: Vec::new(), log_done: HashMap::new(), log_pending: HashSet::new(), log_recent: Default::default(), new_log: Vec::new(), log_dropped: (0, None), new_usage: None };
+        let mon = Monitor { probe, collector, names, last: Instant::now(), ticks: 0, capture: None, packets: Vec::new(), owners: OwnerCache::default(), procs: ProcCache::default(), rules: Rules::default(), links: None, rules_path: rulefile::DEFAULT_PATH.into(), base_rules_path: rulefile::DEFAULT_PATH.into(), hosts: Default::default(), asks: ask::Asks::new(boot), containers: Vec::new(), containers_asked: None, containers_tx, containers_rx, sni: HashMap::new(), hello_parts: HashMap::new(), prof: crate::profile::Profile::from_env(), containers_tried: HashSet::new(), asks_tried: HashSet::new(), exe_scan_every: 1, guard: Guard::default(), blocked: HashMap::new(), kernel_blocked: HashSet::new(), trusted_hosts: Default::default(), tcp_dns_seen: HashSet::new(), sni_sig: None, listen_watch: Default::default(), new_listeners: Vec::new(), conn_log: None, usage: None, discovery: None, devices: Vec::new(), dns_log: Default::default(), new_dns: Vec::new(), dns_pending: Vec::new(), alerts: Default::default(), new_alerts: Vec::new(), log_done: HashMap::new(), log_pending: HashSet::new(), log_recent: Default::default(), new_log: Vec::new(), log_dropped: (0, None), new_usage: None };
         Ok((mon, errors))
     }
 
@@ -362,8 +368,14 @@ impl<K: Kernel> Monitor<K> {
     pub(crate) fn request_as(&mut self, req: Request, user: &str) -> String {
         match self.real_exes(req) {
             Request::ToggleBlock(target) => self.toggle_block(target, user),
-            Request::RemoveRule(id) => self.remove_rule(id),
-            Request::SetRuleTimer { id, secs } => self.set_rule_timer(id, secs),
+            Request::RemoveRule { id, hash } => match self.check_rule_hash(id, hash) {
+                Ok(()) => self.remove_rule(id),
+                Err(e) => e,
+            },
+            Request::SetRuleTimer { id, hash, secs } => match self.check_rule_hash(id, hash) {
+                Ok(()) => self.set_rule_timer(id, secs),
+                Err(e) => e,
+            },
             Request::BlockHost { pattern, comment } => self.block_host(&pattern, &comment),
             Request::RemoveHost(id) => self.remove_host(id),
             Request::ReloadBlocklists => self.reload_blocklists(),
@@ -380,7 +392,7 @@ impl<K: Kernel> Monitor<K> {
                     Err(e) => format!("save {} failed: {e}", path.display()),
                 }
             }
-            Request::Answer { question, dest, scope, answer } => self.answer(question, dest, scope, answer, user),
+            Request::Answer { question, exe, dest, scope, answer } => self.answer(question, &exe, dest, scope, answer, user),
             Request::StartCapture(target) => match self.start_capture(target) {
                 Ok(()) => String::new(),
                 Err(e) => format!("capture failed: {e:#}"),

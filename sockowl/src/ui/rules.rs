@@ -151,7 +151,7 @@ mod tests {
         };
         app.ask = Some((
             crate::ask::Prompt {
-                id: 1,
+                id: crate::ask::AskId { boot: 1, n: 1 },
                 pid: 42,
                 comm: "curl".into(),
                 exe: "/usr/bin/curl".into(),

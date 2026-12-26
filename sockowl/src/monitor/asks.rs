@@ -95,7 +95,8 @@ impl<K: Kernel> Monitor<K> {
         }
         let d = owner.details.unwrap_or_default();
         let info = ask::Prompt {
-            id: 0,
+            // `Asks::add` sets the id.
+            id: ask::AskId { boot: 0, n: 0 },
             pid,
             comm,
             exe: if container.is_some() { String::new() } else { d.exe },
@@ -116,15 +117,24 @@ impl<K: Kernel> Monitor<K> {
     }
 
     /// Answers question `question` for destination `dest`, with a rule of
-    /// scope `scope` or once. `user` answered: the rule's origin.
-    pub(crate) fn answer(&mut self, question: u64, dest: DestId, scope: ask::Scope, a: Answer, user: &str) -> String {
+    /// scope `scope` or once. `user` answered: the rule's origin. The
+    /// answer must name the program `exe` of the question: the UI sends
+    /// the path it showed, so its shown form (`RawStr::shown`, as a UI
+    /// over the socket has it) also matches.
+    pub(crate) fn answer(&mut self, question: ask::AskId, exe: &str, dest: DestId, scope: ask::Scope, a: Answer, user: &str) -> String {
         let Some(qi) = self.asks.pending.iter().position(|p| p.id == question) else {
+            if question.boot != self.asks.boot() {
+                return "question of an earlier run of the monitor: nothing done".into();
+            }
             return "question already answered or timed out".into();
         };
         let p = &mut self.asks.pending[qi];
+        if exe != p.exe && exe != sockowl_proto::RawStr::from(p.exe.as_str()).shown() {
+            return "answer for another program than the question: nothing done".into();
+        }
         let Some(di) = p.dests.iter().position(|d| DestId::from(d) == dest)
         else {
-            return "destination already answered".into();
+            return "destination already answered or not in the question: nothing done".into();
         };
         p.selected = di;
         p.scope = scope;

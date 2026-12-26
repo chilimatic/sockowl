@@ -8,7 +8,8 @@
 //! - [`decodes`] reads the file of any version. Each sample must encode
 //!   back to the same bytes, so a released version that was edited in
 //!   place fails. Then each sample is upcast to the current version and
-//!   compared with the expected values.
+//!   compared with the expected values. [`decodes_or_refused`] also
+//!   expects samples that the upcast refuses.
 //! - [`encodes`] writes the current version and compares the bytes with
 //!   its file. A type that changes without a new version fails here.
 //! - [`every_version_has_a_file`] checks that versions 1 to the current
@@ -23,7 +24,7 @@
 //! the harness creates a missing file of the current version, and only a
 //! missing one. It never writes when the variable `CI` is set.
 
-use crate::version::{ToCurrent, Versioned};
+use crate::version::{Refused, ToCurrent, Versioned};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::fmt::Debug;
@@ -114,6 +115,17 @@ fn read<K: Codec>(type_name: &str, version: u16) -> Result<Vec<u8>, String> {
 /// encodes back to the same bytes, upcasts every sample and compares the
 /// result with `expected`, in order.
 pub(crate) fn decodes<K, V, C>(expected: &[C]) -> Result<(), String>
+where
+    K: Codec,
+    V: Versioned + Serialize + DeserializeOwned + ToCurrent<Current = C>,
+    C: PartialEq + Debug + Clone,
+{
+    let expected: Vec<Result<C, Refused>> = expected.iter().cloned().map(Ok).collect();
+    decodes_or_refused::<K, V, C>(&expected)
+}
+
+/// [`decodes`], where a sample may also expect the upcast to refuse it.
+pub(crate) fn decodes_or_refused<K, V, C>(expected: &[Result<C, Refused>]) -> Result<(), String>
 where
     K: Codec,
     V: Versioned + Serialize + DeserializeOwned + ToCurrent<Current = C>,
@@ -263,13 +275,13 @@ mod tests {
 
     // An example type in two versions. Version 2 adds a port.
 
-    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     struct ExampleV1 {
         name: String,
     }
 
-    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     struct ExampleV2 {
         name: String,
@@ -288,11 +300,11 @@ mod tests {
     }
     impl Upcast for ExampleV1 {
         type Next = ExampleV2;
-        fn upcast(self) -> ExampleV2 {
-            ExampleV2 {
+        fn upcast(self) -> Result<ExampleV2, Refused> {
+            Ok(ExampleV2 {
                 name: self.name,
                 port: 0,
-            }
+            })
         }
     }
     crate::versions!(ExampleV1 => ExampleV2);
@@ -339,7 +351,7 @@ mod tests {
     // The same type and version with one more field: a change without a
     // new version. The harness must refuse it.
 
-    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     struct ExampleV2Changed {
         name: String,
@@ -353,8 +365,8 @@ mod tests {
     // Not `versions!`: that macro refuses a chain that starts at 2.
     impl ToCurrent for ExampleV2Changed {
         type Current = Self;
-        fn to_current(self) -> Self {
-            self
+        fn to_current(self) -> Result<Self, Refused> {
+            Ok(self)
         }
     }
 
@@ -379,7 +391,7 @@ mod tests {
 
     #[test]
     fn a_renamed_field_does_not_decode() {
-        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Renamed {
             host: String,
@@ -405,7 +417,7 @@ mod tests {
     fn a_released_version_edited_in_place_fails() {
         // Version 1 with a new field that has a default: the old file
         // still decodes, but no longer encodes back to the same bytes.
-        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
         #[serde(deny_unknown_fields)]
         struct EditedV1 {
             name: String,
