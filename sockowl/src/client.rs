@@ -616,6 +616,9 @@ fn log_block_builds_the_request_for_each_part() {
         pid: 42,
         comm: "curl".into(),
         exe: "/usr/bin/curl".into(),
+        ppid: 0,
+        parent: String::new(),
+        bytes: [0, 0],
     };
     assert_eq!(log_block(&e, LogBlock::Addr), Ok(Request::ToggleBlock(BlockTarget::host(e.remote))));
     assert_eq!(

@@ -1,0 +1,3 @@
+{"time":18446744073709551615,"kind":"Opened","dir":"Out","proto":6,"remote":"2001:db8::1","port":65535,"host":"example.com","pid":4294967295,"comm":"curl","exe":"/usr/bin/curl","ppid":4294967295,"parent":"/usr/bin/bash","up":18446744073709551615,"down":18446744073709551615}
+{"time":1700000000,"kind":"Closed","dir":"In","proto":17,"remote":"192.0.2.1","port":53,"host":"","pid":0,"comm":"","exe":"","ppid":0,"parent":"","up":120,"down":4096}
+{"time":1700000001,"kind":"Denied","dir":null,"proto":0,"remote":"198.51.100.7","port":25,"host":"mail.example","pid":7,"comm":"container:web/nginx","exe":"/usr/sbin/nginx","ppid":1,"parent":"/usr/lib/systemd/systemd","up":0,"down":0}

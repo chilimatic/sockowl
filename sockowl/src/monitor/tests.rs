@@ -421,6 +421,53 @@ fn connection_log_gets_new_flows_and_denials() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The UIs get every connection as it opens and closes (with its bytes)
+/// and the denials, a new UI the newest events, and a tick sends at most
+/// `connlog::MAX_BATCH` of them.
+#[test]
+fn connection_log_events_go_to_the_uis() {
+    let _fs = crate::test_fs_lock();
+    let (mut m, t0) = monitor();
+    let dir = std::env::temp_dir().join(format!("sockowl-connlog-ui-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.join("connections.log");
+    assert!(m.catch_up().is_empty(), "nothing yet, and no usage count");
+    m.probe.flows = vec![(key(40000), tx(100))];
+    m.tick_at(secs(t0, 1));
+    assert!(m.new_log.is_empty(), "no log, no events");
+    m.conn_log = Some(crate::connlog::ConnLog::new(&path, None));
+    // Without an owner: on its second tick.
+    m.tick_at(secs(t0, 2));
+    assert!(m.new_log.is_empty());
+    m.tick_at(secs(t0, 2));
+    let opened = std::mem::take(&mut m.new_log);
+    assert_eq!(opened.len(), 1);
+    assert_eq!((opened[0].event.as_str(), opened[0].port, opened[0].bytes), ("new", 443, [0, 0]));
+    m.probe.flows = vec![(key(40000), tx(300))];
+    m.tick_at(secs(t0, 3));
+    assert!(m.new_log.is_empty(), "an open flow sends nothing");
+    m.probe.flows = Vec::new();
+    m.tick_at(secs(t0, 4));
+    let closed = std::mem::take(&mut m.new_log);
+    assert_eq!(closed.len(), 1);
+    assert_eq!((closed[0].event.as_str(), closed[0].bytes), ("closed", [300, 0]), "the last counts");
+    let file = crate::connlog::tail(&path, 10).unwrap();
+    assert_eq!(file.len(), 1, "the file has the opened flow only: {file:?}");
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("bytes"), "the file keeps its format");
+    // A new UI gets the newest events first.
+    let backlog = m.catch_up();
+    assert!(matches!(backlog.as_slice(), [crate::proto::ToClient::Log(l)] if l.len() == 2 && l[1].event == "closed"));
+    // A flood: the rest of a tick is dropped and counted, never queued.
+    let n = crate::connlog::MAX_BATCH + 5;
+    m.probe.flows = (0..n).map(|i| (key(1000 + i as u16), tx(1))).collect();
+    m.tick_at(secs(t0, 5));
+    let errors = m.tick_at(secs(t0, 6));
+    assert_eq!(m.new_log.len(), crate::connlog::MAX_BATCH);
+    assert!(errors.iter().any(|e| e.contains("5 events not sent to the UIs")), "{errors:?}");
+    assert_eq!(m.log_recent.len(), (2 + crate::connlog::MAX_BATCH).min(crate::connlog::MAX_ENTRIES));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn timed_rules_end() {
     let (mut m, _) = monitor();

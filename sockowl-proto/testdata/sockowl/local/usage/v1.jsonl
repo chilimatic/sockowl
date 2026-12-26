@@ -1,0 +1,2 @@
+{"today":"2026-12-26","days":[{"day":"2026-12-25","programs":[{"name":"/usr/bin/curl","up":18446744073709551615,"down":18446744073709551615}],"dests":[{"name":"example.com","up":1,"down":2}]},{"day":"2026-12-26","programs":[{"name":"(other programs)","up":3,"down":4},{"name":"container:web/nginx","up":600,"down":40}],"dests":[{"name":"192.0.2.1","up":5,"down":6}]}]}
+{"today":"2026-12-27","days":[]}

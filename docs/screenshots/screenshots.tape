@@ -18,7 +18,7 @@ Set Theme { "name": "sockowl", "black": "#1a1b20", "red": "#e05561", "green": "#
 Hide
 Type "export PATH=$PWD/target/release:$PATH D=/tmp/sockowl-demo; rm -rf $D; sockowl-demo $D >/dev/null & sleep 1; clear"
 Enter
-Type "sockowl --socket $D/demo.sock --log $D/connections.log --usage $D/usage.json"
+Type "sockowl --socket $D/demo.sock"
 Enter
 Sleep 4s
 Show
@@ -95,7 +95,7 @@ Type "q"
 Hide
 Type "kill %1; rm -rf $D; sockowl-demo --ask $D >/dev/null & sleep 1; clear"
 Enter
-Type "sockowl --socket $D/demo.sock --log $D/connections.log --usage $D/usage.json"
+Type "sockowl --socket $D/demo.sock"
 Enter
 Sleep 4s
 Show

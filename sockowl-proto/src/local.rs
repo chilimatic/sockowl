@@ -235,6 +235,10 @@ pub enum ToClientV1 {
     Alert(RawStr),
     /// New DNS log entries, oldest first.
     Dns(Vec<DnsEntry>),
+    /// New connection log events, oldest first.
+    Log(Vec<LogEventV1>),
+    /// Traffic per program and destination for some days.
+    Usage(UsageV1),
 }
 
 impl Versioned for ToClientV1 {
@@ -310,6 +314,91 @@ pub struct DnsEntry {
     pub answers: Vec<RawStr>,
     /// A host block or block list matches the name.
     pub blocked: bool,
+}
+
+/// One event of the connection log, as it happens.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LogEventV1 {
+    /// Unix seconds.
+    pub time: u64,
+    pub kind: LogKind,
+    /// None if unknown.
+    pub dir: Option<Dir>,
+    /// IP protocol number: 6 TCP, 17 UDP, 0 another one.
+    pub proto: u8,
+    pub remote: IpAddr,
+    pub port: u16,
+    /// Hostname of the remote address (TLS server name or DNS answer),
+    /// empty if unknown.
+    pub host: RawStr,
+    /// 0 if unknown.
+    pub pid: u32,
+    pub comm: RawStr,
+    /// Empty if unknown.
+    pub exe: RawStr,
+    /// The parent process: its pid (0 if unknown) and exe (empty if
+    /// unknown).
+    pub ppid: u32,
+    pub parent: RawStr,
+    /// Bytes sent and received: the totals of the connection in a
+    /// `Closed` event, else 0.
+    pub up: u64,
+    pub down: u64,
+}
+
+impl Versioned for LogEventV1 {
+    const TYPE: &'static str = "sockowl/local/log-event";
+    const VERSION: u16 = 1;
+}
+crate::versions!(LogEventV1);
+
+/// What happened to a connection.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum LogKind {
+    /// A new connection.
+    Opened,
+    /// The connection ended or went idle.
+    Closed,
+    /// A rule, a host block or the default denied an outbound connection.
+    Denied,
+}
+
+/// Traffic per program and per destination, for some days. Each day in
+/// it replaces the same day the UI has.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageV1 {
+    /// The daemon's local date, `YYYY-MM-DD`: the time windows of the
+    /// Usage tab count back from it.
+    pub today: RawStr,
+    /// Oldest first.
+    pub days: Vec<UsageDay>,
+}
+
+impl Versioned for UsageV1 {
+    const TYPE: &'static str = "sockowl/local/usage";
+    const VERSION: u16 = 1;
+}
+crate::versions!(UsageV1);
+
+/// The traffic of one day.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageDay {
+    /// `YYYY-MM-DD`, local date of the daemon.
+    pub day: RawStr,
+    pub programs: Vec<UsageCount>,
+    pub dests: Vec<UsageCount>,
+}
+
+/// Bytes of one program or destination on one day.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageCount {
+    pub name: RawStr,
+    pub up: u64,
+    pub down: u64,
 }
 
 /// Binary data: one base64 string (standard alphabet, with padding) in
@@ -1187,6 +1276,8 @@ mod tests {
                 answers: vec!["2001:db8::1".into(), "cdn.example.net".into()],
                 blocked: true,
             }]),
+            ToClientV1::Log(vec![log_events().remove(0)]),
+            ToClientV1::Usage(usages().remove(0)),
         ];
         for m in &all {
             match m {
@@ -1198,10 +1289,104 @@ mod tests {
                 | ToClientV1::Status(_)
                 | ToClientV1::Listener(_)
                 | ToClientV1::Alert(_)
-                | ToClientV1::Dns(_) => {}
+                | ToClientV1::Dns(_)
+                | ToClientV1::Log(_)
+                | ToClientV1::Usage(_) => {}
             }
         }
         all
+    }
+
+    /// One event of each kind, in the order of the golden file.
+    fn log_events() -> Vec<LogEventV1> {
+        let all = vec![
+            LogEventV1 {
+                time: u64::MAX,
+                kind: LogKind::Opened,
+                dir: Some(Dir::Out),
+                proto: 6,
+                remote: "2001:db8::1".parse().unwrap(),
+                port: u16::MAX,
+                host: "example.com".into(),
+                pid: u32::MAX,
+                comm: "curl".into(),
+                exe: "/usr/bin/curl".into(),
+                ppid: u32::MAX,
+                parent: "/usr/bin/bash".into(),
+                up: u64::MAX,
+                down: u64::MAX,
+            },
+            LogEventV1 {
+                time: 1_700_000_000,
+                kind: LogKind::Closed,
+                dir: Some(Dir::In),
+                proto: 17,
+                remote: "192.0.2.1".parse().unwrap(),
+                port: 53,
+                host: String::new().into(),
+                pid: 0,
+                comm: String::new().into(),
+                exe: String::new().into(),
+                ppid: 0,
+                parent: String::new().into(),
+                up: 120,
+                down: 4096,
+            },
+            LogEventV1 {
+                time: 1_700_000_001,
+                kind: LogKind::Denied,
+                dir: None,
+                proto: 0,
+                remote: "198.51.100.7".parse().unwrap(),
+                port: 25,
+                host: "mail.example".into(),
+                pid: 7,
+                comm: "container:web/nginx".into(),
+                exe: "/usr/sbin/nginx".into(),
+                ppid: 1,
+                parent: "/usr/lib/systemd/systemd".into(),
+                up: 0,
+                down: 0,
+            },
+        ];
+        for e in &all {
+            match e.kind {
+                LogKind::Opened | LogKind::Closed | LogKind::Denied => {}
+            }
+        }
+        all
+    }
+
+    fn usages() -> Vec<UsageV1> {
+        let count = |name: &str, up, down| UsageCount {
+            name: name.into(),
+            up,
+            down,
+        };
+        vec![
+            UsageV1 {
+                today: "2026-12-26".into(),
+                days: vec![
+                    UsageDay {
+                        day: "2026-12-25".into(),
+                        programs: vec![count("/usr/bin/curl", u64::MAX, u64::MAX)],
+                        dests: vec![count("example.com", 1, 2)],
+                    },
+                    UsageDay {
+                        day: "2026-12-26".into(),
+                        programs: vec![
+                            count("(other programs)", 3, 4),
+                            count("container:web/nginx", 600, 40),
+                        ],
+                        dests: vec![count("192.0.2.1", 5, 6)],
+                    },
+                ],
+            },
+            UsageV1 {
+                today: "2026-12-27".into(),
+                days: vec![],
+            },
+        ]
     }
 
     #[test]
@@ -1210,6 +1395,8 @@ mod tests {
         every_version_has_a_file::<Json>(RequestV1::TYPE, RequestV1::VERSION).unwrap();
         every_version_has_a_file::<Json>(SnapshotV1::TYPE, SnapshotV1::VERSION).unwrap();
         every_version_has_a_file::<Json>(ToClientV1::TYPE, ToClientV1::VERSION).unwrap();
+        every_version_has_a_file::<Json>(LogEventV1::TYPE, LogEventV1::VERSION).unwrap();
+        every_version_has_a_file::<Json>(UsageV1::TYPE, UsageV1::VERSION).unwrap();
     }
 
     #[test]
@@ -1218,6 +1405,8 @@ mod tests {
         decodes::<Json, RequestV1, _>(&requests()).unwrap();
         decodes::<Json, SnapshotV1, _>(&snapshots()).unwrap();
         decodes::<Json, ToClientV1, _>(&to_clients()).unwrap();
+        decodes::<Json, LogEventV1, _>(&log_events()).unwrap();
+        decodes::<Json, UsageV1, _>(&usages()).unwrap();
     }
 
     #[test]
@@ -1226,6 +1415,8 @@ mod tests {
         encodes::<Json, _>(&requests()).unwrap();
         encodes::<Json, _>(&snapshots()).unwrap();
         encodes::<Json, _>(&to_clients()).unwrap();
+        encodes::<Json, _>(&log_events()).unwrap();
+        encodes::<Json, _>(&usages()).unwrap();
     }
 
     /// Design "Untrusted data", layer 1: every string a wire struct
@@ -1234,6 +1425,8 @@ mod tests {
     fn every_wire_string_is_raw() {
         let mut found = crate::probe::plain_strings(&to_clients());
         found.extend(crate::probe::plain_strings(&requests()));
+        found.extend(crate::probe::plain_strings(&log_events()));
+        found.extend(crate::probe::plain_strings(&usages()));
         assert!(found.is_empty(), "plain strings: {found:?}");
     }
 
@@ -1313,6 +1506,27 @@ mod tests {
             r#"{"Listener":{"proto":6,"addr":"192.0.2.1:80","pid":1,"comm":"a","exe":"b","x":1}}"#,
             r#"{"Dns":[{"time":1,"program":"a","pid":null,"server":"192.0.2.1","name":"n","qtype":"A","rcode":"ok","answers":[],"blocked":false,"x":1}]}"#,
             r#"{"Packets":[{"time":{"secs_since_epoch":1,"nanos_since_epoch":0},"ifindex":1,"egress":true,"orig_len":1,"data":"AA==","x":1}]}"#,
+            r#"{"Log":[{"time":1,"kind":"Opened","dir":null,"proto":6,"remote":"192.0.2.1","port":1,"host":"","pid":0,"comm":"","exe":"","ppid":0,"parent":"","up":0,"down":0,"x":1}]}"#,
+            r#"{"Usage":{"today":"2026-12-26","days":[],"x":1}}"#,
+            r#"{"Usage":{"today":"2026-12-26","days":[{"day":"2026-12-26","programs":[],"dests":[],"x":1}]}}"#,
+            r#"{"Usage":{"today":"2026-12-26","days":[{"day":"2026-12-26","programs":[{"name":"a","up":1,"down":2,"x":1}],"dests":[]}]}}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<ToClientV1>(line).is_err(),
+                "accepted {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn log_and_usage_lines_refuse_wrong_values() {
+        for line in [
+            r#"{"Log":[{"time":1,"kind":"Moved","dir":null,"proto":6,"remote":"192.0.2.1","port":1,"host":"","pid":0,"comm":"","exe":"","ppid":0,"parent":"","up":0,"down":0}]}"#,
+            r#"{"Log":[{"time":1,"kind":"Opened","dir":null,"proto":6,"remote":"192.0.2.1","port":1,"host":"","pid":0,"comm":"","exe":"","ppid":0,"parent":""}]}"#,
+            r#"{"Log":[{"time":-1,"kind":"Opened","dir":null,"proto":6,"remote":"192.0.2.1","port":1,"host":"","pid":0,"comm":"","exe":"","ppid":0,"parent":"","up":0,"down":0}]}"#,
+            r#"{"Log":[{"time":1,"kind":"Opened","dir":null,"proto":256,"remote":"192.0.2.1","port":1,"host":"","pid":0,"comm":"","exe":"","ppid":0,"parent":"","up":0,"down":0}]}"#,
+            r#"{"Usage":{"days":[]}}"#,
+            r#"{"Usage":{"today":"2026-12-26","days":[{"day":"2026-12-26","programs":[{"name":"a","up":-1,"down":2}],"dests":[]}]}}"#,
         ] {
             assert!(
                 serde_json::from_str::<ToClientV1>(line).is_err(),

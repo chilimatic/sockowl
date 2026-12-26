@@ -186,9 +186,16 @@ pub(crate) struct Monitor<K: Kernel = Probe> {
     /// Rate and new-country alerts, and the ones not sent yet.
     pub(crate) alerts: alerts::Alerts,
     pub(crate) new_alerts: Vec<String>,
-    /// Flows already logged, and flows seen once without an owner.
-    pub(crate) log_done: HashSet<sockowl_common::FlowKey>,
+    /// Flows already logged, with their event and last byte counts (for
+    /// the event when they close), and flows seen once without an owner.
+    pub(crate) log_done: HashMap<sockowl_common::FlowKey, crate::connlog::Entry>,
     pub(crate) log_pending: HashSet<sockowl_common::FlowKey>,
+    /// The connection log events: the newest (for a new UI) and the ones
+    /// not sent to the UIs yet (at most `connlog::MAX_BATCH` per tick).
+    pub(crate) log_recent: std::collections::VecDeque<crate::connlog::Entry>,
+    pub(crate) new_log: Vec<crate::connlog::Entry>,
+    /// Today's usage, when it is due for the UIs.
+    pub(crate) new_usage: Option<crate::usage::UsageUpdate>,
     /// Unowned flows the container tables were already read for.
     pub(crate) containers_tried: HashSet<sockowl_common::FlowKey>,
     /// Asked connections without a process the container tables were
@@ -304,7 +311,7 @@ impl<K: Kernel> Monitor<K> {
         let mut collector = Collector::new(args.expire_ticks());
         collector.counted = names.physical();
         let (containers_tx, containers_rx) = container_reader();
-        let mon = Monitor { probe, collector, names, last: Instant::now(), ticks: 0, capture: None, packets: Vec::new(), owners: OwnerCache::default(), procs: ProcCache::default(), rules: Rules::default(), links: None, rules_path: rulefile::DEFAULT_PATH.into(), base_rules_path: rulefile::DEFAULT_PATH.into(), hosts: Default::default(), asks: Default::default(), containers: Vec::new(), containers_asked: None, containers_tx, containers_rx, sni: HashMap::new(), hello_parts: HashMap::new(), prof: crate::profile::Profile::from_env(), containers_tried: HashSet::new(), asks_tried: HashSet::new(), exe_scan_every: 1, guard: Guard::default(), blocked: HashMap::new(), kernel_blocked: HashSet::new(), trusted_hosts: Default::default(), tcp_dns_seen: HashSet::new(), sni_sig: None, listen_watch: Default::default(), new_listeners: Vec::new(), conn_log: None, usage: None, discovery: None, devices: Vec::new(), dns_log: Default::default(), new_dns: Vec::new(), dns_pending: Vec::new(), alerts: Default::default(), new_alerts: Vec::new(), log_done: HashSet::new(), log_pending: HashSet::new() };
+        let mon = Monitor { probe, collector, names, last: Instant::now(), ticks: 0, capture: None, packets: Vec::new(), owners: OwnerCache::default(), procs: ProcCache::default(), rules: Rules::default(), links: None, rules_path: rulefile::DEFAULT_PATH.into(), base_rules_path: rulefile::DEFAULT_PATH.into(), hosts: Default::default(), asks: Default::default(), containers: Vec::new(), containers_asked: None, containers_tx, containers_rx, sni: HashMap::new(), hello_parts: HashMap::new(), prof: crate::profile::Profile::from_env(), containers_tried: HashSet::new(), asks_tried: HashSet::new(), exe_scan_every: 1, guard: Guard::default(), blocked: HashMap::new(), kernel_blocked: HashSet::new(), trusted_hosts: Default::default(), tcp_dns_seen: HashSet::new(), sni_sig: None, listen_watch: Default::default(), new_listeners: Vec::new(), conn_log: None, usage: None, discovery: None, devices: Vec::new(), dns_log: Default::default(), new_dns: Vec::new(), dns_pending: Vec::new(), alerts: Default::default(), new_alerts: Vec::new(), log_done: HashMap::new(), log_pending: HashSet::new(), log_recent: Default::default(), new_log: Vec::new(), new_usage: None };
         Ok((mon, errors))
     }
 
@@ -590,10 +597,12 @@ impl<K: Kernel> Monitor<K> {
         }
         if let Some(u) = self.usage.as_mut() {
             let t = Instant::now();
-            u.count(&self.collector.flows, &self.collector.counted, &crate::usage::today());
+            let today = crate::usage::today();
+            u.count(&self.collector.flows, &self.collector.counted, &today);
             if let Some(e) = u.save(now, false) {
                 errors.push(e);
             }
+            self.new_usage = u.update(now, &today).or(self.new_usage.take());
             self.prof.add("usage per program", t);
         }
         self.ticks += 1;

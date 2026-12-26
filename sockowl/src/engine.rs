@@ -88,6 +88,10 @@ impl<K: Kernel> Engine<K> {
             if !self.mon.new_dns.is_empty() {
                 out.push(ToClient::Dns(std::mem::take(&mut self.mon.new_dns)));
             }
+            if !self.mon.new_log.is_empty() {
+                out.push(ToClient::Log(std::mem::take(&mut self.mon.new_log)));
+            }
+            out.extend(self.mon.new_usage.take().map(ToClient::Usage));
             changed = true;
         }
         if !errors.is_empty() {

@@ -314,14 +314,8 @@ fn serve(engine: &mut Engine, rx: &Receiver<Incoming>, warnings: &[String]) -> a
                         interval_ms: engine.interval().as_millis() as u64,
                         warnings: warnings.to_vec(),
                     };
-                    out.push(proto::line(&hello).into(), false);
-                    let snap = engine.mon.snapshot();
-                    let snap = if light { snap.light() } else { snap };
-                    out.push(proto::line(&ToClient::Snapshot(Box::new(snap))).into(), true);
-                    if !light && !engine.mon.dns_log.is_empty() {
-                        let backlog = ToClient::Dns(engine.mon.dns_log.iter().cloned().collect());
-                        out.push(proto::line(&backlog).into(), false);
-                    }
+                    let backlog = if light { Vec::new() } else { engine.mon.catch_up() };
+                    welcome(&out, light, &hello, engine.mon.snapshot(), &backlog);
                     clients.insert(id, Client { out, light });
                 }
                 Ok(Incoming::Request { id, req }) => {
@@ -376,6 +370,18 @@ struct Client {
     light: bool,
 }
 
+/// The first lines to a new client: the hello, a snapshot, then the
+/// backlog (DNS log, connection log, usage), which a light client never
+/// gets. Later lines come through `send`.
+fn welcome(out: &Outbox, light: bool, hello: &ToClient, snap: proto::Snapshot, backlog: &[ToClient]) {
+    out.push(proto::line(hello).into(), false);
+    let snap = if light { snap.light() } else { snap };
+    out.push(proto::line(&ToClient::Snapshot(Box::new(snap))).into(), true);
+    for m in backlog.iter().filter(|_| !light) {
+        out.push(proto::line(m).into(), false);
+    }
+}
+
 /// Sends to one client or all. Drops clients that are gone or too far
 /// behind.
 fn send(clients: &mut HashMap<u64, Client>, to: Option<u64>, msg: &ToClient) {
@@ -383,8 +389,9 @@ fn send(clients: &mut HashMap<u64, Client>, to: Option<u64>, msg: &ToClient) {
         return;
     }
     let snapshot = matches!(msg, ToClient::Snapshot(_));
-    // A light client gets no packets and no DNS log, and a snapshot with
-    // only the questions. Each line is made once, and only if needed.
+    // A light client gets no packets, no DNS log, no connection log and
+    // no usage, and a snapshot with only the questions. Each line is made
+    // once, and only if needed.
     let mut full: Option<Arc<str>> = None;
     let mut light: Option<Arc<str>> = None;
     clients.retain(|id, c| {
@@ -392,7 +399,7 @@ fn send(clients: &mut HashMap<u64, Client>, to: Option<u64>, msg: &ToClient) {
             return true;
         }
         let line = match (c.light, msg) {
-            (true, ToClient::Packets(_) | ToClient::Dns(_)) => return true,
+            (true, ToClient::Packets(_) | ToClient::Dns(_) | ToClient::Log(_) | ToClient::Usage(_)) => return true,
             (true, ToClient::Snapshot(s)) => {
                 light.get_or_insert_with(|| proto::line(&ToClient::Snapshot(Box::new(s.light()))).into()).clone()
             }
@@ -726,6 +733,60 @@ mod tests {
         let light = lines(2);
         assert_eq!(light.len(), 2, "no packets: {light:?}");
         assert!(light[0].contains("\"default\":\"Allow\"") && light[1].contains("Status"), "{light:?}");
+    }
+
+    /// A new full client gets the backlog after the hello and the
+    /// snapshot, then the live lines; a light client gets neither.
+    #[test]
+    fn a_new_client_catches_up_then_gets_live_log_and_usage() {
+        let snap = || crate::proto::Snapshot {
+            collector: crate::collector::Collector::new(1),
+            names: Default::default(),
+            rules: Default::default(),
+            questions: Vec::new(),
+            capture: None,
+            devices: Vec::new(),
+        };
+        let entry = |port| crate::connlog::Entry {
+            time: "2026-12-26T10:00:00Z".into(),
+            event: "new".into(),
+            dir: "out".into(),
+            proto: "tcp".into(),
+            remote: "192.0.2.1".parse().unwrap(),
+            port,
+            host: String::new(),
+            pid: 1,
+            comm: "curl".into(),
+            exe: String::new(),
+            ppid: 0,
+            parent: String::new(),
+            bytes: [0, 0],
+        };
+        let usage = crate::usage::UsageUpdate { today: "2026-12-26".into(), file: Default::default() };
+        let hello = ToClient::Hello { version: proto::VERSION, interval_ms: 1000, warnings: Vec::new() };
+        let backlog = [ToClient::Log(vec![entry(1)]), ToClient::Usage(usage.clone())];
+        let mut clients = HashMap::new();
+        for (id, light) in [(1, false), (2, true)] {
+            let out = Arc::new(Outbox::default());
+            welcome(&out, light, &hello, snap(), &backlog);
+            clients.insert(id, Client { out, light });
+        }
+        send(&mut clients, None, &ToClient::Log(vec![entry(2)]));
+        send(&mut clients, None, &ToClient::Usage(usage));
+        send(&mut clients, None, &ToClient::Status("s".into()));
+        let lines = |id| {
+            let c: &Client = &clients[&id];
+            std::iter::from_fn(|| {
+                let empty = c.out.state.lock().unwrap().lines.is_empty();
+                if empty { None } else { c.out.pop() }
+            })
+            .collect::<Vec<_>>()
+        };
+        let kinds = |lines: Vec<Arc<str>>| lines.iter().map(|l| l.split('"').nth(1).unwrap_or_default().to_string()).collect::<Vec<_>>();
+        let full = lines(1);
+        assert_eq!(kinds(full.clone()), ["Hello", "Snapshot", "Log", "Usage", "Log", "Usage", "Status"]);
+        assert!(full[2].contains("\"port\":1,") && full[4].contains("\"port\":2,"), "backlog, then live: {full:?}");
+        assert_eq!(kinds(lines(2)), ["Hello", "Snapshot", "Status"], "a light client gets no log and no usage");
     }
 
     #[test]

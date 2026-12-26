@@ -206,7 +206,7 @@ pub(super) fn draw_dns(f: &mut Frame, app: &mut App, area: Rect) {
 /// many as fit.
 pub(super) fn draw_usage_days(f: &mut Frame, app: &App, key: &str, area: Rect) {
     let n = (area.width.saturating_sub(2) / 3).clamp(1, 30) as i64;
-    let days = app.usage_file.series(app.usage_dests, key, &crate::usage::today(), n);
+    let days = app.usage_file.series(app.usage_dests, key, &app.usage_day(), n);
     let peak = days.iter().map(|d| d.1).max().unwrap_or(0);
     let bars: Vec<Bar> = days
         .iter()
@@ -248,9 +248,17 @@ pub(super) fn draw_log(f: &mut Frame, app: &mut App, area: Rect) {
     let lines: Vec<Row> = rows
         .iter()
         .map(|(e, _)| {
-            let color = if e.event == "denied" { Color::Red } else { Color::Reset };
-            let program = if e.exe.is_empty() { e.comm.clone() } else { format!("{} ({})", e.comm, e.exe) };
+            let color = match e.event.as_str() {
+                "denied" => Color::Red,
+                "closed" => Color::DarkGray,
+                _ => Color::Reset,
+            };
+            let mut program = if e.exe.is_empty() { e.comm.clone() } else { format!("{} ({})", e.comm, e.exe) };
+            if !e.parent.is_empty() {
+                program = format!("{program} < {}", e.parent);
+            }
             let host = if e.host.is_empty() { String::new() } else { e.host.clone() };
+            let bytes = if e.bytes == [0, 0] { String::new() } else { format!("{}↑ {}↓", human(e.bytes[0] as f64), human(e.bytes[1] as f64)) };
             Row::new(vec![
                 Cell::from(e.time.replace('T', " ").trim_end_matches('Z').to_string()),
                 Cell::from(e.event.clone()),
@@ -259,6 +267,7 @@ pub(super) fn draw_log(f: &mut Frame, app: &mut App, area: Rect) {
                 Cell::from(std::net::SocketAddr::new(e.remote, e.port).to_string()),
                 Cell::from(host),
                 Cell::from(if e.pid == 0 { "?".to_string() } else { e.pid.to_string() }),
+                Cell::from(Line::from(bytes).right_aligned()),
                 Cell::from(program),
             ])
             .style(Style::new().fg(color))
@@ -274,10 +283,11 @@ pub(super) fn draw_log(f: &mut Frame, app: &mut App, area: Rect) {
             Constraint::Length(30),
             Constraint::Fill(1),
             Constraint::Length(8),
+            Constraint::Length(19),
             Constraint::Fill(2),
         ],
     )
-    .header(header_row(&["Time (UTC)", "Event", "Dir", "Proto", "Remote", "Host", "PID", "Program"]));
+    .header(header_row(&["Time (UTC)", "Event", "Dir", "Proto", "Remote", "Host", "PID", "Bytes", "Program"]));
     render_table(f, app, table, &ids, area);
 }
 
@@ -300,17 +310,26 @@ mod tests {
             pid: 7,
             comm: comm.into(),
             exe: format!("/usr/bin/{comm}"),
+            ppid: 0,
+            parent: String::new(),
+            bytes: [0, 0],
         };
         let mut app = App { tab: Tab::Log, show_graph: false, ..App::default() };
         app.log = vec![e("denied", 25, "curl"), e("new", 443, "firefox")];
+        let closed = crate::connlog::Entry { ppid: 4400, parent: "/usr/bin/bash".into(), bytes: [2_000, 3_000_000], ..e("closed", 8443, "wget") };
+        // From sockowld: oldest first, the tab shows the newest first.
+        app.add_log(vec![closed]);
+        assert_eq!(app.log[0].port, 8443);
         let draw_log_tab = |app: &mut App| {
-            let mut term = Terminal::new(TestBackend::new(140, 12)).unwrap();
+            let mut term = Terminal::new(TestBackend::new(180, 12)).unwrap();
             term.draw(|f| draw(f, app, &Collector::new(1), &Names::default(), None, &Rules::default())).unwrap();
             screen(&term)
         };
         let s = draw_log_tab(&mut app);
         assert!(s.contains("8 Log") && s.contains("Time (UTC)"), "{s}");
         assert!(s.contains("2026-11-23 14:08:08") && s.contains("1.1.1.1:25") && s.contains("curl (/usr/bin/curl)"), "{s}");
+        let row = s.lines().find(|l| l.contains("1.1.1.1:8443")).unwrap();
+        assert!(row.contains("closed") && row.contains(&human(3_000_000.0)) && row.contains("< /usr/bin/bash"), "{row}");
         app.filter = "firefox".into();
         let s = draw_log_tab(&mut app);
         assert!(s.contains("1.1.1.1:443") && !s.contains("1.1.1.1:25"), "{s}");

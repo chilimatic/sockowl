@@ -148,6 +148,9 @@ mod tests {
             pid: 1,
             comm: "x".into(),
             exe: exe.into(),
+            ppid: 0,
+            parent: String::new(),
+            bytes: [0, 0],
         }
     }
 

@@ -3,7 +3,9 @@
 //! destination (registrable domain, else address) for the local date, and
 //! keeps 400 days. Today is in `/var/lib/sockowl/usage.json`, written every
 //! minute; the older days are in `usage-history.json` next to it, written
-//! once a day (root, group `sockowl`, 0640). The UI reads both (Usage tab).
+//! once a day (root, group `sockowl`, 0640). It sends the last 30 days to
+//! a new UI and then today every SEND_EVERY over the socket (Usage tab);
+//! `sockowl --local` reads both files.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -31,6 +33,12 @@ pub const HISTORY_FILE: &str = "usage-history.json";
 pub(crate) const UNKNOWN: &str = "(unknown)";
 /// How often `sockowld` writes the file.
 pub const SAVE_EVERY: Duration = Duration::from_secs(60);
+/// How often `sockowld` sends today's counts to the UIs.
+pub const SEND_EVERY: Duration = Duration::from_secs(10);
+/// Days a new UI gets: the longest window of the Usage tab.
+pub const SEND_DAYS: i64 = 30;
+
+const _: () = assert!(MAX_PROGRAMS < sockowl_proto::limits::MAX_LIST && MAX_DESTS < sockowl_proto::limits::MAX_LIST);
 const LOOPBACK_IFINDEX: u32 = 1;
 
 /// Date (YYYY-MM-DD) -> program -> [bytes up, bytes down], and the same
@@ -40,6 +48,15 @@ pub struct UsageFile {
     pub days: BTreeMap<String, BTreeMap<String, [u64; 2]>>,
     #[serde(default)]
     pub dests: BTreeMap<String, BTreeMap<String, [u64; 2]>>,
+}
+
+/// Some days of the usage, as `sockowld` sends them to the UIs. Each day
+/// in `file` replaces the same day the UI has.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UsageUpdate {
+    /// The daemon's local date: the windows count back from it.
+    pub today: String,
+    pub file: UsageFile,
 }
 
 /// One program in the Usage tab: [up, down] per time window.
@@ -79,6 +96,20 @@ impl UsageFile {
         while self.dests.len() > KEEP_DAYS {
             self.dests.pop_first();
         }
+    }
+
+    /// Only the days for which `keep` is true.
+    pub fn days_where(&self, keep: impl Fn(&str) -> bool) -> UsageFile {
+        let pick = |m: &BTreeMap<String, BTreeMap<String, [u64; 2]>>| {
+            m.iter().filter(|(d, _)| keep(d)).map(|(d, v)| (d.clone(), v.clone())).collect()
+        };
+        UsageFile { days: pick(&self.days), dests: pick(&self.dests) }
+    }
+
+    /// Takes the days of `other`: each replaces the same day here.
+    pub fn replace_days(&mut self, other: UsageFile) {
+        self.days.extend(other.days);
+        self.dests.extend(other.dests);
     }
 
     /// Today, and all other days.
@@ -224,6 +255,11 @@ pub struct Usage {
     /// The day the history file was last written for; it is written again
     /// when the day changes.
     history_day: String,
+    /// Counts changed since the last update for the UIs, when it went
+    /// out, and for which day.
+    unsent: bool,
+    sent: Option<Instant>,
+    sent_day: String,
 }
 
 impl Usage {
@@ -243,8 +279,32 @@ impl Usage {
             dirty: false,
             failing: false,
             history_day: String::new(),
+            unsent: false,
+            sent: None,
+            sent_day: String::new(),
         };
         (u, err)
+    }
+
+    /// The last SEND_DAYS days up to `today`, for a new UI.
+    pub fn recent(&self, today: &str) -> UsageUpdate {
+        let t = day_number(today).unwrap_or(0);
+        let file = self.file.days_where(|d| day_number(d).is_some_and(|d| (0..SEND_DAYS).contains(&(t - d))));
+        UsageUpdate { today: today.to_string(), file }
+    }
+
+    /// Today's counts for the UIs, if they changed and SEND_EVERY passed
+    /// since the last update. After midnight the update also holds the
+    /// day before, with its last counts.
+    pub fn update(&mut self, now: Instant, today: &str) -> Option<UsageUpdate> {
+        if !self.unsent || self.sent.is_some_and(|t| now.duration_since(t) < SEND_EVERY) {
+            return None;
+        }
+        self.unsent = false;
+        self.sent = Some(now);
+        let last = std::mem::replace(&mut self.sent_day, today.to_string());
+        let file = self.file.days_where(|d| d == today || d == last);
+        Some(UsageUpdate { today: today.to_string(), file })
     }
 
     /// Adds the bytes since the last count. Only flows on `counted`
@@ -266,6 +326,7 @@ impl Usage {
                 self.file.add(day, &program(f), up, down);
                 self.file.add_dest(day, &destination(f), up, down);
                 self.dirty = true;
+                self.unsent = true;
             }
         }
         self.last = seen;
@@ -303,6 +364,36 @@ impl Usage {
             self.history_day = today.to_string();
         }
         write_private(&self.path, serde_json::to_string(&now).unwrap_or_default().as_bytes(), self.gid)
+    }
+}
+
+impl From<&UsageUpdate> for sockowl_proto::local::UsageV1 {
+    fn from(u: &UsageUpdate) -> Self {
+        use sockowl_proto::local::{UsageCount, UsageDay};
+        let counts = |m: Option<&BTreeMap<String, [u64; 2]>>| {
+            m.into_iter().flatten().map(|(k, v)| UsageCount { name: k.as_str().into(), up: v[0], down: v[1] }).collect()
+        };
+        let days: std::collections::BTreeSet<&String> = u.file.days.keys().chain(u.file.dests.keys()).collect();
+        Self {
+            today: u.today.as_str().into(),
+            days: days
+                .into_iter()
+                .map(|d| UsageDay { day: d.as_str().into(), programs: counts(u.file.days.get(d)), dests: counts(u.file.dests.get(d)) })
+                .collect(),
+        }
+    }
+}
+
+impl From<sockowl_proto::local::UsageV1> for UsageUpdate {
+    fn from(w: sockowl_proto::local::UsageV1) -> Self {
+        let mut file = UsageFile::default();
+        for d in w.days {
+            let day = d.day.shown();
+            let counts = |c: Vec<sockowl_proto::local::UsageCount>| c.into_iter().map(|c| (c.name.shown(), [c.up, c.down])).collect();
+            file.days.insert(day.clone(), counts(d.programs));
+            file.dests.insert(day, counts(d.dests));
+        }
+        UsageUpdate { today: w.today.shown(), file }
     }
 }
 
@@ -453,5 +544,42 @@ mod tests {
         std::fs::write(&path, "not json").unwrap();
         assert!(Usage::new(&path, None).1.unwrap().contains("starting empty"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A new UI gets the last 30 days; then today goes out when it changed,
+    /// at most every SEND_EVERY, and after midnight the day before once more.
+    #[test]
+    fn updates_for_the_uis() {
+        let (mut u, _) = Usage::new(Path::new("/nonexistent/sockowl/usage.json"), None);
+        u.file.add("2026-10-01", "/old", 1, 1);
+        u.file.add("2026-11-22", "/a", 1, 2);
+        u.file.add_dest("2026-11-23", "example.com", 3, 4);
+        let r = u.recent("2026-11-23");
+        assert_eq!(r.today, "2026-11-23");
+        assert_eq!(r.file.days.keys().collect::<Vec<_>>(), ["2026-11-22"], "not older than 30 days");
+        assert_eq!(r.file.dests["2026-11-23"]["example.com"], [3, 4]);
+        let t0 = Instant::now();
+        assert_eq!(u.update(t0, "2026-11-23"), None, "nothing counted yet");
+        let mut c = Collector::new(30);
+        let k = FlowKey { family: 4, proto: 6, local_port: 1, remote_port: 443, ifindex: 2, ..Default::default() };
+        c.ingest([(k, FlowStats { tx_bytes: 10, rx_bytes: 20, ..Default::default() })], 1.0);
+        u.count(&c.flows, &HashSet::new(), "2026-11-23");
+        let up = u.update(t0, "2026-11-23").unwrap();
+        assert_eq!(up.file.days.keys().collect::<Vec<_>>(), ["2026-11-23"]);
+        c.ingest([(k, FlowStats { tx_bytes: 20, rx_bytes: 20, ..Default::default() })], 1.0);
+        u.count(&c.flows, &HashSet::new(), "2026-11-24");
+        assert_eq!(u.update(t0 + SEND_EVERY / 2, "2026-11-24"), None, "not due yet");
+        let up = u.update(t0 + SEND_EVERY, "2026-11-24").unwrap();
+        assert_eq!(up.file.days.keys().collect::<Vec<_>>(), ["2026-11-23", "2026-11-24"], "the day before once more");
+        let wire = sockowl_proto::local::UsageV1::from(&up);
+        assert_eq!(wire.days.len(), 2);
+        let back = UsageUpdate::from(wire);
+        assert_eq!(back.today, "2026-11-24");
+        assert_eq!(back.file.days, up.file.days);
+        assert_eq!(back.file.dests, up.file.dests);
+        let mut ui = UsageFile::default();
+        ui.add("2026-11-24", "/stale", 9, 9);
+        ui.replace_days(back.file);
+        assert!(!ui.days["2026-11-24"].contains_key("/stale"), "a day is replaced, not added");
     }
 }

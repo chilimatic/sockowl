@@ -37,12 +37,16 @@ struct TuiArgs {
     /// Monitor in this process (needs root), even if sockowld runs.
     #[arg(long)]
     local: bool,
-    /// Connection log that sockowld writes, for the Log tab.
-    #[arg(long, value_name = "PATH", default_value = crate::connlog::DEFAULT_PATH)]
-    log: PathBuf,
-    /// Usage file that sockowld writes, for the Usage tab.
-    #[arg(long, value_name = "PATH", default_value = crate::usage::DEFAULT_PATH)]
-    usage: PathBuf,
+    /// Connection log that sockowld writes, for the Log tab (only with
+    /// --local: else the Log tab comes from sockowld). Default
+    /// /var/log/sockowl/connections.log.
+    #[arg(long, value_name = "PATH", requires = "local")]
+    log: Option<PathBuf>,
+    /// Usage file that sockowld writes, for the Usage tab (only with
+    /// --local: else the Usage tab comes from sockowld). Default
+    /// /var/lib/sockowl/usage.json.
+    #[arg(long, value_name = "PATH", requires = "local")]
+    usage: Option<PathBuf>,
     /// Directory with the DB-IP Lite files dbip-country-lite.mmdb and
     /// dbip-asn-lite.mmdb, for the Geo column.
     #[arg(long, value_name = "DIR", default_value = crate::geo::DEFAULT_DIR)]
@@ -185,12 +189,10 @@ fn print_rows(snap: &Snapshot) {
     }
 }
 
-/// How often the Log tab reads the connection log.
+/// How often the Log tab reads the connection log (local mode).
 const LOG_READ: Duration = Duration::from_secs(2);
-/// Log lines the Log tab shows at most.
-const LOG_LINES: usize = 5000;
-/// How often the Usage tab reads the usage file (sockowld writes it every
-/// 60 s).
+/// How often the Usage tab reads the usage file (local mode; sockowld
+/// writes it every 60 s).
 const USAGE_READ: Duration = Duration::from_secs(10);
 
 /// Time between two frames of the graph animation.
@@ -206,8 +208,11 @@ fn run_tui(
     status: String,
     args: &TuiArgs,
 ) -> anyhow::Result<()> {
-    let (log, usage) = (args.log.as_path(), args.usage.as_path());
-    let mut app = App { interval_secs: interval.as_secs_f64(), status, log_path: log.to_path_buf(), ..App::default() };
+    let log = args.log.clone().unwrap_or_else(|| crate::connlog::DEFAULT_PATH.into());
+    let usage = args.usage.clone().unwrap_or_else(|| crate::usage::DEFAULT_PATH.into());
+    // Local mode reads the files; sockowld sends the log and the usage.
+    let files = matches!(backend, Backend::Local { .. });
+    let mut app = App { interval_secs: interval.as_secs_f64(), status, log_path: log.clone(), ..App::default() };
     app.geo = crate::geo::Geo::open(&args.geoip);
     if !app.geo.error.is_empty() {
         app.status = format!("geo databases: {}", app.geo.error);
@@ -223,10 +228,10 @@ fn run_tui(
     let mut drawn = Instant::now();
     let result = (|| -> anyhow::Result<()> {
         while !app.quit {
-            if app.tab == Tab::Usage && usage_read.is_none_or(|t| t.elapsed() >= USAGE_READ) {
+            if files && app.tab == Tab::Usage && usage_read.is_none_or(|t| t.elapsed() >= USAGE_READ) {
                 usage_read = Some(Instant::now());
                 dirty = true;
-                match crate::usage::load(usage) {
+                match crate::usage::load(&usage) {
                     Ok(f) => {
                         app.set_usage(f);
                         app.usage_error = String::new();
@@ -237,10 +242,10 @@ fn run_tui(
                     }
                 }
             }
-            if app.tab == Tab::Log && log_read.is_none_or(|t| t.elapsed() >= LOG_READ) {
+            if files && app.tab == Tab::Log && log_read.is_none_or(|t| t.elapsed() >= LOG_READ) {
                 log_read = Some(Instant::now());
                 dirty = true;
-                match crate::connlog::tail(log, LOG_LINES) {
+                match crate::connlog::tail(&log, crate::connlog::MAX_ENTRIES) {
                     Ok(l) => (app.log, app.log_error) = (l, String::new()),
                     Err(e) => (app.log, app.log_error) = (Vec::new(), e),
                 }
@@ -274,10 +279,10 @@ fn run_tui(
             if animated {
                 wait = wait.min(ANIM_FRAME);
             }
-            if app.tab == Tab::Log {
+            if files && app.tab == Tab::Log {
                 wait = wait.min(LOG_READ);
             }
-            if app.tab == Tab::Usage {
+            if files && app.tab == Tab::Usage {
                 wait = wait.min(USAGE_READ);
             }
             if event::poll(wait).context("poll terminal events")? {
@@ -306,6 +311,8 @@ fn run_tui(
                     ToClient::Listener(l) => app.status = crate::monitor::listen::describe(&l),
                     ToClient::Alert(a) => app.status = format!("ALERT: {a}"),
                     ToClient::Dns(d) => app.add_dns(d),
+                    ToClient::Log(l) => app.add_log(l),
+                    ToClient::Usage(u) => app.add_usage(u),
                     ToClient::Error(e) => bail!("sockowld: {e}"),
                     ToClient::Hello { .. } => {}
                 }
@@ -338,4 +345,25 @@ fn map_key(k: KeyEvent) -> Option<Key> {
         KeyCode::End => Key::End,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `--log` and `--usage` name files for local mode; with sockowld the
+    /// tabs come over the socket.
+    #[test]
+    fn log_and_usage_files_only_with_local() {
+        for flag in ["--log", "--usage"] {
+            let e = TuiArgs::try_parse_from(["sockowl", flag, "/tmp/x"]).err().unwrap_or_else(|| panic!("{flag} without --local"));
+            assert!(e.to_string().contains("--local"), "{e}");
+            let a = TuiArgs::try_parse_from(["sockowl", "--local", flag, "/tmp/x"]).unwrap();
+            assert!(a.local);
+        }
+        let a = TuiArgs::try_parse_from(["sockowl", "--local", "--log", "/l", "--usage", "/u"]).unwrap();
+        assert_eq!((a.log, a.usage), (Some("/l".into()), Some("/u".into())));
+        let a = TuiArgs::try_parse_from(["sockowl"]).unwrap();
+        assert_eq!((a.log, a.usage), (None, None));
+    }
 }

@@ -7,3 +7,5 @@
 {"Listener":{"proto":6,"addr":"[2001:db8::1]:65535","pid":4294967295,"comm":"python3","exe":"/usr/bin/python3.14"}}
 {"Alert":"curl sends 12.5 MB/s"}
 {"Dns":[{"time":18446744073709551615,"program":"firefox","pid":4294967295,"server":"2001:db8::53","name":"example.com","qtype":"AAAA","rcode":"ok","answers":["2001:db8::1","cdn.example.net"],"blocked":true}]}
+{"Log":[{"time":18446744073709551615,"kind":"Opened","dir":"Out","proto":6,"remote":"2001:db8::1","port":65535,"host":"example.com","pid":4294967295,"comm":"curl","exe":"/usr/bin/curl","ppid":4294967295,"parent":"/usr/bin/bash","up":18446744073709551615,"down":18446744073709551615}]}
+{"Usage":{"today":"2026-12-26","days":[{"day":"2026-12-25","programs":[{"name":"/usr/bin/curl","up":18446744073709551615,"down":18446744073709551615}],"dests":[{"name":"example.com","up":1,"down":2}]},{"day":"2026-12-26","programs":[{"name":"(other programs)","up":3,"down":4},{"name":"container:web/nginx","up":600,"down":40}],"dests":[{"name":"192.0.2.1","up":5,"down":6}]}]}}
