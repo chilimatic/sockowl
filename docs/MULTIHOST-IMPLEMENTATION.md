@@ -75,7 +75,7 @@ The D1 finding: [REVIEW4.md](REVIEW4.md).
 | S18 | Minimal `sockowl-hub` with its store | 1 | S14, S15 | L |
 | S19 | Phase 1 acceptance, packaging and CI | 1 | S11, S17, S18 | M |
 | S20 | Manifest chain and the version floor | 1b | S19 | M |
-| S21 | Host ledger, revision and replay | 1b | S08, S20 | L |
+| S21 | Host ledger, revision and replay | 1b | S07, S08, S20 | L |
 | S22 | Write transaction with the prepared half, crash tests | 1b | S21 | M |
 | S23 | Signed writes: checks, classes, content binding | 1b | S09, S22 | L |
 | S24 | `base_rev`, ack, conflict, new requests, `fleet write` | 1b | S23 | M |
@@ -320,7 +320,7 @@ files pass, no behavior change.
     stream corrupt.
   - Tables for Member, Controller, Liveness, Proposal, Recovery and the
     write transaction (Received, Verified, Prepared, Committed, Applied,
-    Acked, Refused, Conflict), from the design table.
+    Saved, Acked, Refused, Conflict), from the design table.
   - Typestate helpers: `Controller<Active>` has `sign()`,
     `Controller<Dormant>` does not.
   - A macro or generic test that runs all states times all events.
@@ -733,7 +733,7 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
 
 - Goal: every rule change on a fleet host is a signed event in
   `ledger/<host>`, and the rule set is the fold of it.
-- Branch: `feature/host-ledger`. Depends on: S08, S20. Size: L.
+- Branch: `feature/host-ledger`. Depends on: S07, S08, S20. Size: L.
 - Touches: new `sockowl/src/ledger.rs`, `sockowl/src/ledgerkey.rs`,
   `dist/sockowld-fleet.conf`; `sockowl/src/fleet_cli.rs` (drop-in and
   restart at `fleet init`); `sockowl/src/monitor/ruleset.rs`,
@@ -753,11 +753,13 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     fleet stores use their own subkeys. One `SyncAll` commit per append,
     before the flip.
   - Host ledger key (`sockowl/src/ledgerkey.rs`, new): `sockowld` makes
-    32 random bytes the first time it opens an empty ledger on a fleet
-    host (genesis hosts from S15 and joined hosts from S27 alike). TPM2
+    32 random bytes on a fleet host only when `ledger.cred` does not
+    exist and every fleet store is empty (genesis hosts from S15 and
+    joined hosts from S27 alike); an existing credential is never
+    written over. TPM2
     check by `sockowld` itself: `/sys/class/tpm/tpm0/tpm_version_major`
     is `2` and `/dev/tpmrm0` exists. Seal with
-    `systemd-creds encrypt --name=sockowl-ledger --with-key=host+tpm2 --tpm2-pcrs= - /etc/sockowl/fleet/ledger.cred`
+    `systemd-creds encrypt --name=sockowl-ledger --with-key=host+tpm2 --tpm2-pcrs= --tpm2-public-key= --tpm2-public-key-pcrs= - /etc/sockowl/fleet/ledger.cred`
     (root 0600) on a TPM2 host, `--with-key=host` otherwise; never
     `auto`, no fallback from `host+tpm2` to `host`, and the UI shows the
     source. It never makes a new key while the ledger directory holds
@@ -772,15 +774,24 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     `DeviceAllow=/dev/tpmrm0 rw`,
     `ExecStartPre=-+/usr/bin/systemd-creds setup` (the `-` keeps
     `sockowld` starting when the step fails). `fleet init` (S15) and
-    `fleet join` (S27) write it, run `systemctl daemon-reload`, restart
-    `sockowld`, and only then ask it to open the fleet stores, so the
+    `fleet join` (S27)
+    write it, run `systemctl daemon-reload`, restart `sockowld` with
+    kept rules, and only then ask it to open the fleet stores, so the
     first key is made inside the fleet sandbox.
+  - Local request `RestartKeepRules` (uid 0 only): `sockowld` exits as
+    after a crash, pins and rules stay, exit code 75, and
+    `Restart=on-failure` starts it again. The fleet CLI never uses a
+    plain `systemctl restart`. Test: during the restart the kernel
+    table stays in force (live root check).
   - A ledger that cannot be opened is a red problem; `sockowld` keeps
     running as a local firewall (kernel table, `rules.toml`, ask mode,
     UI) and refuses fleet writes. Without `systemd-creds` (systemd < 250)
     the fleet part does not start.
   - On a fleet host `rules.toml`, the profile files and the
-    active-profile file are written with mode 0600.
+    active-profile file are written with mode 0600, and so are the
+    connection log, `usage.json`, `devices.json`, `host-addrs.json` and
+    `countries.json` (the UI reads logs and usage over the socket since
+    S07; the GeoIP files stay 0644).
   - Live checks: on a TPM2 host the first `fleet init` or `fleet join`
     gives a `host+tpm2` credential; with the TPM hidden the key is not
     made and a red problem shows; with `systemd-creds setup` failing,
@@ -806,7 +817,10 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   `rules.toml` on a fleet host is 0600.
 - Proto and versions: the ledger event types v1, golden file per type.
 - Risks: two truths (`rules.toml` and the ledger) on a fleet host. The
-  ledger wins; the file is written from the fold.
+  ledger wins; the file is written from the fold in step 6 (Saved) of
+  the write transaction, and a file that equals the fold of the revision
+  in its first line is never drift (crash between steps 5 and 6, or
+  sockowld's own write seen by the file watch).
 
 ### S22 – Write transaction with the prepared half, crash tests
 
@@ -822,7 +836,8 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   - Transaction steps driven by the S06 write-transaction table:
     Received, Verified, Prepared (table in memory only), Committed
     (lock, compare `base_rev`, append, `fsync`), Applied (write the
-    inactive half, flip, unlock), Acked.
+    inactive half, flip, unlock), Saved (`rules.toml` from the fold,
+    temp file and rename, first line with revision and hash), Acked.
   - Every rule change (fleet, local UI, learn mode, timers, blocklist
     reload) takes the same lock, so no two changes write the inactive
     half one after the other.
@@ -1129,10 +1144,12 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     one step `sockowld` closes every fleet store, zeroes the ledger key
     in memory, removes the guard entries and the relay address filter,
     and moves the whole `/var/lib/sockowl/fleet/` to
-    `/var/lib/sockowl/fleet.lost-<time>/`. The CLI then removes
-    `/etc/sockowl/fleet/ledger.cred`, the fleet config and the fleet
+    `/var/lib/sockowl/fleet.lost-<time>/`. The CLI then removes the whole
+    `/etc/sockowl/fleet/` (host key, relay Noise key, `ledger.cred`,
+    fleet config), stops and disables `sockowl-relay`, removes the fleet
     drop-in, runs `systemctl daemon-reload` and restarts `sockowld` with
-    today's sandbox. If `sockowld` does not run, the CLI does the store
+    kept rules and today's sandbox. `fleet join` refuses to run while
+    `/etc/sockowl/fleet/` exists and always makes new keys. If `sockowld` does not run, the CLI does the store
     part itself while it holds the fjall directory lock. The next
     `fleet join` is a new membership with new host keys and empty
     stores. Tests: leave then join after a changed key opens fresh stores

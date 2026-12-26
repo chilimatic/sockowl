@@ -2013,7 +2013,10 @@ working as today: no new port, no new process. These decisions are taken:
   with `systemd-creds`: with the TPM2 if the machine has one, otherwise
   with the root-only host secret. Hosts start without a passphrase and
   without a network. Root on the running host can still read it, and on
-  a host without TPM2 and without LUKS a stolen disk exposes it.
+  a host without TPM2 and without LUKS a stolen disk exposes it. On fleet
+  hosts the rules, profiles, connection log and usage files become
+  readable by root only; members of group `sockowl` still see the current
+  rules and connections through the socket.
 - The hub stores its events in fjall, with each value encrypted
   (XChaCha20-Poly1305). Hashes are BLAKE3; signed data is deterministic
   CBOR. Every message type has a version that only grows.

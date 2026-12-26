@@ -279,19 +279,25 @@ log file format.
   host store in `/var/lib/sockowl/fleet/` that holds rule history or ask
   answers (projections, the counter of state statements, seen beacons) is
   encrypted the same way, each with its own derived store key.
-- The host ledger key is 32 random bytes. `sockowld` makes it the first
-  time it opens an empty ledger on a fleet host, so genesis hosts
-  (`fleet init`) and joined hosts (`fleet join`) get it the same way. It
-  never makes a new key while a ledger directory with data exists: that
-  case is the red problem below, never a silent new start.
+- The host ledger key is 32 random bytes. `sockowld` makes it on a fleet
+  host only when `/etc/sockowl/fleet/ledger.cred` does not exist and
+  every fleet store in `/var/lib/sockowl/fleet/` is empty, so genesis
+  hosts (`fleet init`) and joined hosts (`fleet join`) get it the same
+  way. If the credential exists but cannot be opened, or any store has
+  data, it never makes a new key and never writes over the credential:
+  that case is the red problem below, never a silent new start.
 - A host starts without a person, so the key uses no passphrase. It is
   sealed with
-  `systemd-creds encrypt --name=sockowl-ledger --with-key=<source> --tpm2-pcrs=`
+  `systemd-creds encrypt --name=sockowl-ledger --with-key=<source> --tpm2-pcrs= --tpm2-public-key= --tpm2-public-key-pcrs=`
   into `/etc/sockowl/fleet/ledger.cred` (root 0600). `--name` is fixed, so
   the name inside the credential always matches when it is opened.
   `--tpm2-pcrs=` (empty) binds the credential to the TPM itself and to no
   PCR, so a firmware, Secure Boot `db`/`dbx` or boot loader update does
-  not lock the key.
+  not lock the key. `--tpm2-public-key=` and `--tpm2-public-key-pcrs=`
+  (both empty) are also given, because `systemd-creds` otherwise adds a
+  signed PCR 11 policy when `/etc/systemd/tpm2-pcr-public-key.pem`
+  exists (hosts that boot signed UKIs). A live test on each supported
+  systemd version checks that the credential has no PCR policy.
 - The source is chosen explicitly, never `auto`. `sockowld` checks for a
   TPM2 itself, without a systemd verb that differs between versions:
   `/sys/class/tpm/tpm0/tpm_version_major` is `2` and `/dev/tpmrm0`
@@ -310,8 +316,17 @@ log file format.
   The `-` lets `sockowld` start even when this step fails; the missing
   key is then a red problem, not a host without a firewall.
 - Order at `fleet init` and `fleet join` (CLI, as root): write the
-  drop-in, `systemctl daemon-reload`, restart `sockowld`, and only then
-  ask `sockowld` to open the fleet stores. So the first key is always
+  drop-in, `systemctl daemon-reload`, restart `sockowld` with kept rules,
+  and only then ask `sockowld` to open the fleet stores.
+- Restart with kept rules: a plain `systemctl restart` sends SIGTERM,
+  and a clean stop removes the pins and the rules. So the CLI never does
+  that. It sends the local request `RestartKeepRules` (uid 0 only).
+  `sockowld` then exits as after a crash: the pins and the rules stay,
+  and it exits with code 75, so `Restart=on-failure` starts it again
+  after `RestartSec`. The new process starts without a gap, as after a
+  crash (see "Rules survive a daemon crash" in the README). Open
+  questions of ask mode are lost and asked again; nothing passes that
+  the rules do not allow. So the first key is always
   made inside the fleet sandbox and sees the TPM. A machine without a
   fleet has no drop-in and keeps today's sandbox.
 - `sockowld` opens the key itself at start with
@@ -329,6 +344,15 @@ log file format.
   holds the key in memory), and a stolen disk of a host without TPM2 and
   without LUKS, because the host secret is on the same disk. LUKS is
   recommended on hosts without TPM2.
+- Not covered by this key: the connection log in `/var/log/sockowl/`,
+  `usage.json` and `devices.json` in `/var/lib/sockowl/`, and the local
+  socket, which shows the current rules and connections to members of
+  group `sockowl`. They show the host's network activity as today. On
+  fleet hosts `sockowld` writes the connection log, `usage.json`,
+  `devices.json`, `host-addrs.json` and `countries.json` with mode 0600,
+  so only root reads them; the UI gets logs and usage over the socket
+  since step S07. The GeoIP files stay readable, they hold only public
+  data. The socket stays for group `sockowl` by design.
 - The kernel tables, `rules.toml` and the rule profiles hold only the
   current rules, never the history. On a fleet host, `rules.toml`, every
   profile file and the active-profile file next to it are written with
@@ -345,11 +369,14 @@ log file format.
   the whole fleet state directory `/var/lib/sockowl/fleet/` (ledger,
   projections, state-statement counter, seen beacons, all keyed from
   the ledger key) to `/var/lib/sockowl/fleet.lost-<time>/`, removes
-  `ledger.cred`, the fleet config and the fleet drop-in, runs
-  `systemctl daemon-reload` and restarts `sockowld` with today's sandbox.
-  The next `fleet join` is a new membership with new host keys, so old
-  state statements of the old membership cannot be replayed; it starts
-  with empty stores and a new ledger key. The old history stays in the
+  the whole `/etc/sockowl/fleet/` (host key, relay Noise key,
+  `ledger.cred`, fleet config), stops and disables `sockowl-relay`,
+  removes the fleet drop-in, runs `systemctl daemon-reload` and restarts
+  `sockowld` with kept rules and today's sandbox. `fleet join` refuses
+  to run while `/etc/sockowl/fleet/` exists and always makes new keys, so
+  the next join is a new membership with a new host key: old state
+  statements of the old membership cannot be replayed. It starts with
+  empty stores and a new ledger key. The old history stays in the
   controllers' encrypted copies. A `fleet.lost-*` directory can be
   deleted by hand; it cannot be read without the old key.
 - Before a value is used, the key format (stream id, 8-byte `seq`) and
@@ -425,7 +452,7 @@ transition function. An illegal transition is refused, never repaired.
 | Machine | States | Transitions (from: to) |
 |---|---|---|
 | Member | Invited, Pending, Active, Suspended, Removed | Invited: Pending, Removed. Pending: Active, Removed. Active: Suspended, Removed. Suspended: Active, Removed. Removed: none |
-| Controller (on top of Member) | Active, Suspended, Objecting, Dormant | Active: Suspended, Dormant. Suspended: Active (after 48 h), Objecting, Removed (between 24 h and 48 h). Objecting: Active or Removed only by recovery. Dormant: Active (reactivation), Removed |
+| Controller (on top of Member) | Active, Suspended, Objecting, Dormant | Active: Suspended, Dormant, Objecting (as the suspender, when its target objects), Removed (only by its own removal). Suspended: Active (after 48 h), Objecting (by its objection), Removed (by others between 24 h and 48 h, or by its own removal). Objecting: Active or Removed only by recovery; no end by time. Dormant: Active (reactivation), Removed. For a controller, these transitions replace the Member transitions from Active and Suspended |
 | Liveness | Online, Offline, Sleeping | any to any; never changes membership |
 | Proposal | Draft, Signed, Collecting, Ready, Applied, Rebased, Expired, Refused | Draft: Signed. Signed: Collecting. Collecting: Ready, Rebased, Expired, Refused. Rebased: Collecting, Refused. Ready: Applied, Refused. Applied, Expired, Refused: none |
 | Recovery | Started, Waiting, Vetoed, Applied | Started: Waiting. Waiting: Vetoed, Applied (after 72 h). Vetoed, Applied: none |
@@ -446,7 +473,8 @@ Write transaction on a host:
 | 3 | Prepared | the new rule table is built and checked in memory only (size, matches, encoding) | yes: Refused, nothing changed |
 | 4 | Committed | lock; compare `base_rev`; append the event and `fsync` | yes: Conflict, unlock, nothing changed |
 | 5 | Applied | still under the lock: write the committed table into the inactive half of the kernel rule map, flip `CFG_ACTIVE` (one word); unlock | no |
-| 6 | Acked | answer `applied` with the new revision | no |
+| 6 | Saved | after unlock: `rules.toml` is written from the fold (temp file, `fsync`, rename), with a first line `# sockowl revision <n> <hash>` | no: a crash before it is repaired at start |
+| 7 | Acked | answer `applied` with the new revision | no |
 
 - The transaction window is steps 4 and 5: one compare, one append, one
   `fsync`, one write of at most 256 rules into the inactive half, one
@@ -1105,7 +1133,7 @@ preconditions and a diff. Who must sign:
 | Add a forwarder, or move a host to another forwarder | all active controllers | yes |
 | Move the hub to a new key | all active controllers | yes |
 | Liveness attestation | the controller itself | no |
-| Remove a member that is not a controller | one controller (active or suspended) | no |
+| Remove a member that is not a controller | one active controller | no |
 | Restore a member removed less than 24 h ago | all active controllers | no |
 | Suspend a controller | one active controller | no |
 | Objection to a suspension | the suspended controller | no |
@@ -1157,8 +1185,9 @@ preconditions and a diff. Who must sign:
   except:
   - its removal of itself,
   - an objection to the suspension,
-  - its signature on a removal. Suspended controllers still count as
-    signers for removals.
+  - its signature on the removal of another controller. Suspended
+    controllers still count as signers for controller removals. They
+    cannot remove a member that is not a controller.
 - A controller can be the target of only one suspension at a time, and
   can have only one active suspension that it started. After a suspension
   ends, the same target cannot be suspended again for 7 days. A suspended
@@ -1513,7 +1542,12 @@ controller must be able to diff it.
   without the hub seeing a broken chain.
 - An edit of `rules.toml` outside sockowl is found when the daemon loads
   the file (on start, on reload, and by a file watch). It is logged as
-  `origin: file` with the diff, because the user is not known.
+  `origin: file` with the diff, because the user is not known. The file
+  is not drift when its rules equal the fold at the revision named in its
+  first line: then it is either the current file or one that a crash left
+  behind between steps 5 and 6 of the write transaction, and `sockowld`
+  writes it again from the current fold. So its own writes and a crash
+  never show as drift.
 - A host has drift when it has `local` or `file` entries after its
   baseline:
   - a yellow problem: `web2: 3 local rule changes by j since 14:02`

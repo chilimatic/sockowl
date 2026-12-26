@@ -684,7 +684,8 @@ stateDiagram-v2
     Prepared --> Committed: lock, base_rev equal, append event, fsync
     Prepared --> Conflict: base_rev changed, unlock
     Committed --> Applied: write inactive half, flip CFG_ACTIVE, unlock
-    Applied --> Acked: answer applied, new revision
+    Applied --> Saved: rules.toml from the fold, temp file and rename
+    Saved --> Acked: answer applied, new revision
     Refused --> [*]
     Conflict --> [*]
     Acked --> [*]
