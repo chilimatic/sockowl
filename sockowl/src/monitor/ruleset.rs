@@ -149,12 +149,17 @@ impl<K: Kernel> Monitor<K> {
         error
     }
 
-    pub(crate) fn toggle_block(&mut self, target: BlockTarget) -> String {
+    /// Blocks `target` for `user`, or removes its block rule.
+    pub(crate) fn toggle_block(&mut self, target: BlockTarget, user: &str) -> String {
         if let Some(rule) = self.rules.find_block(&target) {
             return self.remove_rule(rule.id);
         }
         let msg = format!("blocked {target} (until the monitor stops; the same key again or the Rules tab undoes it)");
-        self.change_rules(|r| r.block(target).map(|_| msg))
+        self.change_rules(|r| {
+            let id = r.block(target)?;
+            r.set_origin(id, rules::Origin::Local { user: user.to_string() });
+            Ok(msg)
+        })
     }
 
     /// Rule `id` ends `secs` from now, or never (None).
@@ -375,6 +380,8 @@ impl<K: Kernel> Monitor<K> {
                     format!("line {}: {e}", r.line)
                 })?;
                 rules.set_until(id, r.until);
+                // The file's origin; `local` if it has none.
+                rules.set_origin(id, r.origin);
             }
             let h = hosts.len();
             for x in hosts {

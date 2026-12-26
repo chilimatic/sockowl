@@ -116,8 +116,8 @@ impl<K: Kernel> Monitor<K> {
     }
 
     /// Answers question `question` for destination `dest`, with a rule of
-    /// scope `scope` or once.
-    pub(crate) fn answer(&mut self, question: u64, dest: DestId, scope: ask::Scope, a: Answer) -> String {
+    /// scope `scope` or once. `user` answered: the rule's origin.
+    pub(crate) fn answer(&mut self, question: u64, dest: DestId, scope: ask::Scope, a: Answer, user: &str) -> String {
         let Some(qi) = self.asks.pending.iter().position(|p| p.id == question) else {
             return "question already answered or timed out".into();
         };
@@ -148,7 +148,8 @@ impl<K: Kernel> Monitor<K> {
                 let action = if allow { rules::Action::Allow } else { rules::Action::Deny };
                 let label = format!("{action} {m}");
                 let msg = self.change_rules(|r| {
-                    let done = r.upsert(action, m, "asked", time, rules::Place::Top, rules::unix_now())?;
+                    let origin = rules::Origin::Ask { user: user.to_string() };
+                    let done = r.upsert(action, m, "asked", time, rules::Place::Top, rules::unix_now(), origin)?;
                     let how = match time {
                         rules::RuleTime::Always => "always; s in Rules saves it".to_string(),
                         rules::RuleTime::Session => "until the monitor stops".to_string(),

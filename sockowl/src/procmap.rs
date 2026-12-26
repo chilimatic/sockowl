@@ -493,6 +493,11 @@ pub fn unit_of(cgroup: &str) -> &str {
     parts.find(|p| p.ends_with(".service") || p.ends_with(".scope")).unwrap_or(last)
 }
 
+/// The user name of `uid` from /etc/passwd, or the uid as a number.
+pub fn user_name(uid: u32) -> String {
+    read_users().remove(&uid).unwrap_or_else(|| uid.to_string())
+}
+
 /// uid -> user name from /etc/passwd.
 fn read_users() -> HashMap<u32, String> {
     let text = std::fs::read_to_string("/etc/passwd").unwrap_or_default();

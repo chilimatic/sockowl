@@ -15,7 +15,7 @@ use std::{
 use sockowl_common::{IPPROTO_TCP, IPPROTO_UDP};
 use serde::Deserialize;
 
-use crate::rules::{Action, Dir, Match, Rules, proto_name};
+use crate::rules::{Action, Dir, Match, Origin, Rules, proto_name};
 
 pub const DEFAULT_PATH: &str = "/etc/sockowl/rules.toml";
 
@@ -99,6 +99,8 @@ struct RawRule {
     /// End time, a TOML date and time in UTC, for example
     /// 2026-11-24T10:00:00Z.
     until: Option<toml::value::Datetime>,
+    /// Who made the rule, for example "ask:j". Missing: "local".
+    origin: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -173,6 +175,8 @@ pub struct FileRule {
     pub comment: String,
     /// End time, seconds since 1970 (UTC).
     pub until: Option<u64>,
+    /// `local` without a user if the file does not say.
+    pub origin: Origin,
 }
 
 /// Reads the file after checking who may write it. `Ok(None)`: the file
@@ -240,8 +244,9 @@ pub fn parse(text: &str) -> Result<RulesFile, String> {
             let line = line_of(text, r.span().start);
             let r = r.into_inner();
             let until = r.until.as_ref().map(unix_secs).transpose().map_err(|e| format!("line {line}: {e}"))?;
+            let origin = r.origin.as_deref().map(Origin::parse).transpose().map_err(|e| format!("line {line}: {e}"))?.unwrap_or_default();
             convert(r)
-                .map(|(action, m, comment)| FileRule { line, action, m, comment, until })
+                .map(|(action, m, comment)| FileRule { line, action, m, comment, until, origin })
                 .map_err(|e| format!("line {line}: {e}"))
         })
         .collect::<Result<_, _>>()?;
@@ -428,8 +433,8 @@ fn network(s: &str) -> Result<(IpAddr, u8), String> {
 }
 
 /// The rules as a rules file, in match order, without temporary rules.
-/// Only `comment` fields survive; other `#` comments of a hand-written
-/// file are not kept.
+/// Each rule gets its `origin`. Only `comment` fields survive; other `#`
+/// comments of a hand-written file are not kept.
 pub fn render(rules: &Rules) -> String {
     let q = |s: &str| toml::Value::String(s.to_string()).to_string();
     let mut out = String::from("# sockowl rules, first match wins. Written by sockowl.\n");
@@ -485,6 +490,7 @@ pub fn render(rules: &Rules) -> String {
         if let Some(u) = r.until {
             let _ = writeln!(out, "until = {}", utc(u));
         }
+        let _ = writeln!(out, "origin = {}", q(&r.origin.to_string()));
     }
     for h in &rules.hosts {
         let _ = write!(out, "\n[[host]]\nname = {}\n", q(&h.pattern));
@@ -727,6 +733,28 @@ remote = "2001:db8::1"
         for (a, b) in back.rules.iter().zip(&rules.rules) {
             assert_eq!((a.action, &a.m, &a.comment), (b.action, &b.m, &b.comment), "{text}");
         }
+    }
+
+    #[test]
+    fn a_file_without_origin_loads_as_local_and_saves_with_origin() {
+        let old = parse(EXAMPLE).unwrap().rules;
+        assert!(old.iter().all(|r| r.origin == Origin::default()), "missing origin: local");
+        let mut rules = Rules::default();
+        for f in old {
+            let id = rules.insert(usize::MAX, f.action, f.m, &f.comment).unwrap();
+            rules.set_origin(id, f.origin);
+        }
+        rules.set_origin(rules.rules[1].id, Origin::Ask { user: "j".into() });
+        let text = render(&rules);
+        assert_eq!(text.matches("\norigin = ").count(), 4, "{text}");
+        assert!(text.contains("\norigin = \"local\"\n") && text.contains("\norigin = \"ask:j\"\n"), "{text}");
+        let back = parse(&text).unwrap();
+        for (a, b) in back.rules.iter().zip(&rules.rules) {
+            assert_eq!((a.action, &a.m, &a.comment, &a.origin), (b.action, &b.m, &b.comment, &b.origin), "{text}");
+        }
+        assert_eq!(render(&rules), text, "same text again");
+        let e = err("[[rule]]\naction = \"deny\"\norigin = \"remote:j\"\n");
+        assert!(e.starts_with("line 1:") && e.contains("origin"), "{e}");
     }
 
     #[test]
