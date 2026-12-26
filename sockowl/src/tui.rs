@@ -212,7 +212,7 @@ fn run_tui(
     let usage = args.usage.clone().unwrap_or_else(|| crate::usage::DEFAULT_PATH.into());
     // Local mode reads the files; sockowld sends the log and the usage.
     let files = matches!(backend, Backend::Local { .. });
-    let mut app = App { interval_secs: interval.as_secs_f64(), status, log_path: log.clone(), ..App::default() };
+    let mut app = App { interval_secs: interval.as_secs_f64(), status, log_path: files.then(|| log.clone()), ..App::default() };
     app.geo = crate::geo::Geo::open(&args.geoip);
     if !app.geo.error.is_empty() {
         app.status = format!("geo databases: {}", app.geo.error);

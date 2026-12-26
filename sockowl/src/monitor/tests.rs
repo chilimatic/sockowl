@@ -465,6 +465,17 @@ fn connection_log_events_go_to_the_uis() {
     assert_eq!(m.new_log.len(), crate::connlog::MAX_BATCH);
     assert!(errors.iter().any(|e| e.contains("5 events not sent to the UIs")), "{errors:?}");
     assert_eq!(m.log_recent.len(), (2 + crate::connlog::MAX_BATCH).min(crate::connlog::MAX_ENTRIES));
+    // More drops within DROP_REPORT are counted, not reported each tick.
+    m.new_log.clear();
+    m.probe.flows = Vec::new();
+    let errors = m.tick_at(secs(t0, 7));
+    assert_eq!(m.new_log.len(), crate::connlog::MAX_BATCH, "the closed events");
+    assert!(!errors.iter().any(|e| e.contains("not sent")), "{errors:?}");
+    m.new_log.clear();
+    let errors = m.tick_at(secs(t0, 7 + crate::connlog::DROP_REPORT.as_secs()));
+    assert!(errors.iter().any(|e| e.contains("5 events not sent to the UIs")), "{errors:?}");
+    let errors = m.tick_at(secs(t0, 8 + crate::connlog::DROP_REPORT.as_secs()));
+    assert!(!errors.iter().any(|e| e.contains("not sent")), "reported once: {errors:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1283,4 +1294,37 @@ fn blocked_addresses_survive_a_restart() {
     n.load_blocked(&path, t1);
     assert_eq!(n.probe.blocked, HashSet::from(["203.0.113.5".parse().unwrap()]), "only names a pattern still blocks");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn suggestions_use_the_events_from_sockowld() {
+    let (m, _) = monitor();
+    let mut app = App::default();
+    let mut client = Client::new(m.snapshot(), &mut app);
+    let e = crate::connlog::Entry {
+        time: "2026-11-30T10:00:00Z".into(),
+        event: "new".into(),
+        dir: "out".into(),
+        proto: "tcp".into(),
+        remote: "192.0.2.7".parse().unwrap(),
+        port: 443,
+        host: String::new(),
+        pid: 42,
+        comm: "curl".into(),
+        exe: "/usr/bin/curl".into(),
+        ppid: 0,
+        parent: String::new(),
+        bytes: [0, 0],
+    };
+    // With sockowld there is no file: the events it sent are used.
+    app.log_path = None;
+    app.add_log(vec![e]);
+    assert_eq!(client.action(&mut app, Action::SuggestRules), None);
+    assert!(matches!(app.modal, Some(crate::app::Modal::Suggestions)), "{}", app.status);
+    assert_eq!(app.suggestions.len(), 1);
+    // Local mode reads the file.
+    app.modal = None;
+    app.log_path = Some("/nonexistent/sockowl-test/connections.log".into());
+    assert_eq!(client.action(&mut app, Action::SuggestRules), None);
+    assert!(app.status.contains("connection log"), "{}", app.status);
 }

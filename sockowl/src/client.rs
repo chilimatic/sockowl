@@ -219,7 +219,7 @@ impl Client {
                     None => Err("no process selected".into()),
                 }
             }
-            Action::SuggestRules => match crate::learn::read_log(&app.log_path) {
+            Action::SuggestRules => match app.log_path.as_deref().map_or_else(|| Ok(app.log.clone()), crate::learn::read_log) {
                 Err(e) => Err(format!("connection log: {e}")),
                 Ok(log) => {
                     let resolv = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();

@@ -136,8 +136,10 @@ impl<K: Kernel> Monitor<K> {
                 events.push((None, Entry { time: time.clone(), event: "closed".into(), ..e }));
             }
         }
-        let dropped = self.queue_log(events.into_iter().map(|(_, e)| e));
-        if dropped > 0 {
+        self.log_dropped.0 += self.queue_log(events.into_iter().map(|(_, e)| e));
+        let (dropped, said) = self.log_dropped;
+        if dropped > 0 && said.is_none_or(|t| now.duration_since(t) >= crate::connlog::DROP_REPORT) {
+            self.log_dropped = (0, Some(now));
             error = error.or(Some(format!(
                 "connection log: {dropped} events not sent to the UIs (at most {} per tick)",
                 crate::connlog::MAX_BATCH

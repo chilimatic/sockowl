@@ -237,8 +237,9 @@ pub struct App {
     /// Learning mode (Rules tab, G): suggested allow rules and selection.
     pub suggestions: Vec<crate::learn::Suggestion>,
     pub suggest_sel: usize,
-    /// The connection log, for the Log tab and the suggestions.
-    pub log_path: std::path::PathBuf,
+    /// The connection log file for the suggestions (local mode). None
+    /// with sockowld: the suggestions use the events it sent (`log`).
+    pub log_path: Option<std::path::PathBuf>,
     /// The profile picker (Rules tab, P): names and selection.
     pub profiles: Vec<String>,
     pub profile_sel: usize,
@@ -287,7 +288,7 @@ impl Default for App {
             show_dns: false,
             suggestions: Vec::new(),
             suggest_sel: 0,
-            log_path: crate::connlog::DEFAULT_PATH.into(),
+            log_path: None,
             profiles: Vec::new(),
             profile_sel: 0,
         }

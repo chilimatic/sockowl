@@ -32,6 +32,9 @@ pub const MAX_ENTRIES: usize = 5_000;
 /// rest are dropped and counted, so a flood never stalls the monitor or
 /// fills the clients' queues.
 pub const MAX_BATCH: usize = 1_000;
+/// How often dropped events are reported at most, so a flood does not
+/// fill the journal and hide other status lines.
+pub const DROP_REPORT: std::time::Duration = std::time::Duration::from_secs(60);
 
 const _: () = assert!(MAX_BATCH <= sockowl_proto::limits::MAX_LIST && MAX_ENTRIES <= sockowl_proto::limits::MAX_LIST);
 
