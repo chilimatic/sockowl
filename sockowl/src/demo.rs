@@ -809,3 +809,73 @@ pub fn run() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use ratatui::{Terminal, backend::TestBackend};
+
+    use super::*;
+    use crate::{app::{App, Tab}, client::Client};
+
+    fn state(ask: bool) -> State {
+        State { world: World::new(), rules: rules().unwrap(), names: names(), devices: devices(), ask, question: question() }
+    }
+
+    /// Each tab of the UI, drawn from these messages as the UI gets them.
+    fn screens(msgs: Vec<ToClient>) -> Vec<String> {
+        let mut app = App::default();
+        let mut client: Option<Client> = None;
+        for m in msgs {
+            match m {
+                ToClient::Snapshot(s) => match client.as_mut() {
+                    Some(c) => c.apply(*s, &mut app),
+                    None => client = Some(Client::new(*s, &mut app)),
+                },
+                ToClient::Packets(p) => client.as_mut().unwrap().add_packets(p),
+                ToClient::Dns(d) => app.add_dns(d),
+                _ => {}
+            }
+        }
+        let client = client.unwrap();
+        Tab::ALL
+            .iter()
+            .map(|&tab| {
+                app.tab = tab;
+                let mut term = Terminal::new(TestBackend::new(160, 50)).unwrap();
+                let s = &client.snap;
+                term.draw(|f| crate::ui::draw(f, &mut app, &s.collector, &s.names, client.capture.as_ref(), &s.rules)).unwrap();
+                let buf = term.backend().buffer();
+                (0..50).map(|y| (0..160).map(|x| buf[(x, y)].symbol()).collect::<String>()).collect::<Vec<_>>().join("\n")
+            })
+            .collect()
+    }
+
+    fn messages(ask: bool) -> Vec<ToClient> {
+        vec![ToClient::Snapshot(Box::new(state(ask).snapshot())), ToClient::Packets(packets()), ToClient::Dns(dns())]
+    }
+
+    /// The UI of `sockowl --socket` reads the demo's lines: they must read
+    /// back to the same messages, and every tab must draw from them.
+    #[test]
+    fn demo_lines_read_back() {
+        for ask in [false, true] {
+            let lines: Vec<String> = messages(ask).iter().map(proto::line).collect();
+            let size: usize = lines.iter().map(String::len).sum();
+            println!("demo ask={ask}: {size} bytes, snapshot {} bytes", lines[0].len());
+            let read: Vec<ToClient> = lines.iter().map(|l| serde_json::from_str(l).unwrap()).collect();
+            let again: Vec<String> = read.iter().map(proto::line).collect();
+            for (a, b) in lines.iter().zip(&again) {
+                // Maps come in any order, and the question's age can grow
+                // by a millisecond on the way: compare the sorted bytes.
+                let mask = |s: &str| {
+                    let mut b: Vec<u8> = s.split("\"since\":").map(|p| p.trim_start_matches(char::is_numeric)).collect::<String>().into_bytes();
+                    b.sort_unstable();
+                    b
+                };
+                assert!(mask(a) == mask(b), "a line changed on the way: {}", &a[..a.len().min(80)]);
+            }
+            let screens = screens(read);
+            assert!(screens[0].contains("firefox"));
+        }
+    }
+}

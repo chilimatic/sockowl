@@ -1689,7 +1689,6 @@ dependencies = [
  "anyhow",
  "aya",
  "aya-build",
- "base64",
  "clap",
  "crossterm",
  "libc",

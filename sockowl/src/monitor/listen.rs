@@ -11,7 +11,7 @@ use crate::procmap::{Owner, normalize};
 const MAX_SEEN: usize = 4096;
 
 /// A bound socket that other hosts can reach, new since the start.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewListener {
     pub proto: u8,
     pub addr: SocketAddr,
@@ -19,6 +19,18 @@ pub struct NewListener {
     pub comm: String,
     /// Empty if the process was gone before sockowl could read it.
     pub exe: String,
+}
+
+impl From<&NewListener> for sockowl_proto::local::NewListener {
+    fn from(l: &NewListener) -> Self {
+        Self { proto: l.proto, addr: l.addr, pid: l.pid, comm: l.comm.as_str().into(), exe: l.exe.as_str().into() }
+    }
+}
+
+impl From<sockowl_proto::local::NewListener> for NewListener {
+    fn from(w: sockowl_proto::local::NewListener) -> Self {
+        NewListener { proto: w.proto, addr: w.addr, pid: w.pid, comm: w.comm.shown(), exe: w.exe.shown() }
+    }
 }
 
 /// One line: "new listener: python3 (pid 7, /usr/bin/python3.14) on tcp 0.0.0.0:8000".

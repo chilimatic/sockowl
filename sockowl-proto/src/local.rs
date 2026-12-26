@@ -1,12 +1,20 @@
-//! Lines from a UI to `sockowld` on the local socket.
+//! Lines between a UI and `sockowld` on the local socket.
 //!
-//! Each line is one JSON object: first a [`ToDaemonV1::Hello`], then
-//! [`ToDaemonV1::Request`]s. These structs are only the wire format; the
-//! daemon converts them to its own types after it reads a line.
+//! Each line is one JSON object. A UI sends first a [`ToDaemonV1::Hello`],
+//! then [`ToDaemonV1::Request`]s. The daemon sends snapshots ([`SnapshotV1`])
+//! and the other messages to the UI. These structs are only the wire
+//! format; each side converts them to its own types after it reads a line.
+//!
+//! Every string in these structs is a [`RawStr`]: it can come from a
+//! process, the network or another host, and becomes text only through
+//! [`RawStr::shown`].
 
 use serde::{Deserialize, Serialize};
-use std::net::IpAddr;
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::time::SystemTime;
 
+use crate::RawStr;
 use crate::version::Versioned;
 
 /// One line from a UI to the daemon. The first must be `Hello`.
@@ -53,15 +61,15 @@ pub enum RequestV1 {
     },
     /// Block a hostname pattern (`name` or `*.domain`).
     BlockHost {
-        pattern: String,
-        comment: String,
+        pattern: RawStr,
+        comment: RawStr,
     },
     /// Remove a host block or a host block list.
     RemoveHost(u32),
     /// Read the host block lists again.
     ReloadBlocklists,
     /// Switch to a rule profile ("default": the rules file).
-    LoadProfile(String),
+    LoadProfile(RawStr),
     SaveRules,
     /// Answer a question for one of its destinations.
     Answer {
@@ -80,14 +88,14 @@ pub enum RequestV1 {
     CheckPorts([u8; 6]),
     /// Sets or (both None) removes the bandwidth limit of an exe, in MB/s.
     SetLimit {
-        exe: String,
+        exe: RawStr,
         up_mb: Option<f64>,
         down_mb: Option<f64>,
     },
     /// Adds rules with their comments, on top of the table or at its end.
     AddRules {
         action: Action,
-        rules: Vec<(Match, String)>,
+        rules: Vec<(Match, RawStr)>,
         time: RuleTime,
         place: Place,
     },
@@ -107,9 +115,9 @@ pub enum BlockTarget {
     /// Remote port for one protocol.
     Port(u8, u16),
     /// Every process running this binary (absolute exe path).
-    Exe(String),
+    Exe(RawStr),
     /// QUIC (outbound UDP 443) of this binary.
-    Quic(String),
+    Quic(RawStr),
 }
 
 /// One destination of a question.
@@ -163,7 +171,7 @@ pub struct Match {
     /// Remote port range, inclusive.
     pub ports: Option<(u16, u16)>,
     /// Absolute exe path of the local process.
-    pub exe: Option<String>,
+    pub exe: Option<RawStr>,
     pub dir: Option<Dir>,
 }
 
@@ -187,9 +195,9 @@ pub enum Place {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Target {
-    Interface { index: u32, name: String },
-    Process { pid: u32, comm: String },
-    Connection { key: FlowKey, label: String },
+    Interface { index: u32, name: RawStr },
+    Process { pid: u32, comm: RawStr },
+    Connection { key: FlowKey, label: RawStr },
 }
 
 /// One flow as seen on one interface. IPv4 addresses use the first 4
@@ -206,6 +214,497 @@ pub struct FlowKey {
     /// 4 or 6.
     pub family: u8,
     pub _pad: [u8; 2],
+}
+
+/// One line from the daemon to a UI.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ToClientV1 {
+    /// First line after the client's hello.
+    Hello(DaemonHello),
+    /// The connection ends: wrong version or not allowed.
+    Error(RawStr),
+    Snapshot(Box<SnapshotV1>),
+    Packets(Vec<RawPacket>),
+    /// Result of this client's request.
+    Reply(Reply),
+    /// A problem while running, for every client.
+    Status(RawStr),
+    /// A program bound a port that other hosts can reach.
+    Listener(NewListener),
+    /// A rate, new-country or new-device alert.
+    Alert(RawStr),
+    /// New DNS log entries, oldest first.
+    Dns(Vec<DnsEntry>),
+}
+
+impl Versioned for ToClientV1 {
+    const TYPE: &'static str = "sockowl/local/to-client";
+    const VERSION: u16 = 1;
+}
+crate::versions!(ToClientV1);
+
+/// The daemon's first line.
+///
+/// Like [`HelloV1`], it accepts unknown fields, and only `version` must be
+/// there: a UI must read the version of a newer daemon to report that the
+/// versions differ.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DaemonHello {
+    pub version: u32,
+    /// Refresh interval, for the graph's time axis.
+    #[serde(default)]
+    pub interval_ms: u64,
+    /// Problems found at start (interfaces, rules file).
+    #[serde(default)]
+    pub warnings: Vec<RawStr>,
+}
+
+/// The answer to one request of this client.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reply {
+    pub req: RequestV1,
+    pub msg: RawStr,
+}
+
+/// One captured packet. The UI decodes it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawPacket {
+    pub time: SystemTime,
+    pub ifindex: u32,
+    pub egress: bool,
+    /// Length on the wire, including the Ethernet header.
+    pub orig_len: u32,
+    /// Ethernet-framed bytes.
+    pub data: Bytes,
+}
+
+/// A bound socket that other hosts can reach.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewListener {
+    pub proto: u8,
+    pub addr: SocketAddr,
+    pub pid: u32,
+    pub comm: RawStr,
+    pub exe: RawStr,
+}
+
+/// One DNS answer the daemon saw.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsEntry {
+    /// Unix seconds.
+    pub time: u64,
+    pub program: RawStr,
+    pub pid: Option<u32>,
+    /// The DNS server that answered.
+    pub server: IpAddr,
+    pub name: RawStr,
+    /// "A", "AAAA", "HTTPS", ...
+    pub qtype: RawStr,
+    /// "ok", "NXDOMAIN", ...
+    pub rcode: RawStr,
+    /// Addresses and CNAME targets.
+    pub answers: Vec<RawStr>,
+    /// A host block or block list matches the name.
+    pub blocked: bool,
+}
+
+/// Binary data: one base64 string (standard alphabet, with padding) in
+/// human-readable formats such as JSON, a byte string in others. A JSON
+/// list of numbers would be four times as long.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Bytes(pub Vec<u8>);
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+impl Serialize for Bytes {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        if !s.is_human_readable() {
+            return s.serialize_bytes(&self.0);
+        }
+        let mut out = String::with_capacity(self.0.len().div_ceil(3) * 4);
+        for chunk in self.0.chunks(3) {
+            let b = [
+                chunk[0],
+                *chunk.get(1).unwrap_or(&0),
+                *chunk.get(2).unwrap_or(&0),
+            ];
+            let n = u32::from(b[0]) << 16 | u32::from(b[1]) << 8 | u32::from(b[2]);
+            for i in 0..4 {
+                if i <= chunk.len() {
+                    out.push(B64[(n >> (18 - 6 * i) & 63) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        s.serialize_str(&out)
+    }
+}
+
+impl<'de> Deserialize<'de> for Bytes {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        if !d.is_human_readable() {
+            return serde_bytes_buf(d).map(Bytes);
+        }
+        let text = String::deserialize(d)?;
+        decode_base64(text.as_bytes())
+            .map(Bytes)
+            .ok_or_else(|| D::Error::custom("invalid base64"))
+    }
+}
+
+fn serde_bytes_buf<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+    struct V;
+    impl<'de> serde::de::Visitor<'de> for V {
+        type Value = Vec<u8>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("bytes")
+        }
+        fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Vec<u8>, E> {
+            Ok(v.to_vec())
+        }
+        fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Vec<u8>, E> {
+            Ok(v)
+        }
+    }
+    d.deserialize_byte_buf(V)
+}
+
+/// Strict base64: padded to a multiple of 4, and the unused bits of the
+/// last character are zero, so each byte string has one encoding.
+fn decode_base64(text: &[u8]) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(4) {
+        return None;
+    }
+    let value = |c: u8| B64.iter().position(|&b| b == c).map(|v| v as u32);
+    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    let chunks = text.len() / 4;
+    for (i, chunk) in text.chunks(4).enumerate() {
+        let pad = chunk.iter().rev().take_while(|&&c| c == b'=').count();
+        if pad > 2 || (pad > 0 && i + 1 != chunks) {
+            return None;
+        }
+        let mut n = 0u32;
+        for &c in &chunk[..4 - pad] {
+            n = n << 6 | value(c)?;
+        }
+        n <<= 6 * pad as u32;
+        let bytes = [(n >> 16) as u8, (n >> 8) as u8, n as u8];
+        let keep = 3 - pad;
+        if bytes[keep..].iter().any(|&b| b != 0) {
+            return None;
+        }
+        out.extend_from_slice(&bytes[..keep]);
+    }
+    Some(out)
+}
+
+/// Everything a UI shows, taken after each change.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotV1 {
+    pub collector: Collector,
+    pub names: Names,
+    pub rules: Rules,
+    /// Open questions, oldest first.
+    pub questions: Vec<Prompt>,
+    pub capture: Option<CaptureInfo>,
+    /// Devices on the LANs, by interface and address.
+    pub devices: Vec<Device>,
+}
+
+impl Versioned for SnapshotV1 {
+    const TYPE: &'static str = "sockowl/local/snapshot";
+    const VERSION: u16 = 1;
+}
+crate::versions!(SnapshotV1);
+
+/// The traffic: flows and interfaces with their rates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Collector {
+    pub flows: Vec<Flow>,
+    /// By interface index.
+    pub ifaces: BTreeMap<u32, IfaceStats>,
+    /// Total (tx, rx) bytes per second, oldest first.
+    pub total_history: Vec<(f64, f64)>,
+    /// Interfaces the totals count. Empty: every interface but loopback.
+    pub counted: Vec<u32>,
+    /// Ticks without traffic before a flow is dropped.
+    pub expire_ticks: u32,
+}
+
+/// One flow with its owner and its names.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Flow {
+    pub key: FlowKey,
+    pub local: SocketAddr,
+    pub remote: SocketAddr,
+    pub total: FlowStats,
+    /// Bytes per second.
+    pub tx_rate: f64,
+    pub rx_rate: f64,
+    pub idle_ticks: u32,
+    pub owner: Option<Owner>,
+    pub owner_cookie: u64,
+    pub owner_source: OwnerSource,
+    /// TCP state, for example "ESTABLISHED".
+    pub state: RawStr,
+    pub conn: Option<ConnState>,
+    /// Name of the remote end: SNI or DNS.
+    pub host: Option<RawStr>,
+    /// Where `host` comes from: "tls", "dns" or empty.
+    pub host_source: RawStr,
+    /// The name from the system's DNS server or a ClientHello.
+    pub trusted_host: Option<RawStr>,
+}
+
+/// Byte and packet counters of one flow.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FlowStats {
+    pub tx_bytes: u64,
+    pub rx_bytes: u64,
+    pub tx_pkts: u64,
+    pub rx_pkts: u64,
+    pub cookie: u64,
+}
+
+/// What the firewall decided for a connection.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnState {
+    pub generation: u32,
+    pub dir: u8,
+    pub action: u8,
+    pub exe_known: u8,
+    pub answered: u8,
+    pub tgid: u32,
+}
+
+/// A connection as the firewall sees it. IPv4 addresses use the first 4
+/// bytes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnKey {
+    pub remote_addr: [u8; 16],
+    pub local_port: u16,
+    pub remote_port: u16,
+    pub family: u8,
+    pub proto: u8,
+    pub _pad: [u8; 2],
+}
+
+/// The process that owns a socket.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Owner {
+    pub pid: u32,
+    /// Task name: any process can change its own.
+    pub comm: RawStr,
+    pub uid: Option<u32>,
+    pub details: Option<ProcDetails>,
+    /// Container (network namespace) of the socket.
+    pub container: Option<RawStr>,
+}
+
+/// Facts about a process from /proc.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProcDetails {
+    /// Name of the main thread.
+    pub name: RawStr,
+    /// Path of the running binary.
+    pub exe: RawStr,
+    pub user: RawStr,
+    /// systemd unit or scope.
+    pub unit: RawStr,
+    /// Full cgroup v2 path.
+    pub cgroup: RawStr,
+}
+
+/// Where a flow's owner came from, weakest first.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum OwnerSource {
+    Unknown,
+    ProcPort,
+    Container,
+    Listener,
+    ProcExact,
+    Kernel,
+}
+
+/// Rates and totals of one interface.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IfaceStats {
+    pub tx_rate: f64,
+    pub rx_rate: f64,
+    pub tx_total: u64,
+    pub rx_total: u64,
+    /// Combined bytes per second, oldest first.
+    pub history: Vec<u64>,
+}
+
+/// Name and kind of each interface, by index.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Names(pub BTreeMap<u32, (RawStr, Kind)>);
+
+/// What an interface is, for counting traffic once.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Kind {
+    Physical,
+    Bridge,
+    Peer,
+    Other,
+}
+
+/// The rule table and the other settings of the rules file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rules {
+    pub rules: Vec<Rule>,
+    /// Number of each exe path in the kernel's rule table.
+    pub exe_ids: BTreeMap<RawStr, u32>,
+    pub next_exe_id: u32,
+    pub next_id: u32,
+    pub default: Action,
+    pub hosts: Vec<HostBlock>,
+    pub blocklists: Vec<Blocklist>,
+    /// Name of the loaded profile.
+    pub profile: RawStr,
+    pub alerts: AlertConfig,
+    pub limits: Vec<BandwidthLimit>,
+    pub profiles_dir: RawStr,
+}
+
+/// One rule of the table.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rule {
+    pub id: u32,
+    pub action: Action,
+    pub m: Match,
+    pub comment: RawStr,
+    pub hits: u64,
+    pub hits_base: u64,
+    pub temporary: bool,
+    /// Unix seconds when the rule ends.
+    pub until: Option<u64>,
+}
+
+/// A blocked hostname pattern.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostBlock {
+    pub id: u32,
+    pub pattern: RawStr,
+    pub comment: RawStr,
+    pub addrs: Vec<IpAddr>,
+    pub hits: u64,
+}
+
+/// A host block list file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Blocklist {
+    pub id: u32,
+    pub path: RawStr,
+    pub comment: RawStr,
+    pub url: RawStr,
+    pub count: u64,
+    pub skipped: u64,
+    pub error: RawStr,
+    pub addrs: u64,
+    pub hits: u64,
+}
+
+/// The `[alerts]` of the rules file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AlertConfig {
+    pub rate_mb: Option<f64>,
+    pub rate_seconds: u32,
+    pub new_country: bool,
+    pub new_device: bool,
+    pub device_changes: bool,
+}
+
+/// A bandwidth limit of one program, in MB/s.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BandwidthLimit {
+    pub id: u32,
+    pub exe: RawStr,
+    pub up_mb: Option<f64>,
+    pub down_mb: Option<f64>,
+    pub comment: RawStr,
+}
+
+/// One question: a program wants to connect.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Prompt {
+    pub id: u64,
+    pub pid: u32,
+    pub comm: RawStr,
+    pub exe: RawStr,
+    pub user: RawStr,
+    pub dests: Vec<Dest>,
+    /// Age of the question in milliseconds.
+    pub since: u64,
+    /// Index of the selected destination.
+    pub selected: u64,
+    pub scope: Scope,
+}
+
+/// One remote end of a question.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Dest {
+    pub remote: IpAddr,
+    pub port: u16,
+    pub proto: u8,
+    pub host: Option<RawStr>,
+    pub conns: Vec<ConnKey>,
+}
+
+/// The running or last capture. The packets come separately.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaptureInfo {
+    /// Counts up with each start.
+    pub id: u64,
+    pub target: Target,
+    pub running: bool,
+    /// Packets lost because the kernel ring buffer was full.
+    pub dropped: u64,
+}
+
+/// A device on a LAN.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Device {
+    pub mac: [u8; 6],
+    pub ip: Ipv4Addr,
+    pub iface: RawStr,
+    pub vendor: RawStr,
+    pub name: RawStr,
+    /// Unix seconds.
+    pub first_seen: u64,
+    pub last_seen: u64,
+    pub this_host: bool,
+    pub gateway: bool,
+    pub ipv6: Vec<Ipv6Addr>,
+    pub open_ports: Vec<u16>,
+    pub ports_checked: u64,
+    pub other_ips: Vec<Ipv4Addr>,
 }
 
 #[cfg(test)]
@@ -359,7 +858,7 @@ mod tests {
                             exe: None,
                             dir: Some(Dir::In),
                         },
-                        String::new(),
+                        RawStr::default(),
                     ),
                     (
                         Match {
@@ -399,22 +898,343 @@ mod tests {
         all
     }
 
+    /// A snapshot that sets every field, with large numbers, and one that
+    /// is empty. The matches have no wildcard arm: a new variant does not
+    /// compile until it has a sample here.
+    fn snapshots() -> Vec<SnapshotV1> {
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        let mut addr = [0; 16];
+        addr[..4].copy_from_slice(&[192, 0, 2, 1]);
+        let key = FlowKey {
+            local_addr: addr,
+            remote_addr: [255; 16],
+            ifindex: u32::MAX,
+            local_port: 40000,
+            remote_port: u16::MAX,
+            proto: 6,
+            family: 6,
+            _pad: [0, 0],
+        };
+        let conn = ConnKey {
+            remote_addr: [255; 16],
+            local_port: u16::MAX,
+            remote_port: 443,
+            family: 6,
+            proto: 17,
+            _pad: [0, 0],
+        };
+        let flow = Flow {
+            key,
+            local: "192.0.2.1:40000".parse().unwrap(),
+            remote: "[2001:db8::1]:65535".parse().unwrap(),
+            total: FlowStats {
+                tx_bytes: u64::MAX,
+                rx_bytes: u64::MAX - 1,
+                tx_pkts: u64::MAX - 2,
+                rx_pkts: u64::MAX - 3,
+                cookie: u64::MAX - 4,
+            },
+            tx_rate: 1.5e300,
+            rx_rate: 0.25,
+            idle_ticks: u32::MAX,
+            owner: Some(Owner {
+                pid: u32::MAX,
+                comm: "Web Content".into(),
+                uid: Some(u32::MAX),
+                details: Some(ProcDetails {
+                    name: "firefox".into(),
+                    exe: "/usr/lib/firefox/firefox".into(),
+                    user: "ünïcode \"quoted\"".into(),
+                    unit: "app-firefox-1.scope".into(),
+                    cgroup: "/user.slice/app-firefox-1.scope".into(),
+                }),
+                container: Some("netns:web".into()),
+            }),
+            owner_cookie: u64::MAX,
+            owner_source: OwnerSource::Kernel,
+            state: "ESTABLISHED".into(),
+            conn: Some(ConnState {
+                generation: u32::MAX,
+                dir: 1,
+                action: 2,
+                exe_known: 1,
+                answered: 1,
+                tgid: u32::MAX,
+            }),
+            host: Some("example.com".into()),
+            host_source: "tls".into(),
+            trusted_host: Some("www.example.com".into()),
+        };
+        let full = SnapshotV1 {
+            collector: Collector {
+                flows: vec![flow],
+                ifaces: BTreeMap::from([(
+                    u32::MAX,
+                    IfaceStats {
+                        tx_rate: 2.5,
+                        rx_rate: 1e-3,
+                        tx_total: u64::MAX,
+                        rx_total: u64::MAX - 1,
+                        history: vec![0, u64::MAX],
+                    },
+                )]),
+                total_history: vec![(1.0, 2.0), (0.5, 1e10)],
+                counted: vec![2, u32::MAX],
+                expire_ticks: u32::MAX,
+            },
+            names: Names(BTreeMap::from([
+                (1, ("lo".into(), Kind::Other)),
+                (2, ("eth0".into(), Kind::Physical)),
+                (3, ("br0".into(), Kind::Bridge)),
+                (u32::MAX, ("veth0".into(), Kind::Peer)),
+            ])),
+            rules: Rules {
+                rules: vec![Rule {
+                    id: u32::MAX,
+                    action: Action::Deny,
+                    m: Match {
+                        net: Some((ip, 32)),
+                        proto: Some(6),
+                        ports: Some((1, u16::MAX)),
+                        exe: Some("/usr/bin/curl".into()),
+                        dir: Some(Dir::Out),
+                    },
+                    comment: "no curl".into(),
+                    hits: u64::MAX,
+                    hits_base: u64::MAX - 1,
+                    temporary: true,
+                    until: Some(u64::MAX),
+                }],
+                exe_ids: BTreeMap::from([("/usr/bin/curl".into(), u32::MAX)]),
+                next_exe_id: u32::MAX,
+                next_id: u32::MAX - 1,
+                default: Action::Ask,
+                hosts: vec![HostBlock {
+                    id: u32::MAX,
+                    pattern: "*.example.com".into(),
+                    comment: "c".into(),
+                    addrs: vec![ip, v6],
+                    hits: u64::MAX,
+                }],
+                blocklists: vec![Blocklist {
+                    id: u32::MAX,
+                    path: "/etc/sockowl/ads.txt".into(),
+                    comment: "ads".into(),
+                    url: "https://example.com/ads.txt".into(),
+                    count: u64::MAX,
+                    skipped: u64::MAX - 1,
+                    error: "line 3: bad name".into(),
+                    addrs: u64::MAX - 2,
+                    hits: u64::MAX - 3,
+                }],
+                profile: "work".into(),
+                alerts: AlertConfig {
+                    rate_mb: Some(12.5),
+                    rate_seconds: u32::MAX,
+                    new_country: true,
+                    new_device: true,
+                    device_changes: true,
+                },
+                limits: vec![BandwidthLimit {
+                    id: u32::MAX,
+                    exe: "/usr/bin/rsync".into(),
+                    up_mb: Some(1.5),
+                    down_mb: Some(0.25),
+                    comment: "backup".into(),
+                }],
+                profiles_dir: "/etc/sockowl/profiles".into(),
+            },
+            questions: vec![Prompt {
+                id: u64::MAX,
+                pid: u32::MAX,
+                comm: "curl".into(),
+                exe: "/usr/bin/curl".into(),
+                user: "alice".into(),
+                dests: vec![Dest {
+                    remote: v6,
+                    port: u16::MAX,
+                    proto: 17,
+                    host: Some("example.com".into()),
+                    conns: vec![conn],
+                }],
+                since: u64::MAX,
+                selected: u64::MAX,
+                scope: Scope::Destination,
+            }],
+            capture: Some(CaptureInfo {
+                id: u64::MAX,
+                target: Target::Process {
+                    pid: u32::MAX,
+                    comm: "curl".into(),
+                },
+                running: true,
+                dropped: u64::MAX,
+            }),
+            devices: vec![Device {
+                mac: [1, 2, 3, 4, 5, 255],
+                ip: "192.0.2.7".parse().unwrap(),
+                iface: "eth0".into(),
+                vendor: "Raspberry Pi".into(),
+                name: "pi.lan".into(),
+                first_seen: u64::MAX - 1,
+                last_seen: u64::MAX,
+                this_host: true,
+                gateway: true,
+                ipv6: vec!["fe80::1".parse().unwrap()],
+                open_ports: vec![22, u16::MAX],
+                ports_checked: u64::MAX,
+                other_ips: vec!["192.0.2.8".parse().unwrap()],
+            }],
+        };
+        let empty = SnapshotV1 {
+            collector: Collector {
+                flows: vec![],
+                ifaces: BTreeMap::new(),
+                total_history: vec![],
+                counted: vec![],
+                expire_ticks: 0,
+            },
+            names: Names(BTreeMap::new()),
+            rules: Rules {
+                rules: vec![],
+                exe_ids: BTreeMap::new(),
+                next_exe_id: 0,
+                next_id: 0,
+                default: Action::Allow,
+                hosts: vec![],
+                blocklists: vec![],
+                profile: RawStr::default(),
+                alerts: AlertConfig {
+                    rate_mb: None,
+                    rate_seconds: 0,
+                    new_country: false,
+                    new_device: false,
+                    device_changes: false,
+                },
+                limits: vec![],
+                profiles_dir: RawStr::default(),
+            },
+            questions: vec![],
+            capture: None,
+            devices: vec![],
+        };
+        for k in [
+            OwnerSource::Unknown,
+            OwnerSource::ProcPort,
+            OwnerSource::Container,
+            OwnerSource::Listener,
+            OwnerSource::ProcExact,
+            OwnerSource::Kernel,
+        ] {
+            match k {
+                OwnerSource::Unknown
+                | OwnerSource::ProcPort
+                | OwnerSource::Container
+                | OwnerSource::Listener
+                | OwnerSource::ProcExact
+                | OwnerSource::Kernel => {}
+            }
+        }
+        for k in [Kind::Physical, Kind::Bridge, Kind::Peer, Kind::Other] {
+            match k {
+                Kind::Physical | Kind::Bridge | Kind::Peer | Kind::Other => {}
+            }
+        }
+        vec![full, empty]
+    }
+
+    /// One line of each kind, in the order of the golden file. The match
+    /// has no wildcard arm: a new kind does not compile until it has a
+    /// sample here.
+    fn to_clients() -> Vec<ToClientV1> {
+        let all = vec![
+            ToClientV1::Hello(DaemonHello {
+                version: u32::MAX,
+                interval_ms: u64::MAX,
+                warnings: vec!["rules file: line 3".into()],
+            }),
+            ToClientV1::Error("protocol 14 not supported".into()),
+            ToClientV1::Snapshot(Box::new(snapshots().remove(0))),
+            ToClientV1::Packets(vec![RawPacket {
+                time: SystemTime::UNIX_EPOCH + std::time::Duration::new(1_700_000_000, 999_999_999),
+                ifindex: u32::MAX,
+                egress: true,
+                orig_len: u32::MAX,
+                data: Bytes(vec![0, 1, 2, 0xfe, 0xff]),
+            }]),
+            ToClientV1::Reply(Reply {
+                req: requests().pop().unwrap(),
+                msg: "added 2 rules".into(),
+            }),
+            ToClientV1::Status("capture stopped".into()),
+            ToClientV1::Listener(NewListener {
+                proto: 6,
+                addr: "[2001:db8::1]:65535".parse().unwrap(),
+                pid: u32::MAX,
+                comm: "python3".into(),
+                exe: "/usr/bin/python3.14".into(),
+            }),
+            ToClientV1::Alert("curl sends 12.5 MB/s".into()),
+            ToClientV1::Dns(vec![DnsEntry {
+                time: u64::MAX,
+                program: "firefox".into(),
+                pid: Some(u32::MAX),
+                server: "2001:db8::53".parse().unwrap(),
+                name: "example.com".into(),
+                qtype: "AAAA".into(),
+                rcode: "ok".into(),
+                answers: vec!["2001:db8::1".into(), "cdn.example.net".into()],
+                blocked: true,
+            }]),
+        ];
+        for m in &all {
+            match m {
+                ToClientV1::Hello(_)
+                | ToClientV1::Error(_)
+                | ToClientV1::Snapshot(_)
+                | ToClientV1::Packets(_)
+                | ToClientV1::Reply(_)
+                | ToClientV1::Status(_)
+                | ToClientV1::Listener(_)
+                | ToClientV1::Alert(_)
+                | ToClientV1::Dns(_) => {}
+            }
+        }
+        all
+    }
+
     #[test]
     fn every_local_version_has_a_file() {
         every_version_has_a_file::<Json>(HelloV1::TYPE, HelloV1::VERSION).unwrap();
         every_version_has_a_file::<Json>(RequestV1::TYPE, RequestV1::VERSION).unwrap();
+        every_version_has_a_file::<Json>(SnapshotV1::TYPE, SnapshotV1::VERSION).unwrap();
+        every_version_has_a_file::<Json>(ToClientV1::TYPE, ToClientV1::VERSION).unwrap();
     }
 
     #[test]
     fn local_files_decode() {
         decodes::<Json, HelloV1, _>(&hellos()).unwrap();
         decodes::<Json, RequestV1, _>(&requests()).unwrap();
+        decodes::<Json, SnapshotV1, _>(&snapshots()).unwrap();
+        decodes::<Json, ToClientV1, _>(&to_clients()).unwrap();
     }
 
     #[test]
     fn local_types_encode_to_their_files() {
         encodes::<Json, _>(&hellos()).unwrap();
         encodes::<Json, _>(&requests()).unwrap();
+        encodes::<Json, _>(&snapshots()).unwrap();
+        encodes::<Json, _>(&to_clients()).unwrap();
+    }
+
+    /// Design "Untrusted data", layer 1: every string a wire struct
+    /// carries is a `RawStr`. The samples set every field.
+    #[test]
+    fn every_wire_string_is_raw() {
+        let mut found = crate::probe::plain_strings(&to_clients());
+        found.extend(crate::probe::plain_strings(&requests()));
+        assert!(found.is_empty(), "plain strings: {found:?}");
     }
 
     #[test]
@@ -469,6 +1289,61 @@ mod tests {
                 serde_json::from_str::<ToDaemonV1>(line).is_err(),
                 "accepted {line}"
             );
+        }
+    }
+
+    #[test]
+    fn a_daemon_hello_with_unknown_fields_still_gives_the_version() {
+        for line in [
+            r#"{"Hello":{"version":16,"interval_ms":500,"warnings":[],"host":"x"}}"#,
+            r#"{"Hello":{"version":16}}"#,
+        ] {
+            let msg: ToClientV1 = serde_json::from_str(line).unwrap();
+            assert!(
+                matches!(msg, ToClientV1::Hello(h) if h.version == 16),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_daemon_lines_refuse_unknown_fields() {
+        for line in [
+            r#"{"Reply":{"req":"SaveRules","msg":"ok","x":1}}"#,
+            r#"{"Listener":{"proto":6,"addr":"192.0.2.1:80","pid":1,"comm":"a","exe":"b","x":1}}"#,
+            r#"{"Dns":[{"time":1,"program":"a","pid":null,"server":"192.0.2.1","name":"n","qtype":"A","rcode":"ok","answers":[],"blocked":false,"x":1}]}"#,
+            r#"{"Packets":[{"time":{"secs_since_epoch":1,"nanos_since_epoch":0},"ifindex":1,"egress":true,"orig_len":1,"data":"AA==","x":1}]}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<ToClientV1>(line).is_err(),
+                "accepted {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn bytes_are_strict_base64() {
+        for (raw, text) in [
+            (&b""[..], ""),
+            (b"f", "Zg=="),
+            (b"fo", "Zm8="),
+            (b"foo", "Zm9v"),
+            (b"foob", "Zm9vYg=="),
+            (&[0xfb, 0xff, 0xbf], "+/+/"),
+        ] {
+            let json = serde_json::to_string(&Bytes(raw.to_vec())).unwrap();
+            assert_eq!(json, format!("\"{text}\""));
+            assert_eq!(serde_json::from_str::<Bytes>(&json).unwrap().0, raw);
+        }
+        for bad in [
+            "\"Zg=\"",
+            "\"Zh==\"",
+            "\"Zg==Zg==\"",
+            "\"Z===\"",
+            "\"Zm9v!\"",
+            "\"Zm=v\"",
+        ] {
+            assert!(serde_json::from_str::<Bytes>(bad).is_err(), "{bad}");
         }
     }
 }

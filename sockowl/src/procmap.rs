@@ -16,7 +16,7 @@ use procfs::{
     process::{FDTarget, all_processes},
 };
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Owner {
     pub pid: u32,
     /// Task name. Any process can change its own; never proof of identity.
@@ -30,12 +30,11 @@ pub struct Owner {
 }
 
 /// Facts about a process that the process itself cannot fake.
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProcDetails {
     /// Name of the process (its main thread), from /proc/<pid>/comm. The
     /// kernel hooks record the name of the thread that made the socket,
     /// for example "DNS Resolver #3" of firefox.
-    #[serde(default)]
     pub name: String,
     /// Path of the running binary, from /proc/<pid>/exe.
     pub exe: String,

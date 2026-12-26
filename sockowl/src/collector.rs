@@ -5,11 +5,12 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
 };
 
-use sockowl_common::{ConnState, FlowKey, FlowStats};
+use sockowl_common::{ConnKey, ConnState, FlowKey, FlowStats};
+use sockowl_proto::local as wire;
 
 use crate::{
-    procmap::{ContainerTable, Listeners, Owner, SocketTable},
-    proto::label::Label,
+    procmap::{ContainerTable, Listeners, Owner, ProcDetails, SocketTable},
+    proto::{kept, label::Label},
 };
 
 /// Ticks of history kept for the graphs.
@@ -17,7 +18,7 @@ pub const HISTORY: usize = 120;
 
 pub use sockowl_common::LOOPBACK_IFINDEX;
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug)]
 pub struct Flow {
     pub key: FlowKey,
     pub local: SocketAddr,
@@ -32,7 +33,6 @@ pub struct Flow {
     /// /proc or unknown.
     pub owner_cookie: u64,
     pub owner_source: OwnerSource,
-    #[serde(deserialize_with = "crate::proto::label::deserialize")]
     pub state: Label,
     /// Direction and verdict the kernel holds for the connection. None
     /// while no rule or default deny is in force.
@@ -41,16 +41,14 @@ pub struct Flow {
     /// else the DNS name of the address.
     pub host: Option<String>,
     /// "tls" or "dns".
-    #[serde(deserialize_with = "crate::proto::label::deserialize")]
     pub host_source: Label,
     /// The name a trusted resolver (resolv.conf, or a local stub) gave for
     /// the remote address. Any program can set `host` with its own DNS
     /// server or a ClientHello; rules for a name use only this one.
-    #[serde(default)]
     pub trusted_host: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default)]
 pub struct IfaceStats {
     pub tx_rate: f64,
     pub rx_rate: f64,
@@ -61,9 +59,8 @@ pub struct IfaceStats {
     pub history: VecDeque<u64>,
 }
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone)]
 pub struct Collector {
-    #[serde(with = "crate::proto::values")]
     pub flows: HashMap<FlowKey, Flow>,
     pub ifaces: HashMap<u32, IfaceStats>,
     /// Total (tx, rx) bytes per second over all interfaces except loopback,
@@ -81,13 +78,6 @@ pub fn addr(family: u8, raw: &[u8; 16], port: u16) -> SocketAddr {
         IpAddr::V6(Ipv6Addr::from(*raw))
     };
     SocketAddr::new(ip, port)
-}
-
-impl crate::proto::values::Keyed for Flow {
-    type Key = FlowKey;
-    fn key(&self) -> FlowKey {
-        self.key
-    }
 }
 
 impl Collector {
@@ -293,7 +283,7 @@ impl Unowned {
 }
 
 /// Where a flow's owner came from, weakest first.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum OwnerSource {
     #[default]
     Unknown,
@@ -327,6 +317,128 @@ fn push<T>(h: &mut VecDeque<T>, v: T) {
         h.pop_front();
     }
     h.push_back(v);
+}
+
+// Conversions to and from the wire structs of the snapshot. Text that the
+// UI only shows goes through `RawStr::shown`; labels are read back as is.
+
+impl From<&Collector> for wire::Collector {
+    fn from(c: &Collector) -> Self {
+        wire::Collector {
+            flows: c.flows.values().map(Into::into).collect(),
+            ifaces: c.ifaces.iter().map(|(i, s)| (*i, s.into())).collect(),
+            total_history: c.total_history.iter().copied().collect(),
+            counted: c.counted.iter().copied().collect(),
+            expire_ticks: c.expire_ticks,
+        }
+    }
+}
+
+impl From<wire::Collector> for Collector {
+    fn from(w: wire::Collector) -> Self {
+        Collector {
+            flows: w.flows.into_iter().map(|f| { let f = Flow::from(f); (f.key, f) }).collect(),
+            ifaces: w.ifaces.into_iter().map(|(i, s)| (i, s.into())).collect(),
+            total_history: w.total_history.into(),
+            counted: w.counted.into_iter().collect(),
+            expire_ticks: w.expire_ticks,
+        }
+    }
+}
+
+impl From<&Flow> for wire::Flow {
+    fn from(f: &Flow) -> Self {
+        wire::Flow {
+            key: crate::proto::flow_key(&f.key),
+            local: f.local,
+            remote: f.remote,
+            total: wire::FlowStats { tx_bytes: f.total.tx_bytes, rx_bytes: f.total.rx_bytes, tx_pkts: f.total.tx_pkts, rx_pkts: f.total.rx_pkts, cookie: f.total.cookie },
+            tx_rate: f.tx_rate,
+            rx_rate: f.rx_rate,
+            idle_ticks: f.idle_ticks,
+            owner: f.owner.as_ref().map(Into::into),
+            owner_cookie: f.owner_cookie,
+            owner_source: f.owner_source.into(),
+            state: f.state.into(),
+            conn: f.conn.map(|c| wire::ConnState { generation: c.generation, dir: c.dir, action: c.action, exe_known: c.exe_known, answered: c.answered, tgid: c.tgid }),
+            host: f.host.as_deref().map(Into::into),
+            host_source: f.host_source.into(),
+            trusted_host: f.trusted_host.as_deref().map(Into::into),
+        }
+    }
+}
+
+impl From<wire::Flow> for Flow {
+    fn from(w: wire::Flow) -> Self {
+        let t = w.total;
+        Flow {
+            key: crate::proto::from_flow_key(w.key),
+            local: w.local,
+            remote: w.remote,
+            total: FlowStats { tx_bytes: t.tx_bytes, rx_bytes: t.rx_bytes, tx_pkts: t.tx_pkts, rx_pkts: t.rx_pkts, cookie: t.cookie },
+            tx_rate: w.tx_rate,
+            rx_rate: w.rx_rate,
+            idle_ticks: w.idle_ticks,
+            owner: w.owner.map(Into::into),
+            owner_cookie: w.owner_cookie,
+            owner_source: w.owner_source.into(),
+            state: crate::proto::label::intern(&kept(w.state)),
+            conn: w.conn.map(|c| ConnState { generation: c.generation, dir: c.dir, action: c.action, exe_known: c.exe_known, answered: c.answered, tgid: c.tgid }),
+            host: w.host.map(|h| h.shown()),
+            host_source: crate::proto::label::intern(&kept(w.host_source)),
+            trusted_host: w.trusted_host.map(|h| h.shown()),
+        }
+    }
+}
+
+impl From<&IfaceStats> for wire::IfaceStats {
+    fn from(s: &IfaceStats) -> Self {
+        wire::IfaceStats { tx_rate: s.tx_rate, rx_rate: s.rx_rate, tx_total: s.tx_total, rx_total: s.rx_total, history: s.history.iter().copied().collect() }
+    }
+}
+
+impl From<wire::IfaceStats> for IfaceStats {
+    fn from(w: wire::IfaceStats) -> Self {
+        IfaceStats { tx_rate: w.tx_rate, rx_rate: w.rx_rate, tx_total: w.tx_total, rx_total: w.rx_total, history: w.history.into() }
+    }
+}
+
+impl From<&Owner> for wire::Owner {
+    fn from(o: &Owner) -> Self {
+        wire::Owner {
+            pid: o.pid,
+            comm: o.comm.as_str().into(),
+            uid: o.uid,
+            details: o.details.as_ref().map(|d| wire::ProcDetails {
+                name: d.name.as_str().into(),
+                exe: d.exe.as_str().into(),
+                user: d.user.as_str().into(),
+                unit: d.unit.as_str().into(),
+                cgroup: d.cgroup.as_str().into(),
+            }),
+            container: o.container.as_deref().map(Into::into),
+        }
+    }
+}
+
+impl From<wire::Owner> for Owner {
+    fn from(w: wire::Owner) -> Self {
+        Owner {
+            pid: w.pid,
+            comm: w.comm.shown(),
+            uid: w.uid,
+            details: w.details.map(|d| ProcDetails { name: d.name.shown(), exe: d.exe.shown(), user: d.user.shown(), unit: d.unit.shown(), cgroup: d.cgroup.shown() }),
+            container: w.container.map(|c| c.shown()),
+        }
+    }
+}
+
+pub(crate) fn conn_key(k: &ConnKey) -> wire::ConnKey {
+    wire::ConnKey { remote_addr: k.remote_addr, local_port: k.local_port, remote_port: k.remote_port, family: k.family, proto: k.proto, _pad: k._pad }
+}
+
+pub(crate) fn from_conn_key(w: wire::ConnKey) -> ConnKey {
+    ConnKey { remote_addr: w.remote_addr, local_port: w.local_port, remote_port: w.remote_port, family: w.family, proto: w.proto, _pad: w._pad }
 }
 
 #[cfg(test)]
