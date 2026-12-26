@@ -555,11 +555,29 @@ network code. They ship together as release 2.
   - `Guard` (`monitor/ruleset.rs`) has `fleet_out: Vec<GuardEndpoint>`
     and `fleet_ports: Vec<u16>`. `Monitor::set_fleet_guard(out, ports)`
     refuses an outbound entry that is not TCP with `DIR_OUT` (direction
-    0 or `DIR_IN`), port 0, more than 4 entries (`MAX_FLEET_GUARD`), and
-    a guard with more than `MAX_GUARD` (64) entries in total. On an
-    error the guard and the kernel stay as they were. Nothing calls it
-    in production; S16 will. `probe::guard_keys` builds the GUARD keys
-    for the real kernel and for the fake one of the tests.
+    0 or `DIR_IN`), port 0, and more than 4 entries (`MAX_FLEET_GUARD`).
+    Nothing calls it in production; S16 will. `probe::guard_keys` builds
+    the GUARD keys for the real kernel and for the fake one of the tests.
+  - At most `MAX_GUARD` (64) keys: `Guard::entries` gives the SSH
+    session, `--guard-port` and the fleet entries first, then as many
+    whole resolvers as fit, in resolv.conf order. One message names how
+    many resolvers are not guarded (at start, on a resolv.conf change,
+    and from the setter). If the others alone do not fit, the change is
+    refused. The resolv.conf refresh uses the same path.
+  - `Probe::set_guard` (`probe::replace_guard`) removes stale keys
+    first, then inserts the new ones. If an insert fails (a full map),
+    it removes the keys it inserted and puts the removed ones back.
+    `guard_set` is what the map holds in every case, so a failed update
+    never leaves a key that nothing tracks. The fake kernel of the tests
+    is full at 64 keys too.
+  - Known limit: the hub entry is `DIR_OUT` only. A TCP packet this host
+    sends in an open hub session that has lost its `CONNS` entry (LRU)
+    and is not a SYN is checked as inbound, so the entry does not match
+    and a deny-all rule drops it; the session breaks. The client's next
+    SYN is outbound and passes, so a reconnect works. Making the key
+    direction 0 would let packets from `hub:7466` reach any local port,
+    so it stays `DIR_OUT`. A test documents this; S16 makes the client
+    reconnect.
   - Versions: `sockowl/local/snapshot` v4 and `sockowl/local/to-client`
     v4 (it carries the snapshot), `proto::VERSION` 19. S08 and S09 had
     already used snapshot v2 and v3. The new field is
@@ -567,10 +585,10 @@ network code. They ship together as release 2.
     and `FleetGuard::In(u16)`. Snapshot v3 and to-client v3 upcast with
     no fleet entries. New golden files `snapshot/v4.jsonl` and
     `to-client/v4.jsonl`; the old files are unchanged.
-  - The Rules tab shows the entries after the rules as `guard (fleet)`
-    rows ("out tcp 192.0.2.7:7466", "in tcp port 7466"). They have no
-    row id, so `d` and `t` never select them, and `RULES n` does not
-    count them.
+  - The Rules tab shows the entries as `guard (fleet)` rows ("out tcp
+    192.0.2.7:7466", "in tcp port 7466") in their own table above the
+    rules, so they stay in view with many rules. The selection, `d` and
+    `t` act on the rules only, and `RULES n` does not count them.
   - Manual root check (the user, later). There is no CLI for fleet
     entries yet, so write the keys with `bpftool` on a test machine:
     1. Start `sockowld` with a deny-all rule and ask mode on.
@@ -743,6 +761,13 @@ network code. They ship together as release 2.
   - Store under `/var/lib/sockowl/fleet/` (root, 0700). Root never reads
     a file the relay owns.
   - Build the S10 fleet guard entries from the verified head.
+  - The fleet client reconnects after a reset, and losing the hub
+    session's connection state (CONNS is LRU) is not a lockout: the
+    outbound fleet entry is `DIR_OUT` only, so a packet of the session
+    without state is checked as inbound and denied (see S10 "As
+    built"). Test it in the netns harness (S11): deny-all rule, drop the
+    CONNS entry of the hub session, the client is back within its
+    reconnect time.
   - Set `IPAddressAllow` of `sockowl-relay.service` as a runtime
     property over the systemd D-Bus API (`SetUnitProperties` with
     runtime true), at start and when the addresses change. No file in

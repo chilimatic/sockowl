@@ -16,46 +16,52 @@ pub(super) fn draw_rules(f: &mut Frame, app: &mut App, rules: &Rules, area: Rect
         );
         return;
     }
-    // Fleet guard rows come last and have no id: they are not rules, so
-    // the selection (d, t) never reaches them.
+    let widths = [
+        Constraint::Length(4),
+        Constraint::Length(14),
+        Constraint::Fill(2),
+        Constraint::Fill(1),
+        Constraint::Length(16),
+        Constraint::Length(12),
+    ];
+    let header = header_row(&["#", "Action", "Match", "Comment", "Origin", "Hits"]);
+    // Fleet guard rows go first, in their own table above the rules: they
+    // are always in view, and as they are not rules the selection (d, t)
+    // never reaches them.
+    let mut area = area;
+    if !rules.fleet_guard.is_empty() {
+        let fleet = rules.fleet_guard.iter().map(|g| {
+            let what = match g {
+                sockowl_proto::local::FleetGuard::Out(ep) => format!("out tcp {ep}"),
+                sockowl_proto::local::FleetGuard::In(port) => format!("in tcp port {port}"),
+            };
+            Row::new(vec![Cell::from(""), Cell::from("guard (fleet)"), Cell::from(what), Cell::from(""), Cell::from(""), Cell::from("")])
+                .style(Style::new().fg(Color::Magenta))
+        });
+        // Top border, header and one line per entry.
+        let [top, rest] = Layout::vertical([Constraint::Length(rules.fleet_guard.len() as u16 + 2), Constraint::Fill(1)]).areas(area);
+        f.render_widget(Table::new(fleet, widths).header(header.clone()).block(Block::new().borders(Borders::TOP)), top);
+        area = rest;
+    }
     let ids: Vec<RowId> = rules.rules.iter().map(|r| RowId::Rule(r.id)).collect();
     let now = crate::rules::unix_now();
-    let fleet = rules.fleet_guard.iter().map(|g| {
-        let what = match g {
-            sockowl_proto::local::FleetGuard::Out(ep) => format!("out tcp {ep}"),
-            sockowl_proto::local::FleetGuard::In(port) => format!("in tcp port {port}"),
-        };
-        Row::new(vec![Cell::from(""), Cell::from("guard (fleet)"), Cell::from(what), Cell::from(""), Cell::from(""), Cell::from("")])
-            .style(Style::new().fg(Color::Cyan))
-    });
     let table = Table::new(
-        rules
-            .rules
-            .iter()
-            .enumerate()
-            .map(|(i, r)| {
-                let color = if r.action == Action::Deny { Color::Red } else { Color::Green };
-                Row::new(vec![
-                    Cell::from((i + 1).to_string()),
-                    Cell::from(action_label(r, now)),
-                    Cell::from(r.m.to_string()),
-                    Cell::from(r.comment.clone()),
-                    Cell::from(crate::text::sanitize(&r.origin.to_string())),
-                    Cell::from(Line::from(r.hits.to_string()).right_aligned()),
-                ])
-                .style(Style::new().fg(color))
-            })
-            .chain(fleet),
-        [
-            Constraint::Length(4),
-            Constraint::Length(14),
-            Constraint::Fill(2),
-            Constraint::Fill(1),
-            Constraint::Length(16),
-            Constraint::Length(12),
-        ],
-    )
-    .header(header_row(&["#", "Action", "Match", "Comment", "Origin", "Hits"]));
+        rules.rules.iter().enumerate().map(|(i, r)| {
+            let color = if r.action == Action::Deny { Color::Red } else { Color::Green };
+            Row::new(vec![
+                Cell::from((i + 1).to_string()),
+                Cell::from(action_label(r, now)),
+                Cell::from(r.m.to_string()),
+                Cell::from(r.comment.clone()),
+                Cell::from(crate::text::sanitize(&r.origin.to_string())),
+                Cell::from(Line::from(r.hits.to_string()).right_aligned()),
+            ])
+            .style(Style::new().fg(color))
+        }),
+        widths,
+    );
+    // With fleet rows above, their header names the columns.
+    let table = if rules.fleet_guard.is_empty() { table.header(header) } else { table };
     render_table(f, app, table, &ids, area);
 }
 
@@ -195,8 +201,9 @@ mod tests {
         assert!(s.contains("Origin") && s.contains("ask:j"), "{s}");
     }
 
-    /// Fleet guard entries show as `guard (fleet)` rows after the rules,
-    /// and the header does not count them as rules.
+    /// Fleet guard entries show as `guard (fleet)` rows above the rules,
+    /// also with many rules in a small area. The header does not count
+    /// them as rules, and the selection stays on the rules.
     #[test]
     fn fleet_guard_rows_are_not_rules() {
         use sockowl_proto::local::FleetGuard;
@@ -209,8 +216,24 @@ mod tests {
         term.draw(|f| draw(f, &mut app, &c, &Names::default(), None, &rules)).unwrap();
         let s = screen(&term);
         assert!(s.contains("RULES 1"), "{s}");
-        assert!(s.contains("guard (fleet)  out tcp 192.0.2.7:7466"), "{s}");
+        let out = s.find("guard (fleet)  out tcp 192.0.2.7:7466").expect(&s);
         assert!(s.contains("guard (fleet)  in tcp port 7466"), "{s}");
+        assert!(out < s.find("host 1.1.1.1").unwrap(), "fleet rows first: {s}");
+        // The highlighted row is the rule.
+        let buf = term.backend().buffer();
+        let row = (0..12).find(|y| (0..120).map(|x| buf[(x, *y)].symbol()).collect::<String>().contains("host 1.1.1.1")).unwrap();
+        assert_eq!(buf[(10, row)].bg, Color::DarkGray, "{s}");
+        // Many rules in a small area: the fleet rows stay in view, also
+        // with the last rule selected.
+        for i in 2..40u8 {
+            rules.block(crate::rules::BlockTarget::host(std::net::IpAddr::from([10, 0, 0, i]))).unwrap();
+        }
+        app.selected = 1000;
+        app.anchor = None;
+        term.draw(|f| draw(f, &mut app, &c, &Names::default(), None, &rules)).unwrap();
+        let s = screen(&term);
+        assert!(s.contains("guard (fleet)  out tcp 192.0.2.7:7466") && s.contains("guard (fleet)  in tcp port 7466"), "{s}");
+        assert!(s.contains("39   deny           host 1.1.1.1"), "the last rule is in view: {s}");
         // Only the fleet entries: the table, not the "No rules." text.
         rules.rules.clear();
         term.draw(|f| draw(f, &mut app, &c, &Names::default(), None, &rules)).unwrap();

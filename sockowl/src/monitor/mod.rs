@@ -236,10 +236,13 @@ impl Monitor {
         let hook_errors = probe.hook_errors.clone();
         let exec_tracking = probe.exec_tracking;
         let guard = Guard { ssh: ssh_connection(), ports: args.guard_ports.clone(), resolv: read_resolv(), ..Guard::default() };
-        if let Err(e) = probe.set_guard(&guard.endpoints(), &guard.local_ports()) {
-            probe.unpin();
-            return Err(e);
-        }
+        let dropped = match guard.entries().and_then(|(endpoints, ports, dropped)| probe.set_guard(&endpoints, &ports).map(|()| dropped)) {
+            Ok(n) => n,
+            Err(e) => {
+                probe.unpin();
+                return Err(e);
+            }
+        };
         let (mut mon, mut errors) = match Monitor::with_kernel(probe, args) {
             Ok(m) => m,
             Err((mut probe, e)) => {
@@ -248,6 +251,9 @@ impl Monitor {
             }
         };
         errors.extend(hook_errors);
+        if dropped > 0 {
+            errors.push(ruleset::not_guarded(dropped));
+        }
         mon.guard = guard;
         mon.owners.min_gap = FD_SCAN_GAP;
         // The tracepoints mark new processes; the full scan only catches
@@ -551,14 +557,7 @@ impl<K: Kernel> Monitor<K> {
         }
         self.prof.add("process details", t);
         if self.ticks.is_multiple_of(GUARD_REFRESH) {
-            let resolv = read_resolv();
-            if resolv != self.guard.resolv {
-                let old = std::mem::replace(&mut self.guard.resolv, resolv);
-                if let Err(e) = self.probe.set_guard(&self.guard.endpoints(), &self.guard.local_ports()) {
-                    self.guard.resolv = old;
-                    errors.push(format!("guard update failed: {e:#}"));
-                }
-            }
+            self.update_resolv(read_resolv(), &mut errors);
         }
         if self.ticks.is_multiple_of(self.exe_scan_every) {
             let t = Instant::now();

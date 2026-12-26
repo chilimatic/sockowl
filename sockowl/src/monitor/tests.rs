@@ -79,8 +79,10 @@ struct Fake {
     blocked: HashSet<std::net::IpAddr>,
     limits: Vec<(u32, u64, u64)>,
     sni: HashMap<u64, u8>,
-    /// GUARD as the real kernel would hold it.
+    /// GUARD as the real kernel would hold it: full at MAX_GUARD.
     guard: HashSet<sockowl_common::GuardKey>,
+    /// The keys the monitor tracks, as `Probe::guard_set`.
+    guard_set: HashSet<sockowl_common::GuardKey>,
 }
 
 impl Kernel for Fake {
@@ -192,8 +194,7 @@ impl Kernel for Fake {
         slot as u64 + 100
     }
     fn set_guard(&mut self, endpoints: &[rules::GuardEndpoint], ports: &[u16]) -> anyhow::Result<()> {
-        self.guard = crate::probe::guard_keys(endpoints, ports);
-        Ok(())
+        crate::probe::replace_guard(&mut self.guard, &mut self.guard_set, crate::probe::guard_keys(endpoints, ports))
     }
 }
 
@@ -241,6 +242,7 @@ fn monitor() -> (Monitor<Fake>, Instant) {
         marked: Vec::new(),
         blocked: HashSet::new(),
         guard: HashSet::new(),
+        guard_set: HashSet::new(),
     };
     let (mut m, _) = Monitor::with_kernel(fake, &args(1000, 30)).unwrap_or_else(|(_, e)| panic!("{e}"));
     let t0 = Instant::now();
@@ -1539,12 +1541,70 @@ fn fleet_guard_refuses_bad_entries() {
     m.set_fleet_guard(&four, &[]).unwrap();
     assert_eq!(m.probe.guard.len(), 4);
 
-    // The whole guard stays within MAX_GUARD: 31 resolvers are 62
-    // entries (UDP and TCP), so 2 fleet entries fit and 3 do not.
-    m.guard.resolv = (0..31).map(|i| format!("nameserver 198.51.100.{i}\n")).collect();
-    let e = m.set_fleet_guard(&four[..2], &[7466]).unwrap_err();
+    // The whole guard stays within MAX_GUARD. Fleet entries win over
+    // resolvers, but not over --guard-port.
+    m.guard.ports = (1..=61).collect();
+    let e = m.set_fleet_guard(&four, &[]).unwrap_err();
     assert!(e.to_string().contains(&format!("at most {MAX_GUARD}")), "{e}");
     assert_eq!(m.probe.guard.len(), 4, "the guard stays as it was");
-    m.set_fleet_guard(&four[..1], &[7466]).unwrap();
+    m.guard.ports.clear();
+    m.guard.resolv = (0..31).map(|i| format!("nameserver 198.51.100.{i}\n")).collect();
+    let msg = m.set_fleet_guard(&four[..3], &[7466]).unwrap();
+    assert_eq!(msg.as_deref(), Some(ruleset::not_guarded(1).as_str()));
     assert_eq!(m.probe.guard.len(), MAX_GUARD as usize);
+    assert_eq!(m.probe.guard, m.probe.guard_set);
+}
+
+/// A new resolv.conf with more resolvers than GUARD has room for: the
+/// fleet entries and --guard-port stay, the last resolvers are left out,
+/// and one message says how many.
+#[test]
+fn a_resolv_refresh_keeps_the_guard_within_max_guard() {
+    use sockowl_common::{DIR_OUT, GuardKey, MAX_GUARD};
+    let (mut m, _) = monitor();
+    m.guard.ports = vec![22];
+    let hub = std::net::SocketAddr::from(([192, 0, 2, 7], 7466));
+    assert_eq!(m.set_fleet_guard(&[(hub, IPPROTO_TCP, DIR_OUT)], &[7466]).unwrap(), None);
+    let resolv: String = (0..40).map(|i| format!("nameserver 198.51.100.{i}\n")).collect();
+    let mut errors = Vec::new();
+    m.update_resolv(resolv.clone(), &mut errors);
+    // 3 fixed entries leave room for 30 resolvers (60 entries).
+    assert_eq!(errors, [ruleset::not_guarded(10)]);
+    assert_eq!(m.probe.guard.len(), 63);
+    assert!(m.probe.guard.contains(&GuardKey::local_tcp(22)) && m.probe.guard.contains(&GuardKey::local_tcp(7466)));
+    let has = |ip: [u8; 4]| m.probe.guard.iter().any(|k| k.port == 53 && k.addr[..4] == ip);
+    assert!(has([198, 51, 100, 29]) && !has([198, 51, 100, 30]), "the first resolvers stay");
+    assert!(passes_deny_all(&m, "192.0.2.7:7466", 40000, DIR_OUT));
+    assert!(m.probe.guard.len() <= MAX_GUARD as usize);
+    // The same file again: nothing to do, no second message.
+    errors.clear();
+    m.update_resolv(resolv, &mut errors);
+    assert!(errors.is_empty());
+}
+
+/// A failed write to a full GUARD leaves only tracked keys.
+#[test]
+fn a_full_guard_map_leaves_no_untracked_keys() {
+    use sockowl_common::DIR_OUT;
+    let (mut m, _) = monitor();
+    m.probe.set_guard(&[], &[22]).unwrap();
+    let many: Vec<_> = (0..70u16).map(|i| (std::net::SocketAddr::from(([192, 0, 2, 1], 1000 + i)), IPPROTO_TCP, DIR_OUT)).collect();
+    assert!(m.probe.set_guard(&many, &[]).is_err());
+    assert_eq!(m.probe.guard, m.probe.guard_set);
+    assert_eq!(m.probe.guard, HashSet::from([sockowl_common::GuardKey::local_tcp(22)]));
+}
+
+/// Known limit (S10): a TCP packet this host sends in an open hub session
+/// that has lost its connection state (CONNS is LRU) is checked as
+/// inbound, so the DIR_OUT hub entry does not match and a deny-all rule
+/// drops it. The session breaks; the client's next SYN is outbound and
+/// passes, so a reconnect works (S16).
+#[test]
+fn a_hub_session_without_state_needs_a_reconnect() {
+    use sockowl_common::{DIR_IN, DIR_OUT};
+    let (mut m, _) = monitor();
+    let hub = std::net::SocketAddr::from(([192, 0, 2, 7], 7466));
+    m.set_fleet_guard(&[(hub, IPPROTO_TCP, DIR_OUT)], &[]).unwrap();
+    assert!(!passes_deny_all(&m, "192.0.2.7:7466", 40000, DIR_IN), "mid-stream packet without state");
+    assert!(passes_deny_all(&m, "192.0.2.7:7466", 40001, DIR_OUT), "the reconnect");
 }

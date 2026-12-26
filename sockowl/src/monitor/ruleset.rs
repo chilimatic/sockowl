@@ -25,16 +25,31 @@ pub(crate) struct Guard {
     pub(super) fleet_ports: Vec<u16>,
 }
 
-impl Guard {
-    pub(super) fn endpoints(&self) -> Vec<rules::GuardEndpoint> {
-        let mut out = guard_endpoints(self.ssh.as_deref(), &self.resolv);
-        out.extend(&self.fleet_out);
-        out
-    }
+/// The guard as GUARD gets it: endpoints, local TCP ports, and how many
+/// resolvers did not fit.
+pub(super) type GuardEntries = (Vec<rules::GuardEndpoint>, Vec<u16>, usize);
 
-    /// The guarded local TCP ports: --guard-port and the fleet ports.
-    pub(super) fn local_ports(&self) -> Vec<u16> {
-        self.ports.iter().chain(&self.fleet_ports).copied().collect()
+impl Guard {
+    /// What GUARD gets, at most MAX_GUARD keys. The SSH session,
+    /// --guard-port and the fleet entries win: resolvers that do not fit
+    /// are left out, the last ones in resolv.conf first. An error if the
+    /// others alone do not fit.
+    pub(super) fn entries(&self) -> anyhow::Result<GuardEntries> {
+        let mut endpoints = guard_endpoints(self.ssh.as_deref(), "");
+        endpoints.extend(&self.fleet_out);
+        let ports: Vec<u16> = self.ports.iter().chain(&self.fleet_ports).copied().collect();
+        let fixed = crate::probe::guard_keys(&endpoints, &ports).len();
+        if fixed > MAX_GUARD as usize {
+            anyhow::bail!("the guard would have {fixed} entries without the DNS resolvers, at most {MAX_GUARD}");
+        }
+        // Two entries per resolver (UDP and TCP), each resolver once.
+        let mut seen = HashSet::new();
+        let mut resolvers = guard_endpoints(None, &self.resolv);
+        resolvers.retain(|e| seen.insert(*e));
+        let keep = (MAX_GUARD as usize - fixed) / 2 * 2;
+        let dropped = resolvers.len().saturating_sub(keep) / 2;
+        endpoints.extend(resolvers.into_iter().take(keep));
+        Ok((endpoints, ports, dropped))
     }
 
     /// The fleet entries, as the Rules tab shows them.
@@ -42,6 +57,11 @@ impl Guard {
         let out = self.fleet_out.iter().map(|(ep, _, _)| wire::FleetGuard::Out(*ep));
         out.chain(self.fleet_ports.iter().map(|p| wire::FleetGuard::In(*p))).collect()
     }
+}
+
+/// The message when GUARD has no room for `n` resolvers.
+pub(super) fn not_guarded(n: usize) -> String {
+    format!("{n} DNS resolvers from /etc/resolv.conf are not guarded: the guard holds at most {MAX_GUARD} entries")
 }
 
 pub(super) fn read_resolv() -> String {
@@ -65,10 +85,11 @@ impl<K: Kernel> Monitor<K> {
     /// Replaces the fleet entries of the guard and writes the guard to the
     /// kernel. `out` must be TCP with DIR_OUT: with direction 0 a spoofed
     /// packet from a hub address would pass every inbound rule. At most
-    /// MAX_FLEET_GUARD entries, and the whole guard fits in GUARD. On an
-    /// error the guard stays as it was.
+    /// MAX_FLEET_GUARD entries. They win over DNS resolvers when GUARD is
+    /// full; the message then says how many resolvers are not guarded. On
+    /// an error the guard stays as it was.
     #[cfg_attr(not(test), expect(dead_code, reason = "S16 sets the fleet entries from the verified manifest"))]
-    pub(crate) fn set_fleet_guard(&mut self, out: &[rules::GuardEndpoint], ports: &[u16]) -> anyhow::Result<()> {
+    pub(crate) fn set_fleet_guard(&mut self, out: &[rules::GuardEndpoint], ports: &[u16]) -> anyhow::Result<Option<String>> {
         if out.len() + ports.len() > MAX_FLEET_GUARD {
             anyhow::bail!("{} fleet guard entries, at most {MAX_FLEET_GUARD}", out.len() + ports.len());
         }
@@ -81,13 +102,28 @@ impl<K: Kernel> Monitor<K> {
         let mut next = self.guard.clone();
         next.fleet_out = out.iter().map(|(ep, proto, dir)| (procmap::normalize(*ep), *proto, *dir)).collect();
         next.fleet_ports = ports.to_vec();
-        let (endpoints, local) = (next.endpoints(), next.local_ports());
-        if endpoints.len() + local.len() > MAX_GUARD as usize {
-            anyhow::bail!("the guard would have {} entries, at most {MAX_GUARD}", endpoints.len() + local.len());
-        }
-        self.probe.set_guard(&endpoints, &local)?;
+        self.write_guard(next)
+    }
+
+    /// Writes `next` to the kernel and keeps it. Returns a message if
+    /// resolvers did not fit. On an error the guard stays as it was.
+    pub(super) fn write_guard(&mut self, next: Guard) -> anyhow::Result<Option<String>> {
+        let (endpoints, ports, dropped) = next.entries()?;
+        self.probe.set_guard(&endpoints, &ports)?;
         self.guard = next;
-        Ok(())
+        Ok((dropped > 0).then(|| not_guarded(dropped)))
+    }
+
+    /// Guards the resolvers of a new resolv.conf.
+    pub(super) fn update_resolv(&mut self, resolv: String, errors: &mut Vec<String>) {
+        if resolv == self.guard.resolv {
+            return;
+        }
+        let next = Guard { resolv, ..self.guard.clone() };
+        match self.write_guard(next) {
+            Ok(msg) => errors.extend(msg),
+            Err(e) => errors.push(format!("guard update failed: {e:#}")),
+        }
     }
 
     /// Adds the rule, or removes it if it exists.
