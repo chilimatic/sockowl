@@ -19,11 +19,12 @@
 //!   caller checks the expiry date again at once and gives `NearExpiry`
 //!   or `DatePassed` if it applies. `DatePassed` also starts from Active
 //!   for this reason.
-//! - A restore returns a member to its state before the removal
-//!   ([`StateWord::restore`]). The removal event records that state, and
-//!   the caller takes it from the stream. Right after a restore the
-//!   caller also computes `DRIFT` and `PENDING_CHANGE` again, because the
-//!   removal cleared them.
+//! - A removed word keeps the bit of its state before the removal next
+//!   to `REMOVED` ([`REMOVED_FROM`]), and a restore returns there
+//!   ([`StateWord::restore`]). Nothing else leaves Removed but a restore
+//!   or a recovery. Right after a restore the caller also computes
+//!   `DRIFT` and `PENDING_CHANGE` again, because the removal cleared
+//!   them.
 //! - The membership, liveness and flag fields of one member share one
 //!   [`StateWord`]. After every change of the word the forbidden masks
 //!   are checked ([`forbidden`]); a hit refuses the change.
@@ -211,6 +212,12 @@ pub const VETO_STATES: u32 = ACTIVE;
 /// removal (see [`StateWord::restore`]). Invited and Pending are not in
 /// it; such a member joins again.
 pub const RESTORABLE: u32 = ACTIVE | EXPIRING | EXPIRED | SUSPENDED;
+/// Membership bits that may stand next to [`REMOVED`]: a removed word
+/// keeps the bit of its state before the removal, so that a restore
+/// returns there (see [`StateWord::removed_from`]). The rule masks
+/// ([`SIGN_STATES`] and the others) apply only to a word without
+/// `REMOVED`.
+pub const REMOVED_FROM: u32 = MEMBERSHIP & !REMOVED;
 /// A controller may sign its objection to its suspension, its own
 /// removal, and the removal of another controller only in one of these
 /// states, and only without a bit of [`NO_SIGN_FLAGS`] (see
@@ -287,13 +294,16 @@ const fn one_hot(x: u32) -> bool {
     x != 0 && x & (x - 1) == 0
 }
 
-/// Whether `bits` is a forbidden state word: a reserved bit, not exactly
-/// one membership bit, not exactly one liveness bit, [`REMOVED`] with a
+/// Whether `bits` is a forbidden state word: a reserved bit, a
+/// membership field that is neither exactly one bit nor [`REMOVED`]
+/// plus exactly one bit of [`REMOVED_FROM`], not exactly one liveness
+/// bit, [`REMOVED`] with a
 /// bit of [`FORBIDDEN_WITH_REMOVED`], a controller word with a bit of
 /// [`CONTROLLER_NEVER`], or a member word with a bit of [`MEMBER_NEVER`].
 pub const fn forbidden(bits: u32) -> bool {
+    let m = bits & MEMBERSHIP;
     bits & RESERVED != 0
-        || !one_hot(bits & MEMBERSHIP)
+        || !(one_hot(m) || (m & REMOVED != 0 && one_hot(m & REMOVED_FROM)))
         || !one_hot(bits & LIVENESS)
         || (bits & REMOVED != 0 && bits & FORBIDDEN_WITH_REMOVED != 0)
         || (bits & CONTROLLER != 0 && bits & CONTROLLER_NEVER != 0)
@@ -328,8 +338,24 @@ impl StateWord {
         self.0
     }
 
+    /// The current membership state. A removed word gives Removed.
     pub const fn membership(self) -> Membership {
-        Membership::ALL[(self.0 & MEMBERSHIP).trailing_zeros() as usize]
+        if self.0 & REMOVED != 0 {
+            Membership::Removed
+        } else {
+            Membership::ALL[(self.0 & MEMBERSHIP).trailing_zeros() as usize]
+        }
+    }
+
+    /// For a removed word, the state before the removal, if the word
+    /// keeps it (see [`REMOVED_FROM`]).
+    pub const fn removed_from(self) -> Option<Membership> {
+        let kept = self.0 & REMOVED_FROM;
+        if self.0 & REMOVED != 0 && kept != 0 {
+            Some(Membership::ALL[kept.trailing_zeros() as usize])
+        } else {
+            None
+        }
     }
 
     pub const fn liveness(self) -> Liveness {
@@ -352,7 +378,7 @@ impl StateWord {
     /// membership in [`SIGN_STATES`] and no bit of [`NO_SIGN_FLAGS`].
     /// Vetoes use [`may_veto`](Self::may_veto).
     pub const fn may_sign(self) -> bool {
-        self.0 & SIGN_STATES != 0 && self.0 & NO_SIGN_FLAGS == 0
+        self.0 & REMOVED == 0 && self.0 & SIGN_STATES != 0 && self.0 & NO_SIGN_FLAGS == 0
     }
 
     /// Whether a controller may sign its objection to its suspension, its
@@ -362,6 +388,7 @@ impl StateWord {
     /// else.
     pub const fn may_object_or_remove(self) -> bool {
         self.0 & CONTROLLER != 0
+            && self.0 & REMOVED == 0
             && self.0 & OBJECT_OR_REMOVE_STATES != 0
             && self.0 & NO_SIGN_FLAGS == 0
     }
@@ -370,13 +397,13 @@ impl StateWord {
     /// membership in [`VETO_STATES`]. `FROZEN` does not stop it (see
     /// [`VETO_STATES`]).
     pub const fn may_veto(self) -> bool {
-        self.0 & CONTROLLER != 0 && self.0 & VETO_STATES != 0
+        self.0 & CONTROLLER != 0 && self.0 & REMOVED == 0 && self.0 & VETO_STATES != 0
     }
 
     /// Gives a member in Active the controller role (`add-controller`).
     /// Flags and liveness stay. Refused in any other state.
     pub fn promote(self) -> Result<Self, Refused> {
-        if self.0 & CONTROLLER != 0 || self.0 & ACTIVE == 0 {
+        if self.role() != Role::Member || !matches!(self.membership(), Membership::Active) {
             return Err(Refused);
         }
         Self::from_bits(self.0 | CONTROLLER)
@@ -385,19 +412,23 @@ impl StateWord {
     /// Takes the controller role from a controller in Active. Flags and
     /// liveness stay. Refused in any other state.
     pub fn demote(self) -> Result<Self, Refused> {
-        if self.0 & CONTROLLER == 0 || self.0 & ACTIVE == 0 {
+        if self.role() != Role::Controller || !matches!(self.membership(), Membership::Active) {
             return Err(Refused);
         }
         Self::from_bits(self.0 & !CONTROLLER)
     }
 
-    /// Restores a removed member to `prev`, its state before the removal,
-    /// which the removal event in the stream records. Refused for a
-    /// controller word, a word that is not Removed, and a `prev` outside
-    /// [`RESTORABLE`]. Flags `FROZEN` and `RECOVERY_PENDING` stay. Right
-    /// after it the caller checks the expiry date again and computes
-    /// `DRIFT` and `PENDING_CHANGE` again.
-    pub fn restore(self, prev: Membership) -> Result<Self, Refused> {
+    /// Restores a removed member to its state before the removal, which
+    /// the word keeps ([`removed_from`](Self::removed_from)). Refused for
+    /// a controller word, a word that is not Removed or keeps no state,
+    /// and a kept state outside [`RESTORABLE`] (Invited and Pending join
+    /// again). Flags `FROZEN` and `RECOVERY_PENDING` stay. Right after it
+    /// the caller checks the expiry date again and computes `DRIFT` and
+    /// `PENDING_CHANGE` again.
+    pub fn restore(self) -> Result<Self, Refused> {
+        let Some(prev) = self.removed_from() else {
+            return Err(Refused);
+        };
         let event = match prev {
             Membership::Active => MemberEvent::RestoreActive,
             Membership::Expiring => MemberEvent::RestoreExpiring,
@@ -430,10 +461,16 @@ impl StateWord {
         self.with_membership(to)
     }
 
+    /// Sets the membership field. A move to Removed keeps the old bit and
+    /// clears [`FORBIDDEN_WITH_REMOVED`]. A move out of Removed goes only
+    /// to the kept state.
     fn with_membership(self, to: Membership) -> Result<Self, Refused> {
+        let old = self.0 & MEMBERSHIP;
         let mut bits = self.0 & !MEMBERSHIP | to.bit();
         if to.bit() == REMOVED {
-            bits &= !FORBIDDEN_WITH_REMOVED;
+            bits = (bits | old) & !FORBIDDEN_WITH_REMOVED;
+        } else if old & REMOVED != 0 && old & REMOVED_FROM != to.bit() {
+            return Err(Refused);
         }
         Self::from_bits(bits)
     }
@@ -655,6 +692,7 @@ mod tests {
             ("field", "FLAGS", FLAGS),
             ("field", "ROLE", ROLE),
             ("field", "RESERVED", RESERVED),
+            ("field", "REMOVED_FROM", REMOVED_FROM),
             ("rule", "SIGN_STATES", SIGN_STATES),
             ("rule", "NO_SIGN_FLAGS", NO_SIGN_FLAGS),
             ("rule", "OBJECT_OR_REMOVE_STATES", OBJECT_OR_REMOVE_STATES),
@@ -682,12 +720,20 @@ mod tests {
     #[test]
     fn forbidden_words() {
         let valid = all_words().filter(|b| !forbidden(*b)).count();
-        // Per role: 7 membership states (9 minus MEMBER_NEVER or
-        // CONTROLLER_NEVER) x 3 liveness x 16 flag sets, minus REMOVED
-        // with DRIFT or PENDING_CHANGE (3 liveness x 12 of the 16 flag
-        // sets): 336 - 36 = 300. Two roles: 600.
-        assert_eq!(valid, 2 * (7 * 3 * 16 - 3 * 12));
-        assert_eq!(valid, 600);
+        // Per role, 7 membership states are allowed (9 minus MEMBER_NEVER
+        // or CONTROLLER_NEVER): 6 that are not Removed, and Removed.
+        // - Not removed: 6 x 3 liveness x 16 flag sets = 288.
+        // - Removed, alone or with one of the 6 kept states (7 fields):
+        //   7 x 3 liveness x 4 flag sets (no DRIFT, no PENDING_CHANGE)
+        //   = 84.
+        // 288 + 84 = 372 per role, 744 for both roles.
+        assert_eq!(valid, 2 * (6 * 3 * 16 + 7 * 3 * 4));
+        assert_eq!(valid, 744);
+        assert!(!forbidden(REMOVED | INVITED | ONLINE));
+        assert!(!forbidden(CONTROLLER | REMOVED | DORMANT | ONLINE));
+        assert!(forbidden(REMOVED | ACTIVE | PENDING | ONLINE));
+        assert!(forbidden(REMOVED | DORMANT | ONLINE));
+        assert!(forbidden(CONTROLLER | REMOVED | EXPIRED | ONLINE));
         assert!(forbidden(CONTROLLER | EXPIRING | ONLINE));
         assert!(forbidden(CONTROLLER | EXPIRED | ONLINE));
         assert!(!forbidden(EXPIRED | ONLINE));
@@ -718,8 +764,9 @@ mod tests {
                 .iter()
                 .filter(|f| w.has(**f))
                 .fold(0, |acc, f| acc | f.bit());
+            let kept = w.removed_from().map_or(0, Membership::bit);
             assert_eq!(
-                w.role().bit() | w.membership().bit() | w.liveness().bit() | flags,
+                w.role().bit() | w.membership().bit() | kept | w.liveness().bit() | flags,
                 bits
             );
             let sign_state = matches!(w.membership(), Membership::Active | Membership::Expiring);
@@ -835,27 +882,50 @@ mod tests {
             let Ok(removed) = w.on_member(MemberEvent::Remove) else {
                 continue;
             };
-            for &prev in Membership::ALL {
-                let got = removed.restore(prev).map(StateWord::membership);
-                if RESTORABLE & prev.bit() != 0 {
-                    assert_eq!(got, Ok(prev), "{before:?} {prev:?}");
-                } else {
-                    assert_eq!(got, Err(Refused), "{before:?} {prev:?}");
+            assert_eq!(removed.membership(), M::Removed);
+            assert_eq!(removed.removed_from(), Some(before));
+            let got = removed.restore();
+            if RESTORABLE & before.bit() != 0 {
+                assert_eq!(got, Ok(w), "{before:?}");
+            } else {
+                assert_eq!(got, Err(Refused), "{before:?}");
+            }
+            // No restore event leads anywhere but the kept state.
+            for e in [
+                MemberEvent::RestoreActive,
+                MemberEvent::RestoreExpiring,
+                MemberEvent::RestoreExpired,
+                MemberEvent::RestoreSuspended,
+            ] {
+                if let Ok(next) = removed.on_member(e) {
+                    assert_eq!(next, w, "{before:?} {e:?}");
                 }
             }
         }
         let invited = StateWord::new(Role::Member, M::Invited, Liveness::Online).unwrap();
         let removed = invited.on_member(MemberEvent::Remove).unwrap();
-        assert_eq!(removed.restore(M::Invited), Err(Refused));
-        assert_eq!(removed.restore(M::Pending), Err(Refused));
+        assert_eq!(removed.bits(), REMOVED | INVITED | ONLINE);
+        assert_eq!(removed.restore(), Err(Refused));
+        assert_eq!(removed.on_member(MemberEvent::RestoreActive), Err(Refused));
         let suspended = StateWord::new(Role::Member, M::Suspended, Liveness::Online).unwrap();
         let removed = suspended.on_member(MemberEvent::Remove).unwrap();
-        assert_eq!(removed.restore(M::Suspended), Ok(suspended));
+        assert_eq!(removed.restore(), Ok(suspended));
         let expired = StateWord::new(Role::Member, M::Expired, Liveness::Online).unwrap();
         let removed = expired.on_member(MemberEvent::Remove).unwrap();
-        assert_eq!(removed.restore(M::Expired), Ok(expired));
-        // Only a removed word is restored.
-        assert_eq!(expired.restore(M::Expired), Err(Refused));
+        assert_eq!(removed.restore(), Ok(expired));
+        // Only a removed word that keeps its state is restored.
+        assert_eq!(expired.restore(), Err(Refused));
+        let bare = StateWord::new(Role::Member, M::Removed, Liveness::Online).unwrap();
+        assert_eq!(bare.removed_from(), None);
+        assert_eq!(bare.restore(), Err(Refused));
+        // A crafted word that keeps Invited cannot restore.
+        let crafted = StateWord::from_bits(REMOVED | INVITED | OFFLINE).unwrap();
+        assert_eq!(crafted.restore(), Err(Refused));
+        // A removed word never signs, also when it keeps Active.
+        let kept_active = StateWord::from_bits(CONTROLLER | REMOVED | ACTIVE | ONLINE).unwrap();
+        assert!(!kept_active.may_sign() && !kept_active.may_veto());
+        assert!(!kept_active.may_object_or_remove());
+        assert_eq!(kept_active.demote(), Err(Refused));
     }
 
     #[test]
@@ -927,6 +997,11 @@ mod tests {
                         field
                     };
                     assert_eq!(word.bits() & !field, next.bits() & !field, "{e:?}");
+                    if next.membership() == Membership::Removed
+                        && word.membership() != Membership::Removed
+                    {
+                        assert_eq!(next.removed_from(), Some(word.membership()));
+                    }
                     changed += 1;
                 }
             }
@@ -962,21 +1037,24 @@ mod tests {
         let member = with_all_flags(Role::Member);
         assert_eq!(member.bits() & FLAGS, FLAGS);
         let removed = member.on_member(MemberEvent::Remove).unwrap();
-        assert_eq!(removed.bits(), REMOVED | SLEEPING | kept);
+        assert_eq!(removed.bits(), REMOVED | ACTIVE | SLEEPING | kept);
         // A removed word still refuses DRIFT and PENDING_CHANGE.
         assert_eq!(removed.with_flag(Flag::Drift, true), Err(Refused));
         assert_eq!(removed.with_flag(Flag::PendingChange, true), Err(Refused));
         // A restored member is still frozen and cannot sign.
-        let restored = removed.restore(Membership::Active).unwrap();
+        let restored = removed.restore().unwrap();
         assert_eq!(restored.bits(), ACTIVE | SLEEPING | kept);
         assert!(!restored.may_sign());
 
         let controller = with_all_flags(Role::Controller);
         let removed = controller.on_controller(ControllerEvent::Remove).unwrap();
-        assert_eq!(removed.bits(), CONTROLLER | REMOVED | SLEEPING | kept);
+        assert_eq!(
+            removed.bits(),
+            CONTROLLER | REMOVED | ACTIVE | SLEEPING | kept
+        );
         // A removed controller is never restored.
         assert_eq!(removed.on_controller(ControllerEvent::Join), Err(Refused));
-        assert_eq!(removed.restore(Membership::Active), Err(Refused));
+        assert_eq!(removed.restore(), Err(Refused));
     }
 
     #[test]

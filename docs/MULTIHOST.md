@@ -457,7 +457,11 @@ transition function. An illegal transition is refused, never repaired.
   17 bits are used. All states and flags that the UI shows (see "Status
   and problems") have a bit; with them a `u16` would have no room left,
   so the word is a `u32` with 15 reserved bits. Exactly one membership
-  bit and exactly one liveness bit are set; a reserved bit set is a
+  bit is set, except in a removed word: it holds `REMOVED` and keeps the
+  bit of its state before the removal (`REMOVED_FROM`, at most one
+  bit), so that a restore returns there and cannot skip an approval or
+  a suspension. The rule masks below apply only to a word without
+  `REMOVED`. Exactly one liveness bit is set; a reserved bit set is a
   forbidden combination. The role bit picks the machine: a word with
   `CONTROLLER` takes only Controller events, a word without it only
   Member events. A controller word with `EXPIRING` or `EXPIRED`, or a
@@ -482,8 +486,9 @@ transition function. An illegal transition is refused, never repaired.
   (for example `REMOVED` together with `DRIFT` or `PENDING_CHANGE`). A
   hit refuses the transition. A move to `REMOVED` clears `DRIFT` and
   `PENDING_CHANGE` first, so removal is never blocked. `FROZEN`,
-  `RECOVERY_PENDING` and the liveness bit stay, so a removal does not
-  hide a fork or a recovery, and a restored member is still frozen.
+  `RECOVERY_PENDING`, the liveness bit and the old membership bit stay,
+  so a removal does not hide a fork or a recovery, and a restored member
+  is still frozen.
 - A writer refuses an illegal transition, so no event is written. A
   reader that finds an illegal transition in a stream treats the stream
   as corrupt: red problem, the stream stops at that event.
@@ -493,15 +498,16 @@ transition function. An illegal transition is refused, never repaired.
 | Machine | States | Transitions (from: to) |
 |---|---|---|
 | Member | Invited, Pending, Active, Expiring, Expired, Suspended, Removed | Invited: Pending, Removed. Pending: Active, Removed. Active: Expiring, Expired (date passed), Suspended, Removed. Expiring: Active (renewal), Expired, Suspended, Removed. Expired: Active (renewal by all active controllers), Removed. Suspended: Active, Pending (registers again with new keys), Removed. Removed: Active, Expiring, Expired or Suspended (restore within 24 h, by all active controllers, to the state before the removal; a member removed while Invited or Pending joins again). Controllers never take Expiring, Expired or the restore |
-| Controller (on top of Member) | Active, Suspended, Objecting, Dormant | Active: Suspended, Dormant, Objecting (as the suspender, when its target objects), Removed (by its own removal or by recovery). Suspended: Active (after 48 h, or by recovery), Objecting (by its objection), Pending (registers again with new keys), Removed (by others between 24 h and 48 h, by its own removal, or by recovery). Objecting: Active or Removed only by recovery; no end by time. Dormant: Active (reactivation within 180 days, or by recovery), Pending (after 180 days, as a new controller), Removed (also by recovery). Removed: none. For a controller, these transitions replace the Member transitions from Active, Suspended and Removed |
+| Controller (on top of Member) | Active, Suspended, Objecting, Dormant | Active: Suspended, Dormant, Objecting (as the suspender, when its target objects), Removed (by its own removal or by recovery). Suspended: Active (after 48 h, or by recovery), Suspended (a further suspension, an equivocation proof, or a frozen member instead of a removal; it stays suspended), Objecting (by its objection), Pending (registers again with new keys), Removed (by others between 24 h and 48 h, by its own removal, or by recovery). Objecting: Active or Removed only by recovery; no end by time. Dormant: Active (reactivation within 180 days, or by recovery), Suspended (a frozen member instead of a removal), Pending (after 180 days, as a new controller), Removed (also by recovery). Removed: none. For a controller, these transitions replace the Member transitions from Active, Suspended and Removed |
 | Liveness | Online, Offline, Sleeping | any to any; never changes membership |
 | Proposal | Draft, Signed, Collecting, Ready, Applied, Rebased, Expired, Refused | Draft: Signed. Signed: Collecting. Collecting: Ready, Rebased, Expired, Refused. Rebased: Collecting, Refused. Ready: Applied, Refused. Applied, Expired, Refused: none |
 | Recovery | Started, Waiting, Vetoed, Applied | Started: Waiting. Waiting: Vetoed, Applied (after 72 h). Vetoed, Applied: none |
 | Write transaction | see below | see below |
 
 A restore returns a member to its state before the removal
-(`RESTORABLE = ACTIVE | EXPIRING | EXPIRED | SUSPENDED`). The removal
-event records that state, and the caller takes it from the stream.
+(`RESTORABLE = ACTIVE | EXPIRING | EXPIRED | SUSPENDED`), which the
+removed state word keeps (see "Encoding"). Nothing else leaves Removed
+but a restore or a recovery.
 Expiry is a date, not a state. After a Resume or a restore, the caller
 checks the expiry date again at once and moves the member to Expiring
 or Expired if the date says so; that is why Active can go straight to
@@ -1007,7 +1013,8 @@ Rules for the manifest:
     controllers from both branches (removing rights is safe);
   - it never applies a controller removal of either branch. It suspends
     the target instead, so the fleet can never reach zero controllers;
-  - it accepts nothing else, except a resolution or a recovery.
+  - it accepts nothing else, except a resolution, a recovery, or a veto
+    of a pending recovery.
 - Equivocation proof: two signatures by one controller key on two
   conflicting changes that are both valid on the same parent. Every member
   that sees the proof suspends that controller and excludes it from the
@@ -1021,7 +1028,7 @@ Rules for the manifest:
   resolves the fork. Members then drop the losing branch and continue.
   Changes on the losing branch must be made again.
 - Recovery outranks the fork rules: a frozen member accepts a valid
-  recovery (see "Recovery").
+  recovery and a veto of a pending recovery (see "Recovery").
 
 ### Controllers and their keys
 

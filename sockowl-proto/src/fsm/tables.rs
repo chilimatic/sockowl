@@ -143,10 +143,10 @@ pub const CONTROLLER_NEXT: [u32; Membership::COUNT] = [
     /* Active    */ SUSPENDED | DORMANT | OBJECTING | REMOVED,
     /* Expiring  */ 0,
     /* Expired   */ 0,
-    /* Suspended */ ACTIVE | OBJECTING | PENDING | REMOVED,
+    /* Suspended */ ACTIVE | SUSPENDED | OBJECTING | PENDING | REMOVED,
     /* Removed   */ 0,
     /* Objecting */ ACTIVE | REMOVED,
-    /* Dormant   */ ACTIVE | PENDING | REMOVED,
+    /* Dormant   */ ACTIVE | SUSPENDED | PENDING | REMOVED,
 ];
 
 fsm_enum!(events
@@ -156,7 +156,9 @@ fsm_enum!(events
         Join,
         /// All active controllers signed.
         Approve,
-        /// Suspended by another controller.
+        /// Suspended by another controller, by an equivocation proof, or
+        /// by a frozen member instead of a controller removal. From
+        /// Suspended it is a self-edge: the controller stays suspended.
         Suspend,
         /// 48 h passed without an objection.
         Resume,
@@ -184,7 +186,7 @@ fsm_enum!(events
 pub const CONTROLLER_EVENT_FROM: [u32; ControllerEvent::COUNT] = [
     /* Join            */ INVITED,
     /* Approve         */ PENDING,
-    /* Suspend         */ ACTIVE,
+    /* Suspend         */ ACTIVE | SUSPENDED | DORMANT,
     /* Resume          */ SUSPENDED,
     /* Object          */ ACTIVE | SUSPENDED,
     /* GoDormant       */ ACTIVE,
@@ -575,10 +577,19 @@ mod tests {
             ),
             (
                 S::Suspended,
-                &[S::Active, S::Objecting, S::Pending, S::Removed],
+                &[
+                    S::Active,
+                    S::Suspended,
+                    S::Objecting,
+                    S::Pending,
+                    S::Removed,
+                ],
             ),
             (S::Objecting, &[S::Active, S::Removed]),
-            (S::Dormant, &[S::Active, S::Pending, S::Removed]),
+            (
+                S::Dormant,
+                &[S::Active, S::Suspended, S::Pending, S::Removed],
+            ),
         ]);
         assert_eq!(runs, 9 * 11);
     }
@@ -601,6 +612,22 @@ mod tests {
         );
         assert_eq!(
             ControllerFsm::transition(S::Objecting, E::Remove),
+            Err(super::super::Refused)
+        );
+    }
+
+    #[test]
+    fn frozen_members_and_equivocation_suspend_controllers() {
+        use ControllerEvent as E;
+        use Membership as S;
+        for from in [S::Active, S::Suspended, S::Dormant] {
+            assert_eq!(
+                ControllerFsm::transition(from, E::Suspend),
+                Ok(S::Suspended)
+            );
+        }
+        assert_eq!(
+            ControllerFsm::transition(S::Objecting, E::Suspend),
             Err(super::super::Refused)
         );
     }
