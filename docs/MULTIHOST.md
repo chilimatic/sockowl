@@ -939,10 +939,8 @@ the minimal hub. The chain, changes and registration come in phase 1b.
   frozen minimal format (`sockowl/remove/v1`: fleet fingerprint, the
   removed or suspended key ids, the proposal id, the signatures). This
   format never changes. Every build decodes it, verifies the signatures
-  against the keys it knows, and applies it. It acts on keys, not on
-  members: a build refuses (or suspends) exactly the listed keys. A
-  member whose registration key is not listed stays as it is, which is
-  how an older host applies a `drop-controller`.
+  against the keys it knows, and applies it. A `drop-controller` is not
+  a removal and is never sent in this format.
 - A host that gets a version it cannot decode and that has no removal in
   the frozen format is red ("cannot read manifest vN") and freezes: it
   accepts no write until it is updated.
@@ -1325,8 +1323,10 @@ What an attacker cannot do with this design:
 - With a stolen controller key file: nothing without the passphrase. With
   both: everything that one controller can do. It can suspend one
   controller (the target can object), remove ordinary members (restorable
-  for 24 h), send all writes. All other active controllers must still sign
-  changes that give rights.
+  for 24 h), send all writes, and drop its own controller role, which
+  cancels the pending proposals that wait for its signature (they can be
+  proposed again). All other active controllers must still sign changes
+  that give rights.
 - With one taken-over controller: it cannot add a controller, a member or
   a forwarder alone. It cannot remove a controller alone, also not with 2
   controllers. A suspension is shown at once and can be met with an
@@ -1350,9 +1350,12 @@ it can then register again as a member.
   then a local person on every host confirms, the same as a controller
   removal with 2 controllers, so a stolen key cannot leave one
   controller in sole control without a person seeing it.
-- Refused unless at least one other controller may sign at that moment
-  (Active and not frozen; dormant, suspended and objecting controllers
-  do not count). Refused while the controller's machine runs the hub
+- Refused unless at least one other controller may sign (Active and not
+  frozen; dormant, suspended and objecting controllers do not count).
+  These conditions, and whether a local person is needed, are checked
+  when the drop is signed and again when it applies, on the head it
+  applies to. If a local person is now needed, the drop waits for the
+  confirmations; if a condition fails, the drop is refused. Refused while the controller's machine runs the hub
   (move the hub first), and while it is the suspender of a suspension
   that is still running (the target's objection must still be able to
   move it to Objecting).
@@ -1371,9 +1374,10 @@ it can then register again as a member.
   later ledger copies.
 - Expiry: the new member gets the expiry date of a member without
   `control` (90 days from the change) and is checked against it at once.
-- Version skew: the change also goes out in the frozen minimal format
-  (`sockowl/remove/v1`) with the three removed key ids, so a host that
-  cannot decode the new manifest version still stops accepting them.
+- Version skew: a drop is not sent in the frozen minimal format. A host
+  that cannot decode it follows the normal rule: it is red and frozen and
+  accepts no write until it is updated. So an old host never applies a
+  drop half way and never skips the local confirmation.
 - A drop is not the tool for a lost or stolen key: use a removal, a
   self-removal or recovery.
 

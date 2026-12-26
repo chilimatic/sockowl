@@ -1094,17 +1094,16 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     the controller itself signs, plus a local person on every host when
     only one controller could sign afterwards; refused unless another
     controller may sign (Active, not frozen), while its machine runs the
-    hub, and while it is the suspender of a running suspension; role
-    `view` and no `capture` afterwards; pending proposals that still
-    need its signature are dropped; `StateWord::demote()`; its
-    controller, request and data keys go on the removed list; a new
-    epoch; its signatures on pending proposals stop counting; a member
-    expiry date of 90 days, checked at once; the frozen
-    `sockowl/remove/v1` copy with the three key ids. New manifest diff
-    type `controller-dropped` v1 with a golden file. Applying
-    `sockowl/remove/v1` acts only on the listed keys, never on the
-    member that owns them (design "Version skew"); test it with a drop. Tests for each rule.
-    (Added after the S06 review, PR #18.)
+    hub, and while it is the suspender of a running suspension; all
+    conditions are checked again when it applies; `StateWord::demote()`;
+    role `view` and no `capture` afterwards; its controller, request and
+    data keys go on the removed list; pending proposals that still need
+    its signature are dropped; a member expiry date of 90 days, checked
+    at once; never sent in `sockowl/remove/v1` (an old host freezes).
+    New manifest diff type `controller-dropped` v1 with a golden file.
+    Tests for each rule, including two drops in parallel that would
+    leave one controller. The new epoch is in S33. (Added after the S06
+    review, PR #18.)
   - Controller state machine: suspension (48 h by the host clock),
     objection (suspends both, only recovery settles it), removal after
     at least 24 h of suspension by all controllers except the target,
@@ -1166,13 +1165,14 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
 - Touches: `sockowl-fleet/src/epoch.rs` (new), `sockowl-hub/src/store.rs`,
   `sockowl/src/fleet_cli.rs` (`fleet sync`).
 - Tasks:
-  - A new epoch at each change of the set of reading controllers.
+  - A new epoch at each change of the set of reading controllers,
+    including a `drop-controller` (S31).
   - The hub writes ledger copies encrypted with the epoch key; the epoch
     key is wrapped with HPKE for each active controller's data key.
   - `sockowl fleet sync` fetches and checks the copies (hash chain,
     signatures).
-- Tests and acceptance: a removed or dormant controller cannot read
-  ledger copies of a later epoch.
+- Tests and acceptance: a removed, dropped or dormant controller cannot
+  read ledger copies of a later epoch.
 - Proto and versions: epoch key wrap v1, ledger copy v1.
 - Risks: the HPKE crate is new; add it to the `cargo audit` list.
 
