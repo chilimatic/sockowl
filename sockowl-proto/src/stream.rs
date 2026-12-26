@@ -126,8 +126,7 @@ impl<K: Fn(&str, u16) -> bool> StreamReader<K> {
     /// Goes on after `seq`, whose event has the hash `head`, for example
     /// from a [`Snapshot`].
     ///
-    /// Only for a stream that has applied nothing yet (a stream only seen
-    /// through a gap counts as new). For any other stream it changes
+    /// Only for a stream that has applied nothing yet. For any other stream it changes
     /// nothing and refuses: moving back would hand out applied events
     /// again, and a stopped stream must keep its [`Stop`] evidence.
     pub fn start_at(
@@ -165,9 +164,21 @@ impl<K: Fn(&str, u16) -> bool> StreamReader<K> {
     /// signature and writer before it offers the event; otherwise one
     /// forged event can stop a forever stream with a fork or a wrong
     /// `prev`.
+    ///
+    /// The reader keeps one cursor per stream that took a first event, so
+    /// the number of streams is bounded by the writers the caller accepts.
     pub fn offer(&mut self, event: Event) -> Outcome {
         let e = event.envelope();
         let stream = e.stream.clone();
+        // A new stream gets a cursor only when its first event comes, so
+        // events that apply nothing do not grow the map.
+        if e.seq > 1 && !self.streams.contains_key(&stream) {
+            let last = (e.seq - 1).min(MAX_GAP as u64);
+            return Outcome::Gap {
+                stream,
+                missing: 1..=last,
+            };
+        }
         let cur = self.streams.entry(stream.clone()).or_insert(Cursor {
             seq: 0,
             recent: VecDeque::new(),
@@ -537,6 +548,19 @@ mod tests {
             Outcome::Gap { missing, .. } => assert_eq!(missing, u64::MAX - 9..=u64::MAX - 1),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn gaps_in_unknown_streams_keep_no_state() {
+        let mut r = StreamReader::new(known);
+        for i in 0..100 {
+            let s: StreamId = format!("telemetry/h{i}").parse().unwrap();
+            assert!(matches!(
+                r.offer(event(&s, 5, Hash::ZERO, 1)),
+                Outcome::Gap { .. }
+            ));
+        }
+        assert!(r.streams.is_empty());
     }
 
     #[test]
