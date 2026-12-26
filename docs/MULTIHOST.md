@@ -451,19 +451,26 @@ transition function. An illegal transition is refused, never repaired.
   | 0 to 8 | membership (Member and Controller machines) | 0 `INVITED`, 1 `PENDING`, 2 `ACTIVE`, 3 `EXPIRING`, 4 `EXPIRED`, 5 `SUSPENDED`, 6 `REMOVED`, 7 `OBJECTING`, 8 `DORMANT` |
   | 9 to 11 | liveness | 9 `ONLINE`, 10 `OFFLINE`, 11 `SLEEPING` |
   | 12 to 15 | flags | 12 `DRIFT`, 13 `PENDING_CHANGE`, 14 `FROZEN` (fork), 15 `RECOVERY_PENDING` |
-  | 16 to 31 | reserved | must be 0 |
+  | 16 | role | 16 `CONTROLLER`: set for a controller, clear for any other member |
+  | 17 to 31 | reserved | must be 0 |
 
-  16 bits are used. All states and flags that the UI shows (see "Status
+  17 bits are used. All states and flags that the UI shows (see "Status
   and problems") have a bit; with them a `u16` would have no room left,
-  so the word is a `u32` with 16 reserved bits. Exactly one membership
+  so the word is a `u32` with 15 reserved bits. Exactly one membership
   bit and exactly one liveness bit are set; a reserved bit set is a
-  forbidden combination. Rules are masks, for example
-  `NO_SIGN = SUSPENDED | DORMANT | REMOVED`: a member with
-  `state & NO_SIGN != 0` cannot sign.
+  forbidden combination. The role bit picks the machine: a word with
+  `CONTROLLER` takes only Controller events, a word without it only
+  Member events. Rules are masks. A member may sign only when
+  `state & SIGN_STATES != 0` (`SIGN_STATES = ACTIVE | EXPIRING`) and
+  `state & NO_SIGN_FLAGS == 0` (`NO_SIGN_FLAGS = FROZEN`).
+  `RECOVERY_PENDING` does not stop signing, because controllers must
+  still sign vetoes while a recovery waits.
 - After every transition, a mask of forbidden combinations is checked
-  (for example `REMOVED` together with any flag bit). A hit refuses the
-  transition. A move to `REMOVED` clears all flags first, so removal is
-  never blocked; the liveness bit stays.
+  (for example `REMOVED` together with `DRIFT` or `PENDING_CHANGE`). A
+  hit refuses the transition. A move to `REMOVED` clears `DRIFT` and
+  `PENDING_CHANGE` first, so removal is never blocked. `FROZEN`,
+  `RECOVERY_PENDING` and the liveness bit stay, so a removal does not
+  hide a fork or a recovery, and a restored member is still frozen.
 - A writer refuses an illegal transition, so no event is written. A
   reader that finds an illegal transition in a stream treats the stream
   as corrupt: red problem, the stream stops at that event.
@@ -2406,8 +2413,8 @@ These are out of scope now. Each one comes only when it is needed:
 - State word (2026-12-26, widened after review round 3): one bit per
   state also for liveness (3 bits). Membership bits 0 to 8 (with
   `EXPIRING` and `EXPIRED`), liveness bits 9 to 11, flags bits 12 to 15
-  (`DRIFT`, `PENDING_CHANGE`, `FROZEN`, `RECOVERY_PENDING`); a `u32`
-  with 16 reserved bits.
+  (`DRIFT`, `PENDING_CHANGE`, `FROZEN`, `RECOVERY_PENDING`), role bit
+  16 (`CONTROLLER`); a `u32` with 15 reserved bits.
 - Network encoding (2026-12-26): length-prefixed CBOR envelopes inside
   Noise messages, no JSON on the network. The local unix socket keeps
   JSON lines for now.

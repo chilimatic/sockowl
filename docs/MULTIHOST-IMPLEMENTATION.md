@@ -311,11 +311,13 @@ files pass, no behavior change.
     `EXPIRING`, `EXPIRED`, `SUSPENDED`, `REMOVED`, `OBJECTING`,
     `DORMANT`), liveness bits 9 to 11 (`ONLINE`, `OFFLINE`, `SLEEPING`),
     flags bits 12 to 15 (`DRIFT`, `PENDING_CHANGE`, `FROZEN`,
-    `RECOVERY_PENDING`), bits 16 to 31 reserved and 0. Rule masks, for
-    example `NO_SIGN = SUSPENDED | DORMANT | REMOVED`.
+    `RECOVERY_PENDING`), role bit 16 (`CONTROLLER`; a controller word
+    takes only Controller events, any other word only Member events),
+    bits 17 to 31 reserved and 0. Rule masks, for example
+    `SIGN_STATES = ACTIVE | EXPIRING` and `NO_SIGN_FLAGS = FROZEN`.
   - `FORBIDDEN` masks checked after every transition (for example
-    `REMOVED` with any other bit, more than one membership or liveness
-    bit, a reserved bit). A hit refuses the transition.
+    `REMOVED` with `DRIFT` or `PENDING_CHANGE`, more than one membership
+    or liveness bit, a reserved bit). A hit refuses the transition.
   - One `transition(from, event) -> Result<State, Refused>` per machine.
     A reader that finds an illegal transition in a stream marks the
     stream corrupt.
@@ -331,7 +333,7 @@ files pass, no behavior change.
   dormant controller.
 - Proto and versions: the bit layout of the state word is a wire format:
   golden file `sockowl-proto/testdata/state-word/v1`.
-- Risks: a new state later needs a free bit; 16 bits (16 to 31) are
+- Risks: a new state later needs a free bit; 15 bits (17 to 31) are
   reserved. If they run out, the word gets a new layout (for example a
   `u64`) in a new version of the golden file, `state-word/v2`.
 
