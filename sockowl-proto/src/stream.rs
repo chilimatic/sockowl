@@ -45,6 +45,12 @@ pub enum Outcome {
     /// is offered again after each part and names the next part. So an
     /// event with a huge `seq` never makes a caller loop over a huge
     /// range.
+    ///
+    /// A stream that is not kept forever may have lost the missing events
+    /// to retention. If the writer no longer has them and the reader has
+    /// applied nothing in that stream, the caller joins in the middle with
+    /// [`StreamReader::start_at`]`(stream, seq - 1, prev)` of this event
+    /// and offers it again. A forever stream never joins in the middle.
     Gap {
         stream: StreamId,
         missing: RangeInclusive<u64>,
@@ -548,6 +554,18 @@ mod tests {
             Outcome::Gap { missing, .. } => assert_eq!(missing, u64::MAX - 9..=u64::MAX - 1),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_retention_stream_can_be_joined_in_the_middle() {
+        let s: StreamId = "telemetry/web1".parse().unwrap();
+        let c = chain(&s, 6);
+        let mut r = StreamReader::new(known);
+        assert!(matches!(r.offer(c[4].clone()), Outcome::Gap { .. }));
+        let e = c[4].envelope();
+        r.start_at(s.clone(), e.seq - 1, e.prev).unwrap();
+        assert!(matches!(r.offer(c[4].clone()), Outcome::Apply(_)));
+        assert!(matches!(r.offer(c[5].clone()), Outcome::Apply(_)));
     }
 
     #[test]
