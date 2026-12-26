@@ -161,7 +161,8 @@ fsm_enum!(events
         /// `fleet remove`: its own removal, or by others between 24 h and
         /// 48 h of a suspension.
         Remove,
-        /// A recovery makes an objecting controller active again.
+        /// A recovery makes an objecting or dormant controller active
+        /// again.
         RecoveryRestore,
         /// A recovery removes the controller.
         RecoveryRemove,
@@ -178,8 +179,8 @@ pub const CONTROLLER_EVENT_FROM: [u32; ControllerEvent::COUNT] = [
     /* Reactivate      */ DORMANT,
     /* Reregister      */ SUSPENDED | DORMANT,
     /* Remove          */ INVITED | PENDING | ACTIVE | SUSPENDED | DORMANT,
-    /* RecoveryRestore */ OBJECTING,
-    /* RecoveryRemove  */ ACTIVE | SUSPENDED | OBJECTING,
+    /* RecoveryRestore */ OBJECTING | DORMANT,
+    /* RecoveryRemove  */ ACTIVE | SUSPENDED | OBJECTING | DORMANT,
 ];
 
 pub const CONTROLLER_EVENT_TO: [Membership; ControllerEvent::COUNT] = [
@@ -217,21 +218,28 @@ fsm_enum!(events
     LivenessEvent {
         /// Session up, data arrives.
         SessionUp,
-        /// No data for 10 s, or the expected offline time ended.
-        Lost,
+        /// No data for 10 s.
+        Timeout,
+        /// The expected offline time ended.
+        ExpectedOfflineEnded,
         /// Going to sleep, or marked expected offline.
         Sleep,
     }
 );
 
 pub const LIVENESS_EVENT_FROM: [u32; LivenessEvent::COUNT] = [
-    /* SessionUp */ OFFLINE | SLEEPING,
-    /* Lost      */ ONLINE | SLEEPING,
-    /* Sleep     */ ONLINE | OFFLINE,
+    /* SessionUp            */ OFFLINE | SLEEPING,
+    /* Timeout              */ ONLINE,
+    /* ExpectedOfflineEnded */ SLEEPING,
+    /* Sleep                */ ONLINE | OFFLINE,
 ];
 
-pub const LIVENESS_EVENT_TO: [Liveness; LivenessEvent::COUNT] =
-    [Liveness::Online, Liveness::Offline, Liveness::Sleeping];
+pub const LIVENESS_EVENT_TO: [Liveness; LivenessEvent::COUNT] = [
+    Liveness::Online,
+    Liveness::Offline,
+    Liveness::Offline,
+    Liveness::Sleeping,
+];
 
 machine!(LivenessFsm, Liveness, LivenessEvent, mask LIVENESS, next LIVENESS_NEXT,
     from LIVENESS_EVENT_FROM, to LIVENESS_EVENT_TO);
@@ -558,6 +566,44 @@ mod tests {
     }
 
     #[test]
+    fn recovery_brings_back_or_removes_a_dormant_controller() {
+        use ControllerEvent as E;
+        use Membership as S;
+        assert_eq!(
+            ControllerFsm::transition(S::Dormant, E::RecoveryRestore),
+            Ok(S::Active)
+        );
+        assert_eq!(
+            ControllerFsm::transition(S::Dormant, E::RecoveryRemove),
+            Ok(S::Removed)
+        );
+        assert_eq!(
+            ControllerFsm::transition(S::Objecting, E::Remove),
+            Err(super::super::Refused)
+        );
+    }
+
+    #[test]
+    fn liveness_events_start_where_the_design_says() {
+        use Liveness as S;
+        use LivenessEvent as E;
+        let refused = Err(super::super::Refused);
+        assert_eq!(
+            LivenessFsm::transition(S::Online, E::Timeout),
+            Ok(S::Offline)
+        );
+        assert_eq!(LivenessFsm::transition(S::Sleeping, E::Timeout), refused);
+        assert_eq!(
+            LivenessFsm::transition(S::Sleeping, E::ExpectedOfflineEnded),
+            Ok(S::Offline)
+        );
+        assert_eq!(
+            LivenessFsm::transition(S::Online, E::ExpectedOfflineEnded),
+            refused
+        );
+    }
+
+    #[test]
     fn liveness_matches_the_design() {
         use Liveness as S;
         let runs = exhaustive::<LivenessFsm>(&[
@@ -565,7 +611,7 @@ mod tests {
             (S::Offline, &[S::Online, S::Sleeping]),
             (S::Sleeping, &[S::Online, S::Offline]),
         ]);
-        assert_eq!(runs, 3 * 3);
+        assert_eq!(runs, 3 * 4);
     }
 
     #[test]

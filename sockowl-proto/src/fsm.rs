@@ -188,9 +188,17 @@ pub const RESERVED: u32 = 0xfffe_0000;
 /// A member may sign only in one of these membership states, and only
 /// without a bit of [`NO_SIGN_FLAGS`] (see [`StateWord::may_sign`]).
 pub const SIGN_STATES: u32 = ACTIVE | EXPIRING;
-/// Flags that stop signing. `RECOVERY_PENDING` is not one of them:
-/// controllers must still sign vetoes while a recovery waits.
+/// Flags that stop signing, for both sign rules. `RECOVERY_PENDING` is
+/// not one of them: controllers must still sign vetoes while a recovery
+/// waits.
 pub const NO_SIGN_FLAGS: u32 = FROZEN;
+/// A controller may sign its objection to its suspension, its own
+/// removal, and the removal of another controller only in one of these
+/// states, and only without a bit of [`NO_SIGN_FLAGS`] (see
+/// [`StateWord::may_object_or_remove`]). A suspended controller signs
+/// nothing else. Controller words only; a controller word never has
+/// `EXPIRING`.
+pub const OBJECT_OR_REMOVE_STATES: u32 = ACTIVE | SUSPENDED;
 /// Flags that are forbidden together with [`REMOVED`]. A move to Removed
 /// clears them. `FROZEN` and `RECOVERY_PENDING` stay, so a removal does
 /// not hide a fork or a recovery. The single membership bit and the
@@ -229,6 +237,7 @@ const _: () = {
     assert!((MEMBERSHIP | LIVENESS | FLAGS) & ROLE == 0);
     assert!((MEMBERSHIP | LIVENESS | FLAGS | ROLE) & RESERVED == 0);
     assert!(SIGN_STATES & !MEMBERSHIP == 0 && NO_SIGN_FLAGS & !FLAGS == 0);
+    assert!(OBJECT_OR_REMOVE_STATES & !MEMBERSHIP == 0);
     assert!(FORBIDDEN_WITH_REMOVED & !FLAGS == 0);
     assert!(MEMBER_NEVER == MEMBERSHIP & !tables::MEMBER_STATES);
     assert!(CONTROLLER_NEVER == MEMBERSHIP & !tables::CONTROLLER_STATES);
@@ -275,9 +284,14 @@ pub const fn forbidden(bits: u32) -> bool {
 pub struct StateWord(u32);
 
 impl StateWord {
-    /// A word with no flags.
-    pub const fn new(role: Role, membership: Membership, liveness: Liveness) -> Self {
-        StateWord(role.bit() | membership.bit() | liveness.bit())
+    /// A word with no flags. Refused if the role never has this
+    /// membership state (see [`forbidden`]).
+    pub const fn new(
+        role: Role,
+        membership: Membership,
+        liveness: Liveness,
+    ) -> Result<Self, Refused> {
+        Self::from_bits(role.bit() | membership.bit() | liveness.bit())
     }
 
     /// Reads a word from the wire or from storage.
@@ -313,10 +327,22 @@ impl StateWord {
         }
     }
 
-    /// Whether the member may sign: membership in [`SIGN_STATES`] and no
-    /// bit of [`NO_SIGN_FLAGS`].
+    /// Whether the member may sign anything: writes, manifest changes,
+    /// vetoes. Membership in [`SIGN_STATES`] and no bit of
+    /// [`NO_SIGN_FLAGS`].
     pub const fn may_sign(self) -> bool {
         self.0 & SIGN_STATES != 0 && self.0 & NO_SIGN_FLAGS == 0
+    }
+
+    /// Whether a controller may sign its objection to its suspension, its
+    /// own removal, or the removal of another controller: a controller
+    /// word, membership in [`OBJECT_OR_REMOVE_STATES`] and no bit of
+    /// [`NO_SIGN_FLAGS`]. Use [`may_sign`](Self::may_sign) for anything
+    /// else.
+    pub const fn may_object_or_remove(self) -> bool {
+        self.0 & CONTROLLER != 0
+            && self.0 & OBJECT_OR_REMOVE_STATES != 0
+            && self.0 & NO_SIGN_FLAGS == 0
     }
 
     /// Applies a Member event to the membership field. Refused for a
@@ -381,14 +407,23 @@ pub trait ControllerState: sealed::Sealed {
 /// Marker: the controller is active, not frozen, and may sign.
 #[derive(Debug)]
 pub struct Active;
+/// Marker: the controller is suspended, not frozen, and may sign only
+/// its objection or a controller removal.
+#[derive(Debug)]
+pub struct Suspended;
 /// Marker: the controller is dormant and cannot sign.
 #[derive(Debug)]
 pub struct Dormant;
 
 impl sealed::Sealed for Active {}
+impl sealed::Sealed for Suspended {}
 impl sealed::Sealed for Dormant {}
 impl ControllerState for Active {
     const STATE: Membership = Membership::Active;
+    const NOT_WITH: u32 = NO_SIGN_FLAGS;
+}
+impl ControllerState for Suspended {
+    const STATE: Membership = Membership::Suspended;
     const NOT_WITH: u32 = NO_SIGN_FLAGS;
 }
 impl ControllerState for Dormant {
@@ -398,11 +433,13 @@ impl ControllerState for Dormant {
 
 /// A controller whose membership state is known at compile time.
 ///
-/// Only `Controller<Active>` has [`sign`](Controller::sign):
+/// Only `Controller<Active>` has [`sign`](Controller::sign).
+/// `Controller<Active>` and `Controller<Suspended>` have
+/// [`object_or_remove_permit`](Controller::object_or_remove_permit).
 ///
 /// ```
 /// use sockowl_proto::fsm::{Active, Controller, Liveness, Membership, Role, StateWord};
-/// let word = StateWord::new(Role::Controller, Membership::Active, Liveness::Online);
+/// let word = StateWord::new(Role::Controller, Membership::Active, Liveness::Online).unwrap();
 /// let _permit = Controller::<Active>::new(word).unwrap().sign();
 /// ```
 ///
@@ -410,8 +447,17 @@ impl ControllerState for Dormant {
 ///
 /// ```compile_fail
 /// use sockowl_proto::fsm::{Controller, Dormant, Liveness, Membership, Role, StateWord};
-/// let word = StateWord::new(Role::Controller, Membership::Dormant, Liveness::Offline);
+/// let word = StateWord::new(Role::Controller, Membership::Dormant, Liveness::Offline).unwrap();
 /// let _permit = Controller::<Dormant>::new(word).unwrap().sign();
+/// ```
+///
+/// Nor can a suspended controller sign anything but an objection or a
+/// controller removal:
+///
+/// ```compile_fail
+/// use sockowl_proto::fsm::{Controller, Liveness, Membership, Role, StateWord, Suspended};
+/// let word = StateWord::new(Role::Controller, Membership::Suspended, Liveness::Online).unwrap();
+/// let _permit = Controller::<Suspended>::new(word).unwrap().sign();
 /// ```
 #[derive(Debug)]
 pub struct Controller<S: ControllerState> {
@@ -450,10 +496,34 @@ impl Controller<Active> {
     }
 }
 
+impl Controller<Active> {
+    /// A permit to sign an objection or a controller removal.
+    pub fn object_or_remove_permit(&self) -> ObjectOrRemovePermit {
+        ObjectOrRemovePermit { _private: () }
+    }
+}
+
+impl Controller<Suspended> {
+    /// A permit to sign its objection, its own removal, or the removal
+    /// of another controller; nothing else.
+    pub fn object_or_remove_permit(&self) -> ObjectOrRemovePermit {
+        ObjectOrRemovePermit { _private: () }
+    }
+}
+
 /// Proof that the controller was active when the permit was made. See
 /// [`Controller::sign`].
 #[derive(Debug)]
 pub struct SignPermit {
+    _private: (),
+}
+
+/// Proof that the controller was active or suspended, and not frozen,
+/// when the permit was made. Code that signs an objection or a
+/// controller removal takes one. See
+/// [`Controller::object_or_remove_permit`].
+#[derive(Debug)]
+pub struct ObjectOrRemovePermit {
     _private: (),
 }
 
@@ -502,6 +572,7 @@ mod tests {
             ("field", "RESERVED", RESERVED),
             ("rule", "SIGN_STATES", SIGN_STATES),
             ("rule", "NO_SIGN_FLAGS", NO_SIGN_FLAGS),
+            ("rule", "OBJECT_OR_REMOVE_STATES", OBJECT_OR_REMOVE_STATES),
             ("forbidden", "RESERVED", RESERVED),
             ("forbidden", "REMOVED_WITH", FORBIDDEN_WITH_REMOVED),
             ("forbidden", "CONTROLLER_NEVER", CONTROLLER_NEVER),
@@ -571,7 +642,7 @@ mod tests {
 
     #[test]
     fn recovery_pending_does_not_stop_signing() {
-        let w = StateWord::new(Role::Controller, Membership::Active, Liveness::Online);
+        let w = StateWord::new(Role::Controller, Membership::Active, Liveness::Online).unwrap();
         assert!(w.may_sign());
         assert!(w.with_flag(Flag::RecoveryPending, true).unwrap().may_sign());
         assert!(!w.with_flag(Flag::Frozen, true).unwrap().may_sign());
@@ -580,7 +651,52 @@ mod tests {
             Membership::Removed,
             Membership::Dormant,
         ] {
-            assert!(!StateWord::new(Role::Controller, m, Liveness::Online).may_sign());
+            let w = StateWord::new(Role::Controller, m, Liveness::Online).unwrap();
+            assert!(!w.may_sign());
+        }
+    }
+
+    #[test]
+    fn suspended_controllers_object_or_remove_only() {
+        for bits in all_words().filter(|b| !forbidden(*b)) {
+            let w = StateWord::from_bits(bits).unwrap();
+            let want = w.role() == Role::Controller
+                && matches!(w.membership(), Membership::Active | Membership::Suspended)
+                && !w.has(Flag::Frozen);
+            assert_eq!(w.may_object_or_remove(), want, "{w:?}");
+        }
+        let suspended =
+            StateWord::new(Role::Controller, Membership::Suspended, Liveness::Online).unwrap();
+        assert!(!suspended.may_sign());
+        assert!(suspended.may_object_or_remove());
+        let member = StateWord::new(Role::Member, Membership::Suspended, Liveness::Online).unwrap();
+        assert!(!member.may_object_or_remove());
+        let c = Controller::<Suspended>::new(suspended).unwrap();
+        let _permit = c.object_or_remove_permit();
+        let frozen = suspended.with_flag(Flag::Frozen, true).unwrap();
+        assert!(!frozen.may_object_or_remove());
+        assert_eq!(Controller::<Suspended>::new(frozen).unwrap_err(), Refused);
+    }
+
+    #[test]
+    fn new_refuses_a_forbidden_word() {
+        use Membership as M;
+        for (role, m) in [
+            (Role::Controller, M::Expiring),
+            (Role::Controller, M::Expired),
+            (Role::Member, M::Objecting),
+            (Role::Member, M::Dormant),
+        ] {
+            assert_eq!(StateWord::new(role, m, Liveness::Online), Err(Refused));
+        }
+        for role in [Role::Member, Role::Controller] {
+            for &m in Membership::ALL {
+                for &l in Liveness::ALL {
+                    let made = StateWord::new(role, m, l);
+                    let bits = role.bit() | m.bit() | l.bit();
+                    assert_eq!(made.is_ok(), !forbidden(bits));
+                }
+            }
         }
     }
 
@@ -646,7 +762,7 @@ mod tests {
         Flag::ALL
             .iter()
             .try_fold(
-                StateWord::new(role, Membership::Active, Liveness::Sleeping),
+                StateWord::new(role, Membership::Active, Liveness::Sleeping).unwrap(),
                 |w, f| w.with_flag(*f, true),
             )
             .unwrap()
@@ -677,9 +793,10 @@ mod tests {
 
     #[test]
     fn controller_typestate_checks_the_word() {
-        let active = StateWord::new(Role::Controller, Membership::Active, Liveness::Online);
+        let active =
+            StateWord::new(Role::Controller, Membership::Active, Liveness::Online).unwrap();
         let dormant = active.on_controller(ControllerEvent::GoDormant).unwrap();
-        let member = StateWord::new(Role::Member, Membership::Active, Liveness::Online);
+        let member = StateWord::new(Role::Member, Membership::Active, Liveness::Online).unwrap();
         assert_eq!(Controller::<Active>::new(member).unwrap_err(), Refused);
         let frozen = active.with_flag(Flag::Frozen, true).unwrap();
         assert_eq!(Controller::<Active>::new(frozen).unwrap_err(), Refused);

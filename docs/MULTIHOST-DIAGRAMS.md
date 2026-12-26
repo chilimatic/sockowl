@@ -620,13 +620,13 @@ stateDiagram-v2
     Objecting --> Active: (controller) only by recovery
     Objecting --> Removed: (controller) only by recovery
     Active --> Dormant: (controller) without attestation for 30 days
-    Dormant --> Active: (controller) within 180 days: sync, new keys, all active controllers confirm
+    Dormant --> Active: (controller) within 180 days: sync, new keys, all active controllers confirm; or by recovery
     Dormant --> Pending: (controller) after 180 days: as a new controller
     Active --> Removed: fleet remove (manual); controller: its own removal or recovery
     Expiring --> Removed: fleet remove (manual)
     Suspended --> Removed: fleet remove (manual, controller after 24 h, or recovery)
     Expired --> Removed: fleet remove (manual)
-    Dormant --> Removed: (controller) fleet remove (manual)
+    Dormant --> Removed: (controller) fleet remove (manual), or by recovery
     Removed --> Active: restore within 24 h (not controllers)
     Removed --> [*]
 ```
