@@ -126,11 +126,17 @@ impl<K: Fn(&str, u16) -> bool> StreamReader<K> {
     /// Goes on after `seq`, whose event has the hash `head`, for example
     /// from a [`Snapshot`].
     ///
-    /// A stopped stream stays stopped: this refuses it and changes nothing,
-    /// so the evidence in [`Stop`] is kept.
-    pub fn start_at(&mut self, stream: StreamId, seq: u64, head: Hash) -> Result<(), &Stop> {
-        if self.streams.get(&stream).is_some_and(|c| c.stop.is_some()) {
-            return Err(self.streams[&stream].stop.as_ref().unwrap());
+    /// Only for a stream this reader has not seen yet. For a known stream
+    /// it changes nothing and refuses: moving back would hand out applied
+    /// events again, and a stopped stream must keep its [`Stop`] evidence.
+    pub fn start_at(
+        &mut self,
+        stream: StreamId,
+        seq: u64,
+        head: Hash,
+    ) -> Result<(), AlreadyStarted> {
+        if self.streams.contains_key(&stream) {
+            return Err(AlreadyStarted);
         }
         let recent = if seq == 0 {
             VecDeque::new()
@@ -238,6 +244,12 @@ pub enum NotNext {
     WrongSeq { want: u64, got: u64 },
     WrongPrev,
 }
+
+/// [`StreamReader::start_at`] was called for a stream the reader already
+/// knows; [`StreamReader::last_seq`] and [`StreamReader::stopped`] tell
+/// where it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AlreadyStarted;
 
 /// A cache of folded state: it includes the events up to `seq`, and
 /// `head` is the hash of the event at `seq`. It can always be built again
@@ -523,13 +535,24 @@ mod tests {
     }
 
     #[test]
+    fn start_at_does_not_move_a_known_stream_back() {
+        let c = chain(&ledger(), 5);
+        let mut r = StreamReader::new(known);
+        for e in &c {
+            assert!(matches!(r.offer(e.clone()), Outcome::Apply(_)));
+        }
+        assert_eq!(r.start_at(ledger(), 2, c[1].hash()), Err(AlreadyStarted));
+        assert!(matches!(r.offer(c[2].clone()), Outcome::Duplicate));
+    }
+
+    #[test]
     fn start_at_keeps_a_stopped_stream_stopped() {
         let c = chain(&ledger(), 2);
         let mut r = StreamReader::new(known);
         assert!(matches!(r.offer(c[0].clone()), Outcome::Apply(_)));
         let wrong = event(&ledger(), 2, Hash::ZERO, 1);
         assert!(matches!(r.offer(wrong), Outcome::Stopped(_)));
-        assert!(r.start_at(ledger(), 1, c[0].hash()).is_err());
+        assert_eq!(r.start_at(ledger(), 1, c[0].hash()), Err(AlreadyStarted));
         assert!(matches!(r.stopped(&ledger()), Some(Stop::WrongPrev { .. })));
         assert!(matches!(r.offer(c[1].clone()), Outcome::Stopped(_)));
     }
