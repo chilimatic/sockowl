@@ -460,7 +460,9 @@ transition function. An illegal transition is refused, never repaired.
   bit and exactly one liveness bit are set; a reserved bit set is a
   forbidden combination. The role bit picks the machine: a word with
   `CONTROLLER` takes only Controller events, a word without it only
-  Member events. Rules are masks. A member may sign only when
+  Member events. A controller word with `EXPIRING` or `EXPIRED`, or a
+  member word with `OBJECTING` or `DORMANT`, is forbidden, because its
+  table never reaches those states. Rules are masks. A member may sign only when
   `state & SIGN_STATES != 0` (`SIGN_STATES = ACTIVE | EXPIRING`) and
   `state & NO_SIGN_FLAGS == 0` (`NO_SIGN_FLAGS = FROZEN`).
   `RECOVERY_PENDING` does not stop signing, because controllers must

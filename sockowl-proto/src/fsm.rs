@@ -196,6 +196,12 @@ pub const NO_SIGN_FLAGS: u32 = FROZEN;
 /// not hide a fork or a recovery. The single membership bit and the
 /// single liveness bit are checked by [`forbidden`] on their own.
 pub const FORBIDDEN_WITH_REMOVED: u32 = DRIFT | PENDING_CHANGE;
+/// Membership states a controller word never has: the Controller table
+/// never reaches them.
+pub const CONTROLLER_NEVER: u32 = EXPIRING | EXPIRED;
+/// Membership states a member word (no [`CONTROLLER`]) never has: the
+/// Member table never reaches them.
+pub const MEMBER_NEVER: u32 = OBJECTING | DORMANT;
 
 const _: () = {
     assert!(Membership::Invited.bit() == INVITED);
@@ -224,6 +230,8 @@ const _: () = {
     assert!((MEMBERSHIP | LIVENESS | FLAGS | ROLE) & RESERVED == 0);
     assert!(SIGN_STATES & !MEMBERSHIP == 0 && NO_SIGN_FLAGS & !FLAGS == 0);
     assert!(FORBIDDEN_WITH_REMOVED & !FLAGS == 0);
+    assert!(MEMBER_NEVER == MEMBERSHIP & !tables::MEMBER_STATES);
+    assert!(CONTROLLER_NEVER == MEMBERSHIP & !tables::CONTROLLER_STATES);
 };
 
 /// Role of a member, bit 16 of the state word.
@@ -250,13 +258,16 @@ const fn one_hot(x: u32) -> bool {
 }
 
 /// Whether `bits` is a forbidden state word: a reserved bit, not exactly
-/// one membership bit, not exactly one liveness bit, or [`REMOVED`] with
-/// a bit of [`FORBIDDEN_WITH_REMOVED`].
+/// one membership bit, not exactly one liveness bit, [`REMOVED`] with a
+/// bit of [`FORBIDDEN_WITH_REMOVED`], a controller word with a bit of
+/// [`CONTROLLER_NEVER`], or a member word with a bit of [`MEMBER_NEVER`].
 pub const fn forbidden(bits: u32) -> bool {
     bits & RESERVED != 0
         || !one_hot(bits & MEMBERSHIP)
         || !one_hot(bits & LIVENESS)
         || (bits & REMOVED != 0 && bits & FORBIDDEN_WITH_REMOVED != 0)
+        || (bits & CONTROLLER != 0 && bits & CONTROLLER_NEVER != 0)
+        || (bits & CONTROLLER == 0 && bits & MEMBER_NEVER != 0)
 }
 
 /// The state word of one member. It never holds a forbidden combination.
@@ -493,6 +504,8 @@ mod tests {
             ("rule", "NO_SIGN_FLAGS", NO_SIGN_FLAGS),
             ("forbidden", "RESERVED", RESERVED),
             ("forbidden", "REMOVED_WITH", FORBIDDEN_WITH_REMOVED),
+            ("forbidden", "CONTROLLER_NEVER", CONTROLLER_NEVER),
+            ("forbidden", "MEMBER_NEVER", MEMBER_NEVER),
         ] {
             text += &format!("{kind} {name} 0x{mask:08x}\n");
         }
@@ -511,10 +524,18 @@ mod tests {
     #[test]
     fn forbidden_words() {
         let valid = all_words().filter(|b| !forbidden(*b)).count();
-        // 2 roles x 9 membership x 3 liveness x 16 flag sets, minus
-        // REMOVED with DRIFT or PENDING_CHANGE (12 of the 16 flag sets).
-        assert_eq!(valid, 2 * 9 * 3 * 16 - 2 * 3 * 12);
-        assert_eq!(valid, 792);
+        // Per role: 7 membership states (9 minus MEMBER_NEVER or
+        // CONTROLLER_NEVER) x 3 liveness x 16 flag sets, minus REMOVED
+        // with DRIFT or PENDING_CHANGE (3 liveness x 12 of the 16 flag
+        // sets): 336 - 36 = 300. Two roles: 600.
+        assert_eq!(valid, 2 * (7 * 3 * 16 - 3 * 12));
+        assert_eq!(valid, 600);
+        assert!(forbidden(CONTROLLER | EXPIRING | ONLINE));
+        assert!(forbidden(CONTROLLER | EXPIRED | ONLINE));
+        assert!(!forbidden(EXPIRED | ONLINE));
+        assert!(forbidden(OBJECTING | ONLINE));
+        assert!(forbidden(DORMANT | ONLINE));
+        assert!(!forbidden(CONTROLLER | DORMANT | ONLINE));
         let ok = ACTIVE | ONLINE | DRIFT;
         assert!(!forbidden(ok));
         assert!(!forbidden(ok | CONTROLLER));
