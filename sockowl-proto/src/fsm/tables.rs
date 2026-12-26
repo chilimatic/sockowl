@@ -49,7 +49,7 @@ pub const MEMBER_STATES: u32 =
 pub const MEMBER_NEXT: [u32; Membership::COUNT] = [
     /* Invited   */ PENDING | REMOVED,
     /* Pending   */ ACTIVE | REMOVED,
-    /* Active    */ EXPIRING | SUSPENDED | REMOVED,
+    /* Active    */ EXPIRING | EXPIRED | SUSPENDED | REMOVED,
     /* Expiring  */ ACTIVE | EXPIRED | SUSPENDED | REMOVED,
     /* Expired   */ ACTIVE | REMOVED,
     /* Suspended */ ACTIVE | PENDING | REMOVED,
@@ -69,7 +69,8 @@ fsm_enum!(events
         NearExpiry,
         /// Renewal signed (by all active controllers when expired).
         Renew,
-        /// The expiry date passed.
+        /// The expiry date passed. Also from Active: after a Resume or a
+        /// Restore the caller checks the date again at once.
         DatePassed,
         /// Binding changed, same key with two bindings, or controller
         /// suspended.
@@ -90,7 +91,7 @@ pub const MEMBER_EVENT_FROM: [u32; MemberEvent::COUNT] = [
     /* Approve    */ PENDING,
     /* NearExpiry */ ACTIVE,
     /* Renew      */ EXPIRING | EXPIRED,
-    /* DatePassed */ EXPIRING,
+    /* DatePassed */ ACTIVE | EXPIRING,
     /* Suspend    */ ACTIVE | EXPIRING,
     /* Resume     */ SUSPENDED,
     /* Reregister */ SUSPENDED,
@@ -161,8 +162,8 @@ fsm_enum!(events
         /// `fleet remove`: its own removal, or by others between 24 h and
         /// 48 h of a suspension.
         Remove,
-        /// A recovery makes an objecting or dormant controller active
-        /// again.
+        /// A recovery makes a suspended, objecting or dormant controller
+        /// active again.
         RecoveryRestore,
         /// A recovery removes the controller.
         RecoveryRemove,
@@ -179,7 +180,7 @@ pub const CONTROLLER_EVENT_FROM: [u32; ControllerEvent::COUNT] = [
     /* Reactivate      */ DORMANT,
     /* Reregister      */ SUSPENDED | DORMANT,
     /* Remove          */ INVITED | PENDING | ACTIVE | SUSPENDED | DORMANT,
-    /* RecoveryRestore */ OBJECTING | DORMANT,
+    /* RecoveryRestore */ SUSPENDED | OBJECTING | DORMANT,
     /* RecoveryRemove  */ ACTIVE | SUSPENDED | OBJECTING | DORMANT,
 ];
 
@@ -533,7 +534,10 @@ mod tests {
         let runs = exhaustive::<MemberFsm>(&[
             (S::Invited, &[S::Pending, S::Removed]),
             (S::Pending, &[S::Active, S::Removed]),
-            (S::Active, &[S::Expiring, S::Suspended, S::Removed]),
+            (
+                S::Active,
+                &[S::Expiring, S::Expired, S::Suspended, S::Removed],
+            ),
             (
                 S::Expiring,
                 &[S::Active, S::Expired, S::Suspended, S::Removed],
@@ -576,6 +580,10 @@ mod tests {
         assert_eq!(
             ControllerFsm::transition(S::Dormant, E::RecoveryRemove),
             Ok(S::Removed)
+        );
+        assert_eq!(
+            ControllerFsm::transition(S::Suspended, E::RecoveryRestore),
+            Ok(S::Active)
         );
         assert_eq!(
             ControllerFsm::transition(S::Objecting, E::Remove),

@@ -462,16 +462,22 @@ transition function. An illegal transition is refused, never repaired.
   `CONTROLLER` takes only Controller events, a word without it only
   Member events. A controller word with `EXPIRING` or `EXPIRED`, or a
   member word with `OBJECTING` or `DORMANT`, is forbidden, because its
-  table never reaches those states. Rules are masks. A member may sign only when
-  `state & SIGN_STATES != 0` (`SIGN_STATES = ACTIVE | EXPIRING`) and
-  `state & NO_SIGN_FLAGS == 0` (`NO_SIGN_FLAGS = FROZEN`).
-  `RECOVERY_PENDING` does not stop signing, because controllers must
-  still sign vetoes while a recovery waits. A second rule covers what a
-  suspended controller may still sign (its objection, its own removal,
-  and the removal of another controller): a controller word with
-  `state & OBJECT_OR_REMOVE_STATES != 0`
-  (`OBJECT_OR_REMOVE_STATES = ACTIVE | SUSPENDED`) and
-  `state & NO_SIGN_FLAGS == 0`. Everything else uses the first rule.
+  table never reaches those states. Rules are masks, with three sign
+  rules:
+  - Writes and manifest changes: `state & SIGN_STATES != 0`
+    (`SIGN_STATES = ACTIVE | EXPIRING`) and `state & NO_SIGN_FLAGS == 0`
+    (`NO_SIGN_FLAGS = FROZEN`). `RECOVERY_PENDING` does not stop
+    signing.
+  - What a suspended controller may still sign (its objection, its own
+    removal, and the removal of another controller): a controller word
+    with `state & OBJECT_OR_REMOVE_STATES != 0`
+    (`OBJECT_OR_REMOVE_STATES = ACTIVE | SUSPENDED`) and
+    `state & NO_SIGN_FLAGS == 0`.
+  - Vetoes of a recovery: a controller word with
+    `state & VETO_STATES != 0` (`VETO_STATES = ACTIVE`). `FROZEN` does
+    not stop a veto: recovery outranks the fork rules, and a veto only
+    stops a change. Otherwise whoever holds the recovery key could
+    freeze every controller with a fork, so that nobody can veto.
 - After every transition, a mask of forbidden combinations is checked
   (for example `REMOVED` together with `DRIFT` or `PENDING_CHANGE`). A
   hit refuses the transition. A move to `REMOVED` clears `DRIFT` and
@@ -486,12 +492,22 @@ transition function. An illegal transition is refused, never repaired.
 
 | Machine | States | Transitions (from: to) |
 |---|---|---|
-| Member | Invited, Pending, Active, Expiring, Expired, Suspended, Removed | Invited: Pending, Removed. Pending: Active, Removed. Active: Expiring, Suspended, Removed. Expiring: Active (renewal), Expired, Suspended, Removed. Expired: Active (renewal by all active controllers), Removed. Suspended: Active, Pending (registers again with new keys), Removed. Removed: Active (restore within 24 h, by all active controllers). Controllers never take Expiring, Expired or the restore |
-| Controller (on top of Member) | Active, Suspended, Objecting, Dormant | Active: Suspended, Dormant, Objecting (as the suspender, when its target objects), Removed (by its own removal or by recovery). Suspended: Active (after 48 h), Objecting (by its objection), Pending (registers again with new keys), Removed (by others between 24 h and 48 h, by its own removal, or by recovery). Objecting: Active or Removed only by recovery; no end by time. Dormant: Active (reactivation within 180 days, or by recovery), Pending (after 180 days, as a new controller), Removed (also by recovery). Removed: none. For a controller, these transitions replace the Member transitions from Active, Suspended and Removed |
+| Member | Invited, Pending, Active, Expiring, Expired, Suspended, Removed | Invited: Pending, Removed. Pending: Active, Removed. Active: Expiring, Expired (date passed), Suspended, Removed. Expiring: Active (renewal), Expired, Suspended, Removed. Expired: Active (renewal by all active controllers), Removed. Suspended: Active, Pending (registers again with new keys), Removed. Removed: Active (restore within 24 h, by all active controllers). Controllers never take Expiring, Expired or the restore |
+| Controller (on top of Member) | Active, Suspended, Objecting, Dormant | Active: Suspended, Dormant, Objecting (as the suspender, when its target objects), Removed (by its own removal or by recovery). Suspended: Active (after 48 h, or by recovery), Objecting (by its objection), Pending (registers again with new keys), Removed (by others between 24 h and 48 h, by its own removal, or by recovery). Objecting: Active or Removed only by recovery; no end by time. Dormant: Active (reactivation within 180 days, or by recovery), Pending (after 180 days, as a new controller), Removed (also by recovery). Removed: none. For a controller, these transitions replace the Member transitions from Active, Suspended and Removed |
 | Liveness | Online, Offline, Sleeping | any to any; never changes membership |
 | Proposal | Draft, Signed, Collecting, Ready, Applied, Rebased, Expired, Refused | Draft: Signed. Signed: Collecting. Collecting: Ready, Rebased, Expired, Refused. Rebased: Collecting, Refused. Ready: Applied, Refused. Applied, Expired, Refused: none |
 | Recovery | Started, Waiting, Vetoed, Applied | Started: Waiting. Waiting: Vetoed, Applied (after 72 h). Vetoed, Applied: none |
 | Write transaction | see below | see below |
+
+Expiry is a date, not a state. After a Member moves to Active by Resume
+or Restore, the caller checks its expiry date again at once and moves it
+to Expiring or Expired if the date says so; that is why Active can go
+straight to Expired. The role changes only in Active, and only by a
+manifest change: `add-controller` gives a member in Active the
+controller role, and taking the role away again turns a controller in
+Active back into a member. Flags and liveness stay. The design has no
+own action for taking the role away yet; a controller normally leaves
+by removal.
 
 ### Transactions: small and local
 
@@ -1664,7 +1680,10 @@ is gone, has moved, or holds them back.
     every member and in every UI, with the time left.
   - During the 72 hours, any active controller (not dormant, not
     suspended) can veto it with its controller key. A veto ends the
-    recovery.
+    recovery. A frozen controller can veto too: recovery outranks the
+    fork rules and a veto only stops a change, so whoever holds the
+    recovery key cannot block every veto by freezing the controllers
+    with a fork.
   - A local person on every host confirms with `sockowl fleet approve`,
     also with `--file` over SSH when the hub is gone.
   - Each host counts the 72 hours on its own clock, from the time it first

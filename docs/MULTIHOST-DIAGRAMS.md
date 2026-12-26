@@ -610,10 +610,11 @@ stateDiagram-v2
     Active --> Expiring: less than 14 days left (not controllers)
     Expiring --> Active: weekly renewal batch signed
     Expiring --> Expired: date passed
+    Active --> Expired: date passed, checked again after a resume or restore (not controllers)
     Expiring --> Suspended: binding changed, or same key with two bindings
     Expired --> Active: renewal signed by all active controllers
     Active --> Suspended: binding changed, same key with two bindings, or controller suspended
-    Suspended --> Active: controller confirms, new binding signed, or 48 h passed
+    Suspended --> Active: controller confirms, new binding signed, or 48 h passed; controller: 48 h passed or by recovery
     Suspended --> Pending: registers again with new keys
     Active --> Objecting: (controller) as the suspender, when its target objects
     Suspended --> Objecting: (controller) by its objection

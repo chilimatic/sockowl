@@ -15,6 +15,10 @@
 //!   returns the target or [`Refused`]. Guards that need more than the
 //!   state (who signed, how much time passed) are checked by the caller
 //!   before it gives the event.
+//! - Expiry is a date, not a state: after `Resume` or `Restore` the
+//!   caller checks the expiry date again at once and gives `NearExpiry`
+//!   or `DatePassed` if it applies. `DatePassed` also starts from Active
+//!   for this reason.
 //! - The membership, liveness and flag fields of one member share one
 //!   [`StateWord`]. After every change of the word the forbidden masks
 //!   are checked ([`forbidden`]); a hit refuses the change.
@@ -188,10 +192,16 @@ pub const RESERVED: u32 = 0xfffe_0000;
 /// A member may sign only in one of these membership states, and only
 /// without a bit of [`NO_SIGN_FLAGS`] (see [`StateWord::may_sign`]).
 pub const SIGN_STATES: u32 = ACTIVE | EXPIRING;
-/// Flags that stop signing, for both sign rules. `RECOVERY_PENDING` is
-/// not one of them: controllers must still sign vetoes while a recovery
-/// waits.
+/// Flags that stop signing, for [`SIGN_STATES`] and
+/// [`OBJECT_OR_REMOVE_STATES`], but not for vetoes ([`VETO_STATES`]).
+/// `RECOVERY_PENDING` is not one of them.
 pub const NO_SIGN_FLAGS: u32 = FROZEN;
+/// A controller may veto a recovery only in one of these states (see
+/// [`StateWord::may_veto`]). Controller words only. `FROZEN` does not
+/// stop a veto: recovery outranks the fork rules, and a veto only stops
+/// a change. Otherwise whoever holds the recovery key could freeze every
+/// controller with a fork, so that nobody can veto.
+pub const VETO_STATES: u32 = ACTIVE;
 /// A controller may sign its objection to its suspension, its own
 /// removal, and the removal of another controller only in one of these
 /// states, and only without a bit of [`NO_SIGN_FLAGS`] (see
@@ -238,6 +248,7 @@ const _: () = {
     assert!((MEMBERSHIP | LIVENESS | FLAGS | ROLE) & RESERVED == 0);
     assert!(SIGN_STATES & !MEMBERSHIP == 0 && NO_SIGN_FLAGS & !FLAGS == 0);
     assert!(OBJECT_OR_REMOVE_STATES & !MEMBERSHIP == 0);
+    assert!(VETO_STATES & !MEMBERSHIP == 0);
     assert!(FORBIDDEN_WITH_REMOVED & !FLAGS == 0);
     assert!(MEMBER_NEVER == MEMBERSHIP & !tables::MEMBER_STATES);
     assert!(CONTROLLER_NEVER == MEMBERSHIP & !tables::CONTROLLER_STATES);
@@ -327,9 +338,9 @@ impl StateWord {
         }
     }
 
-    /// Whether the member may sign anything: writes, manifest changes,
-    /// vetoes. Membership in [`SIGN_STATES`] and no bit of
-    /// [`NO_SIGN_FLAGS`].
+    /// Whether the member may sign writes and manifest changes:
+    /// membership in [`SIGN_STATES`] and no bit of [`NO_SIGN_FLAGS`].
+    /// Vetoes use [`may_veto`](Self::may_veto).
     pub const fn may_sign(self) -> bool {
         self.0 & SIGN_STATES != 0 && self.0 & NO_SIGN_FLAGS == 0
     }
@@ -343,6 +354,31 @@ impl StateWord {
         self.0 & CONTROLLER != 0
             && self.0 & OBJECT_OR_REMOVE_STATES != 0
             && self.0 & NO_SIGN_FLAGS == 0
+    }
+
+    /// Whether a controller may veto a recovery: a controller word with
+    /// membership in [`VETO_STATES`]. `FROZEN` does not stop it (see
+    /// [`VETO_STATES`]).
+    pub const fn may_veto(self) -> bool {
+        self.0 & CONTROLLER != 0 && self.0 & VETO_STATES != 0
+    }
+
+    /// Gives a member in Active the controller role (`add-controller`).
+    /// Flags and liveness stay. Refused in any other state.
+    pub fn promote(self) -> Result<Self, Refused> {
+        if self.0 & CONTROLLER != 0 || self.0 & ACTIVE == 0 {
+            return Err(Refused);
+        }
+        Self::from_bits(self.0 | CONTROLLER)
+    }
+
+    /// Takes the controller role from a controller in Active. Flags and
+    /// liveness stay. Refused in any other state.
+    pub fn demote(self) -> Result<Self, Refused> {
+        if self.0 & CONTROLLER == 0 || self.0 & ACTIVE == 0 {
+            return Err(Refused);
+        }
+        Self::from_bits(self.0 & !CONTROLLER)
     }
 
     /// Applies a Member event to the membership field. Refused for a
@@ -400,15 +436,14 @@ mod sealed {
 /// A membership state that [`Controller`] can be typed with.
 pub trait ControllerState: sealed::Sealed {
     const STATE: Membership;
-    /// Flags the word must not have.
-    const NOT_WITH: u32;
 }
 
-/// Marker: the controller is active, not frozen, and may sign.
+/// Marker: the controller is active. It may sign and veto; a frozen one
+/// may only veto.
 #[derive(Debug)]
 pub struct Active;
-/// Marker: the controller is suspended, not frozen, and may sign only
-/// its objection or a controller removal.
+/// Marker: the controller is suspended and may sign only its objection
+/// or a controller removal, and only when not frozen.
 #[derive(Debug)]
 pub struct Suspended;
 /// Marker: the controller is dormant and cannot sign.
@@ -420,27 +455,27 @@ impl sealed::Sealed for Suspended {}
 impl sealed::Sealed for Dormant {}
 impl ControllerState for Active {
     const STATE: Membership = Membership::Active;
-    const NOT_WITH: u32 = NO_SIGN_FLAGS;
 }
 impl ControllerState for Suspended {
     const STATE: Membership = Membership::Suspended;
-    const NOT_WITH: u32 = NO_SIGN_FLAGS;
 }
 impl ControllerState for Dormant {
     const STATE: Membership = Membership::Dormant;
-    const NOT_WITH: u32 = 0;
 }
 
 /// A controller whose membership state is known at compile time.
 ///
-/// Only `Controller<Active>` has [`sign`](Controller::sign).
-/// `Controller<Active>` and `Controller<Suspended>` have
+/// Only `Controller<Active>` has [`sign`](Controller::sign) and
+/// [`veto_permit`](Controller::veto_permit). `Controller<Active>` and
+/// `Controller<Suspended>` have
 /// [`object_or_remove_permit`](Controller::object_or_remove_permit).
+/// The permits that `FROZEN` stops return `Result`; the veto permit does
+/// not (see [`VETO_STATES`]).
 ///
 /// ```
 /// use sockowl_proto::fsm::{Active, Controller, Liveness, Membership, Role, StateWord};
 /// let word = StateWord::new(Role::Controller, Membership::Active, Liveness::Online).unwrap();
-/// let _permit = Controller::<Active>::new(word).unwrap().sign();
+/// let _permit = Controller::<Active>::new(word).unwrap().sign().unwrap();
 /// ```
 ///
 /// A dormant controller cannot sign; this does not compile:
@@ -466,14 +501,10 @@ pub struct Controller<S: ControllerState> {
 }
 
 impl<S: ControllerState> Controller<S> {
-    /// Checks the runtime word: it must have [`CONTROLLER`], its
-    /// membership must be `S`, and it must have no flag that `S` rules
-    /// out (an active controller must not be frozen).
+    /// Checks the runtime word: it must have [`CONTROLLER`] and its
+    /// membership must be `S`. Flags are checked by each permit.
     pub fn new(word: StateWord) -> Result<Self, Refused> {
-        if word.role() == Role::Controller
-            && word.membership() == S::STATE
-            && word.bits() & S::NOT_WITH == 0
-        {
+        if word.role() == Role::Controller && word.membership() == S::STATE {
             Ok(Controller {
                 word,
                 _state: PhantomData,
@@ -489,30 +520,49 @@ impl<S: ControllerState> Controller<S> {
 }
 
 impl Controller<Active> {
-    /// A permit to sign. Code that signs for a controller takes one, so
-    /// only an active controller can sign.
-    pub fn sign(&self) -> SignPermit {
-        SignPermit { _private: () }
+    /// A permit to sign writes and manifest changes. Code that signs for
+    /// a controller takes one, so only an active controller can sign.
+    /// Refused while the controller is frozen.
+    pub fn sign(&self) -> Result<SignPermit, Refused> {
+        if self.word.may_sign() {
+            Ok(SignPermit { _private: () })
+        } else {
+            Err(Refused)
+        }
     }
-}
 
-impl Controller<Active> {
-    /// A permit to sign an objection or a controller removal.
-    pub fn object_or_remove_permit(&self) -> ObjectOrRemovePermit {
-        ObjectOrRemovePermit { _private: () }
+    /// A permit to sign an objection or a controller removal. Refused
+    /// while the controller is frozen.
+    pub fn object_or_remove_permit(&self) -> Result<ObjectOrRemovePermit, Refused> {
+        object_or_remove(self.word)
+    }
+
+    /// A permit to veto a recovery. Also given while the controller is
+    /// frozen: recovery outranks the fork rules, and a veto only stops a
+    /// change (see [`VETO_STATES`]).
+    pub fn veto_permit(&self) -> VetoPermit {
+        VetoPermit { _private: () }
     }
 }
 
 impl Controller<Suspended> {
     /// A permit to sign its objection, its own removal, or the removal
-    /// of another controller; nothing else.
-    pub fn object_or_remove_permit(&self) -> ObjectOrRemovePermit {
-        ObjectOrRemovePermit { _private: () }
+    /// of another controller; nothing else. Refused while frozen.
+    pub fn object_or_remove_permit(&self) -> Result<ObjectOrRemovePermit, Refused> {
+        object_or_remove(self.word)
     }
 }
 
-/// Proof that the controller was active when the permit was made. See
-/// [`Controller::sign`].
+fn object_or_remove(word: StateWord) -> Result<ObjectOrRemovePermit, Refused> {
+    if word.may_object_or_remove() {
+        Ok(ObjectOrRemovePermit { _private: () })
+    } else {
+        Err(Refused)
+    }
+}
+
+/// Proof that the controller was active and not frozen when the permit
+/// was made. See [`Controller::sign`].
 #[derive(Debug)]
 pub struct SignPermit {
     _private: (),
@@ -524,6 +574,14 @@ pub struct SignPermit {
 /// [`Controller::object_or_remove_permit`].
 #[derive(Debug)]
 pub struct ObjectOrRemovePermit {
+    _private: (),
+}
+
+/// Proof that the controller was active, frozen or not, when the permit
+/// was made. Code that signs a veto takes one. See
+/// [`Controller::veto_permit`].
+#[derive(Debug)]
+pub struct VetoPermit {
     _private: (),
 }
 
@@ -573,6 +631,7 @@ mod tests {
             ("rule", "SIGN_STATES", SIGN_STATES),
             ("rule", "NO_SIGN_FLAGS", NO_SIGN_FLAGS),
             ("rule", "OBJECT_OR_REMOVE_STATES", OBJECT_OR_REMOVE_STATES),
+            ("rule", "VETO_STATES", VETO_STATES),
             ("forbidden", "RESERVED", RESERVED),
             ("forbidden", "REMOVED_WITH", FORBIDDEN_WITH_REMOVED),
             ("forbidden", "CONTROLLER_NEVER", CONTROLLER_NEVER),
@@ -672,10 +731,80 @@ mod tests {
         let member = StateWord::new(Role::Member, Membership::Suspended, Liveness::Online).unwrap();
         assert!(!member.may_object_or_remove());
         let c = Controller::<Suspended>::new(suspended).unwrap();
-        let _permit = c.object_or_remove_permit();
+        assert!(c.object_or_remove_permit().is_ok());
         let frozen = suspended.with_flag(Flag::Frozen, true).unwrap();
         assert!(!frozen.may_object_or_remove());
-        assert_eq!(Controller::<Suspended>::new(frozen).unwrap_err(), Refused);
+        let c = Controller::<Suspended>::new(frozen).unwrap();
+        assert_eq!(c.object_or_remove_permit().unwrap_err(), Refused);
+    }
+
+    #[test]
+    fn frozen_controllers_still_veto() {
+        for bits in all_words().filter(|b| !forbidden(*b)) {
+            let w = StateWord::from_bits(bits).unwrap();
+            let want = w.role() == Role::Controller && w.membership() == Membership::Active;
+            assert_eq!(w.may_veto(), want, "{w:?}");
+        }
+        let active =
+            StateWord::new(Role::Controller, Membership::Active, Liveness::Online).unwrap();
+        let frozen = active.with_flag(Flag::Frozen, true).unwrap();
+        assert!(frozen.may_veto() && !frozen.may_sign() && !frozen.may_object_or_remove());
+        let c = Controller::<Active>::new(frozen).unwrap();
+        let _veto: VetoPermit = c.veto_permit();
+        assert_eq!(c.sign().unwrap_err(), Refused);
+        assert_eq!(c.object_or_remove_permit().unwrap_err(), Refused);
+        let c = Controller::<Active>::new(active).unwrap();
+        assert!(c.sign().is_ok() && c.object_or_remove_permit().is_ok());
+        let member = StateWord::new(Role::Member, Membership::Active, Liveness::Online).unwrap();
+        assert!(!member.may_veto());
+        for m in [
+            Membership::Suspended,
+            Membership::Dormant,
+            Membership::Objecting,
+        ] {
+            let w = StateWord::new(Role::Controller, m, Liveness::Online).unwrap();
+            assert!(!w.may_veto(), "{m:?}");
+        }
+    }
+
+    #[test]
+    fn promote_and_demote_only_from_active() {
+        for bits in all_words().filter(|b| !forbidden(*b)) {
+            let w = StateWord::from_bits(bits).unwrap();
+            let active = w.membership() == Membership::Active;
+            match w.role() {
+                Role::Member => {
+                    assert_eq!(w.demote(), Err(Refused));
+                    if active {
+                        let c = w.promote().unwrap();
+                        assert_eq!(c.bits(), bits | CONTROLLER);
+                        assert_eq!(c.demote(), Ok(w));
+                    } else {
+                        assert_eq!(w.promote(), Err(Refused), "{w:?}");
+                    }
+                }
+                Role::Controller => {
+                    assert_eq!(w.promote(), Err(Refused));
+                    if active {
+                        let m = w.demote().unwrap();
+                        assert_eq!(m.bits(), bits & !CONTROLLER);
+                        assert_eq!(m.promote(), Ok(w));
+                    } else {
+                        assert_eq!(w.demote(), Err(Refused), "{w:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn expiry_is_checked_again_after_restore() {
+        let w = StateWord::new(Role::Member, Membership::Expired, Liveness::Online).unwrap();
+        let w = w.on_member(MemberEvent::Remove).unwrap();
+        let w = w.on_member(MemberEvent::Restore).unwrap();
+        assert_eq!(w.membership(), Membership::Active);
+        let w = w.on_member(MemberEvent::DatePassed).unwrap();
+        assert_eq!(w.membership(), Membership::Expired);
     }
 
     #[test]
@@ -799,9 +928,10 @@ mod tests {
         let member = StateWord::new(Role::Member, Membership::Active, Liveness::Online).unwrap();
         assert_eq!(Controller::<Active>::new(member).unwrap_err(), Refused);
         let frozen = active.with_flag(Flag::Frozen, true).unwrap();
-        assert_eq!(Controller::<Active>::new(frozen).unwrap_err(), Refused);
+        assert!(Controller::<Active>::new(frozen).is_ok());
         let recovery = active.with_flag(Flag::RecoveryPending, true).unwrap();
-        assert!(Controller::<Active>::new(recovery).is_ok());
+        let c = Controller::<Active>::new(recovery).unwrap();
+        assert!(c.sign().is_ok());
         assert!(Controller::<Active>::new(active).is_ok());
         assert_eq!(Controller::<Active>::new(dormant).unwrap_err(), Refused);
         assert_eq!(Controller::<Dormant>::new(active).unwrap_err(), Refused);
