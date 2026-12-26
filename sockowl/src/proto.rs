@@ -649,6 +649,17 @@ mod tests {
         }
     }
 
+    /// `proto::VERSION` is what client and daemon compare in the hello. It
+    /// must change whenever a wire type of the local socket gets a new
+    /// version, or an old client and a new daemon would accept each other
+    /// and then fail on every changed request. Change both, then this table.
+    #[test]
+    fn version_follows_the_wire_types() {
+        use sockowl_proto::Versioned;
+        let now = (VERSION, wire::RequestV1::VERSION, wire::HelloV1::VERSION);
+        assert_eq!(now, (14, 1, 1), "a wire type version changed: raise proto::VERSION, then update this table");
+    }
+
     #[test]
     fn golden_requests_convert_both_ways() {
         for l in golden("request") {

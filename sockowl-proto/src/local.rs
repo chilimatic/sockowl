@@ -17,8 +17,12 @@ pub enum ToDaemonV1 {
 }
 
 /// The first line of a client.
+///
+/// Unlike every other wire struct, the hello accepts unknown fields: a
+/// newer client may send more, and the daemon must still read `version`
+/// so that it can answer "protocol N not supported" instead of closing
+/// the connection without a reason.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct HelloV1 {
     /// Protocol version of the client; the daemon refuses another one.
     pub version: u32,
@@ -440,9 +444,21 @@ mod tests {
     }
 
     #[test]
+    fn a_hello_with_unknown_fields_still_gives_the_version() {
+        let line = r#"{"Hello":{"version":15,"light":false,"host":"x"}}"#;
+        let msg: ToDaemonV1 = serde_json::from_str(line).unwrap();
+        assert_eq!(
+            msg,
+            ToDaemonV1::Hello(HelloV1 {
+                version: 15,
+                light: false
+            })
+        );
+    }
+
+    #[test]
     fn unknown_fields_are_refused() {
         for line in [
-            r#"{"Hello":{"version":14,"light":false,"x":1}}"#,
             r#"{"Request":{"SetRuleTimer":{"id":1,"secs":null,"x":1}}}"#,
             r#"{"Request":{"Answer":{"question":3,"dest":{"remote":"192.0.2.1","port":443,"proto":6,"x":1},"scope":"Port","answer":{"Once":{"allow":true}}}}}"#,
             r#"{"Request":{"Answer":{"question":3,"dest":{"remote":"192.0.2.1","port":443,"proto":6},"scope":"Port","answer":{"Once":{"allow":true,"x":1}}}}}"#,
