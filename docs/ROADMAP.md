@@ -626,6 +626,14 @@ while the tab is visible.
 
 ---
 
+## Phase 10 – Many hosts (planned)
+
+See [MULTIHOST.md](MULTIHOST.md): a relay with Noise keys for encrypted
+remote access, a UI for many hosts, an optional hub with history, and
+anomaly detection with optional local AI triage.
+
+---
+
 ## Rules for every phase
 
 - Tests first for parsers and pure logic; render tests for new UI.

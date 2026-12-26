@@ -1,0 +1,549 @@
+# Plan: many hosts, encrypted, with anomaly detection
+
+Status: plan only. Nothing here is built yet.
+
+Diagrams (trust, processes, crates, message sequences, data flow, member
+states): [MULTIHOST-DIAGRAMS.md](MULTIHOST-DIAGRAMS.md).
+
+## Goal
+
+- One UI shows every machine that runs sockowl: their connections, hosts,
+  rules and alerts, side by side or merged.
+- A topology graph, in the style of today's connection graph, shows your
+  machines and the traffic between them.
+- A hub keeps history and watches all machines all the time, also while no
+  UI is open. It reports anomalies. An AI model can explain and rank them.
+  It never changes rules by itself.
+- Every byte between machines is encrypted and authenticated. Each member
+  has secret keys and public keys. Only registered members can connect.
+- Control is explicit. Only machines named in a signed fleet manifest may
+  change rules. A change of control, or a new member, must be confirmed and
+  signed by an admin and by every machine in the fleet.
+- A machine must register before it may connect. A changed machine, or
+  credentials used from somewhere else, must register again.
+
+## What exists today
+
+- `sockowld` runs as root and serves JSON lines on
+  `/run/sockowl/sockowl.sock` (mode 0660, group `sockowl`).
+- The UI sends `Request` lines and gets a `Snapshot` line about once a
+  second. `proto::VERSION` must be equal on both sides.
+- At most 16 clients. No network listener. No history: the UI sees only
+  what happens while it is open.
+- The UI reads the connection log and the usage file from local files
+  (`--log`, `--usage`), not through the socket.
+
+## Phase 0 – SSH, no new code
+
+This works today and is the fallback for every later phase:
+
+```sh
+ssh -N -L /tmp/web1.sock:/run/sockowl/sockowl.sock admin@web1 &
+sockowl --socket /tmp/web1.sock
+```
+
+The remote user must be in group `sockowl`. SSH gives keys and encryption.
+Limits: one UI and one terminal per host, no merged view, and the Log and
+Usage tabs show the local machine, not the remote one. Write this in the
+README as the supported way until phase 2 ships.
+
+## Topology
+
+```
+              your machine
+   +----------------------------------+
+   |  sockowl UI  <-->  sockowl-hub   |  <-- listens on TCP (Noise)
+   +----------------------------------+
+         ^             ^          ^
+         | Noise       | Noise    | Noise (hosts dial out, so NAT is fine)
+     +-------+     +-------+  +-------+
+     | relay |     | relay |  | relay |
+     |sockowld|    |sockowld| |sockowld|
+     +-------+     +-------+  +-------+
+       web1          web2       laptop
+```
+
+- Your machine runs `sockowl-hub`. It accepts connections from the hosts
+  of the fleet.
+- Each host runs `sockowl-relay`. The relay dials out to the hub. A host
+  behind NAT needs no open port.
+- A relay may also listen, so a UI can connect to one host directly when
+  the hub is down. This is off by default.
+- The UI connects to the hub (local unix socket on your machine) and sees
+  every host through it.
+
+## Phase 1 – Keys, transport and the relay
+
+### Process layout
+
+The root daemon must not touch the network. `sockowl-relay` does that:
+
+```
+hub --Noise over TCP--> sockowl-relay --unix socket--> sockowld (root)
+```
+
+- `sockowl-relay` runs as its own user in group `sockowl`, with a strict
+  systemd sandbox (`ProtectSystem=strict`, no capabilities,
+  `IPAddressAllow` set from the config).
+- A bug in the network code gives an attacker the rights of a `sockowl`
+  group member, not root.
+- Before the handshake has proved the peer's key, the relay parses only
+  handshake bytes.
+- The relay is off by default. It starts only after the host has joined a
+  fleet (see registration below).
+
+### Crypto
+
+- Transport: Noise `Noise_IK_25519_ChaChaPoly_BLAKE2s` with the `snow`
+  crate. This is the WireGuard design idea: static X25519 keys, no
+  certificates, mutual authentication, a fresh session key per connection
+  (forward secrecy), and replay protection.
+- Signatures: Ed25519 (`ed25519-dalek`) for the fleet manifest and for
+  approvals. A signing key is separate from the Noise key.
+- The other option for the transport is mTLS with `rustls` and pinned
+  certificates. It adds certificate parsing and expiry, and gives nothing
+  extra here. Choose Noise unless a reviewer finds a reason against it.
+
+Why ChaCha20-Poly1305: it is fast in software, also on ARM boards without
+AES hardware. Each message costs 16 bytes of tag plus a 2-byte length. The
+handshake is one round trip per connection. `AESGCM` is slightly faster on
+x86 with AES-NI, but ChaCha is the safer default for mixed hardware.
+
+Not chosen:
+
+- A shared key with libsodium `secretbox`: one stolen key reads all past
+  and future traffic, and there is no peer identity.
+- WireGuard as the only protection: it is a good extra layer, but trust
+  then depends on the WireGuard config and not on the fleet manifest.
+
+### What an observer on the network still sees
+
+Encryption hides the content. It does not hide the metadata:
+
+- the IP addresses and ports of the hub and the hosts
+- the size of each message
+- the time of each message and the amount of traffic
+
+From this, an observer can tell which machines run sockowl and roughly how
+busy they are. The size of a snapshot also shows roughly how many
+connections a host has.
+
+Steps to reduce it:
+
+- Padding: pad every Noise message, before encryption, to a fixed size
+  class: 1, 4, 16 or 32 KB (a Noise message is at most 65535 bytes). A
+  large snapshot is sent as full 32 KB messages plus one padded rest.
+  Padding is filled with zeros and removed after decryption. The length
+  field is inside the encrypted part.
+- Steady rate: send once a second, also when nothing changed (a padded
+  heartbeat). Requests from the UI go out at the next tick, or in a padded
+  message of the smallest class.
+- One long-lived connection per host, with keepalive, instead of new
+  connections.
+- Optional: run the hub port over WireGuard, so the observer sees only
+  WireGuard traffic and not a sockowl port.
+
+Cost: padding raises the traffic. With delta snapshots most messages fit
+in the 1 KB class, so a host sends about 1 KB per second when idle. Make
+the size classes and the steady rate settings, with these values as the
+default.
+
+### Wire format over the network
+
+- TCP, default port 7466. Each Noise message (at most 65535 bytes)
+  carries chunks of the same JSON lines as the unix socket. A large
+  snapshot is split and joined again.
+- Snapshots are compressed with zstd before encryption. Later, only
+  changes are sent after the first full snapshot.
+- Logs and usage go over the protocol, not through local files.
+- Limits: handshake timeout 5 s, sessions per member, bytes per second
+  per session, failed handshakes per source address.
+- sockowl must not block its own relay or hub traffic. Add an implicit
+  rule for it, shown in the Rules tab.
+
+### Version skew
+
+- Each side sends its `proto::VERSION` and a feature list in a hello
+  message.
+- The UI shows a host with an older version as read-only, with a note.
+- This makes D1 from `REVIEW4.md` (separate wire structs in their own
+  crate) necessary. Do D1 before phase 1.
+
+## Phase 1b – Fleet trust: manifest, control and registration
+
+### The fleet manifest
+
+One signed document is the source of truth for the fleet. It lists every
+member:
+
+- name and kind (`host`, `hub`, `user`)
+- Noise public key and Ed25519 public key
+- role: `view` or `control`
+- binding: a fingerprint of the machine (see below)
+- valid until
+
+Rules for the manifest:
+
+- Every version has a number and the hash of the version before it, so the
+  versions form a hash chain.
+- Every member keeps the chain in `/var/lib/sockowl/fleet/`. A member
+  refuses a version that does not extend the chain it has. An attacker
+  cannot roll back to an old version or start a second chain.
+- The first version is made by `sockowl fleet init` on your machine. It
+  names the admin keys. Its hash is the fleet fingerprint, and every member
+  pins it when it joins.
+
+### Admin keys
+
+- An admin key is an Ed25519 key that may sign manifest changes.
+- It is never stored in clear on disk. It lives on a hardware token
+  (FIDO2 or TPM) or in a file encrypted with a passphrase.
+- Each signature needs a fresh confirmation: a touch on the token or the
+  passphrase. Normal use of the UI does not unlock it.
+- Optional: M of N admin keys must sign a change that gives `control`.
+
+### Who may change rules
+
+- Only members with role `control` in the active manifest may send
+  requests that change state: rules, blocks, profiles, limits and ask
+  answers. `view` members get snapshots and logs only.
+- The relay checks the role before it forwards a request. Each `Request`
+  variant is marked as read or write in `proto.rs`, with a test that fails
+  when a new variant has no mark.
+- Every write request is logged on the host with the member name
+  (`rule added by laptop-j`).
+
+### How a change is confirmed and signed
+
+A change is a new manifest version. Examples: add a member, give or remove
+`control`, renew a member, change a binding.
+
+1. An admin makes the proposal on any `control` machine:
+   `sockowl fleet propose grant-control web2`. The UI shows the change as a
+   diff.
+2. The admin signs the proposal with the admin key (touch or passphrase).
+3. The hub sends the signed proposal to every member.
+4. On each host, a local person confirms: `sockowl fleet approve`, or a
+   prompt in the local UI. It shows the diff, the admin who signed it and
+   the fleet fingerprint. The host then signs the proposal with its own
+   key. A host can only sign for itself.
+5. A change that gives rights (new member, `control`, renewal) becomes
+   active only when every member has signed it. Until then the UI shows it
+   as pending, with the list of hosts that have not signed.
+6. A change that only removes rights (revoke a member, remove `control`)
+   is active on each host as soon as the admin signature arrives. Removing
+   rights never waits, so a stolen key can be shut out at once.
+
+What an attacker cannot do with this design:
+
+- With a stolen `control` key: change rules, but not give `control` to
+  another key, add a member or hide that the key was used. Revoke it.
+- With a stolen admin key file: nothing, without the passphrase or the
+  token. With both: only propose. Every host must still confirm locally.
+- With one taken-over host: it cannot sign for other hosts, and it cannot
+  give itself `control`.
+
+Cost of this strictness: a new member or a new `control` machine needs a
+confirmation on every host. That is intended. A host that is offline holds
+the change in the pending state until it comes back.
+
+### Registration of a new machine
+
+1. On your machine: `sockowl fleet invite web3 --role view`. This prints a
+   one-time token (128 random bits). It expires after 15 minutes and works
+   once.
+2. On the new machine: `sockowl fleet join <hub-addr> <token>`. It makes
+   its key pairs, in the TPM where one exists, and pins the fleet
+   fingerprint.
+3. Both screens show the same short code (6 words), made from the Noise
+   handshake hash. The admin compares the two codes. This stops a
+   man-in-the-middle and a stolen token: the attacker cannot make the same
+   code.
+4. The admin confirms and signs. The change goes through the steps of the
+   section above, so every host confirms the new member.
+
+### Binding and re-registration
+
+- Not every machine has a TPM, so there are two binding levels. The
+  manifest stores the level of each member, and the UI shows it.
+  - `tpm`: the secret keys are sealed to the TPM. A copied key file does
+    not work on another machine. The binding includes the TPM endorsement
+    key.
+  - `file`: the secret keys are in files (root, mode 0600). The binding is
+    a fingerprint of `/etc/machine-id`, `/sys/class/dmi/id/product_uuid`
+    (where readable) and the root file system UUID. A copied key file
+    works on another machine only if the attacker also fakes these values,
+    so the level is weaker. The fleet graph shows a `file` member with a
+    "weak binding" note.
+- A policy setting can require `tpm` for `control` members. It is off by
+  default.
+- At each connection, the member proves its keys and its binding. A
+  changed binding (new disk, reinstall, keys on another machine) suspends
+  the member. It must register again (steps 1 to 4).
+- Membership expires: 90 days for hosts and 30 days for users. Renewal is
+  a manifest change and needs the same confirmations.
+- These events suspend a member until an admin confirms it again:
+  - a connection from a new network (other ASN or country) than before
+  - two sessions with the same key from two addresses at the same time
+    (a sign of a copied key)
+  - many failed handshakes for that member
+- `sockowl fleet revoke <name>` removes a member at once (admin signature
+  only, see above).
+
+### Problems are shown, never fixed in silence
+
+Nothing in the fleet changes by itself. sockowl never removes a member,
+never renews a membership and never accepts a changed binding without a
+person. Every problem stays visible until a person acts:
+
+| Problem | Shown as |
+|---|---|
+| Host offline | red node in the fleet graph, `offline since 14:02` |
+| Membership expires in less than 14 days | yellow, with the date |
+| Membership expired | red; the host is read-only until it is renewed |
+| Invalid signature on a manifest or approval | red; the change is refused |
+| Binding changed | red, member suspended until it registers again |
+| Suspicious use (new network, same key twice, failed handshakes) | red, member suspended until an admin confirms |
+| Manifest change still pending | yellow, with the hosts that have not signed |
+| Protocol version too old | yellow; the host is read-only |
+| Clock skew over 60 s (expiry checks need a correct clock) | yellow |
+| `file` binding | grey "weak binding" note |
+
+- The problems are shown in three places: on the node in the fleet graph,
+  in a Problems list (one line per problem, newest first), and as an alert
+  through `sockowl-notify`.
+- A problem disappears only when its cause is gone. Example: the host is
+  back online, or a new membership is signed.
+- An offline host stays in the fleet and stays red. It blocks pending
+  changes that give rights. To continue without it, an admin removes it
+  with `sockowl fleet remove <name>`. This is a manual action, signed by an
+  admin, and the removal is shown in the Problems list and the audit log.
+  sockowl never removes a host after a timeout.
+
+## Phase 2 – The UI with many hosts
+
+- The UI connects to the hub, or to the local socket for one machine.
+  A host that goes away is shown as `offline since 14:02`.
+- Every table gets a `host` column when more than one host is shown.
+  Filter by host with a key, for example `H`. Total view merges all hosts;
+  single view shows one host.
+- Rules are made on the host of the selected row, only from a `control`
+  machine. A new action `copy rule to all hosts` sends the same `AddRules`
+  to each host and shows the result per host.
+- Ask prompts from remote hosts appear only on `control` machines, with
+  the host name in the prompt.
+- `sockowl-notify` can watch the hub too.
+
+### Fleet graph
+
+A new tab in the style of today's connection graph, with the same layout
+code and animation:
+
+- One node per machine. Colors: online, offline, pending (manifest change
+  not signed yet), suspended. A `control` machine has a marker.
+- An edge between two of your machines when they talk to each other. The
+  edge shows the rate and moves like today's edges. Both programs are
+  named in the details.
+- The hub links (which machine is connected to the hub) are thin dashed
+  lines.
+- Each machine has one `+n external` node for its traffic to the outside.
+  Enter on it expands it into the destinations, as the graph does today.
+- Enter on a machine opens the normal views for that machine.
+- With the hub, a time key steps back through history (last hour, last
+  day), so you can see how the topology changed.
+
+## Phase 3 – The hub with history
+
+- `sockowl-hub` runs on your machine without root. It accepts the relays,
+  checks them against the manifest, and serves the UI on a local unix
+  socket.
+- It stores connections, DNS answers, listeners, alerts and manifest
+  events in SQLite, with a retention time (for example 30 days).
+- It forwards write requests from a `control` member to the target host.
+  The host checks the role again; it does not trust the hub for that.
+
+## Phase 4 – Anomaly detection without AI
+
+Plain statistics first. They are cheap, explainable and run offline. Each
+finding has a score, a reason in one sentence, and the rows it is based on.
+
+Signals, per host and per program:
+
+1. New destination: an address, name, ASN or country that this program
+   did not use in the last N days.
+2. New listener, or a known listener on a new port or address.
+3. Volume: bytes per program per hour far over its own baseline (median
+   plus a multiple of the MAD).
+4. Beaconing: connections to the same place at a very regular interval.
+   This is a common sign of malware.
+5. DNS: names with high entropy, or many failed lookups (DGA-like).
+6. Program change: a new hash for the binary at a known path, or a program
+   that runs from `/tmp`, `/dev/shm` or a deleted file.
+7. Time: traffic at hours when this host is normally quiet.
+8. Fleet: one host does what no other host does, for example a new
+   country.
+9. Trust events: re-registrations, suspended members, failed handshakes.
+
+Findings go to a new Anomalies tab, to the fleet graph (the node gets a
+mark) and to `sockowl-notify`. A user can mark a finding as `expected`, and
+the baseline learns it.
+
+## Phase 5 – AI triage
+
+An AI model explains and ranks findings. It does not detect them in real
+time.
+
+- Input: one finding with context: program, parent, destinations, DNS
+  names, baseline numbers, and the same events on other hosts.
+- Output: a short explanation, a severity (low, medium or high), and what
+  to check next.
+- Also: a daily summary for the fleet, and questions in plain words
+  ("what changed on web2 since yesterday?") answered from the hub's data.
+
+Rules for the AI part:
+
+- Off by default. It runs in the hub, never in the root daemon.
+- The default backend is a local model behind an OpenAI-compatible HTTP
+  endpoint (for example Ollama or llama.cpp server). The data is your
+  network metadata. It must not leave your machines unless you configure
+  another endpoint on purpose. The config says this next to the setting.
+- The model gets no tools and cannot change rules. A suggested rule is
+  shown as text. A person applies it with the normal keys.
+- DNS names, SNI, process names and command lines can be chosen by an
+  attacker to inject instructions into the prompt. Put them in marked
+  data fields, limit their length, and never let the answer trigger an
+  action.
+- Rate limit the calls, and cache the answer per finding.
+
+## Untrusted data from hosts
+
+A `view` host only sends data to us. A host that is taken over can still
+send crafted data. Its goal would be to run code on the hub or on the
+machine with the UI. The defense has several layers, so one bug is not
+enough.
+
+### 1. Data only, one direction
+
+- Two separate message types: `HostToHub` (snapshot, log lines, usage,
+  problem reports, acknowledgements) and `HubToHost` (requests, manifest
+  changes). The hub can only decode `HostToHub` from a host. A host has no
+  message that asks the hub or the UI to do something.
+- No field from a host is ever used as a command, a program argument, a
+  file path, a URL to open, a template, SQL text or a rule. It is only
+  shown, counted or stored.
+- Remote data is held in its own wire types (the D1 crate). It becomes a
+  display type only through one function that checks and cleans it. Code
+  outside that function cannot read the raw strings. A test lists every
+  string field and checks that it goes through the cleaning.
+- A rule that the user copies from a remote host is built again from the
+  typed fields (action, program, address, port), shown in full, and signed
+  by the user. The remote text is never copied into a rule.
+
+### 2. Strict parsing
+
+- Rust with no `unsafe` code in the decoder. `serde` with
+  `deny_unknown_fields`.
+- Limits before and during parsing: frame size, total snapshot size,
+  string length, list length, and JSON nesting depth. Numbers are checked
+  for range (ports, PIDs, byte counts, times).
+- A message that breaks a rule closes the connection and creates a red
+  problem for that host. The decoder never panics; a bad message is an
+  error value.
+- `cargo fuzz` targets for the frame decoder, the snapshot decoder and the
+  manifest decoder. CI runs them for a short time on each PR.
+- `cargo audit` in CI, so a known bug in `serde_json` or `snow` (as the
+  stack overflow fixed in RUSTSEC-2026-0650) fails the build.
+
+### 3. Terminal and notification injection
+
+Text from a host ends up in a terminal and in desktop notifications. Both
+can be attacked with text alone:
+
+- Terminal: escape sequences can change the window title, write to the
+  clipboard (OSC 52), fake lines or, in some terminals, run commands.
+  Every remote string goes through `text::sanitize` at the decode step,
+  not at the draw step. It already replaces control characters and bidi
+  and zero-width characters with `?`. Strings are also cut to a maximum
+  length.
+- Notifications: the notification server reads markup in the body. Escape
+  `<`, `>` and `&` in every remote string before `sockowl-notify` sends
+  it. Notifications have no actions that run commands.
+- Logs: newlines are removed before a remote string goes to the journal,
+  so a host cannot fake a log line. SQLite only gets values through
+  parameters.
+
+### 4. The AI part
+
+- Remote strings go to the model in marked data fields, cut to a length.
+- The model has no tools. Its answer is shown as text and never parsed
+  into an action.
+
+### 5. Containment if all of the above fails
+
+- The hub runs as its own user without root, with a systemd sandbox:
+  `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`,
+  `MemoryDenyWriteExecute`, `RestrictAddressFamilies=AF_UNIX AF_INET
+  AF_INET6`, `SystemCallFilter=@system-service`, and `~execve` so the hub
+  can never start a program. It may write only to its state directory.
+- Memory and CPU limits per host in the hub, and `MemoryMax=` for the
+  unit, so a host cannot exhaust the machine.
+- The UI on your machine talks only to the hub, through a local socket.
+  The UI applies the same cleaning again, so a bug in the hub does not
+  reach the terminal unfiltered.
+- Later, if wanted: decode in a separate child process with an even
+  stricter sandbox (seccomp with only read, write and exit), like OpenSSH
+  does.
+
+## Security review points
+
+- Threat model: stolen user key, stolen host key, stolen admin key file, a
+  hostile host in the fleet, a network attacker, and a hostile hub.
+- The hub and the UI treat snapshots from hosts as untrusted input: size
+  limits, the same name sanitizing as today, no panics.
+- Fuzz tests for the frame decoder, the snapshot parser and the manifest
+  parser.
+- The manifest is signed in a canonical form. The signed bytes are stored
+  as they are and never encoded again.
+- Key files: check modes at start and refuse a secret key that others can
+  read.
+- Audit log in the journal: every connection, handshake failure, write
+  request and manifest change, with the member name.
+- An external review of phase 1 and 1b before a release.
+
+## Order and size
+
+| Step | Depends on | Size |
+|---|---|---|
+| 0 SSH docs | – | small |
+| D1 wire crate | – | medium |
+| 1 relay, Noise, wire format | D1 | large |
+| 1b manifest, control, registration | 1 | large |
+| 3 hub with SQLite | 1b | medium |
+| 2 multi-host UI and fleet graph | 3 | large |
+| 4 statistical anomalies | 3 | medium |
+| 5 AI triage | 4 | small to medium |
+
+The hub comes before the multi-host UI, because the UI connects through
+the hub.
+
+## Decisions so far
+
+- Both the hub and the multi-host UI are wanted (2026-12-26).
+- Control is set explicitly per machine in the signed manifest. Every
+  change that gives rights is signed by an admin and confirmed on every
+  host.
+- Your machine accepts connections (the hub). Every machine registers
+  with a one-time token and a code comparison, and must register again
+  when its binding changes or its credentials are used in a suspicious
+  way.
+- Not every machine has a TPM. Both binding levels (`tpm` and `file`)
+  are supported, and the level is shown per member.
+- An offline host is shown red and stays in the fleet. Removing it is a
+  manual, signed admin action. The same holds for every other trust
+  problem (expired membership, invalid signature, changed binding): it is
+  shown until a person acts, and nothing is fixed automatically.
+
+## Open questions
+
+1. How many admin keys, and is M of N wanted for `control` changes?
+2. Should `control` members be required to have `tpm` binding?
