@@ -655,8 +655,12 @@ mod tests {
     /// and then fail on every changed request. Change both, then this table.
     #[test]
     fn version_follows_the_wire_types() {
-        use sockowl_proto::Versioned;
-        let now = (VERSION, wire::RequestV1::VERSION, wire::HelloV1::VERSION);
+        use sockowl_proto::{ToCurrent, Versioned};
+        // Through the chain: a new version is a new struct (`RequestV2`),
+        // so the constant of `RequestV1` never changes.
+        let request = <<wire::RequestV1 as ToCurrent>::Current as Versioned>::VERSION;
+        let hello = <<wire::HelloV1 as ToCurrent>::Current as Versioned>::VERSION;
+        let now = (VERSION, request, hello);
         assert_eq!(now, (14, 1, 1), "a wire type version changed: raise proto::VERSION, then update this table");
     }
 
