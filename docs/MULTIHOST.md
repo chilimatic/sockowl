@@ -941,6 +941,8 @@ the minimal hub. The chain, changes and registration come in phase 1b.
   format never changes. Every build decodes it, verifies the signatures
   against the keys it knows, and applies it. A `drop-controller` is not
   a removal and is never sent in this format.
+- A diff type or other variant that a host does not know counts as a
+  version it cannot decode, not as a malformed change.
 - A host that gets a version it cannot decode and that has no removal in
   the frozen format is red ("cannot read manifest vN") and freezes: it
   accepts no write until it is updated.
@@ -1221,7 +1223,7 @@ preconditions and a diff. Who must sign:
 | Remove a controller | all controllers except the target, suspended ones included; the target must be suspended for at least 24 h | only with 2 controllers |
 | Remove the controller whose machine runs the hub | as above; the same change moves the hub | yes (hub move) |
 | A controller removes itself | itself | no |
-| A controller drops its own `control` role (`drop-controller`) | itself; refused unless another controller may sign (Active, not frozen), while its machine runs the hub, and while it is the suspender of a running suspension | only when afterwards one controller may sign |
+| A controller drops its own `control` role (`drop-controller`) | itself. Refused unless another controller may sign (Active, not frozen). Also refused while its machine runs the hub, and while it is the suspender of a running suspension | only when afterwards one controller may sign |
 | Rotate the recovery key | all active controllers | no |
 | Fork resolution | see "Ordering and forks" | no |
 | Recovery | recovery key, 72 h time lock, no veto | yes; hosts that do not confirm are left out |
@@ -1362,7 +1364,9 @@ it can then register again as a member.
 - What changes: the member entry loses `control` and gets the role
   `view`; the `capture` right is removed. Any later role or right is a
   normal change. Its state word turns from a controller word in Active
-  into a member word in Active (`demote`). Flags and liveness stay.
+  into a member word in Active (`demote`). Flags and liveness stay;
+  `PENDING_CHANGE` is computed again, because the drop also drops
+  proposals (see below).
 - Keys: its controller key, request key and data key go on the list of
   removed keys at once and for good. The member's own registration keys
   stay.

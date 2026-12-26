@@ -87,7 +87,7 @@ The D1 finding: [REVIEW4.md](REVIEW4.md).
 | S30 | Liveness, dormancy, member expiry and renewal | 1b | S29 | M |
 | S31 | Suspension, removal, objection, frozen removal format | 1b | S30 | L |
 | S32 | Forks, equivocation and resolution | 1b | S31 | M |
-| S33 | Epoch keys and ledger copies on controllers | 1b | S30 | M |
+| S33 | Epoch keys and ledger copies on controllers | 1b | S30, S31 | M |
 | S34 | Recovery and out-of-band delivery | 1b | S32 | L |
 | S35 | Model check and phase 1b acceptance | 1b | S33, S34 | M |
 | S36 | Hub history as fjall projections, retention | 3 | S35 | M |
@@ -1093,13 +1093,15 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   - `drop-controller` (design "Taking the controller role away"): only
     the controller itself signs, plus a local person on every host when
     only one controller could sign afterwards; refused unless another
-    controller may sign (Active, not frozen), while its machine runs the
-    hub, and while it is the suspender of a running suspension; all
+    controller may sign (Active, not frozen); also refused while its
+    machine runs the hub, and while it is the suspender of a running
+    suspension; `PENDING_CHANGE` computed again afterwards; all
     conditions are checked again when it applies; `StateWord::demote()`;
     role `view` and no `capture` afterwards; its controller, request and
     data keys go on the removed list; pending proposals that still need
     its signature are dropped; a member expiry date of 90 days, checked
-    at once; never sent in `sockowl/remove/v1` (an old host freezes).
+    at once; never sent in `sockowl/remove/v1` (an old host freezes:
+    an unknown diff type is handled like an unknown version; test it).
     New manifest diff type `controller-dropped` v1 with a golden file.
     Tests for each rule, including two drops in parallel that would
     leave one controller. The new epoch is in S33. (Added after the S06
@@ -1161,7 +1163,7 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
 
 - Goal: every controller holds a copy of the ledger that only active
   controllers of the epoch can read.
-- Branch: `feature/epoch-keys`. Depends on: S30. Size: M.
+- Branch: `feature/epoch-keys`. Depends on: S30, S31. Size: M.
 - Touches: `sockowl-fleet/src/epoch.rs` (new), `sockowl-hub/src/store.rs`,
   `sockowl/src/fleet_cli.rs` (`fleet sync`).
 - Tasks:
