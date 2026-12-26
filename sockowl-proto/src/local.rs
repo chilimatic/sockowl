@@ -1,8 +1,8 @@
 //! Lines between a UI and `sockowld` on the local socket.
 //!
-//! Each line is one JSON object. A UI sends first a [`ToDaemonV2::Hello`],
-//! then [`ToDaemonV2::Request`]s. The daemon sends snapshots ([`SnapshotV2`])
-//! and the other messages to the UI ([`ToClientV2`]). These structs are only the wire
+//! Each line is one JSON object. A UI sends first a [`ToDaemonV3::Hello`],
+//! then [`ToDaemonV3::Request`]s. The daemon sends snapshots ([`SnapshotV3`])
+//! and the other messages to the UI ([`ToClientV3`]). These structs are only the wire
 //! format; each side converts them to its own types after it reads a line.
 //!
 //! Every string in these structs is a [`RawStr`]: it can come from a
@@ -14,15 +14,15 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::SystemTime;
 
-use crate::RawStr;
-use crate::version::{Upcast, Versioned};
+use crate::version::{Refused, Upcast, Versioned};
+use crate::{Hash, RawStr, cbor};
 
 /// One line from a UI to the daemon. The first must be `Hello`.
-/// Version 2: the request is a [`RequestV2`].
+/// Version 3: the request is a [`RequestV3`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum ToDaemonV2 {
+pub enum ToDaemonV3 {
     Hello(HelloV1),
-    Request(RequestV2),
+    Request(RequestV3),
 }
 
 /// The first line of a client.
@@ -181,9 +181,9 @@ impl Versioned for RequestV2 {
 /// Version 1 did not say where added rules come from: `Local`.
 impl Upcast for RequestV1 {
     type Next = RequestV2;
-    fn upcast(self) -> RequestV2 {
+    fn upcast(self) -> Result<RequestV2, Refused> {
         use RequestV2 as N;
-        match self {
+        Ok(match self {
             RequestV1::ToggleBlock(t) => N::ToggleBlock(t),
             RequestV1::RemoveRule(id) => N::RemoveRule(id),
             RequestV1::SetRuleTimer { id, secs } => N::SetRuleTimer { id, secs },
@@ -229,10 +229,156 @@ impl Upcast for RequestV1 {
                 place,
                 source: RuleSource::Local,
             },
-        }
+        })
     }
 }
-crate::versions!(RequestV1 => RequestV2);
+
+/// A change the UI asks for. Version 3: answers and rule changes are bound
+/// to what the UI showed. `Answer` names the question by its [`AskId`] and
+/// carries the program path; `RemoveRule` and `SetRuleTimer` carry the
+/// [`rule_hash`] of the rule. The daemon refuses the request if the open
+/// question or the rule with that id is another one. Rows are named by what
+/// they are (address, exe, rule id, question id), never by their position on
+/// the screen.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum RequestV3 {
+    /// Block, or remove the block rule if it exists.
+    ToggleBlock(BlockTarget),
+    /// Remove rule `id` if its hash is `hash`.
+    RemoveRule {
+        id: u32,
+        hash: Hash,
+    },
+    /// Rule `id`, if its hash is `hash`, ends `secs` from now; None: it
+    /// never ends.
+    SetRuleTimer {
+        id: u32,
+        hash: Hash,
+        secs: Option<u64>,
+    },
+    /// Block a hostname pattern (`name` or `*.domain`).
+    BlockHost {
+        pattern: RawStr,
+        comment: RawStr,
+    },
+    /// Remove a host block or a host block list.
+    RemoveHost(u32),
+    /// Read the host block lists again.
+    ReloadBlocklists,
+    /// Switch to a rule profile ("default": the rules file).
+    LoadProfile(RawStr),
+    SaveRules,
+    /// Answer a question for one of its destinations. `exe` and `dest`
+    /// must be the program path and a destination of the open question
+    /// `question`.
+    Answer {
+        question: AskId,
+        exe: RawStr,
+        dest: DestId,
+        scope: Scope,
+        answer: Answer,
+    },
+    StartCapture(Target),
+    StopCapture,
+    /// Send ARP requests to every address of the LANs now.
+    ScanDevices,
+    /// Send a Wake-on-LAN packet to a device, by MAC address.
+    WakeDevice([u8; 6]),
+    /// Check common TCP ports of a device.
+    CheckPorts([u8; 6]),
+    /// Sets or (both None) removes the bandwidth limit of an exe, in MB/s.
+    SetLimit {
+        exe: RawStr,
+        up_mb: Option<f64>,
+        down_mb: Option<f64>,
+    },
+    /// Adds rules with their comments, on top of the table or at its end.
+    AddRules {
+        action: Action,
+        rules: Vec<(Match, RawStr)>,
+        time: RuleTime,
+        place: Place,
+        /// Where the rules come from. The daemon adds the user.
+        source: RuleSource,
+    },
+}
+
+impl Versioned for RequestV3 {
+    const TYPE: &'static str = "sockowl/local/request";
+    const VERSION: u16 = 3;
+}
+
+/// Version 2 answers and rule changes name only an id. An id alone can
+/// hit another question or rule than the one the UI showed, and no value
+/// can stand in for the missing program path or rule hash: they are
+/// refused, not upcast. The other requests are the same.
+impl Upcast for RequestV2 {
+    type Next = RequestV3;
+    fn upcast(self) -> Result<RequestV3, Refused> {
+        use RequestV3 as N;
+        Ok(match self {
+            RequestV2::ToggleBlock(t) => N::ToggleBlock(t),
+            RequestV2::RemoveRule(_) => return Err(Refused(UNBOUND_REMOVE)),
+            RequestV2::SetRuleTimer { .. } => return Err(Refused(UNBOUND_TIMER)),
+            RequestV2::BlockHost { pattern, comment } => N::BlockHost { pattern, comment },
+            RequestV2::RemoveHost(id) => N::RemoveHost(id),
+            RequestV2::ReloadBlocklists => N::ReloadBlocklists,
+            RequestV2::LoadProfile(p) => N::LoadProfile(p),
+            RequestV2::SaveRules => N::SaveRules,
+            RequestV2::Answer { .. } => return Err(Refused(UNBOUND_ANSWER)),
+            RequestV2::StartCapture(t) => N::StartCapture(t),
+            RequestV2::StopCapture => N::StopCapture,
+            RequestV2::ScanDevices => N::ScanDevices,
+            RequestV2::WakeDevice(m) => N::WakeDevice(m),
+            RequestV2::CheckPorts(m) => N::CheckPorts(m),
+            RequestV2::SetLimit {
+                exe,
+                up_mb,
+                down_mb,
+            } => N::SetLimit {
+                exe,
+                up_mb,
+                down_mb,
+            },
+            RequestV2::AddRules {
+                action,
+                rules,
+                time,
+                place,
+                source,
+            } => N::AddRules {
+                action,
+                rules,
+                time,
+                place,
+                source,
+            },
+        })
+    }
+}
+crate::versions!(RequestV1 => RequestV2 => RequestV3);
+
+/// Why an old `RemoveRule` is refused.
+pub const UNBOUND_REMOVE: &str = "RemoveRule without a rule hash";
+/// Why an old `SetRuleTimer` is refused.
+pub const UNBOUND_TIMER: &str = "SetRuleTimer without a rule hash";
+/// Why an old `Answer` is refused.
+pub const UNBOUND_ANSWER: &str = "Answer without the program and a question id with a boot nonce";
+
+/// The id of a question: the boot nonce of the daemon and a counter.
+///
+/// The daemon draws `boot` at random when it starts (also in local mode)
+/// and never uses 0; `n` counts the questions of this run from 1. So an
+/// answer to a question of an earlier run can never hit a question of
+/// this one. Questions of snapshot version 2 and older had only the
+/// counter: they upcast with `boot` 0, which no daemon matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AskId {
+    pub boot: u64,
+    pub n: u64,
+}
 
 /// What the UI blocks with one key: a one-field deny rule.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -384,7 +530,7 @@ pub enum ToClientV2 {
     Snapshot(Box<SnapshotV2>),
     Packets(Vec<RawPacket>),
     /// Result of this client's request.
-    Reply(Reply),
+    Reply(ReplyV2),
     /// A problem while running, for every client.
     Status(RawStr),
     /// A program bound a port that other hosts can reach.
@@ -406,15 +552,15 @@ impl Versioned for ToClientV2 {
 
 impl Upcast for ToClientV1 {
     type Next = ToClientV2;
-    fn upcast(self) -> ToClientV2 {
+    fn upcast(self) -> Result<ToClientV2, Refused> {
         use ToClientV2 as N;
-        match self {
+        Ok(match self {
             ToClientV1::Hello(h) => N::Hello(h),
             ToClientV1::Error(e) => N::Error(e),
-            ToClientV1::Snapshot(s) => N::Snapshot(Box::new(s.upcast())),
+            ToClientV1::Snapshot(s) => N::Snapshot(Box::new(s.upcast()?)),
             ToClientV1::Packets(p) => N::Packets(p),
-            ToClientV1::Reply(r) => N::Reply(Reply {
-                req: r.req.upcast(),
+            ToClientV1::Reply(r) => N::Reply(ReplyV2 {
+                req: r.req.upcast()?,
                 msg: r.msg,
             }),
             ToClientV1::Status(s) => N::Status(s),
@@ -423,10 +569,66 @@ impl Upcast for ToClientV1 {
             ToClientV1::Dns(d) => N::Dns(d),
             ToClientV1::Log(l) => N::Log(l),
             ToClientV1::Usage(u) => N::Usage(u),
-        }
+        })
     }
 }
-crate::versions!(ToClientV1 => ToClientV2);
+
+/// One line from the daemon to a UI. Version 3: the snapshot is a
+/// [`SnapshotV3`] and the reply carries a [`RequestV3`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ToClientV3 {
+    /// First line after the client's hello.
+    Hello(DaemonHello),
+    /// The connection ends: wrong version or not allowed.
+    Error(RawStr),
+    Snapshot(Box<SnapshotV3>),
+    Packets(Vec<RawPacket>),
+    /// Result of this client's request.
+    Reply(Reply),
+    /// A problem while running, for every client.
+    Status(RawStr),
+    /// A program bound a port that other hosts can reach.
+    Listener(NewListener),
+    /// A rate, new-country or new-device alert.
+    Alert(RawStr),
+    /// New DNS log entries, oldest first.
+    Dns(Vec<DnsEntry>),
+    /// New connection log events, oldest first.
+    Log(Vec<LogEventV1>),
+    /// Traffic per program and destination for some days.
+    Usage(UsageV1),
+}
+
+impl Versioned for ToClientV3 {
+    const TYPE: &'static str = "sockowl/local/to-client";
+    const VERSION: u16 = 3;
+}
+
+/// The snapshot and the request of a reply upcast as their own types: a
+/// reply to an old answer or rule change is refused like the request.
+impl Upcast for ToClientV2 {
+    type Next = ToClientV3;
+    fn upcast(self) -> Result<ToClientV3, Refused> {
+        use ToClientV3 as N;
+        Ok(match self {
+            ToClientV2::Hello(h) => N::Hello(h),
+            ToClientV2::Error(e) => N::Error(e),
+            ToClientV2::Snapshot(s) => N::Snapshot(Box::new(s.upcast()?)),
+            ToClientV2::Packets(p) => N::Packets(p),
+            ToClientV2::Reply(r) => N::Reply(Reply {
+                req: r.req.upcast()?,
+                msg: r.msg,
+            }),
+            ToClientV2::Status(s) => N::Status(s),
+            ToClientV2::Listener(l) => N::Listener(l),
+            ToClientV2::Alert(a) => N::Alert(a),
+            ToClientV2::Dns(d) => N::Dns(d),
+            ToClientV2::Log(l) => N::Log(l),
+            ToClientV2::Usage(u) => N::Usage(u),
+        })
+    }
+}
+crate::versions!(ToClientV1 => ToClientV2 => ToClientV3);
 
 /// The daemon's first line.
 ///
@@ -448,6 +650,14 @@ pub struct DaemonHello {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Reply {
+    pub req: RequestV3,
+    pub msg: RawStr,
+}
+
+/// The reply of [`ToClientV2`], to a [`RequestV2`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplyV2 {
     pub req: RequestV2,
     pub msg: RawStr,
 }
@@ -691,7 +901,7 @@ pub struct SnapshotV1 {
     pub names: Names,
     pub rules: RulesV1,
     /// Open questions, oldest first.
-    pub questions: Vec<Prompt>,
+    pub questions: Vec<PromptV1>,
     pub capture: Option<CaptureInfo>,
     /// Devices on the LANs, by interface and address.
     pub devices: Vec<Device>,
@@ -711,7 +921,7 @@ pub struct SnapshotV2 {
     pub names: Names,
     pub rules: Rules,
     /// Open questions, oldest first.
-    pub questions: Vec<Prompt>,
+    pub questions: Vec<PromptV1>,
     pub capture: Option<CaptureInfo>,
     /// Devices on the LANs, by interface and address.
     pub devices: Vec<Device>,
@@ -725,18 +935,54 @@ impl Versioned for SnapshotV2 {
 /// A rule of version 1 was made by a local user that is not known.
 impl Upcast for SnapshotV1 {
     type Next = SnapshotV2;
-    fn upcast(self) -> SnapshotV2 {
-        SnapshotV2 {
+    fn upcast(self) -> Result<SnapshotV2, Refused> {
+        Ok(SnapshotV2 {
             collector: self.collector,
             names: self.names,
             rules: self.rules.into(),
             questions: self.questions,
             capture: self.capture,
             devices: self.devices,
-        }
+        })
     }
 }
-crate::versions!(SnapshotV1 => SnapshotV2);
+
+/// Everything a UI shows, taken after each change. Version 3: each
+/// question has an [`AskId`] with the boot nonce.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotV3 {
+    pub collector: Collector,
+    pub names: Names,
+    pub rules: Rules,
+    /// Open questions, oldest first.
+    pub questions: Vec<Prompt>,
+    pub capture: Option<CaptureInfo>,
+    /// Devices on the LANs, by interface and address.
+    pub devices: Vec<Device>,
+}
+
+impl Versioned for SnapshotV3 {
+    const TYPE: &'static str = "sockowl/local/snapshot";
+    const VERSION: u16 = 3;
+}
+
+/// A question of version 2 has only the counter: its id gets boot nonce 0,
+/// which no daemon uses, so an answer to it is always refused.
+impl Upcast for SnapshotV2 {
+    type Next = SnapshotV3;
+    fn upcast(self) -> Result<SnapshotV3, Refused> {
+        Ok(SnapshotV3 {
+            collector: self.collector,
+            names: self.names,
+            rules: self.rules,
+            questions: self.questions.into_iter().map(Into::into).collect(),
+            capture: self.capture,
+            devices: self.devices,
+        })
+    }
+}
+crate::versions!(SnapshotV1 => SnapshotV2 => SnapshotV3);
 
 /// The traffic: flows and interfaces with their rates.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1004,6 +1250,61 @@ impl From<RuleV1> for Rule {
     }
 }
 
+/// What the hash of a [`Rule`] covers, version 1. See [`rule_hash`].
+///
+/// All fields that say what the rule is and does: `id`, `action`, the
+/// match `m`, `comment`, `temporary`, the end time `until` and `origin`.
+/// The hit counters `hits` and `hits_base` are left out: they grow with
+/// the traffic, so the snapshot a UI shows would almost never have the
+/// hash the daemon sees a moment later, and removing a busy rule would
+/// always fail. A new field of [`Rule`] that says what the rule does needs
+/// a new version of this struct.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuleHashV1 {
+    pub id: u32,
+    pub action: Action,
+    pub m: Match,
+    pub comment: RawStr,
+    pub temporary: bool,
+    pub until: Option<u64>,
+    pub origin: Origin,
+}
+
+impl Versioned for RuleHashV1 {
+    const TYPE: &'static str = "sockowl/local/rule-hash";
+    const VERSION: u16 = 1;
+}
+crate::versions!(RuleHashV1);
+
+impl From<&Rule> for RuleHashV1 {
+    fn from(r: &Rule) -> Self {
+        RuleHashV1 {
+            id: r.id,
+            action: r.action.clone(),
+            m: r.m.clone(),
+            comment: r.comment.clone(),
+            temporary: r.temporary,
+            until: r.until,
+            origin: r.origin.clone(),
+        }
+    }
+}
+
+/// The hash of a rule, as `RemoveRule` and `SetRuleTimer` carry it: the
+/// BLAKE3 [`Hash`] of the deterministic CBOR ([`cbor::to_vec`]) of the
+/// array `[type name, version, RuleHashV1]`. The type name and version in
+/// the hashed bytes keep hashes of different versions apart. Both the UI
+/// and the daemon call this function, on the wire form of the rule.
+///
+/// Fails only for a rule that breaks the CBOR limits (a string longer than
+/// [`crate::limits::MAX_STRING`] bytes).
+pub fn rule_hash(rule: &Rule) -> Result<Hash, cbor::CborError> {
+    let body = RuleHashV1::from(rule);
+    let bytes = cbor::to_vec(&(RuleHashV1::TYPE, RuleHashV1::VERSION, &body))?;
+    Ok(Hash::of(&bytes))
+}
+
 /// A blocked hostname pattern.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1056,6 +1357,24 @@ pub struct BandwidthLimit {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Prompt {
+    pub id: AskId,
+    pub pid: u32,
+    pub comm: RawStr,
+    pub exe: RawStr,
+    pub user: RawStr,
+    pub dests: Vec<Dest>,
+    /// Age of the question in milliseconds.
+    pub since: u64,
+    /// Index of the selected destination.
+    pub selected: u64,
+    pub scope: Scope,
+}
+
+/// A question of [`SnapshotV1`] and [`SnapshotV2`]: its id is only the
+/// counter.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromptV1 {
     pub id: u64,
     pub pid: u32,
     pub comm: RawStr,
@@ -1067,6 +1386,23 @@ pub struct Prompt {
     /// Index of the selected destination.
     pub selected: u64,
     pub scope: Scope,
+}
+
+/// Boot nonce 0: see [`AskId`].
+impl From<PromptV1> for Prompt {
+    fn from(p: PromptV1) -> Self {
+        Prompt {
+            id: AskId { boot: 0, n: p.id },
+            pid: p.pid,
+            comm: p.comm,
+            exe: p.exe,
+            user: p.user,
+            dests: p.dests,
+            since: p.since,
+            selected: p.selected,
+            scope: p.scope,
+        }
+    }
 }
 
 /// One remote end of a question.
@@ -1115,7 +1451,9 @@ pub struct Device {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::golden::{Json, decodes, encodes, every_version_has_a_file};
+    use crate::golden::{
+        Cbor, Json, decodes, decodes_or_refused, encodes, every_version_has_a_file, fixed_file,
+    };
     use crate::version::ToCurrent;
 
     fn hellos() -> Vec<HelloV1> {
@@ -1308,10 +1646,10 @@ mod tests {
         all
     }
 
-    /// The samples of the current version: those of version 1, with the
-    /// second `AddRules` from learning mode. The match has no wildcard arm:
-    /// a new source does not compile until it has a sample here.
-    fn requests() -> Vec<RequestV2> {
+    /// The samples of version 2: those of version 1, with the second
+    /// `AddRules` from learning mode. The match has no wildcard arm: a new
+    /// source does not compile until it has a sample here.
+    fn requests_v2() -> Vec<RequestV2> {
         let mut all = requests_v1();
         let learn = all
             .iter_mut()
@@ -1325,6 +1663,79 @@ mod tests {
         for s in [RuleSource::Local, RuleSource::Learn] {
             match s {
                 RuleSource::Local | RuleSource::Learn => {}
+            }
+        }
+        all
+    }
+
+    /// What the samples of version 1 or 2 become in version 3: answers
+    /// and rule changes are refused, the rest stays.
+    fn upcast_requests(old: Vec<RequestV2>) -> Vec<Result<RequestV3, Refused>> {
+        old.into_iter()
+            .map(|r| match r {
+                RequestV2::RemoveRule(_) => Err(Refused(UNBOUND_REMOVE)),
+                RequestV2::SetRuleTimer { .. } => Err(Refused(UNBOUND_TIMER)),
+                RequestV2::Answer { .. } => Err(Refused(UNBOUND_ANSWER)),
+                other => Ok(other.upcast().unwrap()),
+            })
+            .collect()
+    }
+
+    /// The samples of the current version: those of version 2, with each
+    /// answer bound to its question and program and each rule change to a
+    /// rule hash. The match has no wildcard arm: a new request does not
+    /// compile until it has a sample here.
+    fn requests() -> Vec<RequestV3> {
+        let mut hashes = [Hash([0xab; 32]), Hash([u8::MAX; 32]), Hash::ZERO].into_iter();
+        let mut boots = [7, u64::MAX, 1].into_iter();
+        let all: Vec<RequestV3> = requests_v2()
+            .into_iter()
+            .map(|r| match r {
+                RequestV2::RemoveRule(id) => RequestV3::RemoveRule {
+                    id,
+                    hash: hashes.next().unwrap(),
+                },
+                RequestV2::SetRuleTimer { id, secs } => RequestV3::SetRuleTimer {
+                    id,
+                    hash: hashes.next().unwrap(),
+                    secs,
+                },
+                RequestV2::Answer {
+                    question,
+                    dest,
+                    scope,
+                    answer,
+                } => RequestV3::Answer {
+                    question: AskId {
+                        boot: boots.next().unwrap(),
+                        n: question,
+                    },
+                    exe: "/usr/bin/curl".into(),
+                    dest,
+                    scope,
+                    answer,
+                },
+                other => other.upcast().unwrap(),
+            })
+            .collect();
+        for r in &all {
+            match r {
+                RequestV3::ToggleBlock(_)
+                | RequestV3::RemoveRule { .. }
+                | RequestV3::SetRuleTimer { .. }
+                | RequestV3::BlockHost { .. }
+                | RequestV3::RemoveHost(_)
+                | RequestV3::ReloadBlocklists
+                | RequestV3::LoadProfile(_)
+                | RequestV3::SaveRules
+                | RequestV3::Answer { .. }
+                | RequestV3::StartCapture(_)
+                | RequestV3::StopCapture
+                | RequestV3::ScanDevices
+                | RequestV3::WakeDevice(_)
+                | RequestV3::CheckPorts(_)
+                | RequestV3::SetLimit { .. }
+                | RequestV3::AddRules { .. } => {}
             }
         }
         all
@@ -1480,7 +1891,7 @@ mod tests {
                 }],
                 profiles_dir: "/etc/sockowl/profiles".into(),
             },
-            questions: vec![Prompt {
+            questions: vec![PromptV1 {
                 id: u64::MAX,
                 pid: u32::MAX,
                 comm: "curl".into(),
@@ -1579,10 +1990,10 @@ mod tests {
         vec![full, empty]
     }
 
-    /// The samples of the current version: those of version 1, with one
-    /// rule of each origin. The match has no wildcard arm: a new origin
-    /// does not compile until it has a sample here.
-    fn snapshots() -> Vec<SnapshotV2> {
+    /// The samples of version 2: those of version 1, with one rule of each
+    /// origin. The match has no wildcard arm: a new origin does not compile
+    /// until it has a sample here.
+    fn snapshots_v2() -> Vec<SnapshotV2> {
         let mut all = snapshots_v1();
         let origins = [
             Origin::Local {
@@ -1622,44 +2033,80 @@ mod tests {
         all
     }
 
+    /// A snapshot of version 1 or 2 as version 3, with questions of boot
+    /// nonce `boot`.
+    fn with_boot(s: SnapshotV2, boot: u64) -> SnapshotV3 {
+        SnapshotV3 {
+            collector: s.collector,
+            names: s.names,
+            rules: s.rules,
+            questions: s
+                .questions
+                .into_iter()
+                .map(|p| Prompt {
+                    id: AskId { boot, n: p.id },
+                    pid: p.pid,
+                    comm: p.comm,
+                    exe: p.exe,
+                    user: p.user,
+                    dests: p.dests,
+                    since: p.since,
+                    selected: p.selected,
+                    scope: p.scope,
+                })
+                .collect(),
+            capture: s.capture,
+            devices: s.devices,
+        }
+    }
+
+    /// The samples of the current version: those of version 2, with a
+    /// boot nonce in the question id.
+    fn snapshots() -> Vec<SnapshotV3> {
+        snapshots_v2()
+            .into_iter()
+            .map(|s| with_boot(s, u64::MAX))
+            .collect()
+    }
+
     /// One line of each kind, in the order of the golden file. The match
     /// has no wildcard arm: a new kind does not compile until it has a
     /// sample here.
-    fn to_clients() -> Vec<ToClientV2> {
+    fn to_clients() -> Vec<ToClientV3> {
         to_clients_with(snapshots().remove(0))
     }
 
     /// The lines of [`to_clients`] with this snapshot.
-    fn to_clients_with(snapshot: SnapshotV2) -> Vec<ToClientV2> {
+    fn to_clients_with(snapshot: SnapshotV3) -> Vec<ToClientV3> {
         let all = vec![
-            ToClientV2::Hello(DaemonHello {
+            ToClientV3::Hello(DaemonHello {
                 version: u32::MAX,
                 interval_ms: u64::MAX,
                 warnings: vec!["rules file: line 3".into()],
             }),
-            ToClientV2::Error("protocol 14 not supported".into()),
-            ToClientV2::Snapshot(Box::new(snapshot)),
-            ToClientV2::Packets(vec![RawPacket {
+            ToClientV3::Error("protocol 14 not supported".into()),
+            ToClientV3::Snapshot(Box::new(snapshot)),
+            ToClientV3::Packets(vec![RawPacket {
                 time: SystemTime::UNIX_EPOCH + std::time::Duration::new(1_700_000_000, 999_999_999),
                 ifindex: u32::MAX,
                 egress: true,
                 orig_len: u32::MAX,
                 data: Bytes(vec![0, 1, 2, 0xfe, 0xff]),
             }]),
-            ToClientV2::Reply(Reply {
+            ToClientV3::Reply(Reply {
                 req: requests().pop().unwrap(),
                 msg: "added 2 rules".into(),
             }),
-            ToClientV2::Status("capture stopped".into()),
-            ToClientV2::Listener(NewListener {
+            ToClientV3::Status("capture stopped".into()),
+            ToClientV3::Listener(NewListener {
                 proto: 6,
                 addr: "[2001:db8::1]:65535".parse().unwrap(),
                 pid: u32::MAX,
                 comm: "python3".into(),
                 exe: "/usr/bin/python3.14".into(),
             }),
-            ToClientV2::Alert("curl sends 12.5 MB/s".into()),
-            ToClientV2::Dns(vec![DnsEntry {
+            ToClientV3::Alert("curl sends 12.5 MB/s".into()),
+            ToClientV3::Dns(vec![DnsEntry {
                 time: u64::MAX,
                 program: "firefox".into(),
                 pid: Some(u32::MAX),
@@ -1670,22 +2117,22 @@ mod tests {
                 answers: vec!["2001:db8::1".into(), "cdn.example.net".into()],
                 blocked: true,
             }]),
-            ToClientV2::Log(vec![log_events().remove(0)]),
-            ToClientV2::Usage(usages().remove(0)),
+            ToClientV3::Log(vec![log_events().remove(0)]),
+            ToClientV3::Usage(usages().remove(0)),
         ];
         for m in &all {
             match m {
-                ToClientV2::Hello(_)
-                | ToClientV2::Error(_)
-                | ToClientV2::Snapshot(_)
-                | ToClientV2::Packets(_)
-                | ToClientV2::Reply(_)
-                | ToClientV2::Status(_)
-                | ToClientV2::Listener(_)
-                | ToClientV2::Alert(_)
-                | ToClientV2::Dns(_)
-                | ToClientV2::Log(_)
-                | ToClientV2::Usage(_) => {}
+                ToClientV3::Hello(_)
+                | ToClientV3::Error(_)
+                | ToClientV3::Snapshot(_)
+                | ToClientV3::Packets(_)
+                | ToClientV3::Reply(_)
+                | ToClientV3::Status(_)
+                | ToClientV3::Listener(_)
+                | ToClientV3::Alert(_)
+                | ToClientV3::Dns(_)
+                | ToClientV3::Log(_)
+                | ToClientV3::Usage(_) => {}
             }
         }
         all
@@ -1786,9 +2233,9 @@ mod tests {
     #[test]
     fn every_local_version_has_a_file() {
         every_version_has_a_file::<Json>(HelloV1::TYPE, HelloV1::VERSION).unwrap();
-        every_version_has_a_file::<Json>(RequestV2::TYPE, RequestV2::VERSION).unwrap();
-        every_version_has_a_file::<Json>(SnapshotV2::TYPE, SnapshotV2::VERSION).unwrap();
-        every_version_has_a_file::<Json>(ToClientV2::TYPE, ToClientV2::VERSION).unwrap();
+        every_version_has_a_file::<Json>(RequestV3::TYPE, RequestV3::VERSION).unwrap();
+        every_version_has_a_file::<Json>(SnapshotV3::TYPE, SnapshotV3::VERSION).unwrap();
+        every_version_has_a_file::<Json>(ToClientV3::TYPE, ToClientV3::VERSION).unwrap();
         every_version_has_a_file::<Json>(LogEventV1::TYPE, LogEventV1::VERSION).unwrap();
         every_version_has_a_file::<Json>(UsageV1::TYPE, UsageV1::VERSION).unwrap();
     }
@@ -1796,12 +2243,18 @@ mod tests {
     #[test]
     fn local_files_decode() {
         decodes::<Json, HelloV1, _>(&hellos()).unwrap();
-        decodes::<Json, RequestV1, _>(&requests_v1()).unwrap();
-        decodes::<Json, RequestV2, _>(&requests()).unwrap();
-        decodes::<Json, SnapshotV1, _>(&snapshots_v1()).unwrap();
-        decodes::<Json, SnapshotV2, _>(&snapshots()).unwrap();
-        decodes::<Json, ToClientV1, _>(&to_clients_with(snapshots_v1().remove(0))).unwrap();
-        decodes::<Json, ToClientV2, _>(&to_clients()).unwrap();
+        decodes_or_refused::<Json, RequestV1, _>(&upcast_requests(requests_v1())).unwrap();
+        decodes_or_refused::<Json, RequestV2, _>(&upcast_requests(requests_v2())).unwrap();
+        decodes::<Json, RequestV3, _>(&requests()).unwrap();
+        let old = |s: Vec<SnapshotV2>| s.into_iter().map(|s| with_boot(s, 0)).collect::<Vec<_>>();
+        decodes::<Json, SnapshotV1, _>(&old(snapshots_v1())).unwrap();
+        decodes::<Json, SnapshotV2, _>(&old(snapshots_v2())).unwrap();
+        decodes::<Json, SnapshotV3, _>(&snapshots()).unwrap();
+        decodes::<Json, ToClientV1, _>(&to_clients_with(with_boot(snapshots_v1().remove(0), 0)))
+            .unwrap();
+        decodes::<Json, ToClientV2, _>(&to_clients_with(with_boot(snapshots_v2().remove(0), 0)))
+            .unwrap();
+        decodes::<Json, ToClientV3, _>(&to_clients()).unwrap();
         decodes::<Json, LogEventV1, _>(&log_events()).unwrap();
         decodes::<Json, UsageV1, _>(&usages()).unwrap();
     }
@@ -1829,10 +2282,10 @@ mod tests {
 
     #[test]
     fn a_hello_without_light_is_a_full_client() {
-        let line: ToDaemonV2 = serde_json::from_str(r#"{"Hello":{"version":14}}"#).unwrap();
+        let line: ToDaemonV3 = serde_json::from_str(r#"{"Hello":{"version":14}}"#).unwrap();
         assert_eq!(
             line,
-            ToDaemonV2::Hello(HelloV1 {
+            ToDaemonV3::Hello(HelloV1 {
                 version: 14,
                 light: false
             })
@@ -1841,12 +2294,12 @@ mod tests {
 
     #[test]
     fn lines_wrap_hello_and_request() {
-        let hello = ToDaemonV2::Hello(hellos().remove(0));
+        let hello = ToDaemonV3::Hello(hellos().remove(0));
         assert_eq!(
             serde_json::to_string(&hello).unwrap(),
             r#"{"Hello":{"version":14,"light":false}}"#
         );
-        let save = ToDaemonV2::Request(RequestV2::SaveRules);
+        let save = ToDaemonV3::Request(RequestV3::SaveRules);
         assert_eq!(
             serde_json::to_string(&save).unwrap(),
             r#"{"Request":"SaveRules"}"#
@@ -1856,10 +2309,10 @@ mod tests {
     #[test]
     fn a_hello_with_unknown_fields_still_gives_the_version() {
         let line = r#"{"Hello":{"version":15,"light":false,"host":"x"}}"#;
-        let msg: ToDaemonV2 = serde_json::from_str(line).unwrap();
+        let msg: ToDaemonV3 = serde_json::from_str(line).unwrap();
         assert_eq!(
             msg,
-            ToDaemonV2::Hello(HelloV1 {
+            ToDaemonV3::Hello(HelloV1 {
                 version: 15,
                 light: false
             })
@@ -1869,14 +2322,16 @@ mod tests {
     #[test]
     fn unknown_fields_are_refused() {
         for line in [
-            r#"{"Request":{"SetRuleTimer":{"id":1,"secs":null,"x":1}}}"#,
-            r#"{"Request":{"Answer":{"question":3,"dest":{"remote":"192.0.2.1","port":443,"proto":6,"x":1},"scope":"Port","answer":{"Once":{"allow":true}}}}}"#,
-            r#"{"Request":{"Answer":{"question":3,"dest":{"remote":"192.0.2.1","port":443,"proto":6},"scope":"Port","answer":{"Once":{"allow":true,"x":1}}}}}"#,
+            r#"{"Request":{"SetRuleTimer":{"id":1,"hash":"0000000000000000000000000000000000000000000000000000000000000000","secs":null,"x":1}}}"#,
+            r#"{"Request":{"RemoveRule":{"id":1,"hash":"0000000000000000000000000000000000000000000000000000000000000000","x":1}}}"#,
+            r#"{"Request":{"Answer":{"question":{"boot":1,"n":3},"exe":"/a","dest":{"remote":"192.0.2.1","port":443,"proto":6,"x":1},"scope":"Port","answer":{"Once":{"allow":true}}}}}"#,
+            r#"{"Request":{"Answer":{"question":{"boot":1,"n":3},"exe":"/a","dest":{"remote":"192.0.2.1","port":443,"proto":6},"scope":"Port","answer":{"Once":{"allow":true,"x":1}}}}}"#,
+            r#"{"Request":{"Answer":{"question":{"boot":1,"n":3,"x":1},"exe":"/a","dest":{"remote":"192.0.2.1","port":443,"proto":6},"scope":"Port","answer":{"Once":{"allow":true}}}}}"#,
             r#"{"Request":{"StartCapture":{"Interface":{"index":2,"name":"eth0","x":1}}}}"#,
             r#"{"Request":{"AddRules":{"action":"Deny","rules":[[{"dir":"Out","x":1},"c"]],"time":"Hour","place":"Top"}}}"#,
         ] {
             assert!(
-                serde_json::from_str::<ToDaemonV2>(line).is_err(),
+                serde_json::from_str::<ToDaemonV3>(line).is_err(),
                 "accepted {line}"
             );
         }
@@ -1888,9 +2343,9 @@ mod tests {
             r#"{"Hello":{"version":16,"interval_ms":500,"warnings":[],"host":"x"}}"#,
             r#"{"Hello":{"version":16}}"#,
         ] {
-            let msg: ToClientV2 = serde_json::from_str(line).unwrap();
+            let msg: ToClientV3 = serde_json::from_str(line).unwrap();
             assert!(
-                matches!(msg, ToClientV2::Hello(h) if h.version == 16),
+                matches!(msg, ToClientV3::Hello(h) if h.version == 16),
                 "{line}"
             );
         }
@@ -1909,7 +2364,7 @@ mod tests {
             r#"{"Usage":{"today":"2026-12-26","days":[{"day":"2026-12-26","programs":[{"name":"a","up":1,"down":2,"x":1}],"dests":[]}]}}"#,
         ] {
             assert!(
-                serde_json::from_str::<ToClientV2>(line).is_err(),
+                serde_json::from_str::<ToClientV3>(line).is_err(),
                 "accepted {line}"
             );
         }
@@ -1920,7 +2375,7 @@ mod tests {
         let line =
             std::fs::read_to_string(crate::golden::path::<Json>(SnapshotV1::TYPE, 1)).unwrap();
         let old: SnapshotV1 = serde_json::from_str(line.lines().next().unwrap()).unwrap();
-        let rules = old.to_current().rules.rules;
+        let rules = old.to_current().unwrap().rules.rules;
         assert_eq!(rules.len(), 1);
         assert_eq!(
             rules[0].origin,
@@ -1936,11 +2391,11 @@ mod tests {
         let old: RequestV1 = serde_json::from_str(v1).unwrap();
         assert!(matches!(
             old.to_current(),
-            RequestV2::AddRules {
+            Ok(RequestV3::AddRules {
                 place: Place::Bottom,
                 source: RuleSource::Local,
                 ..
-            }
+            })
         ));
         assert!(
             serde_json::from_str::<RequestV2>(v1).is_err(),
@@ -1997,10 +2452,170 @@ mod tests {
             r#"{"Usage":{"today":"2026-12-26","days":[{"day":"2026-12-26","programs":[{"name":"a","up":-1,"down":2}],"dests":[]}]}}"#,
         ] {
             assert!(
-                serde_json::from_str::<ToClientV2>(line).is_err(),
+                serde_json::from_str::<ToClientV3>(line).is_err(),
                 "accepted {line}"
             );
         }
+    }
+
+    /// Design 1b: an answer or a rule change without its binding is
+    /// refused when an old line is upcast. Other old requests still work.
+    #[test]
+    fn old_answers_and_rule_changes_are_refused() {
+        let v1 = [
+            (r#"{"RemoveRule":1}"#, Some(UNBOUND_REMOVE)),
+            (
+                r#"{"SetRuleTimer":{"id":1,"secs":60}}"#,
+                Some(UNBOUND_TIMER),
+            ),
+            (
+                r#"{"Answer":{"question":3,"dest":{"remote":"192.0.2.1","port":443,"proto":6},"scope":"Port","answer":{"Once":{"allow":true}}}}"#,
+                Some(UNBOUND_ANSWER),
+            ),
+            (r#""SaveRules""#, None),
+            (r#"{"RemoveHost":2}"#, None),
+        ];
+        for (line, refused) in v1 {
+            let old: RequestV1 = serde_json::from_str(line).unwrap();
+            assert_eq!(old.to_current().err(), refused.map(Refused), "v1 {line}");
+            let old: RequestV2 = serde_json::from_str(line).unwrap();
+            assert_eq!(old.to_current().err(), refused.map(Refused), "v2 {line}");
+            if refused.is_some() {
+                assert!(
+                    serde_json::from_str::<RequestV3>(line).is_err(),
+                    "version 3 does not read {line}"
+                );
+            }
+        }
+        // A reply to an old answer is refused with it.
+        let reply = format!(r#"{{"Reply":{{"req":{},"msg":"m"}}}}"#, v1[2].0);
+        let old: ToClientV2 = serde_json::from_str(&reply).unwrap();
+        assert_eq!(old.to_current().err(), Some(Refused(UNBOUND_ANSWER)));
+    }
+
+    #[test]
+    fn an_old_question_gets_boot_nonce_zero() {
+        let line =
+            std::fs::read_to_string(crate::golden::path::<Json>(SnapshotV2::TYPE, 2)).unwrap();
+        let old: SnapshotV2 = serde_json::from_str(line.lines().next().unwrap()).unwrap();
+        let q = &old.to_current().unwrap().questions[0];
+        assert_eq!(
+            q.id,
+            AskId {
+                boot: 0,
+                n: u64::MAX
+            }
+        );
+    }
+
+    /// A hash goes as lowercase hex in JSON, and only so.
+    #[test]
+    fn rule_hashes_are_hex_on_the_socket() {
+        let r = RequestV3::RemoveRule {
+            id: 1,
+            hash: Hash([0xab; 32]),
+        };
+        let json = serde_json::to_string(&r).unwrap();
+        assert_eq!(
+            json,
+            format!(
+                r#"{{"RemoveRule":{{"id":1,"hash":"{}"}}}}"#,
+                "ab".repeat(32)
+            )
+        );
+        assert_eq!(serde_json::from_str::<RequestV3>(&json).unwrap(), r);
+        for bad in [
+            "AB".repeat(32),
+            "ab".repeat(31),
+            "ab".repeat(33),
+            "zz".repeat(32),
+        ] {
+            let line = format!(r#"{{"RemoveRule":{{"id":1,"hash":"{bad}"}}}}"#);
+            assert!(serde_json::from_str::<RequestV3>(&line).is_err(), "{line}");
+        }
+    }
+
+    /// The rules of the hash samples: one of each origin, and one that
+    /// sets nothing.
+    fn hash_rules() -> Vec<Rule> {
+        let mut all = snapshots().remove(0).rules.rules;
+        all.push(Rule {
+            id: 0,
+            action: Action::Allow,
+            m: Match {
+                net: None,
+                proto: None,
+                ports: None,
+                exe: None,
+                dir: None,
+            },
+            comment: RawStr::default(),
+            hits: 0,
+            hits_base: 0,
+            temporary: false,
+            until: None,
+            origin: Origin::File,
+        });
+        all
+    }
+
+    /// The hashed encoding and the hashes are known answers: a change of
+    /// either breaks every UI of an older build.
+    #[test]
+    fn rule_hashes_are_known_answers() {
+        let rules = hash_rules();
+        let bodies: Vec<RuleHashV1> = rules.iter().map(RuleHashV1::from).collect();
+        encodes::<Cbor, _>(&bodies).unwrap();
+        every_version_has_a_file::<Cbor>(RuleHashV1::TYPE, RuleHashV1::VERSION).unwrap();
+        decodes::<Cbor, RuleHashV1, _>(&bodies).unwrap();
+        let mut lines = String::new();
+        for r in &rules {
+            lines += &format!("{}\n", rule_hash(r).unwrap());
+        }
+        fixed_file(RuleHashV1::TYPE, "v1.blake3", lines.as_bytes()).unwrap();
+    }
+
+    /// Every field but the hit counters changes the hash.
+    #[test]
+    fn the_rule_hash_covers_every_field_but_the_hits() {
+        let base = hash_rules().remove(0);
+        let h = rule_hash(&base).unwrap();
+        let other = |f: &dyn Fn(&mut Rule)| {
+            let mut r = base.clone();
+            f(&mut r);
+            rule_hash(&r).unwrap()
+        };
+        let changes: [&dyn Fn(&mut Rule); 13] = [
+            &|r| r.id -= 1,
+            &|r| r.action = Action::Allow,
+            &|r| r.m.net = Some(("192.0.2.2".parse().unwrap(), 32)),
+            &|r| r.m.net = None,
+            &|r| r.m.proto = Some(17),
+            &|r| r.m.ports = Some((1, 2)),
+            &|r| r.m.exe = Some("/usr/bin/wget".into()),
+            &|r| r.m.dir = Some(Dir::In),
+            &|r| r.comment = "other".into(),
+            &|r| r.temporary = false,
+            &|r| r.until = None,
+            &|r| {
+                r.origin = Origin::Ask {
+                    user: RawStr::default(),
+                }
+            },
+            &|r| {
+                r.origin = Origin::Local {
+                    user: "alice".into(),
+                }
+            },
+        ];
+        let mut seen = vec![h];
+        for (i, f) in changes.iter().enumerate() {
+            let changed = other(*f);
+            assert!(!seen.contains(&changed), "change {i} gives a known hash");
+            seen.push(changed);
+        }
+        assert_eq!(other(&|r| r.hits = 0), h, "hits change with traffic");
+        assert_eq!(other(&|r| r.hits_base = 0), h);
     }
 
     #[test]

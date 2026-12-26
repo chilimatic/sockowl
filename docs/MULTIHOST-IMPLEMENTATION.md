@@ -461,6 +461,46 @@ network code. They ship together as release 2.
   point); `proto::VERSION` 17.
 - Risks: the notifier answers asks too. Update and test it in the same
   step.
+- As built: S08 had already used request v2 and `proto::VERSION` 17, so
+  this step is `sockowl/local/request` v3 and `proto::VERSION` 18.
+  - Ask id: `AskId { boot, n }` (two `u64`). `boot` is drawn at each
+    start of the monitor with `getrandom` (the same crate as in
+    `sockowl-fleet`), also in local mode, and is never 0; `n` counts the
+    questions of the run from 1. An answer whose id has another nonce is
+    refused with "question of an earlier run".
+  - `Answer` carries `question: AskId`, `exe` (the program path the UI
+    showed) and `dest` (address, port, protocol). The monitor answers only
+    if the question is open, its program is `exe` (raw, or in the shown
+    form a UI over the socket has) and `dest` is one of its destinations;
+    otherwise it refuses with a message and does nothing.
+  - Rule hash: `sockowl_proto::local::rule_hash`, the BLAKE3 `Hash` of the
+    deterministic CBOR (S04) of `["sockowl/local/rule-hash", 1,
+    RuleHashV1]`. `RuleHashV1` holds `id`, `action`, `m`, `comment`,
+    `temporary`, `until` and `origin`: everything that says what the rule
+    is and does. The hit counters (`hits`, `hits_base`) are left out: they
+    grow with the traffic, so a hash with them would refuse almost every
+    removal of a busy rule. `RemoveRule { id, hash }` and
+    `SetRuleTimer { id, hash, secs }` act only if the rule with `id` has
+    that hash. The UI computes it from the rule of its snapshot
+    (`Rule::hash`, on the wire form), the daemon from its own rule.
+    Golden: `rule-hash/v1.cborhex` (the hashed structs) and
+    `rule-hash/v1.blake3` (the hashes). In JSON a `Hash` is 64 lowercase
+    hex digits; in CBOR it stays a byte string.
+  - Versions: `request` v3, `snapshot` v3 (questions with `AskId`) and
+    `to-client` v3 (its snapshot and its reply's request). `Upcast` and
+    `ToCurrent` now return `Result<_, Refused>`. The upcaster from request
+    v2 (and so from v1) refuses `Answer`, `RemoveRule` and `SetRuleTimer`:
+    no value can stand in for the missing binding. The other requests
+    upcast as before. A `to-client` v2 reply to such a request is refused
+    with it. A question of snapshot v1 or v2 upcasts with boot nonce 0,
+    which no daemon uses, so an answer to it is always refused. The line
+    type is now `ToDaemonV3`. The v1 and v2 golden files are unchanged.
+  - The notifier sends the id, program and destination of the question
+    it shows; a test feeds its answer to the monitor and checks that the
+    monitor applies it.
+  Release note: UI, notifier and `sockowld` must all be of protocol 18;
+  an older UI or notifier cannot connect, so it cannot answer questions
+  or remove rules.
 
 ### S10 – Fleet guard entries, `DIR_OUT` only
 

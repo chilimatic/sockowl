@@ -618,7 +618,7 @@ fn read_request(r: &mut BufReader<UnixStream>) -> anyhow::Result<Option<ToDaemon
     if buf.last() != Some(&b'\n') {
         bail!("line too long or cut off");
     }
-    let msg: sockowl_proto::local::ToDaemonV2 = serde_json::from_slice(&buf).context("malformed line")?;
+    let msg: sockowl_proto::local::ToDaemonV3 = serde_json::from_slice(&buf).context("malformed line")?;
     Ok(Some(msg.into()))
 }
 

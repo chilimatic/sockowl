@@ -26,7 +26,7 @@ use clap::Parser;
 
 use crate::{
     app::Answer,
-    ask::{Prompt, Scope},
+    ask::{AskId, Prompt, Scope},
     proto::{self, DestId, Request, ToClient},
     remote::Remote,
     rules::{RuleTime, proto_name},
@@ -106,8 +106,8 @@ struct Shown {
 
 /// Serves one connection to sockowld. Returns when it ends.
 fn serve(mut remote: Remote, questions: Vec<Prompt>, listeners: bool, alerts: bool) -> anyhow::Error {
-    let (tx, clicks) = mpsc::channel::<(u64, String)>();
-    let mut shown: HashMap<u64, Shown> = HashMap::new();
+    let (tx, clicks) = mpsc::channel::<(AskId, String)>();
+    let mut shown: HashMap<AskId, Shown> = HashMap::new();
     let mut questions = questions;
     loop {
         update(&mut shown, &questions, &tx);
@@ -151,7 +151,7 @@ fn serve(mut remote: Remote, questions: Vec<Prompt>, listeners: bool, alerts: bo
 
 /// Shows the new questions, and closes the notifications of questions that
 /// are gone.
-fn update(shown: &mut HashMap<u64, Shown>, questions: &[Prompt], tx: &Sender<(u64, String)>) {
+fn update(shown: &mut HashMap<AskId, Shown>, questions: &[Prompt], tx: &Sender<(AskId, String)>) {
     for q in questions {
         shown.entry(q.id).or_insert_with(|| show(q, tx.clone()));
     }
@@ -164,7 +164,7 @@ fn update(shown: &mut HashMap<u64, Shown>, questions: &[Prompt], tx: &Sender<(u6
     });
 }
 
-fn close_all(shown: &mut HashMap<u64, Shown>) {
+fn close_all(shown: &mut HashMap<AskId, Shown>) {
     for (_, s) in shown.drain() {
         close(&s);
     }
@@ -184,7 +184,7 @@ fn close(s: &Shown) {
 }
 
 /// Shows question `q` in a thread. A click comes back on `tx`.
-fn show(q: &Prompt, tx: Sender<(u64, String)>) -> Shown {
+fn show(q: &Prompt, tx: Sender<(AskId, String)>) -> Shown {
     let id = Arc::new(Mutex::new(None));
     let qid = q.id;
     let mut cmd = Command::new("notify-send");
@@ -213,7 +213,7 @@ fn show(q: &Prompt, tx: Sender<(u64, String)>) -> Shown {
 }
 
 /// Sends the answers for the clicked buttons.
-fn handle_clicks(remote: &mut Remote, clicks: &Receiver<(u64, String)>, questions: &[Prompt]) -> anyhow::Result<()> {
+fn handle_clicks(remote: &mut Remote, clicks: &Receiver<(AskId, String)>, questions: &[Prompt]) -> anyhow::Result<()> {
     while let Ok((qid, action)) = clicks.try_recv() {
         let Some(q) = questions.iter().find(|q| q.id == qid) else { continue };
         for req in requests(q, &action) {
@@ -237,7 +237,9 @@ pub(crate) fn requests(q: &Prompt, action: &str) -> Vec<Request> {
     };
     let Some(d) = q.selected_dest() else { return Vec::new() };
     let scope = if q.exe.is_empty() { Scope::Destination } else { Scope::Program };
-    let mut out = vec![Request::Answer { question: q.id, dest: DestId::from(d), scope, answer }];
+    // The id, program and destination bind the answer to this question:
+    // sockowld refuses it if they do not match an open question.
+    let mut out = vec![Request::Answer { question: q.id, exe: q.exe.clone(), dest: DestId::from(d), scope, answer }];
     if save {
         out.push(Request::SaveRules);
     }
@@ -313,7 +315,7 @@ mod tests {
 
     fn prompt(exe: &str, dests: usize) -> Prompt {
         Prompt {
-            id: 7,
+            id: AskId { boot: 9, n: 7 },
             pid: 42,
             comm: "curl".into(),
             exe: exe.into(),
@@ -339,12 +341,24 @@ mod tests {
         let dest = DestId::from(&q.dests[0]);
         assert_eq!(
             requests(&q, "allow"),
-            vec![Request::Answer { question: 7, dest, scope: Scope::Program, answer: Answer::Rule { allow: true, time: RuleTime::Hour } }]
+            vec![Request::Answer {
+                question: AskId { boot: 9, n: 7 },
+                exe: "/usr/bin/curl".into(),
+                dest,
+                scope: Scope::Program,
+                answer: Answer::Rule { allow: true, time: RuleTime::Hour }
+            }]
         );
         assert_eq!(
             requests(&q, "deny-always"),
             vec![
-                Request::Answer { question: 7, dest, scope: Scope::Program, answer: Answer::Rule { allow: false, time: RuleTime::Always } },
+                Request::Answer {
+                    question: AskId { boot: 9, n: 7 },
+                    exe: "/usr/bin/curl".into(),
+                    dest,
+                    scope: Scope::Program,
+                    answer: Answer::Rule { allow: false, time: RuleTime::Always }
+                },
                 Request::SaveRules,
             ]
         );

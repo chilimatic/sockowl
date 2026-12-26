@@ -14,6 +14,8 @@ use std::{
 };
 
 use sockowl_common::ConnKey;
+/// The id of a question: (boot nonce, counter). See the wire type.
+pub use sockowl_proto::local::AskId;
 
 use crate::{
     collector::addr,
@@ -72,8 +74,9 @@ pub struct Dest {
 /// One question: a program wants to connect.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Prompt {
-    /// Names the question in answers. Never reused.
-    pub id: u64,
+    /// Names the question in answers. Never reused, also not after a
+    /// restart: it holds the boot nonce of the monitor.
+    pub id: AskId,
     pub pid: u32,
     pub comm: String,
     /// Empty if the process is unknown (forwarded traffic has no local
@@ -167,10 +170,21 @@ pub enum Added {
 pub struct Asks {
     /// Oldest first; the first is the one shown.
     pub pending: VecDeque<Prompt>,
+    /// The boot nonce in every id: random per start of the monitor.
+    boot: u64,
     next_id: u64,
 }
 
 impl Asks {
+    /// Questions whose ids carry boot nonce `boot`. Use `boot_nonce`.
+    pub fn new(boot: u64) -> Asks {
+        Asks { boot, ..Asks::default() }
+    }
+
+    pub fn boot(&self) -> u64 {
+        self.boot
+    }
+
     /// Adds a connection of process `pid` running `exe`. `info` describes
     /// the process; its dests are ignored. `host` names the remote end.
     pub fn add(&mut self, key: ConnKey, info: Prompt, host: Option<String>) -> Added {
@@ -199,7 +213,8 @@ impl Asks {
         // An unknown process cannot get a program rule: start at port.
         let scope = if info.exe.is_empty() { Scope::Port } else { Scope::Program };
         self.next_id += 1;
-        self.pending.push_back(Prompt { id: self.next_id, dests: vec![new_dest()], selected: 0, scope, ..info });
+        let id = AskId { boot: self.boot, n: self.next_id };
+        self.pending.push_back(Prompt { id, dests: vec![new_dest()], selected: 0, scope, ..info });
         Added::New
     }
 
@@ -209,6 +224,19 @@ impl Asks {
             self.pending.drain(..).partition(|p| now.duration_since(p.since) >= ASK_TIMEOUT);
         self.pending = keep.into();
         old
+    }
+}
+
+/// A random boot nonce, never 0: questions of an older wire version upcast
+/// with nonce 0 and must never match.
+pub fn boot_nonce() -> std::io::Result<u64> {
+    loop {
+        let mut b = [0; 8];
+        getrandom::fill(&mut b).map_err(std::io::Error::other)?;
+        let n = u64::from_ne_bytes(b);
+        if n != 0 {
+            return Ok(n);
+        }
     }
 }
 
@@ -282,7 +310,7 @@ mod tests {
 
     pub fn info(exe: &str, pid: u32, since: Instant) -> Prompt {
         Prompt {
-            id: 0,
+            id: AskId { boot: 0, n: 0 },
             pid,
             comm: "firefox".into(),
             exe: exe.into(),
@@ -310,6 +338,17 @@ mod tests {
         // Unknown exe: only the same pid joins.
         assert_eq!(a.add(key(16, 1, 1), info("", 20, t0), None), Added::New);
         assert_eq!(a.add(key(16, 2, 1), info("", 21, t0), None), Added::New);
+    }
+
+    #[test]
+    fn ids_carry_the_boot_nonce() {
+        let t0 = Instant::now();
+        let mut a = Asks::new(42);
+        a.add(key(14, 1, 443), info("/bin/a", 1, t0), None);
+        a.add(key(14, 1, 443), info("/bin/b", 1, t0), None);
+        let ids: Vec<_> = a.pending.iter().map(|p| p.id).collect();
+        assert_eq!(ids, [AskId { boot: 42, n: 1 }, AskId { boot: 42, n: 2 }]);
+        assert_ne!(boot_nonce().unwrap(), 0);
     }
 
     #[test]

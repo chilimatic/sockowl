@@ -501,6 +501,16 @@ refuse those lines. Before a downgrade, or before you copy a file or
 profile to a host with an older build, remove the `origin` lines, for
 example with `sed -i '/^origin = /d' rules.toml`.
 
+Changed in protocol version 18: an answer to a question names the
+question by an id that `sockowld` draws new at each start, and carries the
+program and the destination it answers. Removing a rule (`d`) and its end
+time (`t`) carry a hash of the rule as the UI shows it. `sockowld` refuses
+an answer to a question of an earlier run or for another program or
+destination, and a rule change when the rule has changed since the UI
+showed it (the UI then shows why; select the rule again and repeat). UI,
+`sockowl-notify` and `sockowld` must all be of this version: an older UI or
+notifier cannot connect, so it cannot answer questions or remove rules.
+
 Options of the daemon: `--socket PATH`,
 `--group NAME` (the group that can connect, default `sockowl`), `--log PATH`
 (the connection log, default `/var/log/sockowl/connections.log`),
@@ -1567,6 +1577,9 @@ buttons:
   a short notification replaces it.
 - If the notification server shows no buttons, answer in the UI.
 - When `sockowld` restarts, the notifier connects again within 5 s.
+  A click on a question from before the restart does nothing: each answer
+  names the question, the program and the destination, and `sockowld`
+  takes it only while that question is open.
 - A program that opens a port other hosts can reach also gets a
   notification (see [New listeners](#new-listeners)). `--no-listeners`
   turns these off.

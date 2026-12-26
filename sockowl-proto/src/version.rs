@@ -11,13 +11,29 @@ pub trait Versioned {
     const VERSION: u16;
 }
 
+/// Why an old version cannot become the next one: the old value lacks
+/// something the new version needs and no default may stand in for it
+/// (for example the binding of an answer to its question).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refused(pub &'static str);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
 /// One step from version N to version N+1 of the same type.
 ///
 /// The function is pure: no I/O, no clock, no random values. Stored bytes
-/// are never rewritten; the upcast happens in memory only.
+/// are never rewritten; the upcast happens in memory only. Most steps
+/// always succeed; a step returns [`Refused`] for an old value that has no
+/// meaning in the new version.
 pub trait Upcast: Versioned {
     type Next: Versioned;
-    fn upcast(self) -> Self::Next;
+    fn upcast(self) -> Result<Self::Next, Refused>;
 }
 
 /// Any version of a type, brought to the current version.
@@ -28,7 +44,7 @@ pub trait Upcast: Versioned {
 /// top, with a `From` for each current struct.
 pub trait ToCurrent {
     type Current;
-    fn to_current(self) -> Self::Current;
+    fn to_current(self) -> Result<Self::Current, Refused>;
 }
 
 /// Implements [`ToCurrent`] for a chain of versions of one type.
@@ -38,7 +54,7 @@ pub trait ToCurrent {
 /// must have the same `TYPE`.
 ///
 /// ```
-/// use sockowl_proto::{versions, Upcast, Versioned, ToCurrent};
+/// use sockowl_proto::{versions, Refused, Upcast, Versioned, ToCurrent};
 ///
 /// struct PingV1 { n: u8 }
 /// struct PingV2 { n: u16 }
@@ -46,11 +62,11 @@ pub trait ToCurrent {
 /// impl Versioned for PingV2 { const TYPE: &'static str = "doc/ping"; const VERSION: u16 = 2; }
 /// impl Upcast for PingV1 {
 ///     type Next = PingV2;
-///     fn upcast(self) -> PingV2 { PingV2 { n: self.n.into() } }
+///     fn upcast(self) -> Result<PingV2, Refused> { Ok(PingV2 { n: self.n.into() }) }
 /// }
 /// versions!(PingV1 => PingV2);
 ///
-/// assert_eq!(PingV1 { n: 7 }.to_current().n, 7);
+/// assert_eq!(PingV1 { n: 7 }.to_current().unwrap().n, 7);
 /// ```
 ///
 /// A chain that does not start at 1 does not compile:
@@ -65,22 +81,22 @@ pub trait ToCurrent {
 /// Nor does a step that skips a version or changes the type name:
 ///
 /// ```compile_fail
-/// use sockowl_proto::{versions, Upcast, Versioned};
+/// use sockowl_proto::{versions, Refused, Upcast, Versioned};
 /// struct PingV1;
 /// struct PongV2;
 /// impl Versioned for PingV1 { const TYPE: &'static str = "doc/ping"; const VERSION: u16 = 1; }
 /// impl Versioned for PongV2 { const TYPE: &'static str = "doc/pong"; const VERSION: u16 = 2; }
-/// impl Upcast for PingV1 { type Next = PongV2; fn upcast(self) -> PongV2 { PongV2 } }
+/// impl Upcast for PingV1 { type Next = PongV2; fn upcast(self) -> Result<PongV2, Refused> { Ok(PongV2) } }
 /// versions!(PingV1 => PongV2);
 /// ```
 ///
 /// ```compile_fail
-/// use sockowl_proto::{versions, Upcast, Versioned};
+/// use sockowl_proto::{versions, Refused, Upcast, Versioned};
 /// struct PingV1;
 /// struct PingV3;
 /// impl Versioned for PingV1 { const TYPE: &'static str = "doc/ping"; const VERSION: u16 = 1; }
 /// impl Versioned for PingV3 { const TYPE: &'static str = "doc/ping"; const VERSION: u16 = 3; }
-/// impl Upcast for PingV1 { type Next = PingV3; fn upcast(self) -> PingV3 { PingV3 } }
+/// impl Upcast for PingV1 { type Next = PingV3; fn upcast(self) -> Result<PingV3, Refused> { Ok(PingV3) } }
 /// versions!(PingV1 => PingV3);
 /// ```
 #[macro_export]
@@ -88,8 +104,8 @@ macro_rules! versions {
     ($current:ty) => {
         impl $crate::version::ToCurrent for $current {
             type Current = $current;
-            fn to_current(self) -> $current {
-                self
+            fn to_current(self) -> Result<$current, $crate::version::Refused> {
+                Ok(self)
             }
         }
         const _: () = $crate::version::check_first(<$current as $crate::version::Versioned>::VERSION);
@@ -101,8 +117,8 @@ macro_rules! versions {
     (@chain $current:ty) => {
         impl $crate::version::ToCurrent for $current {
             type Current = $current;
-            fn to_current(self) -> $current {
-                self
+            fn to_current(self) -> Result<$current, $crate::version::Refused> {
+                Ok(self)
             }
         }
     };
@@ -113,11 +129,12 @@ macro_rules! versions {
             <$next as $crate::version::Versioned>::TYPE,
             <$next as $crate::version::Versioned>::VERSION,
         );
-        const _: fn($old) -> $next = <$old as $crate::version::Upcast>::upcast;
+        const _: fn($old) -> Result<$next, $crate::version::Refused> =
+            <$old as $crate::version::Upcast>::upcast;
         impl $crate::version::ToCurrent for $old {
             type Current = <$next as $crate::version::ToCurrent>::Current;
-            fn to_current(self) -> Self::Current {
-                $crate::version::ToCurrent::to_current($crate::version::Upcast::upcast(self))
+            fn to_current(self) -> Result<Self::Current, $crate::version::Refused> {
+                $crate::version::ToCurrent::to_current($crate::version::Upcast::upcast(self)?)
             }
         }
         $crate::versions!(@chain $next $(=> $rest)*);
@@ -180,14 +197,17 @@ mod tests {
     }
     impl Upcast for AV1 {
         type Next = AV2;
-        fn upcast(self) -> AV2 {
-            AV2(self.0.into())
+        fn upcast(self) -> Result<AV2, Refused> {
+            if self.0 == 0 {
+                return Err(Refused("zero has no version 2"));
+            }
+            Ok(AV2(self.0.into()))
         }
     }
     impl Upcast for AV2 {
         type Next = AV3;
-        fn upcast(self) -> AV3 {
-            AV3(self.0.into(), false)
+        fn upcast(self) -> Result<AV3, Refused> {
+            Ok(AV3(self.0.into(), false))
         }
     }
     crate::versions!(AV1 => AV2 => AV3);
@@ -201,13 +221,23 @@ mod tests {
 
     #[test]
     fn upcasters_chain_to_the_current_version() {
-        let AV3(n, flag) = AV1(200).to_current();
+        let AV3(n, flag) = AV1(200).to_current().unwrap();
         assert_eq!((n, flag), (200, false));
-        let AV3(n, _) = AV2(60_000).to_current();
+        let AV3(n, _) = AV2(60_000).to_current().unwrap();
         assert_eq!(n, 60_000);
-        let AV3(n, flag) = AV3(7, true).to_current();
+        let AV3(n, flag) = AV3(7, true).to_current().unwrap();
         assert_eq!((n, flag), (7, true));
-        let Single = Single.to_current();
+        let Single = Single.to_current().unwrap();
+    }
+
+    #[test]
+    fn a_refused_step_ends_the_chain() {
+        assert_eq!(
+            AV1(0).to_current().err(),
+            Some(Refused("zero has no version 2"))
+        );
+        // A later version of the same value is not affected.
+        assert!(AV2(0).to_current().is_ok());
     }
 
     #[test]

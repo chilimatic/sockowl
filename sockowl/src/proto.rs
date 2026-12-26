@@ -5,11 +5,11 @@
 use std::time::SystemTime;
 
 use sockowl_common::FlowKey;
-use sockowl_proto::local as wire;
+use sockowl_proto::{Hash, local as wire};
 
 use crate::{
     app::Answer,
-    ask::{Dest, Prompt, Scope},
+    ask::{AskId, Dest, Prompt, Scope},
     capture::Target,
     collector::Collector,
     ifaces::Names,
@@ -20,7 +20,7 @@ use crate::{
 /// lines a UI sends and the snapshots it gets are the wire structs of
 /// `sockowl_proto::local`; their golden files fail when one changes
 /// without a new version.
-pub const VERSION: u32 = 17;
+pub const VERSION: u32 = 18;
 
 pub use crate::rules::{Place, RuleSource, RuleTime};
 
@@ -50,7 +50,7 @@ pub fn client_socket(path: &std::path::Path) -> std::path::PathBuf {
 pub const MAX_REQUEST_LINE: u64 = 64 * 1024;
 
 /// One line from a UI to the daemon. The first must be `Hello`. On the
-/// socket it is a `wire::ToDaemonV2`.
+/// socket it is a `wire::ToDaemonV3`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ToDaemon {
     /// `light`: the client reads only questions and messages (the
@@ -61,7 +61,7 @@ pub enum ToDaemon {
 }
 
 /// One line from the monitor to a UI. On the socket it is a
-/// `wire::ToClientV2`.
+/// `wire::ToClientV3`.
 #[derive(Clone)]
 pub enum ToClient {
     /// First line after the client's hello.
@@ -124,14 +124,17 @@ pub fn line<T: serde::Serialize>(msg: &T) -> String {
 /// exe, rule id, question id), never by their position on the screen: the
 /// monitor's data may have changed since the UI drew it.
 ///
-/// On the wire it is a `wire::RequestV2`.
+/// On the wire it is a `wire::RequestV3`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Request {
     /// Block, or remove the block rule if it exists.
     ToggleBlock(BlockTarget),
-    RemoveRule(u32),
-    /// Rule `id` ends `secs` from now; None: it never ends.
-    SetRuleTimer { id: u32, secs: Option<u64> },
+    /// Remove rule `id` if it is still the rule with hash `hash` (see
+    /// `Rule::hash`): the UI's snapshot may be old.
+    RemoveRule { id: u32, hash: Hash },
+    /// Rule `id`, if its hash is `hash`, ends `secs` from now; None: it
+    /// never ends.
+    SetRuleTimer { id: u32, hash: Hash, secs: Option<u64> },
     /// Block a hostname pattern (`name` or `*.domain`).
     BlockHost { pattern: String, comment: String },
     /// Remove a host block or a host block list.
@@ -141,8 +144,10 @@ pub enum Request {
     /// Switch to a rule profile ("default": the rules file).
     LoadProfile(String),
     SaveRules,
-    /// Answer a question for one of its destinations.
-    Answer { question: u64, dest: DestId, scope: Scope, answer: Answer },
+    /// Answer a question for one of its destinations. `exe` is the
+    /// program path the UI showed: the monitor answers only if question
+    /// `question` is still open and asks for this program and `dest`.
+    Answer { question: AskId, exe: String, dest: DestId, scope: Scope, answer: Answer },
     StartCapture(Target),
     StopCapture,
     /// Send ARP requests to every address of the LANs now.
@@ -176,7 +181,7 @@ pub struct DestId {
 }
 
 /// Everything a UI shows, taken after each change. On the wire it is a
-/// `wire::SnapshotV2`.
+/// `wire::SnapshotV3`.
 #[derive(Clone)]
 pub struct Snapshot {
     pub collector: Collector,
@@ -222,38 +227,38 @@ impl From<&Dest> for DestId {
 // types sockowl works with. Both sides have the same fields, so no
 // direction can fail.
 
-impl From<wire::ToDaemonV2> for ToDaemon {
-    fn from(w: wire::ToDaemonV2) -> Self {
+impl From<wire::ToDaemonV3> for ToDaemon {
+    fn from(w: wire::ToDaemonV3) -> Self {
         match w {
-            wire::ToDaemonV2::Hello(h) => ToDaemon::Hello { version: h.version, light: h.light },
-            wire::ToDaemonV2::Request(r) => ToDaemon::Request(r.into()),
+            wire::ToDaemonV3::Hello(h) => ToDaemon::Hello { version: h.version, light: h.light },
+            wire::ToDaemonV3::Request(r) => ToDaemon::Request(r.into()),
         }
     }
 }
 
-impl From<ToDaemon> for wire::ToDaemonV2 {
+impl From<ToDaemon> for wire::ToDaemonV3 {
     fn from(m: ToDaemon) -> Self {
         match m {
-            ToDaemon::Hello { version, light } => wire::ToDaemonV2::Hello(wire::HelloV1 { version, light }),
-            ToDaemon::Request(r) => wire::ToDaemonV2::Request(r.into()),
+            ToDaemon::Hello { version, light } => wire::ToDaemonV3::Hello(wire::HelloV1 { version, light }),
+            ToDaemon::Request(r) => wire::ToDaemonV3::Request(r.into()),
         }
     }
 }
 
-impl From<wire::RequestV2> for Request {
-    fn from(w: wire::RequestV2) -> Self {
-        use wire::RequestV2 as W;
+impl From<wire::RequestV3> for Request {
+    fn from(w: wire::RequestV3) -> Self {
+        use wire::RequestV3 as W;
         match w {
             W::ToggleBlock(t) => Request::ToggleBlock(t.into()),
-            W::RemoveRule(id) => Request::RemoveRule(id),
-            W::SetRuleTimer { id, secs } => Request::SetRuleTimer { id, secs },
+            W::RemoveRule { id, hash } => Request::RemoveRule { id, hash },
+            W::SetRuleTimer { id, hash, secs } => Request::SetRuleTimer { id, hash, secs },
             W::BlockHost { pattern, comment } => Request::BlockHost { pattern: kept(pattern), comment: kept(comment) },
             W::RemoveHost(id) => Request::RemoveHost(id),
             W::ReloadBlocklists => Request::ReloadBlocklists,
             W::LoadProfile(name) => Request::LoadProfile(kept(name)),
             W::SaveRules => Request::SaveRules,
-            W::Answer { question, dest, scope, answer } => {
-                Request::Answer { question, dest: dest.into(), scope: scope.into(), answer: answer.into() }
+            W::Answer { question, exe, dest, scope, answer } => {
+                Request::Answer { question, exe: kept(exe), dest: dest.into(), scope: scope.into(), answer: answer.into() }
             }
             W::StartCapture(t) => Request::StartCapture(t.into()),
             W::StopCapture => Request::StopCapture,
@@ -272,20 +277,20 @@ impl From<wire::RequestV2> for Request {
     }
 }
 
-impl From<Request> for wire::RequestV2 {
+impl From<Request> for wire::RequestV3 {
     fn from(r: Request) -> Self {
-        use wire::RequestV2 as W;
+        use wire::RequestV3 as W;
         match r {
             Request::ToggleBlock(t) => W::ToggleBlock(t.into()),
-            Request::RemoveRule(id) => W::RemoveRule(id),
-            Request::SetRuleTimer { id, secs } => W::SetRuleTimer { id, secs },
+            Request::RemoveRule { id, hash } => W::RemoveRule { id, hash },
+            Request::SetRuleTimer { id, hash, secs } => W::SetRuleTimer { id, hash, secs },
             Request::BlockHost { pattern, comment } => W::BlockHost { pattern: pattern.into(), comment: comment.into() },
             Request::RemoveHost(id) => W::RemoveHost(id),
             Request::ReloadBlocklists => W::ReloadBlocklists,
             Request::LoadProfile(name) => W::LoadProfile(name.into()),
             Request::SaveRules => W::SaveRules,
-            Request::Answer { question, dest, scope, answer } => {
-                W::Answer { question, dest: dest.into(), scope: scope.into(), answer: answer.into() }
+            Request::Answer { question, exe, dest, scope, answer } => {
+                W::Answer { question, exe: exe.into(), dest: dest.into(), scope: scope.into(), answer: answer.into() }
             }
             Request::StartCapture(t) => W::StartCapture(t.into()),
             Request::StopCapture => W::StopCapture,
@@ -423,9 +428,9 @@ pub(crate) fn kept(r: sockowl_proto::RawStr) -> String {
     String::from_utf8(r.into_bytes()).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
-impl From<&ToClient> for wire::ToClientV2 {
+impl From<&ToClient> for wire::ToClientV3 {
     fn from(m: &ToClient) -> Self {
-        use wire::ToClientV2 as W;
+        use wire::ToClientV3 as W;
         match m {
             ToClient::Hello { version, interval_ms, warnings } => W::Hello(wire::DaemonHello {
                 version: *version,
@@ -450,9 +455,9 @@ impl From<&ToClient> for wire::ToClientV2 {
     }
 }
 
-impl From<wire::ToClientV2> for ToClient {
-    fn from(w: wire::ToClientV2) -> Self {
-        use wire::ToClientV2 as W;
+impl From<wire::ToClientV3> for ToClient {
+    fn from(w: wire::ToClientV3) -> Self {
+        use wire::ToClientV3 as W;
         match w {
             W::Hello(h) => ToClient::Hello { version: h.version, interval_ms: h.interval_ms, warnings: h.warnings.into_iter().map(kept).collect() },
             W::Error(e) => ToClient::Error(kept(e)),
@@ -474,19 +479,19 @@ impl From<wire::ToClientV2> for ToClient {
 /// Written from a reference, like the snapshot inside it.
 impl serde::Serialize for ToClient {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        wire::ToClientV2::from(self).serialize(s)
+        wire::ToClientV3::from(self).serialize(s)
     }
 }
 
 impl<'de> serde::Deserialize<'de> for ToClient {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        wire::ToClientV2::deserialize(d).map(Into::into)
+        wire::ToClientV3::deserialize(d).map(Into::into)
     }
 }
 
-impl From<&Snapshot> for wire::SnapshotV2 {
+impl From<&Snapshot> for wire::SnapshotV3 {
     fn from(s: &Snapshot) -> Self {
-        wire::SnapshotV2 {
+        wire::SnapshotV3 {
             collector: (&s.collector).into(),
             names: (&s.names).into(),
             rules: (&s.rules).into(),
@@ -497,8 +502,8 @@ impl From<&Snapshot> for wire::SnapshotV2 {
     }
 }
 
-impl From<wire::SnapshotV2> for Snapshot {
-    fn from(w: wire::SnapshotV2) -> Self {
+impl From<wire::SnapshotV3> for Snapshot {
+    fn from(w: wire::SnapshotV3) -> Self {
         Snapshot {
             collector: w.collector.into(),
             names: w.names.into(),
@@ -510,17 +515,17 @@ impl From<wire::SnapshotV2> for Snapshot {
     }
 }
 
-/// On the wire a snapshot is a `wire::SnapshotV2`. Written from a
+/// On the wire a snapshot is a `wire::SnapshotV3`. Written from a
 /// reference: a snapshot is large and goes out after each change.
 impl serde::Serialize for Snapshot {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        wire::SnapshotV2::from(self).serialize(s)
+        wire::SnapshotV3::from(self).serialize(s)
     }
 }
 
 impl<'de> serde::Deserialize<'de> for Snapshot {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        wire::SnapshotV2::deserialize(d).map(Into::into)
+        wire::SnapshotV3::deserialize(d).map(Into::into)
     }
 }
 
@@ -598,7 +603,7 @@ mod tests {
     }
 
     /// One request of each kind, in the order of the golden file
-    /// `sockowl/local/request/v1.jsonl`. The match has no wildcard arm: a
+    /// `sockowl/local/request/v3.jsonl`. The match has no wildcard arm: a
     /// new request does not compile until it has a sample here.
     fn samples() -> Vec<Request> {
         let ip: std::net::IpAddr = "192.0.2.1".parse().unwrap();
@@ -617,15 +622,16 @@ mod tests {
         };
         let all = vec![
             Request::ToggleBlock(BlockTarget::Net(ip, 32)),
-            Request::RemoveRule(1),
-            Request::SetRuleTimer { id: 1, secs: Some(60) },
+            Request::RemoveRule { id: 1, hash: Hash([0xab; 32]) },
+            Request::SetRuleTimer { id: 1, hash: Hash([u8::MAX; 32]), secs: Some(60) },
             Request::BlockHost { pattern: "*.example.com".into(), comment: "c".into() },
             Request::RemoveHost(2),
             Request::ReloadBlocklists,
             Request::LoadProfile("work".into()),
             Request::SaveRules,
             Request::Answer {
-                question: 3,
+                question: AskId { boot: 7, n: 3 },
+                exe: "/usr/bin/curl".into(),
                 dest: DestId { remote: ip, port: 443, proto: 6 },
                 scope: Scope::Port,
                 answer: Answer::Rule { allow: true, time: RuleTime::Hour },
@@ -654,15 +660,17 @@ mod tests {
             Request::ToggleBlock(BlockTarget::Exe("/usr/bin/curl".into())),
             Request::ToggleBlock(BlockTarget::Quic("/usr/bin/firefox".into())),
             Request::ToggleBlock(BlockTarget::Net("2001:db8::".parse().unwrap(), 128)),
-            Request::SetRuleTimer { id: u32::MAX, secs: None },
+            Request::SetRuleTimer { id: u32::MAX, hash: Hash::ZERO, secs: None },
             Request::Answer {
-                question: u64::MAX,
+                question: AskId { boot: u64::MAX, n: u64::MAX },
+                exe: "/usr/bin/curl".into(),
                 dest: DestId { remote: "2001:db8::1".parse().unwrap(), port: u16::MAX, proto: 17 },
                 scope: Scope::Program,
                 answer: Answer::Once { allow: false },
             },
             Request::Answer {
-                question: 4,
+                question: AskId { boot: 1, n: 4 },
+                exe: "/usr/bin/curl".into(),
                 dest: DestId { remote: ip, port: 53, proto: 17 },
                 scope: Scope::Destination,
                 answer: Answer::Rule { allow: false, time: RuleTime::Day },
@@ -684,7 +692,7 @@ mod tests {
         for r in &all {
             match r {
                 Request::ToggleBlock(_)
-                | Request::RemoveRule(_)
+                | Request::RemoveRule { .. }
                 | Request::SetRuleTimer { .. }
                 | Request::BlockHost { .. }
                 | Request::RemoveHost(_)
@@ -708,13 +716,13 @@ mod tests {
     /// `ToClient::Reply` carries it with the same bytes.
     #[test]
     fn requests_keep_their_bytes() {
-        let file = golden("request", 2);
+        let file = golden("request", 3);
         let all = samples();
         assert_eq!(all.len(), file.len(), "one sample per line of the golden file");
         for (r, want) in all.into_iter().zip(&file) {
             let reply = ToClient::Reply { req: r.clone(), msg: "m".into() };
             assert_eq!(line(&reply), format!("{{\"Reply\":{{\"req\":{want},\"msg\":\"m\"}}}}\n"), "in a reply");
-            assert_eq!(line(&wire::ToDaemonV2::from(ToDaemon::Request(r))), format!("{{\"Request\":{want}}}\n"));
+            assert_eq!(line(&wire::ToDaemonV3::from(ToDaemon::Request(r))), format!("{{\"Request\":{want}}}\n"));
         }
     }
 
@@ -724,7 +732,7 @@ mod tests {
         let hellos = [ToDaemon::Hello { version: 14, light: false }, ToDaemon::Hello { version: u32::MAX, light: true }];
         assert_eq!(hellos.len(), file.len());
         for (h, want) in hellos.into_iter().zip(&file) {
-            assert_eq!(line(&wire::ToDaemonV2::from(h)), format!("{{\"Hello\":{want}}}\n"));
+            assert_eq!(line(&wire::ToDaemonV3::from(h)), format!("{{\"Hello\":{want}}}\n"));
         }
     }
 
@@ -735,7 +743,7 @@ mod tests {
     #[test]
     fn version_follows_the_wire_types() {
         use sockowl_proto::{ToCurrent, Versioned};
-        // Through the chain: a new version is a new struct (`RequestV2`),
+        // Through the chain: a new version is a new struct (`RequestV3`),
         // so the constant of `RequestV1` never changes.
         let request = <<wire::RequestV1 as ToCurrent>::Current as Versioned>::VERSION;
         let hello = <<wire::HelloV1 as ToCurrent>::Current as Versioned>::VERSION;
@@ -744,14 +752,14 @@ mod tests {
         let log_event = <<wire::LogEventV1 as ToCurrent>::Current as Versioned>::VERSION;
         let usage = <<wire::UsageV1 as ToCurrent>::Current as Versioned>::VERSION;
         let now = (VERSION, request, hello, snapshot, to_client, log_event, usage);
-        assert_eq!(now, (17, 2, 1, 2, 2, 1, 1), "a wire type version changed: raise proto::VERSION, then update this table");
+        assert_eq!(now, (18, 3, 1, 3, 3, 1, 1), "a wire type version changed: raise proto::VERSION, then update this table");
     }
 
     #[test]
     fn golden_requests_convert_both_ways() {
-        for l in golden("request", 2) {
-            let w: wire::RequestV2 = serde_json::from_str(&l).unwrap();
-            let back = wire::RequestV2::from(Request::from(w.clone()));
+        for l in golden("request", 3) {
+            let w: wire::RequestV3 = serde_json::from_str(&l).unwrap();
+            let back = wire::RequestV3::from(Request::from(w.clone()));
             assert_eq!(back, w, "{l}");
             let reply = format!("{{\"Reply\":{{\"req\":{l},\"msg\":\"m\"}}}}");
             let Ok(ToClient::Reply { req, .. }) = serde_json::from_str::<ToClient>(&reply) else { panic!("{reply}") };
@@ -764,14 +772,14 @@ mod tests {
     /// `Instant` on this side) may change.
     #[test]
     fn golden_snapshots_convert_both_ways() {
-        let norm = |mut w: wire::SnapshotV2| {
+        let norm = |mut w: wire::SnapshotV3| {
             w.collector.counted.sort_unstable();
             w.questions.iter_mut().for_each(|q| q.since = 0);
             w
         };
-        for l in golden("snapshot", 2) {
-            let w: wire::SnapshotV2 = serde_json::from_str(&l).unwrap();
-            let back = wire::SnapshotV2::from(&Snapshot::from(w.clone()));
+        for l in golden("snapshot", 3) {
+            let w: wire::SnapshotV3 = serde_json::from_str(&l).unwrap();
+            let back = wire::SnapshotV3::from(&Snapshot::from(w.clone()));
             assert_eq!(norm(back), norm(w), "{l}");
         }
     }
@@ -782,23 +790,23 @@ mod tests {
     /// its time as text (`connlog::Entry`), which ends in the year 9999.
     #[test]
     fn golden_to_client_lines_convert_both_ways() {
-        let norm = |w: wire::ToClientV2| match w {
-            wire::ToClientV2::Snapshot(mut s) => {
+        let norm = |w: wire::ToClientV3| match w {
+            wire::ToClientV3::Snapshot(mut s) => {
                 s.collector.counted.sort_unstable();
                 s.questions.iter_mut().for_each(|q| q.since = 0);
-                wire::ToClientV2::Snapshot(s)
+                wire::ToClientV3::Snapshot(s)
             }
-            wire::ToClientV2::Log(mut l) => {
+            wire::ToClientV3::Log(mut l) => {
                 l.iter_mut().filter(|e| e.time > 253_402_300_799).for_each(|e| e.time = 0);
-                wire::ToClientV2::Log(l)
+                wire::ToClientV3::Log(l)
             }
             other => other,
         };
-        let file = golden("to-client", 2);
+        let file = golden("to-client", 3);
         assert_eq!(file.len(), 11, "one line of each kind");
         for l in file {
-            let w: wire::ToClientV2 = serde_json::from_str(&l).unwrap();
-            let back = wire::ToClientV2::from(&ToClient::from(w.clone()));
+            let w: wire::ToClientV3 = serde_json::from_str(&l).unwrap();
+            let back = wire::ToClientV3::from(&ToClient::from(w.clone()));
             assert_eq!(norm(back), norm(w), "{l}");
         }
     }

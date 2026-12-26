@@ -2009,6 +2009,7 @@ dependencies = [
  "aya-build",
  "clap",
  "crossterm",
+ "getrandom 0.4.4",
  "libc",
  "maxminddb",
  "procfs",

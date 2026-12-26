@@ -558,7 +558,7 @@ fn question() -> Prompt {
     let mut conn3 = ConnKey { family: 4, proto: IPPROTO_TCP, local_port: 49_230, remote_port: 443, ..Default::default() };
     conn3.remote_addr[..4].copy_from_slice(&[151, 101, 128, 223]);
     Prompt {
-        id: 1,
+        id: crate::ask::AskId { boot: 1, n: 1 },
         pid: 7310,
         comm: "python3".into(),
         exe: "/usr/bin/python3.13".into(),

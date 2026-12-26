@@ -506,7 +506,64 @@ fn timed_rules_end() {
     let msg = m.expire_rules(until).unwrap();
     assert!(msg.starts_with("rule ended: deny tcp port 25"), "{msg}");
     assert!(m.rules.rules.is_empty() && m.probe.table.is_empty());
-    assert_eq!(m.request(Request::SetRuleTimer { id, secs: Some(60) }), "no such rule");
+    assert_eq!(m.request(Request::SetRuleTimer { id, hash: sockowl_proto::Hash::ZERO, secs: Some(60) }), "no such rule");
+}
+
+/// Design 1b: a removal or a timer change names the rule by id and hash.
+/// With another hash (the rule changed since the UI showed it) nothing
+/// happens; with the right one it acts.
+#[test]
+fn rule_changes_need_the_rule_hash() {
+    let (mut m, _) = monitor();
+    m.request(Request::ToggleBlock(rules::BlockTarget::Port(sockowl_common::IPPROTO_TCP, 25)));
+    let id = m.rules.rules[0].id;
+    let hash = m.rules.rules[0].hash().unwrap();
+    let wrong = sockowl_proto::Hash([1; 32]);
+    let refused = m.request(Request::RemoveRule { id, hash: wrong });
+    assert!(refused.contains("changed since the UI showed it"), "{refused}");
+    let refused = m.request(Request::SetRuleTimer { id, hash: wrong, secs: Some(60) });
+    assert!(refused.contains("changed since the UI showed it"), "{refused}");
+    assert_eq!((m.rules.rules.len(), m.rules.rules[0].until), (1, None), "nothing changed");
+    // Hits do not change the hash: traffic between snapshot and request
+    // does not refuse it.
+    m.rules.rules[0].hits += 5;
+    let msg = m.request(Request::SetRuleTimer { id, hash, secs: Some(60) });
+    assert!(msg.contains("ends in"), "{msg}");
+    // The end time is part of the rule: the old hash no longer fits.
+    let refused = m.request(Request::RemoveRule { id, hash });
+    assert!(refused.contains("changed since the UI showed it"), "{refused}");
+    let hash = m.rules.rules[0].hash().unwrap();
+    let msg = m.request(Request::RemoveRule { id, hash });
+    assert!(msg.starts_with("removed"), "{msg}");
+    assert!(m.rules.rules.is_empty() && m.probe.table.is_empty());
+}
+
+/// The TUI's d and t in the Rules tab send the hash of the rule in the
+/// client's snapshot, as it came over the socket (JSON), and the monitor
+/// takes it. A stale snapshot gets its request refused.
+#[test]
+fn tui_rule_keys_send_the_hash_of_the_shown_rule() {
+    let (mut m, _) = monitor();
+    m.request(Request::ToggleBlock(rules::BlockTarget::Port(sockowl_common::IPPROTO_TCP, 25)));
+    let id = m.rules.rules[0].id;
+    let mut app = App::default();
+    let over_socket = |m: &Monitor<Fake>| -> Snapshot { serde_json::from_str(&serde_json::to_string(&m.snapshot()).unwrap()).unwrap() };
+    let mut client = Client::new(over_socket(&m), &mut app);
+    app.on_key(crate::app::Key::Char('5'));
+    let Some(req) = client.action(&mut app, Action::CycleRuleTimer) else { panic!("{}", app.status) };
+    let Request::SetRuleTimer { id: rid, hash, secs: Some(_) } = req.clone() else { panic!("{req:?}") };
+    assert_eq!((rid, hash), (id, m.rules.rules[0].hash().unwrap()));
+    assert!(m.request(req).contains("ends in"));
+    // The client still shows the rule without an end time: its removal
+    // is refused.
+    let Some(stale) = client.action(&mut app, Action::RemoveRule) else { panic!("{}", app.status) };
+    assert!(m.request(stale).contains("changed since the UI showed it"));
+    assert_eq!(m.rules.rules.len(), 1);
+    client.apply(over_socket(&m), &mut app);
+    let Some(req) = client.action(&mut app, Action::RemoveRule) else { panic!("{}", app.status) };
+    assert_eq!(req, Request::RemoveRule { id, hash: m.rules.rules[0].hash().unwrap() });
+    assert!(m.request(req).starts_with("removed"));
+    assert!(m.rules.rules.is_empty());
 }
 
 #[test]
@@ -826,11 +883,25 @@ fn ask_answers_once_or_by_rule() {
     // A second UI answering the same destination late changes nothing.
     let q = m.asks.pending[0].id;
     let dest = crate::proto::DestId { remote: crate::ask::remote(&k1), port: 443, proto: k1.proto };
-    let late = Request::Answer { question: q, dest, scope: ask::Scope::Program, answer: Answer::Once { allow: false } };
-    assert_eq!(m.request(late), "destination already answered");
-    let gone = Request::Answer { question: q + 1, dest, scope: ask::Scope::Program, answer: Answer::Once { allow: false } };
-    assert_eq!(m.request(gone), "question already answered or timed out");
+    let exe = m.asks.pending[0].exe.clone();
+    let answer = |question, exe: &str, dest| Request::Answer { question, exe: exe.into(), dest, scope: ask::Scope::Program, answer: Answer::Once { allow: false } };
+    assert_eq!(m.request(answer(q, &exe, dest)), "destination already answered or not in the question: nothing done");
+    let gone = ask::AskId { n: q.n + 1, ..q };
+    assert_eq!(m.request(answer(gone, &exe, dest)), "question already answered or timed out");
     assert_eq!(m.probe.verdicts.len(), 2);
+    // Design 1b: the answer is bound to the question. The id of a question
+    // of an earlier run (another boot nonce, same counter), another program
+    // or a destination the question does not have: refused.
+    let port80 = crate::proto::DestId { port: 80, ..dest };
+    let before_restart = ask::AskId { boot: q.boot.wrapping_add(1), ..q };
+    assert_eq!(m.request(answer(before_restart, &exe, port80)), "question of an earlier run of the monitor: nothing done");
+    assert_eq!(m.request(answer(q, "/usr/bin/other", port80)), "answer for another program than the question: nothing done");
+    let elsewhere = crate::proto::DestId { remote: "192.0.2.99".parse().unwrap(), ..port80 };
+    assert_eq!(m.request(answer(q, &exe, elsewhere)), "destination already answered or not in the question: nothing done");
+    assert_eq!((m.probe.verdicts.len(), m.asks.pending[0].dests.len()), (2, 1), "nothing answered");
+    // The upcast id of an old snapshot (nonce 0) never matches.
+    assert_ne!(q.boot, 0);
+    assert!(m.request(answer(ask::AskId { boot: 0, ..q }, &exe, port80)).contains("earlier run"));
 
     // d with port scope: a temporary deny rule; the question is decided.
     act(&mut m, &mut app, Action::AskScope(1));
@@ -873,6 +944,27 @@ fn ask_answers_once_or_by_rule() {
     m.poll_asks(t0 + ask::ASK_TIMEOUT);
     assert_eq!(m.probe.verdicts.last(), Some(&(unknown.key, sockowl_common::ACTION_DENY)));
     assert!(m.asks.pending.is_empty());
+}
+
+/// The notifier answers with the id, program and destination of the
+/// question it got in its light snapshot (as JSON), and the monitor takes
+/// the answer.
+#[test]
+fn notifier_answers_are_bound_and_accepted() {
+    let (mut m, t0) = monitor();
+    let k = sockowl_common::ConnKey::from_flow(&key(443));
+    m.probe.asks.push_back(sockowl_common::AskEvent { key: k, tgid: std::process::id(), _pad: 0 });
+    m.poll_asks(t0);
+    let light: Snapshot = serde_json::from_str(&serde_json::to_string(&m.snapshot().light()).unwrap()).unwrap();
+    let q = &light.questions[0];
+    let reqs = crate::notify::requests(q, "deny");
+    let Some(Request::Answer { question, exe, dest, .. }) = reqs.first() else { panic!("{reqs:?}") };
+    let open = &m.asks.pending[0];
+    assert_eq!((*question, exe.as_str(), *dest), (open.id, open.exe.as_str(), crate::proto::DestId::from(&open.dests[0])));
+    let msg = m.request(reqs[0].clone());
+    assert!(msg.starts_with("deny out exe"), "{msg}");
+    assert!(m.asks.pending.is_empty());
+    assert_eq!(m.rules.rules[0].origin, rules::Origin::Ask { user: "root".into() });
 }
 
 #[test]
@@ -953,10 +1045,11 @@ fn snapshot_and_requests_survive_json() {
     for req in [
         Request::ToggleBlock(BlockTarget::host("192.0.2.1".parse().unwrap())),
         Request::ToggleBlock(BlockTarget::Port(6, 25)),
-        Request::RemoveRule(3),
+        Request::RemoveRule { id: 3, hash: sockowl_proto::Hash([3; 32]) },
         Request::SaveRules,
         Request::Answer {
             question: q.id,
+            exe: q.exe.clone(),
             dest: (&q.dests[0]).into(),
             scope: ask::Scope::Port,
             answer: crate::app::Answer::Rule { allow: true, time: crate::proto::RuleTime::Session },
@@ -964,8 +1057,8 @@ fn snapshot_and_requests_survive_json() {
         Request::StartCapture(Target::Process { pid: 7, comm: "curl".into() }),
         Request::StopCapture,
     ] {
-        let json = serde_json::to_string(&sockowl_proto::local::RequestV2::from(req.clone())).unwrap();
-        let back: sockowl_proto::local::RequestV2 = serde_json::from_str(&json).unwrap();
+        let json = serde_json::to_string(&sockowl_proto::local::RequestV3::from(req.clone())).unwrap();
+        let back: sockowl_proto::local::RequestV3 = serde_json::from_str(&json).unwrap();
         assert_eq!(Request::from(back), req, "{json}");
     }
 }

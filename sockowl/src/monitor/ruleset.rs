@@ -189,6 +189,19 @@ impl<K: Kernel> Monitor<K> {
         }))
     }
 
+    /// Ok if rule `id` is the rule with hash `hash`, the one the UI
+    /// showed. Else the message that refuses the request.
+    pub(crate) fn check_rule_hash(&self, id: u32, hash: sockowl_proto::Hash) -> Result<(), String> {
+        let Some(rule) = self.rules.rules.iter().find(|r| r.id == id) else {
+            return Err("no such rule".into());
+        };
+        match rule.hash() {
+            Ok(h) if h == hash => Ok(()),
+            Ok(_) => Err(format!("rule {id} changed since the UI showed it: nothing done, check it and try again")),
+            Err(e) => Err(format!("rule {id} has no hash ({e}): nothing done")),
+        }
+    }
+
     pub(crate) fn remove_rule(&mut self, id: u32) -> String {
         self.change_rules(|r| r.remove(id).map(|rule| format!("removed {rule}")).ok_or_else(|| "no such rule".into()))
     }

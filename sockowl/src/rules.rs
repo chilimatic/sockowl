@@ -429,24 +429,35 @@ pub fn unix_now() -> u64 {
 // Conversions to and from the wire struct of the rule table. Rule text is
 // stored and sent back, so it keeps its bytes.
 
+impl From<&Rule> for wire::Rule {
+    fn from(r: &Rule) -> Self {
+        wire::Rule {
+            id: r.id,
+            action: r.action.into(),
+            m: r.m.clone().into(),
+            comment: r.comment.as_str().into(),
+            hits: r.hits,
+            hits_base: r.hits_base,
+            temporary: r.temporary,
+            until: r.until,
+            origin: (&r.origin).into(),
+        }
+    }
+}
+
+impl Rule {
+    /// The hash `RemoveRule` and `SetRuleTimer` carry: `wire::rule_hash` of
+    /// the wire form, so a UI computes it from the rule of its snapshot as
+    /// the monitor does from its own.
+    pub fn hash(&self) -> Result<sockowl_proto::Hash, sockowl_proto::cbor::CborError> {
+        wire::rule_hash(&self.into())
+    }
+}
+
 impl From<&Rules> for wire::Rules {
     fn from(r: &Rules) -> Self {
         wire::Rules {
-            rules: r
-                .rules
-                .iter()
-                .map(|r| wire::Rule {
-                    id: r.id,
-                    action: r.action.into(),
-                    m: r.m.clone().into(),
-                    comment: r.comment.as_str().into(),
-                    hits: r.hits,
-                    hits_base: r.hits_base,
-                    temporary: r.temporary,
-                    until: r.until,
-                    origin: (&r.origin).into(),
-                })
-                .collect(),
+            rules: r.rules.iter().map(Into::into).collect(),
             exe_ids: r.exe_ids.iter().map(|(e, id)| (e.as_str().into(), *id)).collect(),
             next_exe_id: r.next_exe_id,
             next_id: r.next_id,

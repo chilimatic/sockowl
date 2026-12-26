@@ -16,7 +16,9 @@ use crate::version::Versioned;
 
 /// A BLAKE3 hash (32 bytes). Every hash in the fleet is one: event
 /// `prev`, rule-set hashes, content hashes, the fleet fingerprint, the
-/// manifest chain and the join code. In CBOR it is a byte string.
+/// manifest chain and the join code. In CBOR it is a byte string; in
+/// human-readable formats such as the JSON of the local socket it is 64
+/// lowercase hex digits.
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Hash(pub [u8; 32]);
 
@@ -57,6 +59,9 @@ impl FromStr for Hash {
 
 impl Serialize for Hash {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        if s.is_human_readable() {
+            return s.serialize_str(&self.to_string());
+        }
         s.serialize_bytes(&self.0)
     }
 }
@@ -75,6 +80,14 @@ impl<'de> Deserialize<'de> for Hash {
                         .map_err(|_| E::invalid_length(v.len(), &self))?,
                 ))
             }
+        }
+        if d.is_human_readable() {
+            // Lowercase only: one hash has one text.
+            let text = String::deserialize(d)?;
+            if text.bytes().any(|b| b.is_ascii_uppercase()) {
+                return Err(de::Error::custom("hash: not lowercase hex"));
+            }
+            return text.parse().map_err(de::Error::custom);
         }
         d.deserialize_bytes(V)
     }
