@@ -255,9 +255,11 @@ impl<S: Fold> Snapshot<S> {
         if e.stream != self.stream {
             return Err(NotNext::WrongStream);
         }
-        if e.seq != self.seq + 1 {
+        // At seq u64::MAX no event can follow; `checked_add` keeps that
+        // from overflowing.
+        if self.seq.checked_add(1) != Some(e.seq) {
             return Err(NotNext::WrongSeq {
-                want: self.seq + 1,
+                want: self.seq.saturating_add(1),
                 got: e.seq,
             });
         }
@@ -495,6 +497,20 @@ mod tests {
             let seq: u64 = cbor::from_slice(&event.envelope().body.0).unwrap();
             self.0.push(seq);
         }
+    }
+
+    #[test]
+    fn a_snapshot_at_the_last_seq_takes_no_more_events() {
+        let mut snap = Snapshot::new(ledger(), Seqs::default());
+        snap.seq = u64::MAX;
+        let e = event(&ledger(), 1, Hash::ZERO, 1);
+        assert_eq!(
+            snap.apply(&e),
+            Err(NotNext::WrongSeq {
+                want: u64::MAX,
+                got: 1
+            })
+        );
     }
 
     #[test]
