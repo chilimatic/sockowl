@@ -1,0 +1,33 @@
+# cargo deny check advisories bans sources (the `desktop` job in
+# .github/workflows/ci.yml). Licenses are not checked here.
+
+[graph]
+# Only the targets sockowl is built for.
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+
+[advisories]
+# Vulnerabilities always fail; unmaintained crates fail only when a
+# workspace crate depends on them directly.
+unmaintained = "workspace"
+ignore = [
+    # zbus 5 stops reading a D-Bus connection at a header field it does not
+    # know; fixed in zbus 6. Only Slint's winit backend uses zbus (1.16.1
+    # needs ^5), to read the color scheme from the desktop portal on the
+    # session bus. A peer on that bus can at most stop the window from
+    # following a dark/light switch. Remove when Slint moves to zbus 6.
+    { id = "RUSTSEC-2026-0724", reason = "zbus only reads the color scheme for Slint; no fix for zbus 5" },
+]
+
+[bans]
+# The Slint tree brings several versions of some crates (rustix,
+# hashbrown, calloop, ...). Not an error, but visible in the log.
+multiple-versions = "warn"
+# Workspace crates depend on each other by path, without a version, and
+# are not marked `publish = false`, so cargo-deny counts those paths as
+# wildcards. Every crates.io dependency has a version.
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

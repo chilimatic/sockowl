@@ -1,0 +1,104 @@
+// The window of sockowl-desktop. Plain `Text` elements only: no styled
+// text, no links. Every daemon string arrives already through
+// `RawStr::display()`.
+
+import { AboutSlint, Button, Palette, VerticalBox, HorizontalBox } from "std-widgets.slint";
+
+export component MainWindow inherits Window {
+    title: "sockowl";
+    preferred-width: 900px;
+    preferred-height: 560px;
+
+    in property <string> version;
+    // The connection: "connected", "reconnecting: ...", "daemon not
+    // running...", or a fatal error.
+    in property <string> connection: "connecting";
+    in property <bool> connected;
+    // A fatal error: no automatic reconnect, the user presses Retry.
+    in property <bool> fatal;
+    // The newest status, alert or listener message.
+    in property <string> status;
+
+    callback retry();
+
+    about := PopupWindow {
+        x: (root.width - self.width) / 2;
+        y: 40px;
+        width: min(root.width - 40px, 480px);
+        close-policy: close-on-click-outside;
+
+        Rectangle {
+            background: Palette.background;
+            border-color: Palette.border;
+            border-width: 1px;
+            border-radius: 6px;
+
+            VerticalBox {
+                Text {
+                    text: "sockowl-desktop " + root.version;
+                    font-size: 16px;
+                    font-weight: 700;
+                }
+
+                Text {
+                    text: "A window for sockowl, the network monitor and per-program firewall. MIT OR Apache-2.0.";
+                    wrap: word-wrap;
+                }
+
+                Text {
+                    text: "On X11 every program of the session can read this window and send it input. Use Wayland.";
+                    wrap: word-wrap;
+                }
+
+                AboutSlint { }
+
+                HorizontalBox {
+                    alignment: end;
+                    Button {
+                        text: "Close";
+                        clicked => {
+                            about.close();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    VerticalBox {
+        HorizontalBox {
+            Text {
+                text: root.connection;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                overflow: elide;
+                color: root.fatal ? Palette.accent-background : Palette.foreground;
+            }
+
+            if root.fatal: Button {
+                text: "Retry";
+                clicked => {
+                    root.retry();
+                }
+            }
+            Button {
+                text: "About";
+                clicked => {
+                    about.show();
+                }
+            }
+        }
+
+        // The tables come in later steps (U1b and on).
+        Rectangle {
+            vertical-stretch: 1;
+        }
+
+        Text {
+            text: root.status;
+            overflow: elide;
+            // The last data stays, greyed, while the connection is down.
+            opacity: root.connected ? 1.0 : 0.5;
+        }
+    }
+}
