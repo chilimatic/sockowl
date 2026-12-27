@@ -155,11 +155,11 @@ This keeps the logic testable without a display.
 - One background thread reads the socket and decodes lines. Requests go
   over a channel to a writer thread. The UI thread never blocks on the
   socket.
-- Lines are capped at `MAX_REPLY_LINE` (U0). The cap is a memory
-  guard, not a size estimate: the daemon does not bound its snapshot
-  (lists are capped only at `limits::MAX_LIST`, 65,536 entries), so the
-  value comes from that worst case, not from measured snapshots. A
-  longer line is a fatal error, not a reason to reconnect: the daemon
+- Lines are capped at `MAX_REPLY_LINE` (U0), a fixed 64 MiB. It is a
+  memory guard with a set value, not a worst case: the daemon does not
+  bound its snapshot, and a true worst case (several lists of up to
+  `limits::MAX_LIST` rows, strings up to `MAX_LOCAL_LINE`) would be
+  gigabytes, which guards nothing. A longer line is a fatal error, not a reason to reconnect: the daemon
   would send the same snapshot again and the client would loop. The
   window shows the error with the line size and a "Retry" button; there
   is no automatic reconnect after it. Lists in a message are checked
@@ -197,11 +197,14 @@ Every string from the daemon is a `RawStr` (`Error` too). Rules:
   `shown()` form plus the display rules (U+2028/U+2029 replaced, long
   runs of combining characters cut, a length cut). `display()` is for
   the screen only.
-- Requests carry the `shown()` form, never the `display()` form. The
-  daemon checks an `Answer` against `RawStr::from(exe).shown()`
-  (`monitor/asks.rs`), and rules match the `shown()` form of paths and
-  host names. A cut or changed value in a request would make a rule
-  that matches nothing.
+- One rule for requests: text fields (`exe`, host patterns) carry the
+  `shown()` form, never the `display()` form; ids and hashes (rule `id`,
+  `local::rule_hash`, `AskId`) are sent as received. `Request` text
+  fields are `String`, so a raw non-UTF-8 value cannot be sent as it
+  is anyway. The daemon accepts an `Answer` whose `exe` equals either
+  the raw path or its `shown()` form (`monitor/asks.rs`), so the
+  `shown()` form always matches. A cut or changed value would make a
+  rule that matches nothing.
 - Plain `Text` elements only: no styled or rich text, no links. Check in
   U1b which Slint elements parse markup, and use none of them.
 - Long text is elided by width, with the full sanitized text in a
@@ -209,8 +212,6 @@ Every string from the daemon is a `RawStr` (`Error` too). Rules:
 - A host name with non-ASCII characters also shows its punycode form
   next to it. A name that is already ASCII (`xn--...`) is shown as it
   is. The crate for this is checked with `cargo deny` in U1b.
-- Requests carry the raw values of the snapshot (the `RawStr` of `exe`,
-  the rule's `id` and hash from `local::rule_hash`), never shown text.
 
 ## Ask mode rules
 
@@ -338,8 +339,10 @@ Order with the multi-host track:
   After U0, `VERSION` lives in `sockowl-proto`; `sockowl::proto::VERSION`
   re-exports it, so the text `proto::VERSION` in the multi-host plan
   stays correct.
-- Every S-step that changes a local wire type (S16, S24) lists
-  `sockowl-desktop` under "Touches". The required CI job fails if the
+- Every S-step that changes a local wire type (S16, S21, S24) lists
+  `sockowl-desktop` under "Touches". S21 adds the revision to every
+  snapshot; S16 and S24 add requests (`AcceptBaseline`,
+  `ReplaceRules` and the fleet requests). The required CI job fails if the
   desktop no longer compiles against the new aliases.
 
 Preconditions for a phase 2 desktop:
@@ -357,6 +360,7 @@ action that ends in `AddRules`.
 
 | Item | In the terminal UI | Step |
 |------|-------------------|------|
+| Fleet requests and fields of S16, S21, S24 (revision, `AcceptBaseline`, `ReplaceRules`, fleet requests) | added by those steps | not in U0-U12: the desktop shows the revision read-only once S21 lands; the requests wait for a phase 2 desktop plan |
 | Connections tab | table, filter, sort | U1b |
 | Processes tab | table, block exe, QUIC off, limit | U8 |
 | Interfaces tab | table | U8 |
@@ -416,9 +420,8 @@ against `sockowl-demo --ask`.
     `sockowl-proto` (`local.rs`); `sockowl::proto` re-exports them.
     `limits::MAX_LOCAL_LINE` already has the value of
     `MAX_REQUEST_LINE` (64 KiB): keep one constant, not two.
-  - Add `limits::MAX_REPLY_LINE`, derived from the worst case:
-    `MAX_LIST` rows times the largest row the snapshot can hold. The
-    doc comment shows the sum. `remote.rs` reads without a limit today
+  - Add `limits::MAX_REPLY_LINE` = 64 MiB, a fixed memory guard (see
+    "Reader and state"). `remote.rs` reads without a limit today
     and stays so in U0.
   - Add `local::current` with aliases `ToDaemon`, `Request`, `ToClient`,
     `Snapshot`, `Hello`, `LogEvent`, `Usage`, and a test that each alias

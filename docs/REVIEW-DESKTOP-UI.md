@@ -212,4 +212,19 @@ reader with one wake-up; rule per message; tray host loss.
     endless reconnect. Status: fixed in the note: the value comes from
     the `MAX_LIST` worst case; a line over it is fatal with a "Retry"
     button, no automatic reconnect; a daemon-side bound is an open
-    question.
+    question. Changed in round 6 (see 28).
+
+## Final code review (round 6, at 88e1566)
+
+28. **The worst-case cap is unusable** (CR6-1). Several lists, strings up
+    to `MAX_LOCAL_LINE`: the true worst case is gigabytes. Status: fixed
+    in the note: `MAX_REPLY_LINE` is a fixed 64 MiB memory guard.
+29. **Two rules for what requests carry** (CR6-2). Status: fixed in the
+    note: one rule (text fields carry `shown()`, ids and hashes as
+    received); the `asks.rs` check is described correctly (raw or
+    `shown()`).
+30. **More steps change the local wire** (CR6-3). S21 adds the revision
+    to the snapshot. `AcceptBaseline` comes from S24 (already listed),
+    not S26. Status: S21 now touches `sockowl-proto/src/local.rs` and
+    `sockowl-desktop`; the parity table has a row for the fleet requests
+    and fields.

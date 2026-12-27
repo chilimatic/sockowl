@@ -950,7 +950,9 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   restart at `fleet init`); `sockowl/src/monitor/ruleset.rs`,
   `sockowl/src/rulefile.rs`, `sockowl/src/profile.rs`,
   `sockowl/src/learn.rs`, `sockowl/src/monitor/asks.rs`,
-  `sockowl-proto/src/ledger.rs` (new).
+  `sockowl-proto/src/ledger.rs` (new); `sockowl-proto/src/local.rs`
+  (revision in the snapshot), `sockowl-desktop` (wire aliases, see
+  `docs/DESKTOP-UI.md`).
 - Tasks:
   - Event types `sockowl/ledger/rule-added`, `rule-removed`,
     `rule-changed`, `default-set`, `limit-set`, `rules-replaced`,
