@@ -69,12 +69,24 @@ sockowld (root) ──unix socket── sockowl        (terminal UI)
 - In `[workspace] members`, not in `default-members` during U1-U4, so
   `cargo test` does not need Slint. A CI job builds and tests it
   separately.
-- The release builds (`cargo build --release --locked` in `ci.yml` and
-  `release.yml`, `packaging/arch`, `packaging/deb`,
-  `packaging/install-tree.sh`) build only the default members. U5 adds
-  `-p sockowl-desktop` to each of them, with the build and run-time
-  libraries it needs (fontconfig, libxkbcommon, Wayland and X11 client
-  libraries). From U5 on, a release build needs Slint.
+- The release builds (`cargo build --release --locked` in `ci.yml`,
+  `release.yml`, the PKGBUILD `build()` and `packaging/deb/build.sh`)
+  build only the default members. U5 adds a second command,
+  `cargo build --release --locked -p sockowl-desktop`, next to the
+  existing one. It does not add `-p` to the existing command: `-p`
+  replaces the default members, and then `sockowld`, `sockowl` and
+  `sockowl-notify` would not be built. From U5 on, a release build needs
+  Slint and its build libraries.
+- Packages: `sockowl-desktop` is its own package (a split PKGBUILD and a
+  second deb), with the same version as `sockowl` and an exact
+  dependency on it. Its run-time libraries (fontconfig, libxkbcommon,
+  Wayland and X11 client libraries) are dependencies of that package
+  only, so a headless server that installs `sockowl` gets no GUI
+  libraries.
+- `packaging/install-tree.sh` runs no cargo; it copies a fixed list of
+  files from `target/release`. U5 adds the `install` lines for the
+  `sockowl-desktop` binary, its `.desktop` file and its icon, in a part
+  that only the desktop package uses.
 - `.slint` files in `sockowl-desktop/ui/`, compiled by `slint-build` in
   `build.rs`.
 - Backend: winit with the femtovg or software renderer. No GTK or Qt
@@ -85,12 +97,21 @@ sockowld (root) ──unix socket── sockowl        (terminal UI)
 - The reader does not queue one closure per message: the queue of
   `slint::invoke_from_event_loop` has no limit, and a slow UI thread
   (a large redraw, a hidden window) would let it grow without end. The
-  reader writes into a shared state instead: the newest snapshot
-  replaces the old one; packets, log and DNS lines go into bounded
-  rings (oldest dropped, with a count); questions, replies and alerts
-  go into a small bounded list. It posts one wake-up to the event loop
-  only when none is pending. The UI thread takes everything new in one
-  go.
+  reader writes into a shared state instead, with one rule per message
+  of `ToClientV4`:
+
+  | Message | Rule |
+  |---------|------|
+  | `Hello` | Read once by the reader before anything else; checks the version |
+  | `Error` | Never dropped; the connection ends after it |
+  | `Snapshot` | The newest replaces the old one. Open questions come from here (`SnapshotV4.questions`); there is no separate question message |
+  | `Reply` | Never dropped. It answers one of this client's own requests, so there are at most as many as the user sent |
+  | `Usage` | Merged by day: each day in it replaces the same day, as the terminal UI does |
+  | `Packets`, `Log`, `Dns` | Bounded rings; the oldest are dropped and counted, and the window shows the count |
+  | `Status`, `Alert`, `Listener` | A bounded list; the oldest are dropped and counted |
+
+  The reader posts one wake-up to the event loop only when none is
+  pending. The UI thread takes everything new in one go.
 
 ## Shared client logic
 
@@ -109,7 +130,7 @@ ratatui) that both UIs use. That move is its own pull request.
 | U2 | Rules view: list with origin, add, remove, timer; block and unblock a program | M |
 | U3 | Ask mode: open questions in the window with scope and answer; `sockowl-notify` stays the notification path | M |
 | U4 | Log and usage views; the graph | M |
-| U5 | Packaging: desktop file, icon; `-p sockowl-desktop` in the release builds, PKGBUILD, deb and install-tree; released with `sockowld` (same version); screenshots from `sockowl-demo` | M |
+| U5 | Packaging: own `sockowl-desktop` package (split PKGBUILD, second deb) with the same version as `sockowl`; a second release build command; install lines, desktop file, icon; screenshots from `sockowl-demo` | M |
 | U6 | Optional tray icon (see "Tray icon") | S |
 
 Each step is one `feature/<slug>` branch and one pull request, with the
