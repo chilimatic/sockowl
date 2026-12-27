@@ -404,20 +404,28 @@ pub enum Op<'a> {
     Remove(usize),
     Set(usize, &'a Row),
     Push(&'a Row),
+    /// Replace every row at once: new options, or many rows gone. The
+    /// scroll position may reset.
+    Reset(&'a [Row]),
 }
+
+/// More rows gone than this in one snapshot: one [`Op::Reset`] instead of
+/// a removal per row (each costs O(rows) in the model).
+pub const MAX_REMOVALS: usize = 64;
 
 /// The rows the window shows and the selected one, kept by `FlowKey`.
 ///
-/// A new list never replaces the window's model, which would lose the
-/// selection and the scroll position: [`Table::update`] removes the rows
-/// that are gone, rewrites the slots whose row changed and appends the
-/// rest, one row per [`Op`].
+/// A new snapshot does not replace the window's model, which would lose
+/// the selection and the scroll position: [`Table::update`] removes the
+/// rows that are gone, rewrites the slots whose row changed and appends
+/// the rest, one row per [`Op`]. New options, or more than
+/// [`MAX_REMOVALS`] rows gone, replace the rows in one [`Op::Reset`].
 #[derive(Debug, Default)]
 pub struct Table {
     rows: Vec<Row>,
+    /// The selected flow. It never moves to another flow: when this flow
+    /// is no longer shown, there is no selection.
     selected: Option<Id>,
-    /// Index of the selection; the fallback when its row goes away.
-    index: usize,
     /// The snapshot count of the newest diff; see [`Table::stale`].
     applied: u64,
     options: Options,
@@ -451,7 +459,6 @@ impl Table {
     pub fn select(&mut self, i: usize) {
         if let Some(r) = self.rows.get(i) {
             self.selected = Some(r.id());
-            self.index = i;
         }
     }
 
@@ -461,6 +468,7 @@ impl Table {
         self.rows.iter().position(|r| r.id() == id)
     }
 
+    /// The selected row, only while its flow is shown.
     pub fn selected_row(&self) -> Option<&Row> {
         self.selected().map(|i| &self.rows[i])
     }
@@ -469,40 +477,43 @@ impl Table {
     /// ones and calls `apply` for each change.
     pub fn update(&mut self, s: &Snapshot, snapshots: u64, apply: impl FnMut(Op)) {
         let new = rows(s, &self.options);
+        let reset = self.dirty;
         self.applied = snapshots;
         self.dirty = false;
-        self.set_rows(new, apply);
+        self.set_rows(new, reset, apply);
     }
 
-    fn set_rows(&mut self, new: Vec<Row>, mut apply: impl FnMut(Op)) {
+    fn set_rows(&mut self, new: Vec<Row>, reset: bool, mut apply: impl FnMut(Op)) {
         let keep: HashSet<Id> = new.iter().map(Row::id).collect();
-        for i in (0..self.rows.len()).rev() {
-            if !keep.contains(&self.rows[i].id()) {
-                self.rows.remove(i);
+        let gone: Vec<usize> = (0..self.rows.len())
+            .filter(|&i| !keep.contains(&self.rows[i].id()))
+            .collect();
+        if reset || gone.len() > MAX_REMOVALS {
+            self.rows = new;
+            apply(Op::Reset(&self.rows));
+        } else {
+            for &i in gone.iter().rev() {
                 apply(Op::Remove(i));
             }
-        }
-        for (i, r) in new.into_iter().enumerate() {
-            match self.rows.get(i) {
-                Some(old) if *old == r => {}
-                Some(_) => {
-                    self.rows[i] = r;
-                    apply(Op::Set(i, &self.rows[i]));
-                }
-                None => {
-                    self.rows.push(r);
-                    apply(Op::Push(&self.rows[i]));
+            self.rows.retain(|r| keep.contains(&r.id()));
+            for (i, r) in new.into_iter().enumerate() {
+                match self.rows.get(i) {
+                    Some(old) if *old == r => {}
+                    Some(_) => {
+                        self.rows[i] = r;
+                        apply(Op::Set(i, &self.rows[i]));
+                    }
+                    None => {
+                        self.rows.push(r);
+                        apply(Op::Push(&self.rows[i]));
+                    }
                 }
             }
         }
-        // The selection follows its row; a row that went away hands it to
-        // the row now at its place, as the terminal UI's anchor does.
-        match self.selected() {
-            Some(i) => self.index = i,
-            None if self.selected.is_some() && !self.rows.is_empty() => {
-                self.select(self.index.min(self.rows.len() - 1));
-            }
-            None => self.selected = None,
+        // Never hand the selection to another flow: a block button would
+        // then act on a flow the user did not pick.
+        if self.selected().is_none() {
+            self.selected = None;
         }
     }
 }

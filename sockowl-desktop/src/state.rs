@@ -490,23 +490,13 @@ fn write(
     current: &Mutex<Option<UnixStream>>,
 ) {
     for req in rx {
-        let stream = current
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .and_then(|s| s.try_clone().ok());
-        let line = serde_json::to_vec(&ToDaemon::Request(req.clone()));
-        let err = match (stream, line) {
-            (None, _) => Some("not sent: not connected to sockowld".to_string()),
-            (_, Err(e)) => Some(format!("not sent: {e}")),
-            (Some(mut s), Ok(mut line)) => {
+        let err = serde_json::to_vec(&ToDaemon::Request(req.clone()))
+            .map_err(|e| format!("not sent: {e}"))
+            .and_then(|mut line| {
                 line.push(b'\n');
-                s.set_write_timeout(Some(WRITE_TIMEOUT))
-                    .and_then(|()| s.write_all(&line))
-                    .err()
-                    .map(|e| format!("not sent: {e}"))
-            }
-        };
+                send_line(current, &line, WRITE_TIMEOUT)
+            })
+            .err();
         if let Some(msg) = err {
             shared.update(wake, |s| {
                 s.replies.push(Reply {
@@ -516,6 +506,33 @@ fn write(
             });
         }
     }
+}
+
+/// Writes one line on the current connection. A failed write may have
+/// sent part of the line, and the daemon would read the next request
+/// glued to it: the connection is shut down, so the reader reconnects.
+fn send_line(
+    current: &Mutex<Option<UnixStream>>,
+    line: &[u8],
+    timeout: Duration,
+) -> Result<(), String> {
+    let mut guard = current.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut s) = guard.as_ref().and_then(|s| s.try_clone().ok()) else {
+        return Err("not sent: not connected to sockowld".into());
+    };
+    drop(guard);
+    let res = s
+        .set_write_timeout(Some(timeout))
+        .and_then(|()| s.write_all(line));
+    if let Err(e) = res {
+        guard = current.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(old) = guard.take() {
+            let _ = old.shutdown(std::net::Shutdown::Both);
+        }
+        let _ = s.shutdown(std::net::Shutdown::Both);
+        return Err(format!("not sent: {e}; reconnecting"));
+    }
+    Ok(())
 }
 
 /// Reads until the connection ends; returns why.

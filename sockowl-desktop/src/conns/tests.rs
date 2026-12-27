@@ -209,6 +209,7 @@ fn diffing_keeps_the_selection_across_snapshots() {
         }
         Op::Set(i, r) => model[i] = r.clone(),
         Op::Push(r) => model.push(r.clone()),
+        Op::Reset(rows) => *model = rows.to_vec(),
     };
     t.update(&s, 1, |op| apply(&mut model, op));
     assert_eq!(model, t.rows());
@@ -247,12 +248,65 @@ fn diffing_keeps_the_selection_across_snapshots() {
     assert_eq!(model, t.rows());
     assert_eq!(t.selected_row().unwrap().process, "curl");
 
-    // The selected flow goes away: the row now at its place is selected.
+    // The selected flow goes away and another flow now sits at its
+    // index: the selection does not move to it, so a block button has no
+    // flow to act on.
     s.collector.flows.remove(0);
     t.update(&s, 5, |op| apply(&mut model, op));
     assert_eq!(model, t.rows());
-    assert_eq!(t.selected(), Some(0));
-    assert_eq!(t.selected_row().unwrap().process, "firefox");
+    assert_eq!(t.rows()[0].process, "firefox");
+    assert_eq!((t.selected(), t.selected_row()), (None, None));
+    // The flow coming back does not bring the selection back.
+    s.collector.flows.push(sample().collector.flows.remove(0));
+    t.update(&s, 6, |op| apply(&mut model, op));
+    assert_eq!(t.selected(), None);
+}
+
+#[test]
+fn many_rows_gone_or_new_options_reset_the_model_once() {
+    let mut s = sample();
+    let template = s.collector.flows[1].clone();
+    s.collector.flows = (0..60_000u32)
+        .map(|i| {
+            let mut f = template.clone();
+            f.key.local_port = (i % 60_000) as u16 + 1;
+            f.key.remote_addr[..4].copy_from_slice(&(i / 60_000 + 1).to_be_bytes());
+            f.tx_rate = f64::from(i);
+            f
+        })
+        .collect();
+    let mut t = Table::default();
+    let mut model: Vec<Row> = Vec::new();
+    let start = std::time::Instant::now();
+    t.update(&s, 1, |op| match op {
+        Op::Push(r) => model.push(r.clone()),
+        Op::Reset(rows) => model = rows.to_vec(),
+        op => panic!("{op:?}"),
+    });
+    assert_eq!(model.len(), 60_000);
+    // A filter that hides every row: one reset, not 60,000 removals.
+    t.set_options(Options {
+        filter: "no such row".into(),
+        ..Options::default()
+    });
+    let mut ops = 0;
+    t.update(&s, 1, |op| {
+        ops += 1;
+        assert_eq!(op, Op::Reset(&[]));
+    });
+    assert_eq!(ops, 1);
+    t.set_options(Options::default());
+    t.update(&s, 2, |_| {});
+    assert_eq!(t.rows().len(), 60_000);
+    // Most flows expire: one reset too.
+    s.collector.flows.truncate(100);
+    let mut ops = 0;
+    t.update(&s, 3, |op| {
+        ops += 1;
+        assert!(matches!(op, Op::Reset(r) if r.len() == 100));
+    });
+    assert_eq!(ops, 1);
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
 }
 
 #[test]

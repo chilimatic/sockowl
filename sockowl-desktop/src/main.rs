@@ -311,6 +311,7 @@ fn refresh(ui: &MainWindow, shared: &Arc<Shared>, view: &View) {
         }
         Op::Set(i, r) => m.set_row_data(i, slint_row(r)),
         Op::Push(r) => m.push(slint_row(r)),
+        Op::Reset(rows) => m.set_vec(rows.iter().map(slint_row).collect::<Vec<_>>()),
     });
     ui.set_cut(if s.cut_rows > 0 {
         format!("{} rows over the list limit not shown", s.cut_rows).into()
@@ -490,12 +491,38 @@ mod tests {
         assert_eq!(ui.get_selected(), 1);
         assert_eq!(ui.get_conns().row_data(0).unwrap().process, "a");
         assert_eq!(ui.get_reply(), "blocked?[31m");
-        // Filter from the window's options.
+        // A filter that hides the selected flow clears the selection.
         ui.set_filter("A".into());
         ui.invoke_options_changed();
         assert_eq!(ui.get_conns().row_count(), 1);
-        assert_eq!(ui.get_selected(), 0);
-        // The button's request goes to the writer, built from the key.
+        assert_eq!((ui.get_selected(), ui.get_detail()), (-1, "".into()));
+        ui.invoke_block_port();
+        assert_eq!(ui.get_reply(), "no connection selected");
+        // The selected flow expires and another flow takes its index: the
+        // selection does not move, and a click sends nothing.
+        ui.set_filter("".into());
+        ui.invoke_options_changed();
+        ui.invoke_select(0);
+        assert_eq!(ui.get_conns().row_data(0).unwrap().process, "a");
+        {
+            let mut s = shared.take();
+            s.snapshot = Some(snapshot(vec![flow(3, 99.0, "b"), flow(2, 9.0, &long)]));
+            s.snapshots = 3;
+        }
+        refresh(&ui, &shared, &view);
+        assert_eq!(ui.get_conns().row_data(0).unwrap().process, "b");
+        assert_eq!(ui.get_selected(), -1);
+        ui.invoke_block_addr();
+        ui.invoke_block_port();
+        assert_eq!(ui.get_reply(), "no connection selected");
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            client_shared.take().replies.is_empty(),
+            "a request was sent"
+        );
+        // A click on a row picks it again; the request goes to the writer,
+        // built from its key.
+        ui.invoke_select(0);
         ui.invoke_block_port();
         assert_eq!(ui.get_reply(), "sent, waiting for sockowld");
         let end = std::time::Instant::now() + Duration::from_secs(5);

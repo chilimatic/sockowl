@@ -542,12 +542,19 @@ against `sockowl-demo --ask`.
     without a kernel verdict waits for U2.
   - Diffing: `Table::update` keeps the rows by `FlowKey`. It removes the
     rows that are gone (`VecModel::remove`), rewrites the slots whose row
-    changed (`set_row_data`) and appends new rows (`push`). The model is
-    never replaced, so the scroll position stays; the selection is the
-    `FlowKey`, and when its flow goes away the row now at its place is
-    selected, as the terminal UI's anchor does. A re-sort rewrites the
-    moved slots in place rather than moving rows: the row-by-row move would
-    cost O(n²) on 65,536 rows.
+    changed (`set_row_data`) and appends new rows (`push`), so the scroll
+    position stays. A re-sort rewrites the moved slots in place rather
+    than moving rows: the row-by-row move would cost O(n²) on 65,536
+    rows. New options (filter, sort, check boxes) or more than 64 rows
+    gone in one snapshot replace the rows in one go (`set_vec`); the
+    scroll position may reset then.
+  - Selection: the selected `FlowKey`, never moved to another flow. When
+    the flow expires or a filter hides it, there is no selection: the
+    detail pane is empty and both block buttons are disabled until the
+    user clicks a row. This differs from the terminal UI, whose anchor
+    falls back to the row now at the same index: a block button would
+    then act on a flow the user did not pick. A click sends for the
+    selected `FlowKey` only while that flow is shown.
   - Hidden window: no diff while `Window::is_visible()` is false or the
     window is minimized. Slint 1.16 has no event for "shown again", so a
     1 s timer calls the refresh, which diffs only when a newer snapshot or
@@ -562,7 +569,9 @@ against `sockowl-demo --ask`.
   - Requests: a writer thread takes requests from a channel and writes
     each as one line on the current connection (5 s write timeout). With
     no connection, or on a write error, it puts a reply "not sent: ..."
-    into the state; nothing is queued for later. The window shows the
+    into the state; nothing is queued for later. A failed write may have
+    sent part of a line, which would corrupt the next request: the writer
+    shuts the connection down, and the reader reconnects. The window shows the
     newest reply (`display()`). `ToggleBlock` of the address (`Net`, /32
     or /128, IPv4-mapped addresses as IPv4) and of the port (`Port`) are
     built from the row's `FlowKey`, never from shown text; they carry no

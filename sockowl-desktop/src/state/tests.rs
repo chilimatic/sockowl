@@ -739,3 +739,31 @@ fn a_request_without_a_connection_gets_a_reply_that_says_so() {
     assert_eq!(r.msg.display(), "not sent: not connected to sockowld");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn a_failed_write_shuts_the_connection_down() {
+    // A peer that never reads: the send buffer fills, a write times out
+    // after part of a line.
+    let (ours, peer) = UnixStream::pair().unwrap();
+    let current = Mutex::new(Some(ours));
+    let line = vec![b'x'; 4096];
+    let mut n = 0;
+    let err = loop {
+        match send_line(&current, &line, Duration::from_millis(50)) {
+            Ok(()) => n += 1,
+            Err(e) => break e,
+        }
+        assert!(n < 100_000, "the send buffer never filled");
+    };
+    assert!(err.starts_with("not sent: "), "{err}");
+    // The connection is gone for the writer and the reader: the reader's
+    // read ends, so it reconnects.
+    assert!(current.lock().unwrap().is_none());
+    let mut r = BufReader::new(peer);
+    let mut buf = Vec::new();
+    std::io::Read::read_to_end(&mut r, &mut buf).unwrap();
+    assert_eq!(
+        send_line(&current, b"y\n", Duration::from_millis(50)),
+        Err("not sent: not connected to sockowld".into())
+    );
+}
