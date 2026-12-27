@@ -116,6 +116,9 @@ enum End {
     Close,
     /// Keeps the connection open until the test ends.
     Hold,
+    /// Reads one request line, passes it on like a hello, answers it
+    /// with a `Reply`, then holds the connection.
+    Reply(&'static str),
 }
 
 /// A daemon that, for the n-th connection, reads one line (the hello)
@@ -162,8 +165,8 @@ fn fake(name: &str, scripts: Vec<(bool, Vec<Vec<u8>>, End)>) -> Fake {
             let htx = htx.clone();
             let rel = release_rx.clone();
             std::thread::spawn(move || {
+                let mut r = BufReader::new(s.try_clone().unwrap());
                 if read_hello {
-                    let mut r = BufReader::new(s.try_clone().unwrap());
                     let mut buf = String::new();
                     let _ = r.read_line(&mut buf);
                     let _ = htx.send(buf);
@@ -174,8 +177,24 @@ fn fake(name: &str, scripts: Vec<(bool, Vec<Vec<u8>>, End)>) -> Fake {
                         return;
                     }
                 }
-                if let End::Hold = end {
-                    let _ = rel.lock().unwrap().recv();
+                match end {
+                    End::Close => {}
+                    End::Hold => {
+                        let _ = rel.lock().unwrap().recv();
+                    }
+                    End::Reply(msg) => {
+                        let mut buf = String::new();
+                        let _ = r.read_line(&mut buf);
+                        let _ = htx.send(buf.clone());
+                        if let Ok(ToDaemon::Request(req)) = serde_json::from_str(&buf) {
+                            let reply = ToClient::Reply(Reply {
+                                req,
+                                msg: msg.into(),
+                            });
+                            let _ = w.write_all(&line(&reply));
+                        }
+                        let _ = rel.lock().unwrap().recv();
+                    }
                 }
             });
         }
@@ -675,4 +694,48 @@ fn stale_retry_clicks_do_not_reconnect() {
         "exactly one try per click on a shown button"
     );
     assert!(matches!(phase(&shared), Phase::Fatal(_)));
+}
+
+#[test]
+fn toggle_block_goes_out_through_the_writer_and_the_reply_arrives() {
+    let f = fake(
+        "block",
+        vec![(
+            true,
+            vec![hello(VERSION), snap(empty())],
+            End::Reply("blocked 1.1.1.1/32"),
+        )],
+    );
+    let (c, shared, _) = start(fast(&f.path));
+    assert!(wait_for(&shared, |s| s.phase == Phase::Connected));
+    let _hello = f.hellos.recv().unwrap();
+    let req = RequestV3::ToggleBlock(sockowl_proto::local::BlockTarget::Net(
+        IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+        32,
+    ));
+    c.send(req.clone());
+    let sent = f.hellos.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        serde_json::from_str::<ToDaemon>(&sent).unwrap(),
+        ToDaemon::Request(req.clone())
+    );
+    assert!(wait_for(&shared, |s| !s.replies.is_empty()));
+    let r = shared.take().replies.remove(0);
+    assert_eq!((r.req, r.msg.display()), (req, "blocked 1.1.1.1/32".into()));
+}
+
+#[test]
+fn a_request_without_a_connection_gets_a_reply_that_says_so() {
+    let d = dir("unsent");
+    let (c, shared, _) = start(fast(&d.join("missing.sock")));
+    assert!(wait_for(&shared, |s| matches!(
+        s.phase,
+        Phase::NotRunning(_)
+    )));
+    c.send(RequestV3::SaveRules);
+    assert!(wait_for(&shared, |s| !s.replies.is_empty()));
+    let r = shared.take().replies.remove(0);
+    assert_eq!(r.req, RequestV3::SaveRules);
+    assert_eq!(r.msg.display(), "not sent: not connected to sockowld");
+    let _ = std::fs::remove_dir_all(&d);
 }

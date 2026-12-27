@@ -531,6 +531,47 @@ against `sockowl-demo --ask`.
   a tooltip in the `display()` form; a request carries the `shown()`
   form of a long value, not the cut one.
 - Out of scope: the rule menu, host blocks.
+- As built:
+  - `src/conns.rs` (no Slint): rows, filter and sort on wire types, as
+    `App::conn_rows` of the terminal UI: the same columns (no Geo: the
+    desktop has no GeoIP database), the same filter fields, the sorts
+    rate, total and process, names (`h`) and virtual interfaces (`v`) as
+    check boxes. Filter and sort use the `shown()` form; cells and the
+    detail pane use `display()`. A row is red when the kernel denied the
+    flow (`ConnState`); the terminal UI's guess from the rules for flows
+    without a kernel verdict waits for U2.
+  - Diffing: `Table::update` keeps the rows by `FlowKey`. It removes the
+    rows that are gone (`VecModel::remove`), rewrites the slots whose row
+    changed (`set_row_data`) and appends new rows (`push`). The model is
+    never replaced, so the scroll position stays; the selection is the
+    `FlowKey`, and when its flow goes away the row now at its place is
+    selected, as the terminal UI's anchor does. A re-sort rewrites the
+    moved slots in place rather than moving rows: the row-by-row move would
+    cost O(n²) on 65,536 rows.
+  - Hidden window: no diff while `Window::is_visible()` is false or the
+    window is minimized. Slint 1.16 has no event for "shown again", so a
+    1 s timer calls the refresh, which diffs only when a newer snapshot or
+    new options wait.
+  - Text: Slint 1.16.1 has no tooltip element. Cells are `Text` with
+    `overflow: elide`; the detail pane under the table shows the selected
+    row in full (`display()` form): process, remote address, hostname
+    with source, exe, user, unit, owner source, the kernel's verdict. The
+    only markup element in 1.16 is `StyledText`; the window does not use
+    it. A non-ASCII hostname also shows its punycode form (`idna` 1.1.0,
+    already in the lock file and checked by `cargo deny`).
+  - Requests: a writer thread takes requests from a channel and writes
+    each as one line on the current connection (5 s write timeout). With
+    no connection, or on a write error, it puts a reply "not sent: ..."
+    into the state; nothing is queued for later. The window shows the
+    newest reply (`display()`). `ToggleBlock` of the address (`Net`, /32
+    or /128, IPv4-mapped addresses as IPv4) and of the port (`Port`) are
+    built from the row's `FlowKey`, never from shown text; they carry no
+    text field, so the `shown()` rule has nothing to apply to in U1b.
+  - Only a pointer click sends a request: the two buttons are a
+    `TouchArea` without focus (`PointerButton`), not the std `Button`,
+    which Space and Enter press. No key is bound to a request.
+  - Not in U1b: keyboard navigation of the table (selection by pointer
+    only).
 
 ### U2 – Rules (M)
 

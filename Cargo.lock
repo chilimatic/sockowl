@@ -5729,6 +5729,7 @@ name = "sockowl-desktop"
 version = "0.2.1"
 dependencies = [
  "i-slint-backend-testing",
+ "idna",
  "rustix 1.1.7",
  "serde_json",
  "slint",
