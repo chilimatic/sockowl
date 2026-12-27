@@ -25,6 +25,16 @@ pub const MAX_UPDATE: usize = 4 * 1024 * 1024;
 /// Longest line a local client may send to `sockowld`.
 pub const MAX_LOCAL_LINE: usize = 64 * 1024;
 
+/// Longest line a local client reads from `sockowld`.
+///
+/// This is a fixed memory guard, not a value derived from the worst case:
+/// a worst-case snapshot has no useful bound (several lists of up to
+/// [`MAX_LIST`] rows, with strings of up to [`MAX_LOCAL_LINE`] bytes). The
+/// daemon does not bound its snapshot. A client that reads a longer line
+/// stops with an error and does not reconnect by itself, because the
+/// daemon would send the same snapshot again.
+pub const MAX_REPLY_LINE: usize = 64 * 1024 * 1024;
+
 /// Longest string in any message, in bytes.
 pub const MAX_STRING: usize = 4096;
 
@@ -41,3 +51,4 @@ pub const MAX_DEPTH: usize = 32;
 const _: () = assert!(MAX_FRAME + 16 <= MAX_NOISE_MESSAGE);
 const _: () = assert!(MAX_STRING <= MAX_FRAME_PAYLOAD);
 const _: () = assert!(MAX_FRAME <= MAX_UPDATE);
+const _: () = assert!(MAX_REPLY_LINE > MAX_LOCAL_LINE);

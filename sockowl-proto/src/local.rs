@@ -17,6 +17,28 @@ use std::time::SystemTime;
 use crate::version::{Refused, Upcast, Versioned};
 use crate::{Hash, RawStr, cbor};
 
+/// Version of this protocol. Client and daemon must have the same. The
+/// lines a UI sends and the snapshots it gets are the wire structs of this
+/// module; their golden files fail when one changes without a new version.
+pub const VERSION: u32 = 19;
+
+/// Where `sockowld` listens: in its own runtime directory, so the unit
+/// needs no write access to all of /run.
+pub const DEFAULT_SOCKET: &str = "/run/sockowl/sockowl.sock";
+
+/// The current version of each wire type of the local socket. A client
+/// that names only these types fails to compile, not to decode, when a
+/// type gets a new version.
+pub mod current {
+    pub type ToDaemon = super::ToDaemonV3;
+    pub type Request = super::RequestV3;
+    pub type ToClient = super::ToClientV4;
+    pub type Snapshot = super::SnapshotV4;
+    pub type Hello = super::HelloV1;
+    pub type LogEvent = super::LogEventV1;
+    pub type Usage = super::UsageV1;
+}
+
 /// One line from a UI to the daemon. The first must be `Hello`.
 /// Version 3: the request is a [`RequestV3`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1554,6 +1576,86 @@ mod tests {
         Cbor, Json, decodes, decodes_or_refused, encodes, every_version_has_a_file, fixed_file,
     };
     use crate::version::ToCurrent;
+    use std::marker::PhantomData;
+
+    /// Compiles only when both types are the same.
+    fn same<T>(_: PhantomData<T>, _: PhantomData<T>) {}
+
+    #[test]
+    fn current_aliases_are_the_ends_of_the_chains() {
+        same(
+            PhantomData::<current::Request>,
+            PhantomData::<<RequestV1 as ToCurrent>::Current>,
+        );
+        same(
+            PhantomData::<current::ToClient>,
+            PhantomData::<<ToClientV1 as ToCurrent>::Current>,
+        );
+        same(
+            PhantomData::<current::Snapshot>,
+            PhantomData::<<SnapshotV1 as ToCurrent>::Current>,
+        );
+        same(
+            PhantomData::<current::Hello>,
+            PhantomData::<<HelloV1 as ToCurrent>::Current>,
+        );
+        same(
+            PhantomData::<current::LogEvent>,
+            PhantomData::<<LogEventV1 as ToCurrent>::Current>,
+        );
+        same(
+            PhantomData::<current::Usage>,
+            PhantomData::<<UsageV1 as ToCurrent>::Current>,
+        );
+    }
+
+    /// `ToDaemon` has no chain: it must carry the current hello and
+    /// request, and `ToClient` the current snapshot, log event and usage.
+    #[test]
+    fn current_messages_carry_the_current_types() {
+        let _: fn(current::Hello) -> current::ToDaemon = current::ToDaemon::Hello;
+        let _: fn(current::Request) -> current::ToDaemon = current::ToDaemon::Request;
+        let _: fn(Box<current::Snapshot>) -> current::ToClient = current::ToClient::Snapshot;
+        let _: fn(Vec<current::LogEvent>) -> current::ToClient = current::ToClient::Log;
+        let _: fn(current::Usage) -> current::ToClient = current::ToClient::Usage;
+    }
+
+    /// `VERSION` is what client and daemon compare in the hello. It must
+    /// change whenever a wire type of the local socket gets a new version,
+    /// or an old client and a new daemon would accept each other and then
+    /// fail on every changed request. Change both, then this table.
+    #[test]
+    fn version_follows_the_wire_types() {
+        // Through the chain: a new version is a new struct (`RequestV3`),
+        // so the constant of `RequestV1` never changes.
+        let request = <<RequestV1 as ToCurrent>::Current as Versioned>::VERSION;
+        let hello = <<HelloV1 as ToCurrent>::Current as Versioned>::VERSION;
+        let snapshot = <<SnapshotV1 as ToCurrent>::Current as Versioned>::VERSION;
+        let to_client = <<ToClientV1 as ToCurrent>::Current as Versioned>::VERSION;
+        let log_event = <<LogEventV1 as ToCurrent>::Current as Versioned>::VERSION;
+        let usage = <<UsageV1 as ToCurrent>::Current as Versioned>::VERSION;
+        let now = (
+            VERSION, request, hello, snapshot, to_client, log_event, usage,
+        );
+        assert_eq!(
+            now,
+            (19, 3, 1, 4, 4, 1, 1),
+            "a wire type version changed: raise VERSION, then update this table"
+        );
+    }
+
+    /// The reply cap is a memory guard far above any real line: the
+    /// golden snapshots and messages are a few KiB.
+    #[test]
+    fn golden_lines_are_far_below_the_reply_cap() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/sockowl/local");
+        for name in ["snapshot/v4.jsonl", "to-client/v4.jsonl"] {
+            let file = std::fs::read_to_string(format!("{dir}/{name}")).unwrap();
+            for line in file.lines() {
+                assert!(line.len() * 1024 < crate::limits::MAX_REPLY_LINE, "{name}");
+            }
+        }
+    }
 
     fn hellos() -> Vec<HelloV1> {
         vec![

@@ -2177,10 +2177,11 @@ can be attacked with text alone:
 - Terminal: escape sequences can change the window title, write to the
   clipboard (OSC 52), fake lines or, in some terminals, run commands.
   The hub stores raw bytes, so the evidence is kept. Every remote string
-  goes through `text::sanitize` when it is shown. `sanitize` replaces
-  control characters, bidi and zero-width characters, and also U+2028 and
-  U+2029, with `?`, and cuts the string to a maximum length. Long runs of
-  combining characters are cut as well.
+  goes through `text::display` when it is shown. `display` first calls
+  `text::sanitize`, which replaces control characters, bidi and zero-width
+  characters with `?`. Then `display` replaces U+2028 and U+2029 with `?`,
+  cuts long runs of combining characters and cuts the string to a maximum
+  length. Requests carry the `sanitize` form, never the `display` form.
 - Signing prompts go further: path fields are shown with every non-ASCII
   byte escaped (see "Signed structures").
 - Notifications: the notification server reads markup in the body. Escape
