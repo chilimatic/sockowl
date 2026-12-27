@@ -15,8 +15,11 @@ use sockowl_desktop::{
     asks,
     conn::{self, Failure},
     conns::{self, Op, Options, Sort, Table},
-    diff, rulemenu, rules,
+    diff,
+    logs::{self, DnsRow, LogRow},
+    rulemenu, rules,
     state::{self, Client, Config, Phase, Shared},
+    usage,
 };
 use sockowl_proto::{local::DEFAULT_SOCKET, rawstr};
 
@@ -145,6 +148,8 @@ fn window(args: Args) -> Result<(), String> {
     connect_table(&ui, &shared, &view, &client);
     connect_rules(&ui, &shared, &view, &client);
     connect_asks(&ui, &view, &client);
+    connect_logs(&ui, &shared, &view, &client);
+    connect_usage(&ui, &shared, &view);
     // The window gets the focus back, or is no longer covered (a restore
     // from minimized, another window moved away): what is under the
     // pointer may be new to the user, so Allow waits again.
@@ -207,6 +212,13 @@ struct View {
     asks: RefCell<asks::Asks>,
     ask_model: Rc<VecModel<AskRow>>,
     dest_model: Rc<VecModel<slint::SharedString>>,
+    log: RefCell<logs::Table<LogRow>>,
+    log_model: Rc<VecModel<LogLine>>,
+    dns: RefCell<logs::Table<DnsRow>>,
+    dns_model: Rc<VecModel<DnsLine>>,
+    usage: RefCell<usage::Table>,
+    usage_model: Rc<VecModel<UsageLine>>,
+    usage_titles: Rc<VecModel<slint::SharedString>>,
     /// Enables Allow when its delay is over.
     arm_timer: slint::Timer,
     /// The window was hidden or minimized at the last refresh.
@@ -227,6 +239,14 @@ impl View {
         ui.set_asks(ask_model.clone().into());
         let dest_model = Rc::new(VecModel::default());
         ui.set_ask_dests(dest_model.clone().into());
+        let log_model = Rc::new(VecModel::default());
+        ui.set_log_lines(log_model.clone().into());
+        let dns_model = Rc::new(VecModel::default());
+        ui.set_dns_lines(dns_model.clone().into());
+        let usage_model = Rc::new(VecModel::default());
+        ui.set_usage_lines(usage_model.clone().into());
+        let usage_titles = Rc::new(VecModel::default());
+        ui.set_usage_titles(usage_titles.clone().into());
         View {
             table: RefCell::new(Table::default()),
             model,
@@ -238,6 +258,13 @@ impl View {
             asks: RefCell::new(asks::Asks::default()),
             ask_model,
             dest_model,
+            log: RefCell::new(logs::Table::default()),
+            log_model,
+            dns: RefCell::new(logs::Table::default()),
+            dns_model,
+            usage: RefCell::new(usage::Table::default()),
+            usage_model,
+            usage_titles,
             arm_timer: slint::Timer::default(),
             hidden: Cell::new(true),
         }
@@ -307,6 +334,40 @@ impl View {
         let t = self.table.borrow();
         ui.set_selected(t.selected().map_or(-1, |i| i as i32));
         ui.set_detail(
+            t.selected_row()
+                .map(|r| r.detail())
+                .unwrap_or_default()
+                .into(),
+        );
+    }
+
+    /// Shows the selected line of the connection log or the DNS log and
+    /// its detail.
+    fn show_log_selection(&self, ui: &MainWindow) {
+        let (log, dns) = (self.log.borrow(), self.dns.borrow());
+        ui.set_log_selected(log.selected().map_or(-1, |i| i as i32));
+        ui.set_dns_selected(dns.selected().map_or(-1, |i| i as i32));
+        let detail = if ui.get_show_dns() {
+            dns.selected_row().map(|r| r.detail())
+        } else {
+            log.selected_row().map(|r| r.detail())
+        };
+        ui.set_log_detail(detail.unwrap_or_default().into());
+    }
+
+    /// Shows the sort, the selected row of the Usage tab and its detail.
+    fn show_usage_selection(&self, ui: &MainWindow) {
+        let t = self.usage.borrow();
+        let o = t.options();
+        let titles: Vec<slint::SharedString> = (0..usage::COLUMNS.len())
+            .map(|i| o.title(i).into())
+            .collect();
+        if self.usage_titles.iter().ne(titles.iter().cloned()) {
+            self.usage_titles.set_vec(titles);
+        }
+        ui.set_usage_sort_column(o.sort as i32);
+        ui.set_usage_selected(t.selected().map_or(-1, |i| i as i32));
+        ui.set_usage_detail(
             t.selected_row()
                 .map(|r| r.detail())
                 .unwrap_or_default()
@@ -591,6 +652,198 @@ fn connect_asks(ui: &MainWindow, view: &Rc<View>, client: &Rc<Client>) {
     });
 }
 
+fn slint_log(r: &LogRow) -> LogLine {
+    let c = r.cells();
+    LogLine {
+        time: c.time.into(),
+        event: c.event.into(),
+        dir: c.dir.into(),
+        proto: c.proto.into(),
+        remote: c.remote.into(),
+        host: c.host.into(),
+        pid: c.pid.into(),
+        bytes: c.bytes.into(),
+        program: c.program.into(),
+        denied: c.denied,
+        closed: c.closed,
+    }
+}
+
+/// The index of the Log tab in the window's tab bar.
+const LOG_TAB: i32 = 2;
+
+/// Applies one change of a log table to its model. New lines go on top
+/// row by row, and lines that left the ring go from the end, so the rows
+/// in between keep their data; a large batch replaces the rows at once
+/// (the list is not frozen then, see `logs::Table`).
+fn apply_log_op<R, L: Clone + 'static>(m: &VecModel<L>, op: logs::LogOp<R>, line: fn(&R) -> L) {
+    match op {
+        logs::LogOp::Truncate(n) => {
+            for i in (n..m.row_count()).rev() {
+                m.remove(i);
+            }
+        }
+        logs::LogOp::Prepend(rows) if rows.len() > diff::MAX_REMOVALS => {
+            let mut v: Vec<L> = rows.iter().map(line).collect();
+            v.extend(m.iter());
+            m.set_vec(v);
+        }
+        logs::LogOp::Prepend(rows) => {
+            for r in rows.iter().rev() {
+                m.insert(0, line(r));
+            }
+        }
+        logs::LogOp::Reset(rows) => m.set_vec(rows.iter().map(line).collect::<Vec<_>>()),
+    }
+}
+
+fn slint_dns(r: &DnsRow) -> DnsLine {
+    let c = r.cells();
+    DnsLine {
+        time: c.time.into(),
+        program: c.program.into(),
+        name: c.name.into(),
+        qtype: c.qtype.into(),
+        result: c.result.into(),
+        server: c.server.into(),
+        blocked: c.blocked,
+        failed: c.failed,
+    }
+}
+
+fn slint_usage(r: &usage::Row) -> UsageLine {
+    let c = r.cells();
+    UsageLine {
+        name: c.name.into(),
+        today_down: c.today_down.into(),
+        today_up: c.today_up.into(),
+        yesterday: c.yesterday.into(),
+        week: c.week.into(),
+        month: c.month.into(),
+    }
+}
+
+/// The Log tab: selection, filter, the DNS log on or off, and the block
+/// requests of a line, which only a pointer click on their buttons sends.
+fn connect_logs(ui: &MainWindow, shared: &Arc<Shared>, view: &Rc<View>, client: &Rc<Client>) {
+    let (weak, v) = (ui.as_weak(), view.clone());
+    ui.on_select_log(move |i| {
+        if let Some(ui) = weak.upgrade() {
+            v.log.borrow_mut().select(i.max(0) as usize);
+            v.show_log_selection(&ui);
+        }
+    });
+    let (weak, v) = (ui.as_weak(), view.clone());
+    ui.on_select_dns(move |i| {
+        if let Some(ui) = weak.upgrade() {
+            v.dns.borrow_mut().select(i.max(0) as usize);
+            v.show_log_selection(&ui);
+        }
+    });
+    let (weak, v, s) = (ui.as_weak(), view.clone(), shared.clone());
+    ui.on_log_options_changed(move || {
+        if let Some(ui) = weak.upgrade() {
+            let f = ui.get_log_filter();
+            v.log.borrow_mut().set_filter(&f);
+            v.dns.borrow_mut().set_filter(&f);
+            refresh(&ui, &s, &v);
+        }
+    });
+    // Other buttons take the place of the old ones: no line stays
+    // selected, so the next click on a button needs a click on a line
+    // first (the terminal UI's `d` resets the selection too).
+    let (weak, v, s) = (ui.as_weak(), view.clone(), shared.clone());
+    ui.on_log_view_changed(move || {
+        if let Some(ui) = weak.upgrade() {
+            v.log.borrow_mut().unselect();
+            v.dns.borrow_mut().unselect();
+            v.show_log_selection(&ui);
+            refresh(&ui, &s, &v);
+        }
+    });
+    // The pointer over the list holds it: no new line moves a row under
+    // the pointer.
+    let (weak, v, s) = (ui.as_weak(), view.clone(), shared.clone());
+    ui.on_log_hover(move |hover| {
+        if let Some(ui) = weak.upgrade() {
+            v.log.borrow_mut().set_hover(hover);
+            v.dns.borrow_mut().set_hover(hover);
+            refresh(&ui, &s, &v);
+        }
+    });
+    let (weak, v, s) = (ui.as_weak(), view.clone(), shared.clone());
+    ui.on_show_new_lines(move || {
+        if let Some(ui) = weak.upgrade() {
+            v.log.borrow_mut().show_pending();
+            v.dns.borrow_mut().show_pending();
+            refresh(&ui, &s, &v);
+        }
+    });
+    let (weak, v, s) = (ui.as_weak(), view.clone(), shared.clone());
+    ui.on_tab_changed(move || {
+        if let Some(ui) = weak.upgrade() {
+            refresh(&ui, &s, &v);
+        }
+    });
+    let (weak, v, c) = (ui.as_weak(), view.clone(), client.clone());
+    ui.on_log_block(move |part| {
+        let Some(ui) = weak.upgrade() else { return };
+        let part = match part {
+            0 => logs::Block::Addr,
+            1 => logs::Block::Port,
+            2 => logs::Block::Host,
+            _ => logs::Block::Exe,
+        };
+        let req = match v.log.borrow().selected_row() {
+            Some(r) if !ui.get_show_dns() => logs::block(r, part),
+            _ => Err("no log line selected".into()),
+        };
+        send(&ui, &c, req);
+    });
+    let (weak, v, c) = (ui.as_weak(), view.clone(), client.clone());
+    ui.on_block_dns_name(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let req = match v.dns.borrow().selected_row() {
+            Some(r) if ui.get_show_dns() => Ok(logs::block_name(r)),
+            _ => Err("no DNS entry selected".into()),
+        };
+        send(&ui, &c, req);
+    });
+}
+
+/// The Usage tab: selection, filter, sort and destinations. It sends no
+/// request.
+fn connect_usage(ui: &MainWindow, shared: &Arc<Shared>, view: &Rc<View>) {
+    let (weak, v) = (ui.as_weak(), view.clone());
+    ui.on_select_usage(move |i| {
+        if let Some(ui) = weak.upgrade() {
+            v.usage.borrow_mut().select(i.max(0) as usize);
+            v.show_usage_selection(&ui);
+        }
+    });
+    let (weak, v, s) = (ui.as_weak(), view.clone(), shared.clone());
+    ui.on_usage_sort(move |i| {
+        if let Some(ui) = weak.upgrade() {
+            let mut o = v.usage.borrow().options().clone();
+            o.click(i.max(0) as usize);
+            v.usage.borrow_mut().set_options(o);
+            refresh(&ui, &s, &v);
+        }
+    });
+    let (weak, v, s) = (ui.as_weak(), view.clone(), shared.clone());
+    ui.on_usage_options_changed(move || {
+        if let Some(ui) = weak.upgrade() {
+            let o = usage::Options {
+                dests: ui.get_usage_dests(),
+                filter: ui.get_usage_filter().to_string(),
+                ..v.usage.borrow().options().clone()
+            };
+            v.usage.borrow_mut().set_options(o);
+            refresh(&ui, &s, &v);
+        }
+    });
+}
+
 fn options(ui: &MainWindow) -> Options {
     Options {
         filter: ui.get_filter().to_string(),
@@ -644,6 +897,61 @@ fn refresh(ui: &MainWindow, shared: &Arc<Shared>, view: &View) {
     // user, so Allow waits again.
     if view.hidden.replace(false) {
         view.rearm(ui);
+    }
+    let dns = ui.get_show_dns();
+    let dropped = if dns { s.dns.dropped } else { s.log.dropped };
+    ui.set_log_dropped(if dropped > 0 {
+        format!(
+            "{dropped} older lines dropped (the window keeps {})",
+            state::LOG_ENTRIES
+        )
+        .into()
+    } else {
+        Default::default()
+    });
+    // The log costs only while its tab is open; it catches up when the
+    // tab opens. Only the shown view and only a changed ring.
+    if ui.get_current_tab() == LOG_TAB {
+        let pending = if dns {
+            let mut t = view.dns.borrow_mut();
+            if t.stale(&s.dns) {
+                t.update(&s.dns, |op| apply_log_op(&view.dns_model, op, slint_dns));
+            }
+            t.pending()
+        } else {
+            let mut t = view.log.borrow_mut();
+            if t.stale(&s.log) {
+                t.update(&s.log, |op| apply_log_op(&view.log_model, op, slint_log));
+            }
+            t.pending()
+        };
+        ui.set_log_pending(if pending > 0 {
+            format!("{pending} new lines, click to show").into()
+        } else {
+            Default::default()
+        });
+        view.show_log_selection(ui);
+    }
+    let mut u = view.usage.borrow_mut();
+    if u.stale(s.usage_updates) {
+        let today = s
+            .usage_today
+            .as_ref()
+            .map(|t| t.shown())
+            .unwrap_or_default();
+        let m = &view.usage_model;
+        u.update(&s.usage, &today, s.usage_updates, |op| match op {
+            diff::Op::Remove(i) => {
+                m.remove(i);
+            }
+            diff::Op::Set(i, r) => m.set_row_data(i, slint_usage(r)),
+            diff::Op::Push(r) => m.push(slint_usage(r)),
+            diff::Op::Reset(rows) => m.set_vec(rows.iter().map(slint_usage).collect::<Vec<_>>()),
+        });
+        drop(u);
+        view.show_usage_selection(ui);
+    } else {
+        drop(u);
     }
     let Some(snapshot) = &s.snapshot else { return };
     let mut table = view.table.borrow_mut();
@@ -1123,6 +1431,8 @@ mod tests {
         connect_table(&ui, &shared, &view, &client);
         connect_rules(&ui, &shared, &view, &client);
         connect_asks(&ui, &view, &client);
+        connect_logs(&ui, &shared, &view, &client);
+        connect_usage(&ui, &shared, &view);
         let none_sent = |why: &str| {
             std::thread::sleep(Duration::from_millis(100));
             assert!(
@@ -1219,7 +1529,13 @@ mod tests {
         // tab. Debug info is in (build.rs), so the testing backend sees
         // the elements.
         assert!(ui.get_show_hosts());
-        for (tab, buttons) in [("Connections", 4), ("Rules", 3), ("Questions (2)", 6)] {
+        for (tab, buttons) in [
+            ("Connections", 4),
+            ("Rules", 3),
+            ("Log", 4),
+            ("Usage", 0),
+            ("Questions (2)", 6),
+        ] {
             let tab = ElementHandle::find_by_accessible_label(&ui, tab)
                 .find(|e| e.accessible_role() == Some(i_slint_backend_testing::AccessibleRole::Tab))
                 .unwrap();
@@ -1337,6 +1653,11 @@ mod tests {
         tab("Rules");
         tab("Questions (1)");
         refused("tab switch");
+        armed();
+        tab("Usage");
+        tab("Log");
+        tab("Questions (1)");
+        refused("tab switch to Usage and Log");
         // The About popup opens and closes.
         armed();
         ElementHandle::find_by_accessible_label(&ui, "About")
@@ -1369,6 +1690,289 @@ mod tests {
         ui.show().unwrap();
         refresh(&ui, &shared, &view);
         refused("shown again, seen by the poll");
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn log_and_usage_tabs() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::platform::PointerEventButton;
+        use sockowl_proto::local::{
+            BlockTarget, Dir, DnsEntry, LogKind, UsageCount, UsageDay, current::LogEvent,
+        };
+        let event = |kind, port, host: &str, exe: &str| LogEvent {
+            time: 1_798_365_909,
+            kind,
+            dir: Some(Dir::Out),
+            proto: 6,
+            remote: "192.0.2.7".parse().unwrap(),
+            port,
+            host: host.into(),
+            pid: 42,
+            comm: "curl".into(),
+            exe: exe.into(),
+            ppid: 0,
+            parent: "".into(),
+            up: 0,
+            down: 0,
+        };
+        let dns = |name: &str| DnsEntry {
+            time: 1_798_365_909,
+            program: "/usr/bin/firefox".into(),
+            pid: Some(7),
+            server: "127.0.0.53".parse().unwrap(),
+            name: name.into(),
+            qtype: "A".into(),
+            rcode: "ok".into(),
+            answers: Vec::new(),
+            blocked: true,
+        };
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = MainWindow::new().unwrap();
+        let view = Rc::new(View::new(&ui));
+        let shared = Shared::new();
+        let client_shared = Shared::new();
+        let client = Rc::new(Client::start(
+            Config::new("/nonexistent/sockowl.sock".into()),
+            client_shared.clone(),
+            || {},
+        ));
+        connect_logs(&ui, &shared, &view, &client);
+        connect_usage(&ui, &shared, &view);
+        connect_asks(&ui, &view, &client);
+        let none_sent = |why: &str| {
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(
+                client_shared.take().replies.is_empty(),
+                "{why}: a request was sent"
+            );
+        };
+        {
+            let mut s = shared.take();
+            s.phase = Phase::Connected;
+            s.log = state::Ring::new(3);
+            s.log.extend([
+                event(LogKind::Opened, 443, "example.com", "/usr/bin/curl"),
+                event(LogKind::Denied, 53, "", "/usr/bin/a\u{2028}b"),
+            ]);
+            s.dns.extend([dns("ads.example")]);
+            s.usage_today = Some("2026-11-23".into());
+            s.usage.insert(
+                "2026-11-23".into(),
+                UsageDay {
+                    day: "2026-11-23".into(),
+                    programs: vec![
+                        UsageCount {
+                            name: "/usr/bin/curl".into(),
+                            up: 10,
+                            down: 100,
+                        },
+                        UsageCount {
+                            name: "/usr/bin/firefox".into(),
+                            up: 1,
+                            down: 1,
+                        },
+                    ],
+                    dests: vec![UsageCount {
+                        name: "example.com".into(),
+                        up: 5,
+                        down: 50,
+                    }],
+                },
+            );
+            s.usage_updates = 1;
+        }
+        ui.show().unwrap();
+        refresh(&ui, &shared, &view);
+        // The Log tab is not open: no log work.
+        assert_eq!(ui.get_log_lines().row_count(), 0);
+        ui.set_current_tab(LOG_TAB);
+        refresh(&ui, &shared, &view);
+        // The log: newest first, the terminal UI's labels, display() form.
+        let lines = ui.get_log_lines();
+        assert_eq!(lines.row_count(), 2);
+        let l0 = lines.row_data(0).unwrap();
+        assert_eq!(
+            (l0.event.as_str(), l0.remote.as_str(), l0.program.as_str()),
+            ("denied", "192.0.2.7:53", "/usr/bin/a?b (curl)")
+        );
+        assert!(l0.denied);
+        assert_eq!(lines.row_data(1).unwrap().host, "example.com");
+        // Only the shown view is built.
+        assert_eq!(ui.get_dns_lines().row_count(), 0);
+        // Nothing selected: the buttons send nothing.
+        assert_eq!(
+            (ui.get_log_selected(), ui.get_log_detail()),
+            (-1, "".into())
+        );
+        for part in 0..4 {
+            ui.invoke_log_block(part);
+        }
+        assert_eq!(ui.get_reply(), "no log line selected");
+        none_sent("no line selected");
+        // A click on a line, then on a button: the terminal UI's request.
+        ui.invoke_select_log(1);
+        assert!(ui.get_log_detail().contains("name example.com"));
+        ui.invoke_log_block(2);
+        assert_eq!(ui.get_reply(), "sent, waiting for sockowld");
+        assert_eq!(
+            sent(&client_shared),
+            Request::BlockHost {
+                pattern: "example.com".into(),
+                comment: "from the connection log".into()
+            }
+        );
+        ui.invoke_log_block(1);
+        assert_eq!(
+            sent(&client_shared),
+            Request::ToggleBlock(BlockTarget::Port(6, 443))
+        );
+        // The detail names what each button toggles.
+        assert!(
+            ui.get_log_detail().contains(
+                "buttons act on: address 192.0.2.7/32; port tcp port 443; \
+                 hostname example.com; program /usr/bin/curl"
+            ),
+            "{}",
+            ui.get_log_detail()
+        );
+        // A new line waits while a line is selected: no row changes at
+        // any index, and the button still acts on the selected line.
+        let rows = |ui: &MainWindow| -> Vec<LogLine> { ui.get_log_lines().iter().collect() };
+        let before = rows(&ui);
+        shared
+            .take()
+            .log
+            .extend([event(LogKind::Closed, 22, "", "")]);
+        refresh(&ui, &shared, &view);
+        assert_eq!(rows(&ui), before);
+        assert_eq!(ui.get_log_selected(), 1);
+        assert_eq!(ui.get_log_pending(), "1 new lines, click to show");
+        ui.invoke_log_block(1);
+        assert_eq!(
+            sent(&client_shared),
+            Request::ToggleBlock(BlockTarget::Port(6, 443))
+        );
+        // The ring drops the selected line: no selection, buttons off,
+        // nothing sent; the drop count shows.
+        shared
+            .take()
+            .log
+            .extend([event(LogKind::Opened, 8080, "", "")]);
+        refresh(&ui, &shared, &view);
+        assert_eq!(
+            (ui.get_log_selected(), ui.get_log_detail()),
+            (-1, "".into())
+        );
+        assert_eq!(
+            ui.get_log_dropped(),
+            "1 older lines dropped (the window keeps 5000)"
+        );
+        ui.invoke_log_block(0);
+        assert_eq!(ui.get_reply(), "no log line selected");
+        none_sent("a line that went away");
+        // The pointer over the list holds it too; the button cannot show
+        // the new lines while it is there. When it leaves, they come in
+        // one go.
+        assert_eq!(ui.get_log_pending(), "");
+        ui.invoke_log_hover(true);
+        let before = rows(&ui);
+        shared.take().log.extend([
+            event(LogKind::Opened, 1, "", ""),
+            event(LogKind::Opened, 2, "", ""),
+        ]);
+        refresh(&ui, &shared, &view);
+        assert_eq!(ui.get_log_pending(), "2 new lines, click to show");
+        ui.invoke_show_new_lines();
+        // The ring (3 lines here) dropped its two oldest: they go from the
+        // end; every row left keeps its index.
+        assert_eq!(rows(&ui), before[..1]);
+        ui.invoke_log_hover(false);
+        assert_eq!(ui.get_log_pending(), "");
+        assert_eq!(
+            rows(&ui)
+                .iter()
+                .map(|l| l.remote.to_string())
+                .collect::<Vec<_>>(),
+            ["192.0.2.7:2", "192.0.2.7:1", "192.0.2.7:8080"]
+        );
+        // The DNS log: switching clears the selection of both views.
+        ui.invoke_select_log(0);
+        ui.set_show_dns(true);
+        ui.invoke_log_view_changed();
+        assert_eq!((ui.get_log_selected(), ui.get_dns_selected()), (-1, -1));
+        assert_eq!(ui.get_log_dropped(), "");
+        ui.invoke_log_block(0);
+        assert_eq!(ui.get_reply(), "no log line selected");
+        ui.invoke_block_dns_name();
+        assert_eq!(ui.get_reply(), "no DNS entry selected");
+        none_sent("DNS log, nothing selected");
+        assert_eq!(
+            ui.get_dns_lines().row_data(0).unwrap().result,
+            "blocked: no address"
+        );
+        ui.invoke_select_dns(0);
+        assert!(ui.get_log_detail().contains("name ads.example"));
+        assert!(
+            ui.get_log_detail()
+                .ends_with("Block name acts on: ads.example")
+        );
+        // Only a pointer click on the button sends; the Log tab is open.
+        ElementHandle::find_by_accessible_label(&ui, "Log")
+            .find(|e| e.accessible_role() == Some(i_slint_backend_testing::AccessibleRole::Tab))
+            .unwrap()
+            .invoke_accessible_default_action();
+        slint::platform::update_timers_and_animations();
+        let button = ElementHandle::find_by_accessible_label(&ui, "Block name")
+            .next()
+            .unwrap();
+        button.invoke_accessible_default_action();
+        none_sent("accessibility action");
+        button.mock_single_click(PointerEventButton::Left);
+        assert_eq!(
+            sent(&client_shared),
+            Request::BlockHost {
+                pattern: "ads.example".into(),
+                comment: "from the DNS log".into()
+            }
+        );
+        // The filter applies to both views.
+        ui.set_log_filter("nothing".into());
+        ui.invoke_log_options_changed();
+        assert_eq!(ui.get_dns_lines().row_count(), 0);
+        // The hidden view catches up when it shows.
+        ui.set_show_dns(false);
+        ui.invoke_log_view_changed();
+        assert_eq!(ui.get_log_lines().row_count(), 0);
+        // Usage: today's download first, the terminal UI's titles.
+        let u = ui.get_usage_lines();
+        assert_eq!(u.row_count(), 2);
+        assert_eq!(u.row_data(0).unwrap().name, "/usr/bin/curl");
+        assert_eq!(u.row_data(0).unwrap().today_down, "100B");
+        assert_eq!(ui.get_usage_titles().row_data(1).unwrap(), "Today ↓ ▼");
+        assert_eq!(ui.get_usage_sort_column(), 1);
+        ui.invoke_select_usage(1);
+        assert!(ui.get_usage_detail().starts_with("/usr/bin/firefox\n"));
+        // A click on the name column sorts A to Z; the selection follows.
+        ui.invoke_usage_sort(0);
+        assert_eq!(ui.get_usage_titles().row_data(0).unwrap(), "Program ▼");
+        assert_eq!(ui.get_usage_selected(), 1);
+        ui.invoke_usage_sort(0);
+        assert_eq!(ui.get_usage_titles().row_data(0).unwrap(), "Program ▲");
+        assert_eq!(ui.get_usage_selected(), 0);
+        // Destinations: another list, no selection.
+        ui.set_usage_dests(true);
+        ui.invoke_usage_options_changed();
+        assert_eq!(ui.get_usage_titles().row_data(0).unwrap(), "Destination ▲");
+        assert_eq!(
+            ui.get_usage_lines().row_data(0).unwrap().name,
+            "example.com"
+        );
+        assert_eq!(
+            (ui.get_usage_selected(), ui.get_usage_detail()),
+            (-1, "".into())
+        );
+        none_sent("usage tab");
         ui.hide().unwrap();
     }
 

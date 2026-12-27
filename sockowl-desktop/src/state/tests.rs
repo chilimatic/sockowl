@@ -119,6 +119,9 @@ enum End {
     /// Reads one request line, passes it on like a hello, answers it
     /// with a `Reply`, then holds the connection.
     Reply(&'static str),
+    /// Waits until the test sends on the gate, writes the line, then
+    /// closes.
+    Gate(Receiver<()>, Vec<u8>),
 }
 
 /// A daemon that, for the n-th connection, reads one line (the hello)
@@ -179,6 +182,10 @@ fn fake(name: &str, scripts: Vec<(bool, Vec<Vec<u8>>, End)>) -> Fake {
                 }
                 match end {
                     End::Close => {}
+                    End::Gate(gate, l) => {
+                        let _ = gate.recv();
+                        let _ = w.write_all(&l);
+                    }
                     End::Hold => {
                         let _ = rel.lock().unwrap().recv();
                     }
@@ -677,14 +684,26 @@ fn stale_retry_clicks_do_not_reconnect() {
             End::Close,
         )
     };
-    let f = fake("staleretry", vec![refuse(), refuse(), refuse(), refuse()]);
-    let (c, shared, _) = start(fast(&f.path));
+    // The second refusal waits until all three clicks are queued, so
+    // clicks 2 and 3 are provably older than the error they would answer.
+    let (gate, gate_rx) = mpsc::channel();
+    let gated = (
+        false,
+        Vec::new(),
+        End::Gate(gate_rx, line(&ToClient::Error("not allowed".into()))),
+    );
+    let f = fake("staleretry", vec![refuse(), gated, refuse(), refuse()]);
+    let mut cfg = fast(&f.path);
+    // The gated try must not time out while the test thread is slow.
+    cfg.handshake = Duration::from_secs(10);
+    let (c, shared, _) = start(cfg);
     assert!(wait_for(&shared, |s| matches!(s.phase, Phase::Fatal(_))));
     // Three quick clicks: the first tries again, the other two are stale
     // when the second error comes.
     c.retry();
     c.retry();
     c.retry();
+    gate.send(()).unwrap();
     assert!(wait_for(&shared, |_| f.accepts.load(Ordering::SeqCst) == 2));
     assert!(wait_for(&shared, |s| matches!(s.phase, Phase::Fatal(_))));
     std::thread::sleep(Duration::from_millis(300));
@@ -881,4 +900,121 @@ fn an_answer_round_trips_and_a_lost_race_reads_already_answered() {
     let r = shared.take().replies.remove(0);
     assert_eq!(r.req, req);
     assert_eq!(asks::reply_text(&r), ALREADY_ANSWERED);
+}
+
+#[test]
+fn the_dns_ring_is_bounded_and_numbers_never_repeat() {
+    use crate::logs::tests::dns;
+    let mut r: Ring<DnsEntry> = Ring::new(LOG_ENTRIES);
+    r.extend((0..LOG_ENTRIES + 3).map(|i| dns(&format!("n{i}"), "ok", &[], false)));
+    assert_eq!((r.items.len(), r.dropped), (LOG_ENTRIES, 3));
+    assert_eq!(r.items.front().unwrap().name, RawStr::from("n3"));
+    let first: Vec<u64> = r.numbered().map(|(n, _)| n).take(2).collect();
+    assert_eq!(first, [3, 4]);
+    // A new connection clears the ring; the numbers go on.
+    r.clear();
+    r.extend([dns("n0", "ok", &[], false)]);
+    assert_eq!(
+        (r.dropped, r.numbered().next().unwrap().0),
+        (0, LOG_ENTRIES as u64 + 3)
+    );
+}
+
+#[test]
+fn the_log_tab_after_a_reconnect_shows_the_backlog_once() {
+    use crate::logs::{LogRow, Table};
+    let backlog = || line(&ToClient::Log(vec![log_event(1), log_event(2)]));
+    let dns_backlog = || {
+        line(&ToClient::Dns(vec![crate::logs::tests::dns(
+            "a.example",
+            "ok",
+            &[],
+            false,
+        )]))
+    };
+    let mut second = empty();
+    second.rules.next_id = 7;
+    let f = fake(
+        "logdup",
+        vec![
+            (
+                true,
+                vec![hello(VERSION), snap(empty()), backlog(), dns_backlog()],
+                End::Close,
+            ),
+            (
+                true,
+                vec![hello(VERSION), snap(second), backlog(), dns_backlog()],
+                End::Hold,
+            ),
+        ],
+    );
+    let (_c, shared, _) = start(fast(&f.path));
+    let mut t: Table<LogRow> = Table::default();
+    let mut dns_t: Table<crate::logs::DnsRow> = Table::default();
+    // The table as the window would see it on the first connection.
+    assert!(wait_for(&shared, |s| s.log.items.len() == 2
+        && s.dns.items.len() == 1));
+    {
+        let s = shared.take();
+        t.update(&s.log, |_| {});
+    }
+    assert!(wait_for(&shared, |s| s
+        .snapshot
+        .as_ref()
+        .is_some_and(|x| x.rules.next_id == 7)
+        && s.log.items.len() == 2
+        && s.dns.items.len() == 1));
+    let s = shared.take();
+    t.update(&s.log, |_| {});
+    dns_t.update(&s.dns, |_| {});
+    assert_eq!(t.rows().iter().map(|r| r.port).collect::<Vec<_>>(), [2, 1]);
+    assert_eq!(dns_t.rows().len(), 1);
+}
+
+#[test]
+fn a_block_from_a_log_line_round_trips_with_the_terminal_ui_fields() {
+    use crate::logs::{self, Block, LogRow, Table, tests::event};
+    let host = format!("{}\u{200b}.example.com", "h".repeat(1500));
+    let f = fake(
+        "logblock",
+        vec![(
+            true,
+            vec![
+                hello(VERSION),
+                snap(empty()),
+                line(&ToClient::Log(vec![event(
+                    LogKind::Opened,
+                    443,
+                    &host,
+                    "/usr/bin/curl",
+                )])),
+            ],
+            End::Reply("host block added\u{202e}"),
+        )],
+    );
+    let (c, shared, _) = start(fast(&f.path));
+    assert!(wait_for(&shared, |s| s.log.items.len() == 1));
+    let _hello = f.hellos.recv().unwrap();
+    let mut t: Table<LogRow> = Table::default();
+    t.update(&shared.take().log, |_| {});
+    t.select(0);
+    let req = logs::block(t.selected_row().unwrap(), Block::Host).unwrap();
+    c.send(req.clone());
+    let sent = f.hellos.recv_timeout(Duration::from_secs(5)).unwrap();
+    let Ok(ToDaemon::Request(got)) = serde_json::from_str::<ToDaemon>(&sent) else {
+        panic!("{sent}")
+    };
+    // The terminal UI's request: the shown() form of the whole name (the
+    // zero-width space becomes "?"), its comment.
+    assert_eq!(
+        got,
+        RequestV3::BlockHost {
+            pattern: RawStr::from(host.as_str()).shown().as_str().into(),
+            comment: "from the connection log".into(),
+        }
+    );
+    assert!(wait_for(&shared, |s| !s.replies.is_empty()));
+    let r = shared.take().replies.remove(0);
+    assert_eq!((r.req, r.msg.display()), (req, "host block added?".into()));
 }
