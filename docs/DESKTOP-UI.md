@@ -44,8 +44,15 @@ processes can reach a GUI without the socket:
   recommend Wayland.
 - AT-SPI (accessibility, AccessKit in Slint) can press buttons, on
   Wayland too. Answers and rule changes need a real pointer press and
-  release, if Slint can tell it from an accessibility action. Check in
-  U3. If Slint cannot, this note says so and the risk stays open.
+  release, if Slint can tell it from an accessibility action. Checked in
+  U3: it can (see "U3", "As built"), so accessibility is on since U3.
+  What AT-SPI gives a process of the session: it reads the whole window
+  (flows, rules, questions; a member of group `sockowl` can read them
+  from the socket anyway), switches tabs, opens and closes the About
+  popup, toggles the check boxes and edits the filter. It never sends a
+  request. A tab switch or a popup re-arms the Allow delay (U3). A stalled
+  or hostile AT-SPI bus could at most block the window's UI (not
+  verified).
 - No URL scheme, no MIME type, no `%u` or `%f` in the `.desktop` file.
   No command-line option sends a request.
 - Single-instance IPC (U6) may only raise the window.
@@ -651,6 +658,107 @@ against `sockowl-demo --ask`.
   "already answered". Check pointer press against an accessibility
   action and write the result into this note.
 - Out of scope: notifications (stay in `sockowl-notify`).
+- As built:
+  - A third tab, Questions, the last one: its title shows the count
+    ("Questions (2)") and moves no other tab. A new question never raises
+    the window, never takes focus and never selects itself.
+  - `src/asks.rs` (no Slint): the questions keyed by `AskId` through the
+    diff of `src/diff.rs`. A question still open keeps its place; a new
+    one goes at the end, also when the daemon lists it first. The rows
+    leave out the question's age, and the daemon's destination and scope
+    (they follow other clients' answers), so a snapshot rewrites no row
+    that did not change.
+  - The pick: the question, one of its destinations, the scope and the
+    time, kept by `AskId` and destination, never by index. Nothing is
+    picked until the user clicks a question; the pick starts with its
+    first destination, the program scope (the destination scope, the
+    narrowest, when the exe is unknown: such a rule covers every process)
+    and "until sockowld stops".
+    When the picked question or destination goes away, nothing is picked
+    and every answer button is off; nothing moves to another question.
+  - Allow (rule and once) waits `ARM_DELAY` (1 s) after:
+    - the pick;
+    - a change of the picked question in a snapshot: its exe, pid, `comm`
+      or user, or its set of destinations or their names. Not a new
+      connection to a known destination: a program that retries adds one
+      with each try, and Allow would never work;
+    - a change of destination, scope or time;
+    - a tab switch (`changed current-index`; AT-SPI can switch tabs), and
+      the About popup or the rule menu opening or closing. Both popups now
+      close only by their buttons (`no-auto-close`): Slint 1.16 has no
+      "popup closed" event, so a click outside would close one unseen;
+    - the window shown again after it was hidden or minimized: seen by the
+      1 s poll and by the click handler itself, which refuses every answer
+      while the window is hidden or minimized;
+    - winit's `Focused(true)` and `Occluded(false)` (feature
+      `unstable-winit-030`, `on_winit_window_event`; no new crate): the
+      window gets the focus back or is no longer covered. The testing
+      backend has no winit window, so this path is not tested.
+
+    Not triggers: losing the focus, a workspace switch that does not
+    change the focus or the occlusion, a window partly covered. X11
+    input injection (XTEST) is out of scope ("Trust boundary"). A
+    single-shot timer turns Allow on when the delay ends. The click
+    handler checks the delay itself, so a disabled button is not the
+    only guard. Deny works at once.
+  - Buttons: "Scope: …" and "Time: …" step the pick; "Deny/Allow this
+    program to any destination until sockowld stops" (the scope and the
+    time are in the text: "to tcp port 443, any host", "to the selected
+    destination"; "any process" without an exe); "Deny once / Allow once
+    (selected destination)". No daemon text is in a button. The buttons
+    sit at a fixed place above the detail pane: a longer detail or a new
+    question does not move them. The detail pane shows the exe in full,
+    pid, user and `comm`, the picked destination and the rule an answer
+    adds (`rules::match_label`), all `display()`.
+  - A cell that is too wide is cut at its end, so what the program cannot
+    choose comes first. Question row: the exe's file name, then its
+    directory ("curl   in /usr/bin"); then "pid 101, user j: curl" with
+    `comm` last. Destination row: "1.1.1.1  tcp 443  ×2  example.com",
+    the name (from DNS) last.
+  - `Answer` carries the `AskId` of the selected question as received,
+    the `shown()` form of its exe (the daemon accepts it,
+    `monitor/asks.rs`), the picked destination, the scope, and `Once` or
+    `Rule` with the time. Every answer button is a `PointerButton`: no
+    focus, no default button, no key answers.
+  - A reply "question already answered or timed out" or "destination
+    already answered ..." to an `Answer` shows as "already answered
+    (elsewhere or timed out): nothing done"; any other reply as sent
+    (`display()`).
+  - Pointer against accessibility, checked in the Slint 1.16.1 source and
+    in a test: AT-SPI reaches an element only through its
+    `accessible-action-*` handlers (`accessibility_action` of the
+    generated item tree). `PointerButton` and the question and
+    destination rows are a `TouchArea` without an accessible role or
+    action, so AT-SPI can read them but not press them. `TouchArea`
+    fires `clicked` only on a left-button press and release inside it
+    (`input_items.rs`), and ignores a press while disabled. The std
+    widgets that have actions (Retry, About, Close, the tab bar, the
+    check boxes, the filter) send no request. So the `accessibility`
+    feature is on since U3 (screen readers work): 22 more crates
+    (AccessKit, `atspi`, `zbus_xml` and the Windows crates of
+    `accesskit_windows`), no changed version; `cargo audit` finds no new
+    advisory. They also use zbus 5, so the reason of the
+    RUSTSEC-2026-0724 entry in `deny.toml` now names the accessibility
+    bus too. Not covered: X11 input injection (XTEST) is a real pointer
+    event to Slint; see "Trust boundary".
+  - `build.rs` builds the window with Slint's debug info in debug builds
+    only: the testing backend's `ElementHandle` needs it to find elements.
+  - Tests: the module against sample questions (new rows at the end, the
+    delay and every re-arm, the answer naming the shown question after the
+    list changed, a question or destination that goes away, labels,
+    unknown exe, `display()` and `shown()`, the lost race); an `Answer`
+    round trip against the fake daemon with the "already answered" reply;
+    a window test under the testing backend: nothing selected by default,
+    Allow refused during the delay, the answer after the list changed,
+    Tab/Enter/Space and every accessibility action in each tab send
+    nothing, a pointer click on Allow sends, a question that goes away
+    turns every button off; Allow refused after a tab switch away and
+    back, the About popup opening and closing, and the window hidden and
+    shown (seen by the click and by the poll); a retrying program
+    (growing connection list) keeps Allow armed, a new destination or
+    name re-arms; row order; destination scope for an unknown exe.
+  - Not in U3: keyboard navigation of the questions; a countdown to the
+    daemon's timeout (30 s, `ASK_TIMEOUT` in `sockowl`, not on the wire).
 
 ### U4a – Log and usage (M)
 
@@ -707,7 +815,7 @@ against `sockowl-demo --ask`.
   or on the start screen. Check before U5 whether a "Made with Slint"
   badge on the download page is an accepted alternative.
 - `ksni` threading model and the `watcher_offline` name: check in U6.
-- Whether Slint can tell a pointer click from an AT-SPI action: check in
-  U3.
+- Whether Slint can tell a pointer click from an AT-SPI action: yes,
+  answered in U3 (see "U3", "As built").
 - Should `sockowld` bound its snapshot size, so `MAX_REPLY_LINE` can be
   smaller than the worst case? A daemon change, outside this plan.

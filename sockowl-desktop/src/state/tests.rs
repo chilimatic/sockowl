@@ -820,3 +820,65 @@ fn a_rule_request_round_trips_and_its_refusal_is_the_reply() {
     let r = shared.take().replies.remove(0);
     assert_eq!((r.req, r.msg.display()), (req, refused.into()));
 }
+
+#[test]
+fn an_answer_round_trips_and_a_lost_race_reads_already_answered() {
+    use crate::asks::{
+        self, ALREADY_ANSWERED, ARM_DELAY, Asks,
+        tests::{dest, prompt},
+    };
+    let mut s = empty();
+    s.questions = vec![prompt(
+        3,
+        "/usr/bin/\u{202e}x",
+        vec![dest("192.0.2.1", 443, Some("example.com"))],
+    )];
+    let f = fake(
+        "answer",
+        vec![(
+            true,
+            vec![hello(VERSION), snap(s)],
+            End::Reply("question already answered or timed out"),
+        )],
+    );
+    let (c, shared, _) = start(fast(&f.path));
+    assert!(wait_for(&shared, |s| s.phase == Phase::Connected));
+    let _hello = f.hellos.recv().unwrap();
+    let mut a = Asks::default();
+    let now = Instant::now();
+    {
+        let st = shared.take();
+        a.update(
+            &st.snapshot.as_ref().unwrap().questions,
+            st.snapshots,
+            now,
+            |_| {},
+        );
+    }
+    a.select(0, now);
+    let req = a.request(true, false, now + ARM_DELAY).unwrap();
+    c.send(req.clone());
+    let sent = f.hellos.recv_timeout(Duration::from_secs(5)).unwrap();
+    let Ok(ToDaemon::Request(got)) = serde_json::from_str::<ToDaemon>(&sent) else {
+        panic!("{sent}")
+    };
+    assert_eq!(got, req);
+    // The id as received, the shown() form of the exe, the picked
+    // destination.
+    let RequestV3::Answer {
+        question,
+        exe,
+        dest,
+        ..
+    } = got
+    else {
+        panic!()
+    };
+    assert_eq!(question, sockowl_proto::local::AskId { boot: 7, n: 3 });
+    assert_eq!(exe.shown(), "/usr/bin/?x");
+    assert_eq!(dest.remote, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
+    assert!(wait_for(&shared, |s| !s.replies.is_empty()));
+    let r = shared.take().replies.remove(0);
+    assert_eq!(r.req, req);
+    assert_eq!(asks::reply_text(&r), ALREADY_ANSWERED);
+}

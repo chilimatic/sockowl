@@ -1,10 +1,18 @@
 //! sockowl-desktop: a desktop window for sockowl, a client of `sockowld`
 //! like the terminal UI. See `docs/DESKTOP-UI.md`.
 
-use std::{cell::RefCell, path::PathBuf, process::ExitCode, rc::Rc, sync::Arc, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    path::PathBuf,
+    process::ExitCode,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use slint::{Model, VecModel};
 use sockowl_desktop::{
+    asks,
     conn::{self, Failure},
     conns::{self, Op, Options, Sort, Table},
     diff, rulemenu, rules,
@@ -136,6 +144,28 @@ fn window(args: Args) -> Result<(), String> {
     ui.on_retry(move || c.retry());
     connect_table(&ui, &shared, &view, &client);
     connect_rules(&ui, &shared, &view, &client);
+    connect_asks(&ui, &view, &client);
+    // The window gets the focus back, or is no longer covered (a restore
+    // from minimized, another window moved away): what is under the
+    // pointer may be new to the user, so Allow waits again.
+    {
+        use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
+        let weak = ui.as_weak();
+        ui.window().on_winit_window_event(move |_, ev| {
+            if matches!(
+                ev,
+                WindowEvent::Focused(true) | WindowEvent::Occluded(false)
+            ) && let Some(ui) = weak.upgrade()
+            {
+                VIEW.with(|v| {
+                    if let Some(v) = v.borrow().as_ref() {
+                        v.rearm(&ui);
+                    }
+                });
+            }
+            EventResult::Propagate
+        });
+    }
     // No diff runs while the window is hidden or minimized, and nothing
     // wakes the window when it shows again: look once a second.
     let timer = slint::Timer::default();
@@ -174,6 +204,13 @@ struct View {
     /// The rule menu as it was opened; Allow and Deny use it.
     menu: RefCell<Option<rulemenu::Menu>>,
     menu_model: Rc<VecModel<slint::SharedString>>,
+    asks: RefCell<asks::Asks>,
+    ask_model: Rc<VecModel<AskRow>>,
+    dest_model: Rc<VecModel<slint::SharedString>>,
+    /// Enables Allow when its delay is over.
+    arm_timer: slint::Timer,
+    /// The window was hidden or minimized at the last refresh.
+    hidden: Cell<bool>,
 }
 
 impl View {
@@ -186,6 +223,10 @@ impl View {
         ui.set_fleet(fleet_model.clone().into());
         let menu_model = Rc::new(VecModel::default());
         ui.set_menu_scopes(menu_model.clone().into());
+        let ask_model = Rc::new(VecModel::default());
+        ui.set_asks(ask_model.clone().into());
+        let dest_model = Rc::new(VecModel::default());
+        ui.set_ask_dests(dest_model.clone().into());
         View {
             table: RefCell::new(Table::default()),
             model,
@@ -194,6 +235,70 @@ impl View {
             fleet_model,
             menu: RefCell::new(None),
             menu_model,
+            asks: RefCell::new(asks::Asks::default()),
+            ask_model,
+            dest_model,
+            arm_timer: slint::Timer::default(),
+            hidden: Cell::new(true),
+        }
+    }
+
+    /// What is under the pointer changed (the window showed again, a tab
+    /// or popup changed): Allow waits again.
+    fn rearm(&self, ui: &MainWindow) {
+        let now = Instant::now();
+        self.asks.borrow_mut().rearm(now);
+        self.show_ask(ui, now);
+    }
+
+    /// Shows the selected question, its destinations and which answer
+    /// buttons work. While Allow waits, a timer shows it again when the
+    /// delay is over.
+    fn show_ask(&self, ui: &MainWindow, now: Instant) {
+        let a = self.asks.borrow();
+        ui.set_ask_selected(a.selected().map_or(-1, |i| i as i32));
+        ui.set_ask_detail(a.detail().into());
+        let dests: Vec<slint::SharedString> = a
+            .selected_row()
+            .map(|r| {
+                r.q.dests
+                    .iter()
+                    .map(|d| asks::dest_label(d).into())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if self.dest_model.iter().ne(dests.iter().cloned()) {
+            self.dest_model.set_vec(dests);
+        }
+        ui.set_ask_dest_picked(a.picked().map_or(-1, |(i, _)| i as i32));
+        ui.set_ask_scope(
+            match a.scope() {
+                sockowl_proto::local::Scope::Program => "program",
+                sockowl_proto::local::Scope::Port => "port",
+                sockowl_proto::local::Scope::Destination => "destination",
+            }
+            .into(),
+        );
+        ui.set_ask_time(asks::time_label(a.time()).into());
+        ui.set_ask_allow_text(a.rule_label(true).into());
+        ui.set_ask_deny_text(a.rule_label(false).into());
+        let ready = a.allow_ready(now);
+        ui.set_ask_allow_rule(ready && a.can_rule());
+        ui.set_ask_allow_once(ready);
+        ui.set_ask_deny_rule(a.can_rule());
+        ui.set_ask_deny_once(a.can_answer());
+        if let Some(wait) = a.allow_wait(now) {
+            let weak = ui.as_weak();
+            self.arm_timer
+                .start(slint::TimerMode::SingleShot, wait, move || {
+                    if let Some(ui) = weak.upgrade() {
+                        VIEW.with(|v| {
+                            if let Some(v) = v.borrow().as_ref() {
+                                v.show_ask(&ui, Instant::now());
+                            }
+                        });
+                    }
+                });
         }
     }
 
@@ -416,6 +521,76 @@ fn connect_rules(ui: &MainWindow, shared: &Arc<Shared>, view: &Rc<View>, client:
     });
 }
 
+fn slint_ask(r: &asks::Row) -> AskRow {
+    let c = r.cells();
+    AskRow {
+        exe: c.exe.into(),
+        who: c.who.into(),
+        dests: c.dests.into(),
+    }
+}
+
+/// The Questions tab. Only a pointer click on its buttons answers; the
+/// answer names the selected question by its id, and Allow is refused
+/// (here, not only by the disabled button) until its delay is over.
+fn connect_asks(ui: &MainWindow, view: &Rc<View>, client: &Rc<Client>) {
+    let (weak, v) = (ui.as_weak(), view.clone());
+    ui.on_select_ask(move |i| {
+        if let Some(ui) = weak.upgrade() {
+            let now = Instant::now();
+            v.asks.borrow_mut().select(i.max(0) as usize, now);
+            v.show_ask(&ui, now);
+        }
+    });
+    let (weak, v) = (ui.as_weak(), view.clone());
+    ui.on_pick_dest(move |i| {
+        if let Some(ui) = weak.upgrade() {
+            let now = Instant::now();
+            v.asks.borrow_mut().pick_dest(i.max(0) as usize, now);
+            v.show_ask(&ui, now);
+        }
+    });
+    let (weak, v) = (ui.as_weak(), view.clone());
+    ui.on_ask_scope_next(move || {
+        if let Some(ui) = weak.upgrade() {
+            let now = Instant::now();
+            v.asks.borrow_mut().next_scope(now);
+            v.show_ask(&ui, now);
+        }
+    });
+    let (weak, v) = (ui.as_weak(), view.clone());
+    ui.on_ask_time_next(move || {
+        if let Some(ui) = weak.upgrade() {
+            let now = Instant::now();
+            v.asks.borrow_mut().next_time(now);
+            v.show_ask(&ui, now);
+        }
+    });
+    let (weak, v) = (ui.as_weak(), view.clone());
+    ui.on_layout_changed(move || {
+        if let Some(ui) = weak.upgrade() {
+            v.rearm(&ui);
+        }
+    });
+    let (weak, v, c) = (ui.as_weak(), view.clone(), client.clone());
+    ui.on_answer(move |allow, once| {
+        let Some(ui) = weak.upgrade() else { return };
+        // The 1 s poll in `refresh` can miss a hide and show between two
+        // polls; look here too.
+        let w = ui.window();
+        if !w.is_visible() || w.is_minimized() {
+            v.hidden.set(true);
+            ui.set_reply("the window is hidden: nothing sent".into());
+            return;
+        }
+        if v.hidden.replace(false) {
+            v.rearm(&ui);
+        }
+        let req = v.asks.borrow().request(allow, once, Instant::now());
+        send(&ui, &c, req);
+    });
+}
+
 fn options(ui: &MainWindow) -> Options {
     Options {
         filter: ui.get_filter().to_string(),
@@ -455,13 +630,20 @@ fn refresh(ui: &MainWindow, shared: &Arc<Shared>, view: &View) {
     ui.set_warnings(warnings.join("; ").into());
     ui.set_status(status.into());
     if let Some(r) = s.replies.drain(..).next_back() {
-        ui.set_reply(r.msg.display().into());
+        ui.set_reply(asks::reply_text(&r).into());
     }
     // A hidden window keeps the newest snapshot for later; the timer in
     // `window` looks again.
     let w = ui.window();
     if !w.is_visible() || w.is_minimized() {
+        view.hidden.set(true);
         return;
+    }
+    let now = Instant::now();
+    // The window shows again: what is under the pointer is new to the
+    // user, so Allow waits again.
+    if view.hidden.replace(false) {
+        view.rearm(ui);
     }
     let Some(snapshot) = &s.snapshot else { return };
     let mut table = view.table.borrow_mut();
@@ -507,6 +689,20 @@ fn refresh(ui: &MainWindow, shared: &Arc<Shared>, view: &View) {
         }
         drop(rules);
         view.show_rule_selection(ui);
+    }
+    let mut a = view.asks.borrow_mut();
+    if a.stale(s.snapshots) {
+        let m = &view.ask_model;
+        a.update(&snapshot.questions, s.snapshots, now, |op| match op {
+            diff::Op::Remove(i) => {
+                m.remove(i);
+            }
+            diff::Op::Set(i, r) => m.set_row_data(i, slint_ask(r)),
+            diff::Op::Push(r) => m.push(slint_ask(r)),
+            diff::Op::Reset(rows) => m.set_vec(rows.iter().map(slint_ask).collect::<Vec<_>>()),
+        });
+        drop(a);
+        view.show_ask(ui, now);
     }
 }
 
@@ -880,6 +1076,299 @@ mod tests {
                 comment: "".into()
             }
         );
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn questions_tab_answers_only_by_pointer_and_only_the_shown_question() {
+        use i_slint_backend_testing::{ElementHandle, ElementRoot};
+        use slint::platform::{Key, PointerEventButton, WindowEvent};
+        use sockowl_desktop::asks::ALREADY_ANSWERED;
+        use sockowl_proto::local::{Answer, AskId, ConnKey, Dest, Prompt, Scope};
+        let dest = |remote: &str| Dest {
+            remote: remote.parse().unwrap(),
+            port: 443,
+            proto: 6,
+            host: None,
+            conns: vec![ConnKey {
+                remote_addr: [0; 16],
+                local_port: 40_000,
+                remote_port: 443,
+                family: 4,
+                proto: 6,
+                _pad: [0; 2],
+            }],
+        };
+        let prompt = |n: u64, exe: &str, dests: Vec<Dest>| Prompt {
+            id: AskId { boot: 7, n },
+            pid: 100 + n as u32,
+            comm: "curl".into(),
+            exe: exe.into(),
+            user: "j".into(),
+            dests,
+            since: 0,
+            selected: 0,
+            scope: Scope::Program,
+        };
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = MainWindow::new().unwrap();
+        let view = Rc::new(View::new(&ui));
+        let shared = Shared::new();
+        let client_shared = Shared::new();
+        let client = Rc::new(Client::start(
+            Config::new("/nonexistent/sockowl.sock".into()),
+            client_shared.clone(),
+            || {},
+        ));
+        connect_table(&ui, &shared, &view, &client);
+        connect_rules(&ui, &shared, &view, &client);
+        connect_asks(&ui, &view, &client);
+        let none_sent = |why: &str| {
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(
+                client_shared.take().replies.is_empty(),
+                "{why}: a request was sent"
+            );
+        };
+        let set = |questions: Vec<Prompt>, n: u64| {
+            let mut snap = snapshot(Vec::new());
+            snap.questions = questions;
+            let mut s = shared.take();
+            s.phase = Phase::Connected;
+            s.snapshot = Some(snap);
+            s.snapshots = n;
+        };
+        let d = |ip| vec![dest(ip)];
+        set(
+            vec![
+                prompt(1, "/usr/bin/a", d("1.1.1.1")),
+                prompt(2, "/usr/bin/b\u{2028}", d("2.2.2.2")),
+            ],
+            1,
+        );
+        ui.show().unwrap();
+        refresh(&ui, &shared, &view);
+        let rows = ui.get_asks();
+        assert_eq!(rows.row_count(), 2);
+        assert_eq!(rows.row_data(1).unwrap().exe, "b?   in /usr/bin");
+        assert_eq!(rows.row_data(1).unwrap().who, "pid 102, user j: curl");
+        // Nothing is selected: no question gets an answer by default.
+        assert_eq!(ui.get_ask_selected(), -1);
+        assert!(!ui.get_ask_deny_once() && !ui.get_ask_allow_once() && !ui.get_ask_allow_rule());
+        ui.invoke_answer(false, true);
+        assert_eq!(ui.get_reply(), "no question selected");
+        // Select question 2: Allow waits, Deny works.
+        ui.invoke_select_ask(1);
+        assert_eq!(ui.get_ask_selected(), 1);
+        assert!(
+            ui.get_ask_detail().starts_with("/usr/bin/b?\npid 102"),
+            "{}",
+            ui.get_ask_detail()
+        );
+        assert_eq!(
+            ui.get_ask_dests().row_data(0).unwrap(),
+            "2.2.2.2  tcp 443  ×1"
+        );
+        assert_eq!(ui.get_ask_dest_picked(), 0);
+        assert_eq!(
+            ui.get_ask_allow_text(),
+            "Allow this program to any destination until sockowld stops"
+        );
+        assert!(ui.get_ask_deny_rule() && ui.get_ask_deny_once());
+        assert!(!ui.get_ask_allow_rule() && !ui.get_ask_allow_once());
+        ui.invoke_answer(true, false);
+        ui.invoke_answer(true, true);
+        assert!(
+            ui.get_reply().starts_with("Allow works 1 s after"),
+            "{}",
+            ui.get_reply()
+        );
+        none_sent("Allow during the delay");
+        // Question 1 goes and question 3 comes before the click: the
+        // answer still names question 2, now at index 0.
+        set(
+            vec![
+                prompt(2, "/usr/bin/b\u{2028}", d("2.2.2.2")),
+                prompt(3, "/evil", d("6.6.6.6")),
+            ],
+            2,
+        );
+        refresh(&ui, &shared, &view);
+        assert_eq!(ui.get_ask_selected(), 0);
+        assert_eq!(ui.get_asks().row_data(1).unwrap().exe, "evil   in /");
+        std::thread::sleep(asks::ARM_DELAY + Duration::from_millis(50));
+        // The timer of the delay would do this.
+        view.show_ask(&ui, Instant::now());
+        assert!(ui.get_ask_allow_rule() && ui.get_ask_allow_once());
+        // Enter, Space and Tab never answer: the answer buttons take no
+        // focus and there is no default button.
+        for _ in 0..12 {
+            for k in [Key::Tab, Key::Return, Key::Space] {
+                let text: slint::SharedString = k.into();
+                ui.window()
+                    .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+                ui.window()
+                    .dispatch_event(WindowEvent::KeyReleased { text });
+            }
+        }
+        none_sent("keys");
+        // No accessibility action (AT-SPI with the `accessibility`
+        // feature) of any element sends a request. The answer buttons
+        // have none; the std widgets that have one send nothing.
+        // A tab builds its elements only while it is open: one pass per
+        // tab. Debug info is in (build.rs), so the testing backend sees
+        // the elements.
+        assert!(ui.get_show_hosts());
+        for (tab, buttons) in [("Connections", 4), ("Rules", 3), ("Questions (2)", 6)] {
+            let tab = ElementHandle::find_by_accessible_label(&ui, tab)
+                .find(|e| e.accessible_role() == Some(i_slint_backend_testing::AccessibleRole::Tab))
+                .unwrap();
+            tab.invoke_accessible_default_action();
+            let all = ui.root_element().query_descendants().find_all();
+            let pointer_buttons = all
+                .iter()
+                .filter(|e| e.type_name().as_deref() == Some("PointerButton"))
+                .count();
+            assert_eq!(pointer_buttons, buttons);
+            for e in &all {
+                if e.accessible_role() != Some(i_slint_backend_testing::AccessibleRole::Tab) {
+                    e.invoke_accessible_default_action();
+                }
+            }
+        }
+        // The actions ran: the std CheckBox "Names" toggled.
+        assert!(!ui.get_show_hosts());
+        none_sent("accessibility actions");
+        // A pointer click on Allow does (the Questions tab is open). The
+        // About action opened its popup, which would take the click.
+        if let Some(close) = ElementHandle::find_by_accessible_label(&ui, "Close").next() {
+            close.invoke_accessible_default_action();
+        }
+        // The event loop runs `changed` handlers (the tab switches) on
+        // each turn; here by hand. The tab and popup changes made Allow
+        // wait again.
+        slint::platform::update_timers_and_animations();
+        assert!(!ui.get_ask_allow_once());
+        std::thread::sleep(asks::ARM_DELAY + Duration::from_millis(50));
+        view.show_ask(&ui, Instant::now());
+        let allow = ElementHandle::find_by_accessible_label(
+            &ui,
+            "Allow this program to any destination until sockowld stops",
+        )
+        .next()
+        .unwrap();
+        allow.mock_single_click(PointerEventButton::Left);
+        let Request::Answer {
+            question,
+            exe,
+            answer,
+            ..
+        } = sent(&client_shared)
+        else {
+            panic!()
+        };
+        assert_eq!(question, AskId { boot: 7, n: 2 });
+        // The shown() form (U+2028 is not a control character there);
+        // only display() replaces it.
+        assert_eq!(exe.shown(), RawStr::from("/usr/bin/b\u{2028}").shown());
+        assert_eq!(
+            answer,
+            Answer::Rule {
+                allow: true,
+                time: sockowl_proto::local::RuleTime::Session
+            }
+        );
+        // The daemon says the race was lost: "already answered".
+        let req = view
+            .asks
+            .borrow()
+            .request(false, true, Instant::now())
+            .unwrap();
+        shared.take().replies.push(Reply {
+            req,
+            msg: "question already answered or timed out".into(),
+        });
+        refresh(&ui, &shared, &view);
+        assert_eq!(ui.get_reply(), ALREADY_ANSWERED);
+        // The selected question goes away: no selection, every answer
+        // button off, a click sends nothing.
+        set(vec![prompt(3, "/evil", d("6.6.6.6"))], 4);
+        refresh(&ui, &shared, &view);
+        assert_eq!(
+            (ui.get_ask_selected(), ui.get_ask_detail()),
+            (-1, "".into())
+        );
+        assert!(!ui.get_ask_deny_once() && !ui.get_ask_deny_rule());
+        assert!(!ui.get_ask_allow_once() && !ui.get_ask_allow_rule());
+        assert_eq!(ui.get_ask_dests().row_count(), 0);
+        for (allow, once) in [(true, true), (true, false), (false, true), (false, false)] {
+            ui.invoke_answer(allow, once);
+        }
+        assert_eq!(ui.get_reply(), "no question selected");
+        allow.mock_single_click(PointerEventButton::Left);
+        none_sent("a question that went away");
+        // What lies under the pointer changes: Allow waits again, and a
+        // click in the delay is refused.
+        ui.invoke_select_ask(0);
+        let armed = || {
+            std::thread::sleep(asks::ARM_DELAY + Duration::from_millis(50));
+            view.show_ask(&ui, Instant::now());
+            assert!(ui.get_ask_allow_once());
+        };
+        let refused = |why: &str| {
+            assert!(!ui.get_ask_allow_once(), "{why}");
+            ui.invoke_answer(true, true);
+            assert!(
+                ui.get_reply().starts_with("Allow works 1 s after"),
+                "{why}: {}",
+                ui.get_reply()
+            );
+            none_sent(why);
+        };
+        let tab = |label: &str| {
+            ElementHandle::find_by_accessible_label(&ui, label)
+                .find(|e| e.accessible_role() == Some(i_slint_backend_testing::AccessibleRole::Tab))
+                .unwrap()
+                .invoke_accessible_default_action();
+            slint::platform::update_timers_and_animations();
+        };
+        // A tab switch away and back (AT-SPI can do it).
+        armed();
+        tab("Rules");
+        tab("Questions (1)");
+        refused("tab switch");
+        // The About popup opens and closes.
+        armed();
+        ElementHandle::find_by_accessible_label(&ui, "About")
+            .next()
+            .unwrap()
+            .invoke_accessible_default_action();
+        refused("About opened");
+        armed();
+        ElementHandle::find_by_accessible_label(&ui, "Close")
+            .next()
+            .unwrap()
+            .invoke_accessible_default_action();
+        refused("About closed");
+        // The window is hidden and shown again between two polls: the
+        // click handler sees it.
+        armed();
+        ui.hide().unwrap();
+        ui.invoke_answer(true, true);
+        assert_eq!(ui.get_reply(), "the window is hidden: nothing sent");
+        none_sent("hidden window");
+        ui.show().unwrap();
+        // No poll ran: the click itself sees the window shown again.
+        assert!(ui.get_ask_allow_once());
+        ui.invoke_answer(true, true);
+        refused("shown again, seen by the click");
+        // The same through the poll.
+        armed();
+        ui.hide().unwrap();
+        refresh(&ui, &shared, &view);
+        ui.show().unwrap();
+        refresh(&ui, &shared, &view);
+        refused("shown again, seen by the poll");
         ui.hide().unwrap();
     }
 
