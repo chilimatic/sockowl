@@ -1,0 +1,21 @@
+[package]
+name = "sockowl-transport"
+version = "0.2.1"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Fleet transport of sockowl: Noise IK handshake with mac1 and TAI64N"
+
+[dependencies]
+blake2 = { version = "0.11.0", default-features = false }
+snow = { version = "0.10.3", default-features = false, features = ["std", "use-blake2", "use-chacha20poly1305", "use-curve25519", "use-getrandom"] }
+sockowl-fleet = { path = "../sockowl-fleet" }
+sockowl-proto = { path = "../sockowl-proto" }
+zeroize = "1.9.2"
+
+[features]
+# Tai64N::now() uses the test clock offset of sockowl-fleet. Tests only.
+test-clock = ["sockowl-fleet/test-clock"]
+
+[lib]
+path = "src/lib.rs"

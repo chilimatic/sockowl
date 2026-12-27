@@ -690,6 +690,54 @@ network code. They ship together as release 2.
 - Proto and versions: handshake format v1, golden bytes with fixed keys.
 - Risks: crypto misuse. Ask for a review of this step by a second
   person.
+- As built: the crate `sockowl-transport` uses `snow` 0.10.3 with only
+  the ChaCha20-Poly1305, BLAKE2s, Curve25519 and `getrandom` parts. It
+  does no I/O and starts no threads; the caller gives the bytes, the
+  source address and the time (`Instant`). The format v1 is documented
+  at the top of `sockowl-transport/src/handshake.rs`: message 1 is 128
+  bytes (type 1, version 1, two zero bytes, the Noise message of 108
+  bytes, `mac1` of 16 bytes), message 2 is 52 bytes (type 2, version 1,
+  two zero bytes, the Noise message of 48 bytes). Both lengths are
+  exact, so the parser reads nothing else. There is no sender index,
+  because one TCP connection carries one session. The Noise prologue
+  `sockowl/transport/handshake/v1` binds the version into the handshake
+  hash. `mac1` is as in WireGuard: keyed BLAKE2s-128 over bytes 0 to
+  111, with the key BLAKE2s-256 of `mac1----` and the responder public
+  key. It is checked in constant time before any Noise state is made.
+  A counting wrapper around the curve code counts every DH, key
+  generation and key set; the tests show that a wrong `mac1` leaves the
+  count at its old value. The TAI64N label is `2^62 + 10` plus the Unix
+  seconds, and the low 24 bits of the nanoseconds are cleared, as in
+  WireGuard. `Tai64N::now()` uses `sockowl_fleet::clock::now()`; the
+  crate feature `test-clock` passes on to `sockowl-fleet`. One store
+  interface, `TimestampStore`, keeps the last value per peer key on
+  both sides (the initiator keys it by the responder key). The
+  initiator stores its value before it returns message 1, so a store
+  error sends nothing. The responder reads message 1 in two steps:
+  `read_initiation` checks everything but stores nothing, so the caller
+  can first check the initiator key against the manifest; `accept`
+  checks the timestamp again, stores it and writes message 2. So a key
+  that is not a member cannot fill the store. The payload of message 2
+  must be empty. A responder session refuses to send until the first
+  transport message of the initiator decrypted; so the initiator always
+  sends first (an empty message is enough). Any read error closes the
+  session. Timeout: 5 s from message 1 to message 2 (initiator) and to
+  key confirmation (responder). Rate limit: a token bucket per source
+  address, 8 at once, then 2 per second; IPv6 counts per `/64`, an
+  IPv4-mapped address as its IPv4 address. Every message 1 counts, also
+  one with a wrong `mac1`. At most 65 536 addresses are tracked; when
+  the table is full, idle entries are removed at most once a second,
+  and a new address is refused while it stays full. Golden bytes with
+  fixed static and ephemeral keys and a fixed timestamp are in
+  `sockowl-transport/testdata/sockowl/transport/handshake/v1.hex`. The
+  cargo-fuzz target `sockowl-transport/fuzz` (target `message1`) is its
+  own workspace and is not built in CI; a plain test feeds random,
+  truncated and bit-flipped messages to the parser and the responder.
+  Limits: `snow` does not clear its own copies of the keys from memory
+  on drop; only the secrets that this crate holds are cleared. Left for
+  S13: the length prefix on the TCP stream, frames and padding of the
+  transport messages. Left for S18: a `TimestampStore` on disk in the
+  hub store, and the red problem "store rolled back".
 
 ### S13 – Transport: frames, padding, steady rate
 
