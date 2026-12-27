@@ -13,8 +13,11 @@ rustix = { version = "1.1.7", default-features = false, features = ["process", "
 serde_json = "1.0.154"
 # 1.16 is the newest Slint whose rust-version (1.88) fits the workspace
 # (1.90); 1.17 needs 1.92. slint and slint-build must have the same version.
-# No default features: they bring the Qt backend, femtovg and AccessKit.
-slint = { version = "=1.16.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software"] }
+# No default features: they bring the Qt backend and femtovg.
+# `accessibility` (AccessKit, AT-SPI on Linux) since U3: AT-SPI can press
+# only elements with an accessible action, and no request button has one
+# (see "Ask mode" in docs/DESKTOP-UI.md).
+slint = { version = "=1.16.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "accessibility"] }
 sockowl-proto = { path = "../sockowl-proto" }
 
 [dev-dependencies]
