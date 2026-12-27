@@ -767,3 +767,56 @@ fn a_failed_write_shuts_the_connection_down() {
         Err("not sent: not connected to sockowld".into())
     );
 }
+
+#[test]
+fn a_rule_request_round_trips_and_its_refusal_is_the_reply() {
+    use crate::rules::{self, tests::rule};
+    use sockowl_proto::local::{Match, Origin, rule_hash};
+    let mut s = empty();
+    s.rules.rules = vec![rule(
+        5,
+        Action::Deny,
+        Match {
+            net: Some((IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 32)),
+            proto: None,
+            ports: None,
+            exe: Some("/usr/bin/\u{202e}x".into()),
+            dir: None,
+        },
+        Origin::Local { user: "j".into() },
+    )];
+    let refused = "rule 5 changed since the UI showed it: nothing done, check it and try again";
+    let f = fake(
+        "rule",
+        vec![(true, vec![hello(VERSION), snap(s)], End::Reply(refused))],
+    );
+    let (c, shared, _) = start(fast(&f.path));
+    assert!(wait_for(&shared, |s| s.phase == Phase::Connected));
+    let _hello = f.hellos.recv().unwrap();
+    let mut t = rules::Table::default();
+    {
+        let st = shared.take();
+        t.update(st.snapshot.as_ref().unwrap(), st.snapshots, 0, |_| {});
+    }
+    t.select(0);
+    let req = rules::remove(t.selected_row().unwrap()).unwrap();
+    c.send(req.clone());
+    let sent = f.hellos.recv_timeout(Duration::from_secs(5)).unwrap();
+    let Ok(ToDaemon::Request(got)) = serde_json::from_str::<ToDaemon>(&sent) else {
+        panic!("{sent}")
+    };
+    assert_eq!(got, req);
+    // The daemon checks the hash against its own rule with the same
+    // function: the rule as received matches.
+    let snapshot_rule = shared.take().snapshot.as_ref().unwrap().rules.rules[0].clone();
+    assert_eq!(
+        got,
+        RequestV3::RemoveRule {
+            id: 5,
+            hash: rule_hash(&snapshot_rule).unwrap()
+        }
+    );
+    assert!(wait_for(&shared, |s| !s.replies.is_empty()));
+    let r = shared.take().replies.remove(0);
+    assert_eq!((r.req, r.msg.display()), (req, refused.into()));
+}

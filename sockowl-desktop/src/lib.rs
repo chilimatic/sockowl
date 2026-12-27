@@ -3,4 +3,7 @@
 
 pub mod conn;
 pub mod conns;
+pub mod diff;
+pub mod rulemenu;
+pub mod rules;
 pub mod state;

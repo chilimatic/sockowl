@@ -8,10 +8,7 @@
 //! (see "Shared client logic" in `docs/DESKTOP-UI.md`). Nothing here knows
 //! Slint.
 
-use std::{
-    collections::HashSet,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
-};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use sockowl_proto::{
     RawStr,
@@ -23,6 +20,8 @@ use sockowl_proto::{
 /// the desktop does not depend on.
 const DIR_IN: u8 = 2;
 const ACTION_DENY: u8 = 2;
+/// The first ephemeral port, as `EPHEMERAL_PORTS` of the terminal UI.
+const EPHEMERAL_PORTS: u16 = 32768;
 
 /// The sort orders of the terminal UI's `s` key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -103,6 +102,9 @@ pub struct Row {
     pub source: &'static str,
     /// "opened out, allowed" from the kernel's connection state.
     pub verdict: String,
+    /// The remote side opened the connection: its port is a client port,
+    /// a new one each time (for the rule menu).
+    pub inbound: bool,
 }
 
 /// The cells of a row, in column order, for the screen.
@@ -309,6 +311,13 @@ fn row(f: &Flow, s: &Snapshot, show_hosts: bool) -> Row {
             ),
             None => String::new(),
         },
+        // The kernel's direction when it has one. Without kernel state, a
+        // remote port in the ephemeral range to a lower local port is a
+        // client.
+        inbound: match &f.conn {
+            Some(c) => c.dir == DIR_IN,
+            None => f.key.remote_port >= EPHEMERAL_PORTS && f.key.local_port < EPHEMERAL_PORTS,
+        },
     }
 }
 
@@ -371,7 +380,7 @@ fn rate(v: f64) -> String {
 
 /// The remote address of a flow key; an IPv4-mapped IPv6 address becomes
 /// IPv4, as `procmap::normalize`.
-fn remote_ip(k: &FlowKey) -> IpAddr {
+pub fn remote_ip(k: &FlowKey) -> IpAddr {
     if k.family == 4 {
         let a = k.remote_addr;
         IpAddr::V4(Ipv4Addr::new(a[0], a[1], a[2], a[3]))
@@ -399,19 +408,9 @@ pub fn block_port(k: &FlowKey) -> Result<Request, String> {
 }
 
 /// One change to the window's row model.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Op<'a> {
-    Remove(usize),
-    Set(usize, &'a Row),
-    Push(&'a Row),
-    /// Replace every row at once: new options, or many rows gone. The
-    /// scroll position may reset.
-    Reset(&'a [Row]),
-}
+pub type Op<'a> = crate::diff::Op<'a, Row>;
 
-/// More rows gone than this in one snapshot: one [`Op::Reset`] instead of
-/// a removal per row (each costs O(rows) in the model).
-pub const MAX_REMOVALS: usize = 64;
+pub use crate::diff::MAX_REMOVALS;
 
 /// The rows the window shows and the selected one, kept by `FlowKey`.
 ///
@@ -483,33 +482,8 @@ impl Table {
         self.set_rows(new, reset, apply);
     }
 
-    fn set_rows(&mut self, new: Vec<Row>, reset: bool, mut apply: impl FnMut(Op)) {
-        let keep: HashSet<Id> = new.iter().map(Row::id).collect();
-        let gone: Vec<usize> = (0..self.rows.len())
-            .filter(|&i| !keep.contains(&self.rows[i].id()))
-            .collect();
-        if reset || gone.len() > MAX_REMOVALS {
-            self.rows = new;
-            apply(Op::Reset(&self.rows));
-        } else {
-            for &i in gone.iter().rev() {
-                apply(Op::Remove(i));
-            }
-            self.rows.retain(|r| keep.contains(&r.id()));
-            for (i, r) in new.into_iter().enumerate() {
-                match self.rows.get(i) {
-                    Some(old) if *old == r => {}
-                    Some(_) => {
-                        self.rows[i] = r;
-                        apply(Op::Set(i, &self.rows[i]));
-                    }
-                    None => {
-                        self.rows.push(r);
-                        apply(Op::Push(&self.rows[i]));
-                    }
-                }
-            }
-        }
+    fn set_rows(&mut self, new: Vec<Row>, reset: bool, apply: impl FnMut(Op)) {
+        crate::diff::update(&mut self.rows, new, reset, Row::id, apply);
         // Never hand the selection to another flow: a block button would
         // then act on a flow the user did not pick.
         if self.selected().is_none() {

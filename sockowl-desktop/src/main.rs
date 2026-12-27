@@ -7,6 +7,7 @@ use slint::{Model, VecModel};
 use sockowl_desktop::{
     conn::{self, Failure},
     conns::{self, Op, Options, Sort, Table},
+    diff, rulemenu, rules,
     state::{self, Client, Config, Phase, Shared},
 };
 use sockowl_proto::{local::DEFAULT_SOCKET, rawstr};
@@ -134,6 +135,7 @@ fn window(args: Args) -> Result<(), String> {
     let c = client.clone();
     ui.on_retry(move || c.retry());
     connect_table(&ui, &shared, &view, &client);
+    connect_rules(&ui, &shared, &view, &client);
     // No diff runs while the window is hidden or minimized, and nothing
     // wakes the window when it shows again: look once a second.
     let timer = slint::Timer::default();
@@ -161,20 +163,37 @@ thread_local! {
     static VIEW: RefCell<Option<Rc<View>>> = const { RefCell::new(None) };
 }
 
-/// The Connections table on the UI thread: the rows by `FlowKey` and the
-/// window's model, changed one row at a time.
+/// The tables on the UI thread: the rows by identity and the window's
+/// models, changed one row at a time; and the open rule menu.
 struct View {
     table: RefCell<Table>,
     model: Rc<VecModel<ConnRow>>,
+    rules: RefCell<rules::Table>,
+    rule_model: Rc<VecModel<RuleRow>>,
+    fleet_model: Rc<VecModel<slint::SharedString>>,
+    /// The rule menu as it was opened; Allow and Deny use it.
+    menu: RefCell<Option<rulemenu::Menu>>,
+    menu_model: Rc<VecModel<slint::SharedString>>,
 }
 
 impl View {
     fn new(ui: &MainWindow) -> Self {
         let model = Rc::new(VecModel::default());
         ui.set_conns(model.clone().into());
+        let rule_model = Rc::new(VecModel::default());
+        ui.set_rules(rule_model.clone().into());
+        let fleet_model = Rc::new(VecModel::default());
+        ui.set_fleet(fleet_model.clone().into());
+        let menu_model = Rc::new(VecModel::default());
+        ui.set_menu_scopes(menu_model.clone().into());
         View {
             table: RefCell::new(Table::default()),
             model,
+            rules: RefCell::new(rules::Table::default()),
+            rule_model,
+            fleet_model,
+            menu: RefCell::new(None),
+            menu_model,
         }
     }
 
@@ -183,6 +202,18 @@ impl View {
         let t = self.table.borrow();
         ui.set_selected(t.selected().map_or(-1, |i| i as i32));
         ui.set_detail(
+            t.selected_row()
+                .map(|r| r.detail())
+                .unwrap_or_default()
+                .into(),
+        );
+    }
+
+    /// Shows the selected rule and its detail.
+    fn show_rule_selection(&self, ui: &MainWindow) {
+        let t = self.rules.borrow();
+        ui.set_rule_selected(t.selected().map_or(-1, |i| i as i32));
+        ui.set_rule_detail(
             t.selected_row()
                 .map(|r| r.detail())
                 .unwrap_or_default()
@@ -255,6 +286,136 @@ fn connect_table(ui: &MainWindow, shared: &Arc<Shared>, view: &Rc<View>, client:
     }
 }
 
+fn slint_rule(r: &rules::Row) -> RuleRow {
+    let c = r.cells();
+    RuleRow {
+        number: c.number.into(),
+        action: c.action.into(),
+        what: c.what.into(),
+        comment: c.comment.into(),
+        origin: c.origin.into(),
+        hits: c.hits.into(),
+        deny: c.deny,
+    }
+}
+
+/// Sends a request built on the UI thread, or shows why there is none.
+fn send(
+    ui: &MainWindow,
+    client: &Client,
+    req: Result<sockowl_proto::local::current::Request, String>,
+) {
+    match req {
+        Ok(r) => {
+            client.send(r);
+            ui.set_reply("sent, waiting for sockowld".into());
+        }
+        Err(e) => ui.set_reply(rawstr::display(&e).into()),
+    }
+}
+
+/// The Rules tab, the host block and the rule menu of a connection. Only
+/// a pointer click on their buttons sends a request.
+fn connect_rules(ui: &MainWindow, shared: &Arc<Shared>, view: &Rc<View>, client: &Rc<Client>) {
+    let (weak, v) = (ui.as_weak(), view.clone());
+    ui.on_select_rule(move |i| {
+        if let Some(ui) = weak.upgrade() {
+            v.rules.borrow_mut().select(i.max(0) as usize);
+            v.show_rule_selection(&ui);
+        }
+    });
+    for timer in [false, true] {
+        let (weak, v, c) = (ui.as_weak(), view.clone(), client.clone());
+        let f = move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let t = v.rules.borrow();
+            let req = match t.selected_row() {
+                Some(r) if timer => rules::timer(r, rules::unix_now()),
+                Some(r) => rules::remove(r),
+                None => Err("no rule selected".into()),
+            };
+            send(&ui, &c, req);
+        };
+        if timer {
+            ui.on_rule_timer(f);
+        } else {
+            ui.on_remove_rule(f);
+        }
+    }
+    let (weak, c) = (ui.as_weak(), client.clone());
+    ui.on_save_rules(move || {
+        if let Some(ui) = weak.upgrade() {
+            send(
+                &ui,
+                &c,
+                Ok(sockowl_proto::local::current::Request::SaveRules),
+            );
+        }
+    });
+    let (weak, v, c) = (ui.as_weak(), view.clone(), client.clone());
+    ui.on_block_host(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let req = match v.table.borrow().selected_row() {
+            Some(r) => rulemenu::block_host(r),
+            None => Err("no connection selected".into()),
+        };
+        send(&ui, &c, req);
+    });
+    // The menu is built once, from the selected row and the newest
+    // snapshot, as the terminal UI does; a later snapshot does not
+    // change it.
+    let (weak, v, s) = (ui.as_weak(), view.clone(), shared.clone());
+    ui.on_open_menu(move || {
+        let Some(ui) = weak.upgrade() else {
+            return false;
+        };
+        let menu = {
+            let t = v.table.borrow();
+            let state = s.take();
+            match (t.selected_row(), &state.snapshot) {
+                (Some(r), Some(snap)) => rulemenu::for_connection(r, snap),
+                _ => Err("no connection selected".into()),
+            }
+        };
+        match menu {
+            Ok(m) => {
+                ui.set_menu_title(rawstr::display(&m.title).into());
+                ui.set_menu_time(rulemenu::time_label(&m.time).into());
+                ui.set_menu_selected(0);
+                v.menu_model.set_vec(
+                    m.scopes
+                        .iter()
+                        .map(|sc| rawstr::display(&sc.label).into())
+                        .collect::<Vec<slint::SharedString>>(),
+                );
+                *v.menu.borrow_mut() = Some(m);
+                true
+            }
+            Err(e) => {
+                ui.set_reply(rawstr::display(&e).into());
+                false
+            }
+        }
+    });
+    let (weak, v) = (ui.as_weak(), view.clone());
+    ui.on_menu_time_next(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        if let Some(m) = v.menu.borrow_mut().as_mut() {
+            m.time = rulemenu::next_time(&m.time);
+            ui.set_menu_time(rulemenu::time_label(&m.time).into());
+        }
+    });
+    let (weak, v, c) = (ui.as_weak(), view.clone(), client.clone());
+    ui.on_menu_add(move |allow| {
+        let Some(ui) = weak.upgrade() else { return };
+        let req = match v.menu.borrow_mut().take() {
+            Some(m) => m.request(ui.get_menu_selected().max(0) as usize, allow),
+            None => Err("the rule menu is closed".into()),
+        };
+        send(&ui, &c, req);
+    });
+}
+
 fn options(ui: &MainWindow) -> Options {
     Options {
         filter: ui.get_filter().to_string(),
@@ -299,27 +460,54 @@ fn refresh(ui: &MainWindow, shared: &Arc<Shared>, view: &View) {
     // A hidden window keeps the newest snapshot for later; the timer in
     // `window` looks again.
     let w = ui.window();
-    let mut table = view.table.borrow_mut();
-    if !w.is_visible() || w.is_minimized() || !table.stale(s.snapshots) {
+    if !w.is_visible() || w.is_minimized() {
         return;
     }
     let Some(snapshot) = &s.snapshot else { return };
-    let m = &view.model;
-    table.update(snapshot, s.snapshots, |op| match op {
-        Op::Remove(i) => {
-            m.remove(i);
-        }
-        Op::Set(i, r) => m.set_row_data(i, slint_row(r)),
-        Op::Push(r) => m.push(slint_row(r)),
-        Op::Reset(rows) => m.set_vec(rows.iter().map(slint_row).collect::<Vec<_>>()),
-    });
-    ui.set_cut(if s.cut_rows > 0 {
-        format!("{} rows over the list limit not shown", s.cut_rows).into()
+    let mut table = view.table.borrow_mut();
+    if table.stale(s.snapshots) {
+        let m = &view.model;
+        table.update(snapshot, s.snapshots, |op| match op {
+            Op::Remove(i) => {
+                m.remove(i);
+            }
+            Op::Set(i, r) => m.set_row_data(i, slint_row(r)),
+            Op::Push(r) => m.push(slint_row(r)),
+            Op::Reset(rows) => m.set_vec(rows.iter().map(slint_row).collect::<Vec<_>>()),
+        });
+        ui.set_cut(if s.cut_rows > 0 {
+            format!("{} rows over the list limit not shown", s.cut_rows).into()
+        } else {
+            Default::default()
+        });
+        drop(table);
+        view.show_selection(ui);
     } else {
-        Default::default()
-    });
-    drop(table);
-    view.show_selection(ui);
+        drop(table);
+    }
+    let mut rules = view.rules.borrow_mut();
+    if rules.stale(s.snapshots) {
+        let m = &view.rule_model;
+        let fleet = rules.update(snapshot, s.snapshots, rules::unix_now(), |op| match op {
+            diff::Op::Remove(i) => {
+                m.remove(i);
+            }
+            diff::Op::Set(i, r) => m.set_row_data(i, slint_rule(r)),
+            diff::Op::Push(r) => m.push(slint_rule(r)),
+            diff::Op::Reset(rows) => m.set_vec(rows.iter().map(slint_rule).collect::<Vec<_>>()),
+        });
+        if fleet {
+            view.fleet_model.set_vec(
+                rules
+                    .fleet()
+                    .iter()
+                    .map(|g| rawstr::display(g).into())
+                    .collect::<Vec<slint::SharedString>>(),
+            );
+        }
+        drop(rules);
+        view.show_rule_selection(ui);
+    }
 }
 
 #[cfg(test)]
@@ -533,6 +721,164 @@ mod tests {
         assert_eq!(
             r.req,
             Request::ToggleBlock(sockowl_proto::local::BlockTarget::Port(6, 443))
+        );
+        ui.hide().unwrap();
+    }
+
+    /// Waits up to 5 s for the client's writer to answer a request (no
+    /// daemon: "not sent") and returns the request.
+    fn sent(client_shared: &Arc<Shared>) -> Request {
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while client_shared.take().replies.is_empty() && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        client_shared.take().replies.remove(0).req
+    }
+
+    #[test]
+    fn rules_tab_and_rule_menu() {
+        use sockowl_proto::local::{FleetGuard, Match, Origin, Rule, rule_hash};
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = MainWindow::new().unwrap();
+        let view = Rc::new(View::new(&ui));
+        let shared = Shared::new();
+        let client_shared = Shared::new();
+        let client = Rc::new(Client::start(
+            Config::new("/nonexistent/sockowl.sock".into()),
+            client_shared.clone(),
+            || {},
+        ));
+        connect_table(&ui, &shared, &view, &client);
+        connect_rules(&ui, &shared, &view, &client);
+        let rule = |id: u32, comment: &str| Rule {
+            id,
+            action: Action::Deny,
+            m: Match {
+                net: Some(("1.1.1.1".parse().unwrap(), 32)),
+                proto: None,
+                ports: None,
+                exe: None,
+                dir: None,
+            },
+            comment: comment.into(),
+            hits: 3,
+            hits_base: 0,
+            temporary: false,
+            until: None,
+            origin: Origin::Ask { user: "j".into() },
+        };
+        let mut f = flow(1, 1.0, "curl");
+        f.host = Some("example.com".into());
+        let mut snap = snapshot(vec![f]);
+        snap.rules.rules = vec![rule(1, "a\u{2028}b"), rule(2, "")];
+        snap.fleet_guard = vec![FleetGuard::In(7466)];
+        {
+            let mut s = shared.take();
+            s.phase = Phase::Connected;
+            s.snapshot = Some(snap.clone());
+            s.snapshots = 1;
+        }
+        ui.show().unwrap();
+        refresh(&ui, &shared, &view);
+        let rules = ui.get_rules();
+        assert_eq!(rules.row_count(), 2);
+        let r0 = rules.row_data(0).unwrap();
+        assert_eq!(
+            (r0.number.as_str(), r0.action.as_str(), r0.what.as_str()),
+            ("1", "deny", "host 1.1.1.1")
+        );
+        assert_eq!((r0.comment.as_str(), r0.origin.as_str()), ("a?b", "ask:j"));
+        assert!(r0.deny);
+        assert_eq!(
+            ui.get_fleet().row_data(0).unwrap(),
+            "guard (fleet)  in tcp port 7466"
+        );
+        // No rule selected: the buttons send nothing.
+        assert_eq!(ui.get_rule_selected(), -1);
+        ui.invoke_remove_rule();
+        assert_eq!(ui.get_reply(), "no rule selected");
+        // Select rule 2 and remove it: id and hash of the shown rule.
+        ui.invoke_select_rule(1);
+        assert_eq!(ui.get_rule_selected(), 1);
+        assert!(ui.get_rule_detail().contains("origin ask:j"));
+        ui.invoke_remove_rule();
+        assert_eq!(ui.get_reply(), "sent, waiting for sockowld");
+        assert_eq!(
+            sent(&client_shared),
+            Request::RemoveRule {
+                id: 2,
+                hash: rule_hash(&rule(2, "")).unwrap()
+            }
+        );
+        ui.invoke_rule_timer();
+        assert!(matches!(
+            sent(&client_shared),
+            Request::SetRuleTimer {
+                id: 2,
+                secs: Some(3600),
+                ..
+            }
+        ));
+        ui.invoke_save_rules();
+        assert_eq!(sent(&client_shared), Request::SaveRules);
+        // The daemon refused: its reply shows (display() form).
+        shared.take().replies.push(Reply {
+            req: Request::SaveRules,
+            msg: "rule 2 changed since the UI showed it\u{202e}".into(),
+        });
+        refresh(&ui, &shared, &view);
+        assert_eq!(ui.get_reply(), "rule 2 changed since the UI showed it?");
+        // Rule 2 goes and rule 3 takes its index: the selection is gone,
+        // not moved; the buttons send nothing.
+        snap.rules.rules = vec![rule(1, ""), rule(3, "")];
+        {
+            let mut s = shared.take();
+            s.snapshot = Some(snap.clone());
+            s.snapshots = 2;
+        }
+        refresh(&ui, &shared, &view);
+        assert_eq!(
+            (ui.get_rule_selected(), ui.get_rule_detail()),
+            (-1, "".into())
+        );
+        ui.invoke_rule_timer();
+        assert_eq!(ui.get_reply(), "no rule selected");
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            client_shared.take().replies.is_empty(),
+            "a request was sent"
+        );
+        // The rule menu of a connection: needs a selected row.
+        assert!(!ui.invoke_open_menu());
+        assert_eq!(ui.get_reply(), "no connection selected");
+        ui.invoke_select(0);
+        assert!(ui.invoke_open_menu());
+        assert_eq!(ui.get_menu_title(), "curl to example.com");
+        assert_eq!(
+            ui.get_menu_scopes().row_data(0).unwrap(),
+            "all programs to example.com (1.1.1.1); Deny always: host block"
+        );
+        assert_eq!(ui.get_menu_time(), "always");
+        ui.invoke_menu_time_next();
+        assert_eq!(ui.get_menu_time(), "1 hour");
+        ui.invoke_menu_add(false);
+        let Request::AddRules { action, time, .. } = sent(&client_shared) else {
+            panic!()
+        };
+        assert_eq!(
+            (action, time),
+            (Action::Deny, sockowl_proto::local::RuleTime::Hour)
+        );
+        // The menu closed with the click: a second one sends nothing.
+        ui.invoke_menu_add(true);
+        assert_eq!(ui.get_reply(), "the rule menu is closed");
+        ui.invoke_block_host();
+        assert_eq!(
+            sent(&client_shared),
+            Request::BlockHost {
+                pattern: "example.com".into(),
+                comment: "".into()
+            }
         );
         ui.hide().unwrap();
     }
