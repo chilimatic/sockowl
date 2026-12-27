@@ -16,6 +16,8 @@ mod demo;
 mod devices;
 mod dnslog;
 mod engine;
+#[cfg(feature = "fleet")]
+mod fleet_cli;
 mod geo;
 mod graph;
 mod ifaces;
@@ -51,6 +53,8 @@ pub(crate) fn test_fs_lock() -> std::sync::MutexGuard<'static, ()> {
 }
 
 pub use daemon::run as run_daemon;
+#[cfg(feature = "fleet")]
+pub use fleet_cli::run as run_fleet;
 #[cfg(feature = "demo")]
 pub use demo::run as run_demo;
 pub use monitor::RulesFileError;

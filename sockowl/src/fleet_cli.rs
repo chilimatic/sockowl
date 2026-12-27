@@ -1,0 +1,160 @@
+//! `sockowl fleet ...`: keys and the static genesis manifest (cargo
+//! feature `fleet`). The work is in `sockowl_fleet`; this reads the
+//! arguments and the passphrases and prints the results.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context as _, bail};
+use clap::{Parser, Subcommand};
+use sockowl_fleet::init::{self, RecoveryOut};
+use sockowl_fleet::keys::{self, Publics};
+use sockowl_fleet::manifest::MemberKind;
+
+/// Fleet setup: keys and the static genesis manifest.
+#[derive(Parser)]
+#[command(name = "sockowl fleet", bin_name = "sockowl fleet", version)]
+struct FleetArgs {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Start a new fleet: make your keys as its first controller, the
+    /// recovery key and the signed genesis manifest.
+    Init {
+        /// Members file (TOML): the hub, the hosts and you as controller.
+        #[arg(long, value_name = "FILE")]
+        members: PathBuf,
+        /// Key directory. Default ~/.config/sockowl/fleet.
+        #[arg(long, value_name = "DIR")]
+        dir: Option<PathBuf>,
+        /// Put the recovery key into this new file, with its own
+        /// passphrase, instead of printing it once.
+        #[arg(long, value_name = "FILE")]
+        recovery_file: Option<PathBuf>,
+    },
+    /// Make the keys of this machine and print its member entry for the
+    /// members file of the controller.
+    #[command(subcommand)]
+    Keygen(Keygen),
+}
+
+#[derive(Subcommand)]
+enum Keygen {
+    /// Host key and relay Noise key of this host (run as root).
+    Host {
+        /// Member name. Default: the host name.
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, value_name = "DIR", default_value = keys::SYSTEM_DIR)]
+        dir: PathBuf,
+    },
+    /// Noise key and disk key of the hub (run as root).
+    Hub {
+        /// Member name. Default: hub.
+        #[arg(long, default_value = "hub")]
+        name: String,
+        #[arg(long, value_name = "DIR", default_value = keys::SYSTEM_DIR)]
+        dir: PathBuf,
+        /// Store the disk key without a passphrase. Only on an encrypted
+        /// (LUKS) volume.
+        #[arg(long)]
+        disk_plain: bool,
+    },
+    /// Noise key and request key of a person without control.
+    User {
+        /// Member name. Default: the user name.
+        #[arg(long)]
+        name: Option<String>,
+        /// Key directory. Default ~/.config/sockowl/fleet.
+        #[arg(long, value_name = "DIR")]
+        dir: Option<PathBuf>,
+    },
+}
+
+/// Entry point of `sockowl fleet`.
+pub fn run() -> anyhow::Result<()> {
+    // The first argument is `fleet`: it stands in for the binary name.
+    let args = FleetArgs::parse_from(std::env::args_os().skip(1));
+    match args.cmd {
+        Cmd::Init { members, dir, recovery_file } => run_init(&members, dir, recovery_file),
+        Cmd::Keygen(Keygen::Host { name, dir }) => {
+            let p = keys::host_keys(&dir)?;
+            print_member(&name.unwrap_or_else(host_name), MemberKind::Host, &p, &dir);
+            Ok(())
+        }
+        Cmd::Keygen(Keygen::Hub { name, dir, disk_plain }) => {
+            let pass = if disk_plain { None } else { Some(init::new_passphrase("hub disk key")?) };
+            let p = keys::hub_keys(&dir, pass.as_ref().map(|p| p.as_slice()))?;
+            print_member(&name, MemberKind::Hub, &p, &dir);
+            Ok(())
+        }
+        Cmd::Keygen(Keygen::User { name, dir }) => {
+            let dir = user_dir(dir)?;
+            let p = keys::user_keys(&dir)?;
+            let name = name.or_else(|| std::env::var("USER").ok()).unwrap_or_else(|| "CHANGE-ME".into());
+            print_member(&name, MemberKind::User, &p, &dir);
+            Ok(())
+        }
+    }
+}
+
+fn user_dir(dir: Option<PathBuf>) -> anyhow::Result<PathBuf> {
+    match dir {
+        Some(d) => Ok(d),
+        None => keys::user_dir().context("HOME is not set: give --dir"),
+    }
+}
+
+/// The host name, or a placeholder if it cannot be read.
+fn host_name() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .map(|s| s.trim().to_owned())
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "CHANGE-ME".into())
+}
+
+fn print_member(name: &str, kind: MemberKind, p: &Publics, dir: &Path) {
+    eprintln!("Keys written to {}.", dir.display());
+    eprintln!("Give this entry to the controller for the members file:\n");
+    print!("{}", init::member_snippet(name, kind, p));
+}
+
+fn run_init(members: &Path, dir: Option<PathBuf>, recovery_file: Option<PathBuf>) -> anyhow::Result<()> {
+    // Check the file before any passphrase is asked.
+    let parsed = init::parse_members(&init::read_members(members)?)?;
+    let dir = user_dir(dir)?;
+    let pass = init::new_passphrase("controller key and data key")?;
+    let rec_pass = match &recovery_file {
+        Some(_) => Some(init::new_passphrase("recovery key file")?),
+        None => None,
+    };
+    let recovery = match (&recovery_file, &rec_pass) {
+        (Some(path), Some(p)) => RecoveryOut::File { path: path.clone(), passphrase: p },
+        _ => RecoveryOut::Print,
+    };
+    let now = sockowl_fleet::clock::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .context("clock before 1970")?;
+    let Ok(now_ms) = u64::try_from(now.as_millis()) else {
+        bail!("clock out of range");
+    };
+    let out = init::init(&parsed, &dir, &pass, recovery, now_ms)?;
+    println!("Fleet created.");
+    println!("Fingerprint: {}", out.genesis.fingerprint());
+    println!("Genesis manifest: {}", out.genesis_path.display());
+    println!("Keys: {}", dir.display());
+    match (&out.recovery, &recovery_file) {
+        (Some(secret), _) => {
+            println!();
+            println!("Recovery key (shown only now; write it down and keep it offline):");
+            println!("  {}", &*init::recovery_text(secret));
+        }
+        (None, Some(path)) => println!("Recovery key file: {} (keep it offline)", path.display()),
+        (None, None) => {}
+    }
+    println!("Recovery public key: {}", out.recovery_public.hex());
+    Ok(())
+}

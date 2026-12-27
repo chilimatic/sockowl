@@ -131,6 +131,12 @@ pub enum KeyKind {
     Recovery,
     /// The data key (X25519, HPKE). It never signs.
     Data,
+    /// A Noise static key (X25519) of a host relay, a hub, an aggregator
+    /// or a user. It never signs.
+    Noise,
+    /// The hub disk key: the root of the subkeys of the hub store. It
+    /// never signs.
+    Disk,
 }
 
 impl KeyKind {
@@ -145,7 +151,7 @@ impl KeyKind {
             KeyKind::Request => &[Join, Write, Beacon],
             KeyKind::Controller => &[Manifest, Remove, Alive, Write, Expected, Model],
             KeyKind::Recovery => &[Manifest],
-            KeyKind::Data => &[],
+            KeyKind::Data | KeyKind::Noise | KeyKind::Disk => &[],
         }
     }
 
@@ -161,6 +167,8 @@ impl KeyKind {
             KeyKind::Controller => 3,
             KeyKind::Recovery => 4,
             KeyKind::Data => 5,
+            KeyKind::Noise => 6,
+            KeyKind::Disk => 7,
         }
     }
 }
@@ -180,6 +188,8 @@ pub enum SignError {
     MissingSignature,
     /// Not deterministic CBOR, or no `ctx` and `fleet` keys.
     Cbor(CborError),
+    /// A public key that is not a valid point, or one of small order.
+    WeakKey,
 }
 
 impl fmt::Display for SignError {
@@ -191,6 +201,7 @@ impl fmt::Display for SignError {
             SignError::BadSignature => f.write_str("bad signature"),
             SignError::MissingSignature => f.write_str("no signature"),
             SignError::Cbor(e) => write!(f, "signed structure: {e}"),
+            SignError::WeakKey => f.write_str("invalid or weak public key"),
         }
     }
 }
@@ -211,10 +222,10 @@ pub struct SecretKey {
 }
 
 impl SecretKey {
-    /// The key of `kind` with the 32-byte seed `secret`. The data key is
-    /// not a signing key and is refused.
+    /// The key of `kind` with the 32-byte seed `secret`. A kind that
+    /// signs nothing (data, Noise, disk) is refused.
     pub fn new(kind: KeyKind, secret: &Secret) -> Result<SecretKey, SignError> {
-        if kind == KeyKind::Data {
+        if kind.contexts().is_empty() {
             return Err(SignError::WrongKeyType);
         }
         Ok(SecretKey {
@@ -262,11 +273,17 @@ pub struct PublicKey {
 }
 
 impl PublicKey {
+    /// The key of `kind` from its 32 bytes. A kind that signs nothing is
+    /// refused, and so is a point that is not valid or of small order: no
+    /// signature checks against it with `verify_strict` anyway.
     pub fn from_bytes(kind: KeyKind, bytes: &[u8; 32]) -> Result<PublicKey, SignError> {
-        if kind == KeyKind::Data {
+        if kind.contexts().is_empty() {
             return Err(SignError::WrongKeyType);
         }
-        let key = VerifyingKey::from_bytes(bytes).map_err(|_| SignError::BadSignature)?;
+        let key = VerifyingKey::from_bytes(bytes).map_err(|_| SignError::WeakKey)?;
+        if key.is_weak() {
+            return Err(SignError::WeakKey);
+        }
         Ok(PublicKey { kind, key })
     }
 
@@ -278,7 +295,7 @@ impl PublicKey {
         self.key.to_bytes()
     }
 
-    fn hex(&self) -> String {
+    pub(crate) fn hex(&self) -> String {
         cbor::hex(&self.to_bytes())
     }
 
@@ -416,7 +433,7 @@ pub fn verify_event(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use sockowl_proto::StreamId;
     use std::io::Write;
@@ -444,6 +461,8 @@ mod tests {
             KeyKind::Controller => 0x33,
             KeyKind::Recovery => 0x44,
             KeyKind::Data => 0x55,
+            KeyKind::Noise => 0x66,
+            KeyKind::Disk => 0x77,
         };
         SecretKey::new(kind, &Secret::from_bytes([seed; 32])).unwrap()
     }
@@ -472,7 +491,7 @@ mod tests {
     /// Compares `now` with a known-answer file under `testdata/`, like
     /// `fixed_file` in `sockowl-proto`: `UPDATE_GOLDEN=1` (without `CI`)
     /// creates a missing file, and never replaces one.
-    fn fixed_file(rel: &str, now: &[u8]) {
+    pub(crate) fn fixed_file(rel: &str, now: &[u8]) {
         let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("testdata")
             .join(rel);
@@ -528,7 +547,30 @@ mod tests {
             assert!(SIGNERS.iter().any(|k| k.may_sign(c)), "{c:?} has no signer");
         }
         assert_eq!(Context::parse("sockowl/manifest/v2"), None);
-        assert!(KeyKind::Data.contexts().is_empty());
+        for k in [KeyKind::Data, KeyKind::Noise, KeyKind::Disk] {
+            assert!(k.contexts().is_empty());
+            assert_eq!(
+                SecretKey::new(k, &Secret::from_bytes([1; 32])).unwrap_err(),
+                SignError::WrongKeyType
+            );
+        }
+    }
+
+    #[test]
+    fn weak_public_keys_are_refused() {
+        // The identity point and a point of order 8 (both small order).
+        let mut identity = [0u8; 32];
+        identity[0] = 1;
+        let mut order8 = [0u8; 32];
+        order8[31] = 0x80;
+        for weak in [identity, order8] {
+            assert_eq!(
+                PublicKey::from_bytes(KeyKind::Host, &weak).unwrap_err(),
+                SignError::WeakKey
+            );
+        }
+        let good = key(KeyKind::Host).public().to_bytes();
+        PublicKey::from_bytes(KeyKind::Host, &good).unwrap();
     }
 
     #[test]

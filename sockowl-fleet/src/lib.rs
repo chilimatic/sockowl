@@ -5,6 +5,11 @@
 //!   the signature of an event envelope.
 //! - [`keyfile`]: secret key files, plain (with a mode check) or
 //!   encrypted with a passphrase (Argon2id).
+//! - [`keys`]: new key pairs, written as new files with the paths of the
+//!   design.
+//! - [`manifest`]: member entries and the static genesis manifest.
+//! - [`init`]: `sockowl fleet init`: the members file, the controller
+//!   keys, the recovery key and the genesis file.
 //! - [`clock`]: the wall clock, with a test offset under the feature
 //!   `test-clock`.
 //! - [`show_path`]: how a path is shown in every signing prompt.
@@ -12,7 +17,10 @@
 #![forbid(unsafe_code)]
 
 pub mod clock;
+pub mod init;
 pub mod keyfile;
+pub mod keys;
+pub mod manifest;
 pub mod sign;
 
 pub use keyfile::{KeyFileError, Secret};

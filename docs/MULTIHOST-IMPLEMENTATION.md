@@ -1169,6 +1169,92 @@ network code. They ship together as release 2.
 - Risks: the member entry is in a forever stream. Review the field list
   against the whole of phase 1b before merge, so v1 does not need an
   upcaster right away.
+- As built: three new modules in `sockowl-fleet`: `manifest.rs`,
+  `keys.rs` and `init.rs` (the members file and the init steps, so that
+  they are tested without the `sockowl` feature). `sockowl/src/fleet_cli.rs`
+  only reads arguments and passphrases and prints. New dependencies of
+  `sockowl-fleet`: `curve25519-dalek` (already in the lock file through
+  `sockowl-transport`) and `toml`; `rustix` gets the `termios` feature.
+  - Commands (cargo feature `fleet` of `sockowl`, off by default; `main.rs`
+    sends `sockowl fleet ...` to `fleet_cli::run`):
+    `sockowl fleet keygen host|hub|user` makes the keys of one machine and
+    prints its `[[member]]` entry; `sockowl fleet init --members <file>`
+    makes the controller keys, the recovery key and the genesis. Each
+    member makes its own secret keys on its own machine; the members file
+    holds only public keys. The controller entry has no keys: init makes
+    them.
+  - Members file: TOML, one `[[member]]` per member (`name`, `kind`,
+    `role`, `capture`, `noise`, `host_key`, `request_key`, `addrs`),
+    unknown fields refused, at most 1 MiB and 1 024 members. Phase 1
+    refuses `forwarder` and every field it does not use (binding, valid
+    until, aggregators).
+  - Member entry `MemberV1` (`sockowl/manifest/member` v1): name, kind
+    (`host`, `user`, `hub`), role (`none`, `view`, `control`,
+    `forwarder`), `capture`, `noise`, `host_key`, `request_key`,
+    `controller_key`, `data_key`, `binding` (`file` and a hash),
+    `valid_until`, `aggregator`, `forwards`, `addrs` (1 to 3 IP
+    addresses, for the hub only, as 4 or 16 bytes). Every key is always
+    written; unused ones are null or empty. The hub key is the Noise key
+    of the hub member; the recovery public key is a field of the genesis,
+    not of a member.
+  - Genesis `GenesisV1` (`sockowl/manifest/genesis` v1):
+    `{ctx, fleet, issued_at, recovery, members}`, signed with
+    `sockowl/manifest/v1` by the controller key of the only controller.
+    `fleet` is all zeros, because the fleet is the hash of this map: the
+    fingerprint is BLAKE3 of the signed map bytes (not of the signature).
+    Members are sorted by name, so the same input gives the same bytes.
+    Rules checked when it is made and when it is read: exactly one
+    controller and one hub; the keys each kind and role needs and no
+    others; capture for users only; every Ed25519 key a valid point and
+    not weak, every X25519 key not of low order; no key used twice in the
+    whole manifest (recovery key included); hub addresses unicast, not
+    IPv4-mapped, unique.
+  - `Genesis` cannot change: it is made only by `Genesis::sign` or by a
+    check of signed bytes (`verify`, `verify_pinned`, `from_file`), keeps
+    the signed bytes and gives out its content by shared reference only.
+    A `compile_fail` doc test shows this. The genesis file
+    `genesis.manifest` (0644) is `GenesisFileV1 {manifest, sig}` in
+    deterministic CBOR.
+  - Keys and paths as in the design table: `host.key` and
+    `relay-noise.key` (host), `hub-noise.key` and `hub-disk.key` (hub) in
+    `/etc/sockowl/fleet`; `noise.key`, `request.key`, `controller.key`
+    and `data.key` in `~/.config/sockowl/fleet`. Directories are made
+    with 0700, files with 0600. The controller and data keys are
+    passphrase files; one passphrase opens both (each file has its own
+    salt). The hub disk key has a passphrase, or with `--disk-plain` none
+    (LUKS). The recovery key is printed once as
+    `sockowl-recovery-v1:` and 64 hex digits, or with `--recovery-file`
+    written as a passphrase file with a passphrase that must differ from
+    the controller passphrase.
+  - Never overwrite: init and keygen first refuse if any file of the set
+    exists; each file is then written to a temporary file, fsynced and
+    put in place with `link(2)`, which fails if the name exists (also as
+    a dangling symlink). If one file of a set fails, the files of this
+    run are removed again. New `keyfile::write_plain_new` and
+    `write_locked_new`; `KeyFileError::Exists`.
+  - `write_locked` (and every passphrase file) refuses a passphrase
+    shorter than 12 bytes (`MIN_PASSPHRASE`, `ShortPassphrase`).
+    Passphrases are read from `/dev/tty` with echo off, never from an
+    argument or a pipe.
+  - Two new key kinds without contexts, `Noise` (code 6) and `Disk`
+    (code 7), so these files carry their kind. `PublicKey::from_bytes`
+    now refuses a weak or invalid point (`SignError::WeakKey`). The table
+    of X25519 low-order points moved from `sockowl-transport` to
+    `sockowl_fleet::keys` and is shared.
+  - Golden files with fixed test keys: `sockowl/manifest/genesis/v1.signed.hex`,
+    `sockowl/manifest/genesis-file/v1.hex`,
+    `sockowl/manifest/member/v1.cborhex` (every field set).
+  - Deviations: the hub and host keys are made by `fleet keygen`, not by
+    `fleet init`, because each member makes its own secret keys and the
+    hub and host keys belong to root. Not made here: the host ledger key
+    (S21), the aggregator Noise key (phase 3b), epoch keys (no file).
+  - Follow-ups: CI builds `sockowl` without the `fleet` feature, so
+    `fleet_cli.rs` is not checked by CI; add
+    `--features sockowl/fleet` to the clippy job. Phase 1b change
+    structures must refuse a `fleet` of all zeros, so a change can never
+    pass as a genesis. A Ctrl-C at the passphrase prompt can leave the
+    terminal without echo (`stty echo` fixes it). Field list review
+    against phase 1b (Risks) is still open for the pull request.
 
 ### S16 – `sockowld` fleet requests and the relay peer uid
 
