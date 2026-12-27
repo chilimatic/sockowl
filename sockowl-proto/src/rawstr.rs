@@ -165,7 +165,10 @@ pub const MAX_DISPLAY_CHARS: usize = 1024;
 /// Text for the screen only, never for a request: [`sanitize`], then
 /// U+2028 and U+2029 (line and paragraph separator) become `?`, a run of
 /// combining characters is cut to [`MAX_COMBINING`], and a text longer
-/// than [`MAX_DISPLAY_CHARS`] characters is cut and ends with `…`.
+/// than [`MAX_DISPLAY_CHARS`] characters is cut in the middle: the start
+/// and the end stay, with `…` between them. The end of a path is the
+/// program's file name and the end of a host name is its domain; a cut
+/// at the end would hide exactly what the user must see.
 ///
 /// Combining characters are found with [`is_combining`], which is an
 /// approximation of the general categories Mn and Me.
@@ -184,19 +187,31 @@ pub fn display(s: &str) -> String {
             c
         })
     });
-    let mut out: String = chars.by_ref().take(MAX_DISPLAY_CHARS).collect();
-    if chars.next().is_some() {
-        out.pop();
-        out.push('…');
+    let all: Vec<char> = chars.by_ref().collect();
+    if all.len() <= MAX_DISPLAY_CHARS {
+        return all.into_iter().collect();
     }
+    // One third of the start, the rest from the end, `…` between.
+    let head = (MAX_DISPLAY_CHARS - 1) / 3;
+    let tail = MAX_DISPLAY_CHARS - 1 - head;
+    let mut out: String = all[..head].iter().collect();
+    out.push('…');
+    out.extend(&all[all.len() - tail..]);
     out
 }
 
-/// Combining characters of the main combining blocks: U+0300-036F,
-/// U+1AB0-1AFF, U+1DC0-1DFF, U+20D0-20FF and U+FE20-FE2F. This is an
-/// approximation of the general categories Mn and Me: combining marks of
-/// other scripts are not found, and some code points in these blocks are
-/// not assigned.
+/// Combining characters of the main combining blocks (U+0300-036F,
+/// U+1AB0-1AFF, U+1DC0-1DFF, U+20D0-20FF, U+FE20-FE2F) and the marks
+/// that "zalgo" text usually takes from other scripts: Cyrillic
+/// U+0483-0489 (with the enclosing marks U+0488-0489), Hebrew
+/// U+0591-05C7, Arabic U+0610-061A, U+064B-065F, U+0670, U+06D6-06ED,
+/// Thai U+0E31, U+0E34-0E3A, U+0E47-0E4E, variation selectors
+/// U+FE00-FE0F and the kana voicing marks U+3099-309A. This is an
+/// approximation of the general categories Mn and Me: marks of other
+/// scripts are not found, and some code points in these ranges are not
+/// marks (Hebrew punctuation U+05BE, U+05C0, U+05C3, U+05C6, Arabic
+/// U+06DD-06DE and U+06E5-06E6, U+06E9). Counting a few non-marks only
+/// shortens a run on screen.
 pub fn is_combining(c: char) -> bool {
     matches!(
         c,
@@ -205,6 +220,17 @@ pub fn is_combining(c: char) -> bool {
             | '\u{1DC0}'..='\u{1DFF}'
             | '\u{20D0}'..='\u{20FF}'
             | '\u{FE20}'..='\u{FE2F}'
+            | '\u{0483}'..='\u{0489}'
+            | '\u{0591}'..='\u{05C7}'
+            | '\u{0610}'..='\u{061A}'
+            | '\u{064B}'..='\u{065F}'
+            | '\u{0670}'
+            | '\u{06D6}'..='\u{06ED}'
+            | '\u{0E31}'
+            | '\u{0E34}'..='\u{0E3A}'
+            | '\u{0E47}'..='\u{0E4E}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{3099}'..='\u{309A}'
     )
 }
 
@@ -297,7 +323,26 @@ mod tests {
         let long = "ü".repeat(MAX_DISPLAY_CHARS + 1);
         let cut = display(&long);
         assert_eq!(cut.chars().count(), MAX_DISPLAY_CHARS);
-        assert!(cut.ends_with("ü…"), "counts characters, not bytes");
+        assert!(cut.contains("ü…ü"), "counts characters, not bytes");
+    }
+
+    #[test]
+    fn display_keeps_the_file_name_of_a_long_path() {
+        let path = format!("/usr/bin/firefox/{}/evil", "a/".repeat(1100));
+        let cut = display(&path);
+        assert_eq!(cut.chars().count(), MAX_DISPLAY_CHARS);
+        assert!(cut.starts_with("/usr/bin/firefox/"), "{cut}");
+        assert!(cut.ends_with("/evil"), "the file name stays visible");
+        assert!(cut.contains('…'));
+    }
+
+    #[test]
+    fn display_cuts_zalgo_marks_of_other_scripts() {
+        for mark in ['\u{0489}', '\u{0591}', '\u{064B}', '\u{0E48}'] {
+            let zalgo = format!("a{}b", mark.to_string().repeat(500));
+            let want = format!("a{}b", mark.to_string().repeat(MAX_COMBINING));
+            assert_eq!(display(&zalgo), want, "U+{:04X}", mark as u32);
+        }
     }
 
     #[test]

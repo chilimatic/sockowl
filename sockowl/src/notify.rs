@@ -391,7 +391,7 @@ mod tests {
         let Request::Answer { exe: sent, .. } = &requests(&q, "allow")[0] else { panic!("no answer") };
         assert_eq!(sent, &exe, "the request carries the full shown() path");
         let first = body(&q).lines().next().unwrap().to_string();
-        assert!(first.ends_with("…, user j"), "{first}");
+        assert!(first.contains('…') && first.ends_with("/app, user j"), "the file name stays: {first}");
         assert!(first.chars().count() < exe.chars().count());
     }
 

@@ -2177,11 +2177,15 @@ can be attacked with text alone:
 - Terminal: escape sequences can change the window title, write to the
   clipboard (OSC 52), fake lines or, in some terminals, run commands.
   The hub stores raw bytes, so the evidence is kept. Every remote string
-  goes through `text::display` when it is shown. `display` first calls
+  must go through `text::display` when it is shown. Today
+  `sockowl-notify` does; the terminal UI still uses `text::sanitize`
+  and switches to `display` in its own change, before phase 2 shows
+  remote strings. `display` first calls
   `text::sanitize`, which replaces control characters, bidi and zero-width
   characters with `?`. Then `display` replaces U+2028 and U+2029 with `?`,
-  cuts long runs of combining characters and cuts the string to a maximum
-  length. Requests carry the `sanitize` form, never the `display` form.
+  cuts long runs of combining characters and cuts a long string in the
+  middle, so its start and its end (the file name of a path, the domain of
+  a host name) stay visible. Requests carry the `sanitize` form, never the `display` form.
 - Signing prompts go further: path fields are shown with every non-ASCII
   byte escaped (see "Signed structures").
 - Notifications: the notification server reads markup in the body. Escape
