@@ -10,10 +10,16 @@ fuzz_target!(|data: &[u8]| {
     let _ = decode(data);
     let mut r = StreamReader::transport();
     let mut rest = data;
-    while let Ok((n, _)) = r.feed(rest, Instant::now()) {
-        if n == 0 {
-            break;
+    // Keep feeding after an error too: a closed reader must refuse.
+    let mut failed = false;
+    while !rest.is_empty() {
+        match r.feed(rest, Instant::now()) {
+            Ok((n, _)) => {
+                assert!(!failed && n > 0);
+                rest = &rest[n..];
+            }
+            Err(_) if failed => break,
+            Err(_) => failed = true,
         }
-        rest = &rest[n..];
     }
 });

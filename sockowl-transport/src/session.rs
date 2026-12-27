@@ -42,6 +42,7 @@ use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use sockowl_proto::limits::{FRAME_HEADER, MAX_UPDATE};
+use zeroize::Zeroizing;
 
 use crate::frame::{self, FrameError, Kind, LEN_PREFIX, MAX_TRANSPORT, MIN_TRANSPORT, TAG_LEN};
 use crate::handshake::{HANDSHAKE_TIMEOUT, HandshakeError, Session};
@@ -190,8 +191,8 @@ pub struct Channel {
     tx_seq: u64,
     rx_seq: u64,
     /// The frames of an update that is not complete yet.
-    partial: Vec<u8>,
-    queue: VecDeque<Vec<u8>>,
+    partial: Zeroizing<Vec<u8>>,
+    queue: VecDeque<Zeroizing<Vec<u8>>>,
     queued: usize,
     /// Bytes of the first queued update that are sent.
     offset: usize,
@@ -214,7 +215,7 @@ impl Channel {
             next_tick: now,
             tx_seq: 0,
             rx_seq: 0,
-            partial: Vec::new(),
+            partial: Zeroizing::new(Vec::new()),
             queue: VecDeque::new(),
             queued: 0,
             offset: 0,
@@ -254,7 +255,7 @@ impl Channel {
             return Err(FrameError::QueueFull);
         }
         self.queued += update.len();
-        self.queue.push_back(update.to_vec());
+        self.queue.push_back(Zeroizing::new(update.to_vec()));
         Ok(())
     }
 
@@ -277,7 +278,13 @@ impl Channel {
 
     fn tick_frames(&mut self) -> Result<Vec<Vec<u8>>, FrameError> {
         if self.queue.is_empty() {
-            let plain = frame::encode(Kind::Heartbeat, false, self.tx_seq, &[], &self.s.classes)?;
+            let plain = Zeroizing::new(frame::encode(
+                Kind::Heartbeat,
+                false,
+                self.tx_seq,
+                &[],
+                &self.s.classes,
+            )?);
             return Ok(vec![self.encrypt(&plain)?]);
         }
         let budget = tick_budget(self.s.bytes_per_second, self.s.tick);
@@ -297,13 +304,13 @@ impl Channel {
                 break;
             }
             let more = take < rest.len();
-            let plain = frame::encode(
+            let plain = Zeroizing::new(frame::encode(
                 Kind::Data,
                 more,
                 self.tx_seq,
                 &rest[..take],
                 &self.s.classes,
-            )?;
+            )?);
             out.push(self.encrypt(&plain)?);
             spent = spent.saturating_add(wire);
             if more {
@@ -329,13 +336,21 @@ impl Channel {
 
     /// Reads one transport message (without its length prefix). Returns a
     /// complete update, or `None` for a heartbeat or a part of an update.
-    pub fn receive(&mut self, msg: &[u8], now: Instant) -> Result<Option<Vec<u8>>, FrameError> {
+    pub fn receive(
+        &mut self,
+        msg: &[u8],
+        now: Instant,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, FrameError> {
         self.check(now)?;
         let r = self.receive_inner(msg, now);
         self.fail_on(r)
     }
 
-    fn receive_inner(&mut self, msg: &[u8], now: Instant) -> Result<Option<Vec<u8>>, FrameError> {
+    fn receive_inner(
+        &mut self,
+        msg: &[u8],
+        now: Instant,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, FrameError> {
         self.take_tokens(msg.len().saturating_add(LEN_PREFIX), now)?;
         if msg.len() > MAX_TRANSPORT {
             return Err(FrameError::TooLarge);
@@ -346,7 +361,7 @@ impl Channel {
         if self.rx_seq >= REJECT_AFTER_MESSAGES {
             return Err(FrameError::Expired);
         }
-        let mut plain = vec![0u8; msg.len()];
+        let mut plain = Zeroizing::new(vec![0u8; msg.len()]);
         let n = self.session.read(msg, &mut plain, now)?;
         plain.truncate(n);
         let f = frame::decode(&plain)?;
@@ -362,11 +377,14 @@ impl Channel {
                 if self.partial.len().saturating_add(f.body.len()) > MAX_UPDATE {
                     return Err(FrameError::TooLarge);
                 }
-                self.partial.extend_from_slice(f.body);
+                extend_zeroizing(&mut self.partial, f.body);
                 if f.more {
                     Ok(None)
                 } else {
-                    Ok(Some(std::mem::take(&mut self.partial)))
+                    Ok(Some(std::mem::replace(
+                        &mut self.partial,
+                        Zeroizing::new(Vec::new()),
+                    )))
                 }
             }
         }
@@ -408,7 +426,7 @@ impl Channel {
     fn fail_on<T>(&mut self, r: Result<T, FrameError>) -> Result<T, FrameError> {
         if r.is_err() {
             self.closed = true;
-            self.partial = Vec::new();
+            self.partial = Zeroizing::new(Vec::new());
             self.queue.clear();
             self.queued = 0;
             self.offset = 0;
@@ -429,16 +447,35 @@ impl Channel {
     }
 
     /// The next time at which [`Channel::poll_send`] or [`Channel::check`]
-    /// has something to do.
+    /// has something to do: the next tick (only once the session is
+    /// confirmed; before that nothing is sent), and just after the
+    /// handshake deadline of an unconfirmed session, the keepalive time
+    /// and the lifetime (the checks refuse only after these times).
     pub fn next_wakeup(&self) -> Instant {
-        let keepalive = self.last_rx.checked_add(self.s.keepalive_timeout);
-        let end = self.created.checked_add(self.s.lifetime);
-        [Some(self.next_tick), keepalive, end]
+        let after = |t: Option<Instant>| t.and_then(|t| t.checked_add(Duration::from_nanos(1)));
+        let tick = self.session.is_confirmed().then_some(self.next_tick);
+        let keepalive = after(self.last_rx.checked_add(self.s.keepalive_timeout));
+        let end = after(self.created.checked_add(self.s.lifetime));
+        let handshake = after(self.session.unconfirmed_deadline());
+        [tick, keepalive, end, handshake]
             .into_iter()
             .flatten()
             .min()
             .unwrap_or(self.next_tick)
     }
+}
+
+/// Appends `data` to `buf`. When the capacity is too small it moves the
+/// bytes to a new, larger buffer itself, so the old one is cleared on drop
+/// (a plain `Vec` growth would leave a copy in freed memory).
+fn extend_zeroizing(buf: &mut Zeroizing<Vec<u8>>, data: &[u8]) {
+    let need = buf.len().saturating_add(data.len());
+    if need > buf.capacity() {
+        let mut grown = Zeroizing::new(Vec::with_capacity(need.max(buf.capacity() * 2)));
+        grown.extend_from_slice(buf);
+        *buf = grown;
+    }
+    buf.extend_from_slice(data);
 }
 
 impl std::fmt::Debug for Channel {

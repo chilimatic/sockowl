@@ -953,6 +953,10 @@ network code. They ship together as release 2.
     CBOR envelopes (4-byte big-endian length, then the deterministic
     CBOR envelope). No JSON on the network. The local unix socket keeps
     JSON lines; the relay converts.
+- From the S13 review (optional): a deadline for completing one split
+  update. A heartbeat inside a split update is refused, but a peer can
+  keep one open for hours with data frames of 1 byte each (4 MiB limit,
+  about 1 000 padded frames per second at the default byte rate).
 - Risks: the length prefix is checked against the frame limit before any
   byte is decoded.
 
@@ -1099,6 +1103,12 @@ network code. They ship together as release 2.
     Noise key.
   - Fleet metrics of the design; `sockowl fleet status` prints them.
   - Runs as user `sockowl-hub`, no root.
+- Limits from the S13 review: a cap on open connections that are not
+  past the handshake, per source address and in total; a test fills
+  both caps and shows that a new source still gets in after the
+  accept timeout. Count it as a problem and a metric when one member
+  key often evicts its own sessions in `MemberSessions`: the key is
+  probably used on two machines.
 - Tests and acceptance: proposals, heads and timestamps survive a hub
   restart; a key not in the manifest is refused; a value with a changed
   byte fails its tag and is a red problem; a stored key with a wrong

@@ -56,7 +56,7 @@ fn tick(from: &mut Channel, to: &mut Channel, now: Instant) -> (Vec<usize>, Vec<
     let sizes = wire.iter().map(Vec::len).collect();
     let mut updates = Vec::new();
     for m in unwrap_stream(&wire, now) {
-        updates.extend(to.receive(&m, now).unwrap());
+        updates.extend(to.receive(&m, now).unwrap().map(|u| u.to_vec()));
     }
     (sizes, updates)
 }
@@ -317,7 +317,7 @@ fn crafted_frames_are_refused() {
     for (n, (frames, want)) in cases.into_iter().enumerate() {
         let (mut iraw, rs) = sessions(t0);
         let mut r = Channel::new(rs, s.clone(), t0).unwrap();
-        let mut last = Ok(None);
+        let mut last: Result<Option<Zeroizing<Vec<u8>>>, FrameError> = Ok(None);
         for f in &frames {
             last = r.receive(&raw(&mut iraw, f), t0);
             if last.is_err() {
@@ -490,4 +490,25 @@ fn sessions_per_member() {
     assert_eq!(m.count(&a), 0);
     assert!(m.remove(&b, b1));
     assert!(m.map.is_empty());
+}
+
+#[test]
+fn next_wakeup_before_confirmation_is_the_handshake_deadline() {
+    let t0 = Instant::now();
+    let s = Settings::default();
+    let (_i, mut r) = channels(&s, t0);
+    // Unconfirmed: no tick in the past, the handshake deadline is first.
+    let w = r.next_wakeup();
+    assert!(w > t0);
+    assert_eq!(w, t0 + HANDSHAKE_TIMEOUT + Duration::from_nanos(1));
+    assert!(r.check(w - Duration::from_nanos(1)).is_ok());
+    assert!(matches!(
+        r.check(w),
+        Err(FrameError::Handshake(HandshakeError::Timeout))
+    ));
+    // Confirmed: the next tick again, then the keepalive time is checked.
+    let (mut i, mut r) = confirmed(&s, t0);
+    assert_eq!(r.next_wakeup(), t0);
+    tick(&mut r, &mut i, t0);
+    assert_eq!(r.next_wakeup(), t0 + s.tick);
 }

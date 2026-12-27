@@ -1086,6 +1086,17 @@ impl Session {
         !self.confirmed && now.saturating_duration_since(self.started) > HANDSHAKE_TIMEOUT
     }
 
+    /// The end of [`HANDSHAKE_TIMEOUT`] for a session that is not
+    /// confirmed yet; `None` once it is confirmed. A timer uses it to call
+    /// [`Session::is_expired`] in time.
+    pub fn unconfirmed_deadline(&self) -> Option<Instant> {
+        if self.confirmed {
+            None
+        } else {
+            self.started.checked_add(HANDSHAKE_TIMEOUT)
+        }
+    }
+
     /// Encrypts one transport message into `out` (plaintext length plus
     /// 16). A responder session refuses before key confirmation.
     pub fn write(&mut self, plaintext: &[u8], out: &mut [u8]) -> Result<usize, HandshakeError> {

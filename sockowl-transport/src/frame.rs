@@ -268,6 +268,7 @@ pub struct StreamReader {
     min: usize,
     max: usize,
     deadline: Option<Instant>,
+    closed: bool,
 }
 
 impl StreamReader {
@@ -283,6 +284,7 @@ impl StreamReader {
             min: min.clamp(1, max.max(1)),
             max,
             deadline,
+            closed: false,
         }
     }
 
@@ -323,7 +325,25 @@ impl StreamReader {
     /// Takes bytes from `data` up to the end of the current message.
     /// Returns how many bytes it took and the message, if it is complete.
     /// The caller passes the rest of `data` again.
+    /// After any error the reader is closed and every later call gives
+    /// [`FrameError::Closed`].
     pub fn feed(
+        &mut self,
+        data: &[u8],
+        now: Instant,
+    ) -> Result<(usize, Option<Vec<u8>>), FrameError> {
+        if self.closed {
+            return Err(FrameError::Closed);
+        }
+        let r = self.feed_inner(data, now);
+        if r.is_err() {
+            self.closed = true;
+            self.buf = Vec::new();
+        }
+        r
+    }
+
+    fn feed_inner(
         &mut self,
         data: &[u8],
         now: Instant,

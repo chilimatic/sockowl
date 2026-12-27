@@ -315,3 +315,13 @@ fn golden_frame_v1() {
     }
     assert_eq!(joined, (0..150u8).collect::<Vec<_>>());
 }
+
+#[test]
+fn stream_reader_stays_closed_after_an_error() {
+    let now = Instant::now();
+    let mut r = StreamReader::transport();
+    assert!(matches!(r.feed(&[0, 0], now), Err(FrameError::Malformed)));
+    let good = prefixed(&[1; MIN_TRANSPORT]).unwrap();
+    assert!(matches!(r.feed(&good, now), Err(FrameError::Closed)));
+    assert!(matches!(r.feed(&[], now), Err(FrameError::Closed)));
+}
