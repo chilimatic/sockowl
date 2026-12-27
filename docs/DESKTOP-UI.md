@@ -4,8 +4,29 @@ Status: proposal, not started. Toolkit decided: [Slint](https://slint.dev).
 
 ## Goal
 
-A desktop window for sockowl, next to the terminal UI. It shows the same
-data and sends the same requests. It does not replace the terminal UI.
+An optional desktop window for sockowl. The user chooses the terminal UI
+or the desktop UI; both show the same data and send the same requests.
+Nothing needs the desktop UI, and the terminal UI stays complete.
+
+The desktop UI is for people who want a normal window: it scales
+cleanly on HiDPI screens (Slint follows the screen's scale factor), and
+tables and the graph can use the full pixel resolution instead of
+character cells.
+
+## Notifications
+
+Notifications stay outside both UIs, in `sockowl-notify`, as today:
+
+- Ask-mode questions show as desktop notifications whether the terminal
+  UI, the desktop UI or no UI is open.
+- The desktop UI also shows open questions inside its window (U3), like
+  the terminal UI does.
+- A question answered in one place goes away everywhere: the daemon
+  sends the new state to every client, and `sockowl-notify` already
+  replaces the notification of a question that was answered in a UI or
+  timed out.
+- The desktop UI never sends its own desktop notifications, so a
+  question is not shown twice.
 
 ## How it fits
 
@@ -66,7 +87,7 @@ ratatui) that both UIs use. That move is its own pull request.
 |------|---------|------|
 | U1 | Crate skeleton, connect, hello, version check, status line; connections table from the snapshot | M |
 | U2 | Rules view: list with origin, add, remove, timer; block and unblock a program | M |
-| U3 | Ask mode: a dialog per question with scope and answer; works next to `sockowl-notify` | M |
+| U3 | Ask mode: open questions in the window with scope and answer; `sockowl-notify` stays the notification path | M |
 | U4 | Log and usage views; the graph | M |
 | U5 | Packaging: desktop file, icon, install next to `sockowl-notify` and released with `sockowld` (same version); screenshots from `sockowl-demo` | S |
 
@@ -90,7 +111,7 @@ planned for the desktop UI too.
   or on the start screen, if the design has a good place for it. Confirm
   the exact license terms before the first release that ships
   `sockowl-desktop`.
-- Tray icon: Slint has none built in. Options are a small tray crate or
-  no tray at first. Decide in U3.
-- Should the desktop UI also show ask-mode notifications, so a user can
-  run it instead of `sockowl-notify`? Decide in U3.
+- Tray icon: optional, not in U1-U5. Slint has none built in. If it is
+  added, use the `ksni` crate (StatusNotifierItem over D-Bus, pure Rust,
+  no GTK). Plain GNOME shows it only with the AppIndicator extension, so
+  the desktop UI must work without a tray.
