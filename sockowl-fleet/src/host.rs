@@ -165,13 +165,16 @@ impl HostFleet {
                     continue;
                 }
             };
-            let done = if store {
-                fleet.deliver(&bytes).map(|_| ())
-            } else {
-                fleet.check(&bytes).map(|g| fleet.head = Some(g))
-            };
-            if let Err(e) = done {
-                notes.push(format!("fleet: skipped {}: {e}", path.display()));
+            match fleet.check(&bytes) {
+                Ok(g) => {
+                    // A verified seed is the head even when it cannot be
+                    // stored: the next start reads the seed again.
+                    if store && let Err(e) = fleet.store(&g) {
+                        notes.push(format!("fleet: head not stored: {e}"));
+                    }
+                    fleet.head = Some(g);
+                }
+                Err(e) => notes.push(format!("fleet: skipped {}: {e}", path.display())),
             }
         }
         if fleet.head.is_none() {
@@ -203,6 +206,13 @@ impl HostFleet {
         if self.head.as_ref().is_some_and(|h| h.raw() == g.raw()) {
             return Ok(Delivered::Unchanged);
         }
+        self.store(&g)?;
+        self.head = Some(g);
+        Ok(Delivered::NewHead)
+    }
+
+    /// Writes a verified manifest as the stored head.
+    fn store(&self, g: &Genesis) -> Result<(), HostError> {
         let file = g.to_file()?;
         keys::make_dir(&self.paths.state).map_err(|e| HostError::Unsafe {
             path: self.paths.state.clone(),
@@ -212,9 +222,7 @@ impl HostFleet {
         keyfile::write_file(&path, &file, 0o600, Replace::Yes).map_err(|e| HostError::Io {
             path,
             err: io::Error::other(e.to_string()),
-        })?;
-        self.head = Some(g);
-        Ok(Delivered::NewHead)
+        })
     }
 
     /// The verified head, as the relay reads it. None before the first
@@ -403,6 +411,27 @@ mod tests {
         let (again, notes) = HostFleet::load(p).unwrap().unwrap();
         assert!(notes.is_empty(), "{notes:?}");
         assert_eq!(again.verified_head(), Some(head));
+    }
+
+    /// A verified seed that cannot be stored is the head all the same; the
+    /// store failure is a note.
+    #[test]
+    fn a_seed_that_cannot_be_stored_is_still_the_head() {
+        let t = TempDir::new("host-nostore");
+        let mut p = paths(&t);
+        let g = genesis();
+        write_pin(&p, &g.fingerprint());
+        fs::write(p.config.join(SEED_FILE), g.to_file().unwrap()).unwrap();
+        // The state directory is a file: nothing can be stored there.
+        p.state = t.0.join("not-a-dir");
+        fs::write(&p.state, b"x").unwrap();
+        let (fleet, notes) = HostFleet::load(p).unwrap().unwrap();
+        assert!(
+            notes.last().unwrap().starts_with("fleet: head not stored"),
+            "{notes:?}"
+        );
+        assert!(!notes.iter().any(|n| n.contains("waiting for the relay")));
+        assert_eq!(fleet.verified_head().unwrap().head, g.fingerprint());
     }
 
     #[test]

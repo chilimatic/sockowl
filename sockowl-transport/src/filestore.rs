@@ -65,6 +65,7 @@ impl FileTimestampStore {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
             .open(&self.lock)
+            .and_then(|f| own(f, &self.lock))
     }
 
     /// Reads the map. A missing file is empty.
@@ -74,7 +75,7 @@ impl FileTimestampStore {
             .custom_flags(libc::O_NOFOLLOW)
             .open(&self.path)
         {
-            Ok(f) => f,
+            Ok(f) => own(f, &self.path)?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
             Err(e) => return Err(e),
         };
@@ -138,6 +139,25 @@ impl FileTimestampStore {
         self.write(&map)
         // The lock ends when `lock` is closed.
     }
+}
+
+/// The file `f` at `path` must be a regular file owned by this user that
+/// the group and others cannot write: another user must not be able to
+/// set the timestamps of this key.
+fn own(f: File, path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let meta = f.metadata()?;
+    let me = rustix::process::geteuid().as_raw();
+    if !meta.file_type().is_file() || meta.uid() != me || meta.permissions().mode() & 0o022 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{}: not a regular file of this user that only it may write",
+                path.display()
+            ),
+        ));
+    }
+    Ok(f)
 }
 
 fn parse(data: &[u8]) -> Option<BTreeMap<[u8; 32], Tai64N>> {
@@ -321,6 +341,24 @@ mod tests {
         }
         fs::write(&path, [MAGIC.to_vec(), vec![0; MAX_FILE]].concat()).unwrap();
         assert!(s.store(&[1; 32], at(9)).is_err(), "too large");
+        // A file the group or others may write is refused, data and lock.
+        fs::remove_file(&path).unwrap();
+        s.store(&[1; 32], at(1)).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o622)).unwrap();
+        assert!(
+            s.store(&[1; 32], at(9)).is_err(),
+            "data file open to others"
+        );
+        assert_eq!(s.last(&[1; 32]), None);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let lock = d.0.join("noise.ts.lock");
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o660)).unwrap();
+        assert!(
+            s.store(&[1; 32], at(9)).is_err(),
+            "lock file open to the group"
+        );
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
+        s.store(&[1; 32], at(9)).unwrap();
         // A symlink is not followed.
         fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink(d.0.join("elsewhere"), &path).unwrap();

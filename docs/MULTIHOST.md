@@ -116,7 +116,10 @@ to a host out of band (see "Out-of-band delivery").
   behind NAT or on a changing address needs no open port.
 - The relay does not listen. When the hub is down, use SSH (phase 0).
 - The hub machine is a host too: it runs `sockowld` and `sockowl-relay`,
-  and its relay connects to the hub over loopback.
+  and its relay connects to the hub at the hub's manifest address. The
+  manifest refuses loopback and link-local hub addresses: on every host
+  they would name the local machine or a machine on the local link, not
+  the hub.
 - Every UI, also the one on the hub machine, opens a Noise session to the
   hub with its user member key. The hub checks the role of that member in
   the manifest for every request. A second controller reaches the hub in
@@ -1711,6 +1714,27 @@ Limit: a person with root on the host can change the daemon itself and
 send false reports. The hash chain and the copies on the hub show changes
 to entries that were already sent, but not a host that lies from the
 start. This is the same limit as for every host-based monitor.
+
+### Fleet files on a host
+
+`sockowld` reads two files that the admin puts in `/etc/sockowl/fleet`,
+and keeps one file in `/var/lib/sockowl/fleet`:
+
+- `fleet.pin`: the fleet fingerprint (BLAKE3 of the genesis, 64
+  lowercase hex digits). This file is the trust root of the host: only a
+  manifest of this fleet passes. Without it the host is in no fleet. The
+  admin writes it from a trusted source (the output of `fleet init` on a
+  controller, compared out of band); `fleet join` (S27) will write it.
+- `genesis.manifest`: the signed genesis file from `fleet init`. It is
+  only a seed for the first head: it is trusted only after its signature,
+  its rules and the pin are checked, exactly as data from the relay.
+- `head.manifest` in `/var/lib/sockowl/fleet`: the verified head that
+  `sockowld` stored. It is checked again at each start.
+
+Each file is read only if it is a regular file, not a symlink, owned by
+root and not writable by the group or others, in a directory with the
+same rules. So the relay user, which writes nothing there, cannot change
+what root trusts.
 
 ### Out-of-band delivery
 

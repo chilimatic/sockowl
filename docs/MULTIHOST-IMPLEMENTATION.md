@@ -1263,9 +1263,9 @@ network code. They ship together as release 2.
     of X25519 low-order points moved from `sockowl-transport` to
     `sockowl_fleet::keys` and is shared, so `sockowl-transport` now uses
     `sockowl-fleet` for it.
-  - Hub addresses: loopback and link-local addresses are accepted (for
-    tests and a hub on the controller's machine); unspecified, multicast,
-    broadcast and IPv4-mapped IPv6 are refused.
+  - Hub addresses: unspecified, multicast, broadcast and IPv4-mapped IPv6
+    are refused. (Changed in S16: loopback and link-local are refused too;
+    see the S16 "As built".)
   - Golden files with fixed test keys: `sockowl/genesis/v1.signed.hex`
     (the per-context sample), `sockowl/manifest/genesis/v1.signed.hex`,
     `sockowl/manifest/genesis-file/v1.hex`,
@@ -1341,23 +1341,36 @@ network code. They ship together as release 2.
     synthetic bytes only; the old files are unchanged. The `current`
     aliases point to the new types; `sockowl-desktop` uses them and
     ignores `Head` (fleet requests wait for a phase 2 desktop plan).
-  - Peer uid: `sockowld` looks up the uids of `sockowl-relay` and
-    `sockowl-aggregator` at start (`getpwnam`; a uid 0 is ignored with a
-    warning). `allowed()` returns a `Peer`: relay uid first, then
-    aggregator uid, then root, then the group. The uid comes only from
-    `SO_PEERCRED`. The relay may send `DeliverManifest` and
-    `ReadVerifiedHead`; the aggregator only `ReadVerifiedHead`, and it gets
-    only its hello and its own answers (no snapshot, no broadcast). A
-    group member may send everything but `DeliverManifest`; root
-    everything. A request that the peer may not send closes the
-    connection, as for a light client. This check is not behind the
-    cargo feature `fleet`: a `sockowl-relay` user is limited in every
-    build.
+  - Peer uid: the uid comes only from `SO_PEERCRED`. For each
+    connection `sockowld` finds the user name of that uid in
+    `/etc/passwd` (not once at start: a service user made, or made again
+    with another uid, after the start of `sockowld` is known all the
+    same). `allowed()` returns a `Peer`: uid 0 is root (whatever its
+    name); then the name `sockowl-relay`, then `sockowl-aggregator`; a
+    group member with any other name that starts with `sockowl-` is
+    refused (a service user this build does not know never gets the
+    rights of a UI); then the group. The relay may send `DeliverManifest`
+    and `ReadVerifiedHead`; the aggregator only `ReadVerifiedHead`. Both
+    get only their hello and their own answers (no snapshot, no backlog,
+    no broadcast). A group member may send everything but
+    `DeliverManifest`; root everything. A request that the peer may not
+    send closes the connection, as for a light client. This check is not
+    behind the cargo feature `fleet`: a `sockowl-relay` user is limited in
+    every build.
+  - Connection slots: the relay and the aggregator have at most 2
+    connections each, counted apart from the 16 slots of root and the
+    group. A relay cannot take the slots of the UIs, and 16 idle UIs
+    cannot lock out the relay.
   - Limits: `limits::MAX_MANIFEST` (1 MiB) per delivery and
     `limits::MAX_RELAY_LINE` (base64 of 1 MiB plus 64 KiB) for lines of
-    the relay and root; every other client keeps 64 KiB. At most 4
-    deliveries are checked per round of the main loop (the S14 review
-    item: a fixed number of updates per tick); more get "busy".
+    the relay and root; every other client keeps 64 KiB. Deliveries are
+    checked at most 4 per second (a token bucket over `Instant`, burst 4;
+    the S14 review item). Over the limit the first delivery gets "busy";
+    the next ones get no reply until a delivery is checked again. The
+    reply to a delivery never carries the bytes: its request is an empty
+    `DeliverManifest`, and its message has the BLAKE3 digest of the bytes
+    and the result. The log has at most one delivery line per second,
+    with the number of lines left out.
   - Verification (`sockowl_fleet::host`, tested without the cargo
     feature): `HostFleet` holds the pinned fleet and the verified head.
     Bytes go through `UnpinnedGenesis::from_file` and `pin`, then the head
@@ -1390,6 +1403,23 @@ network code. They ship together as release 2.
     thread (the newest list wins), at each start and when the addresses
     change. No file and no `daemon-reload`. `dist/sockowl-relay.service`
     (`IPAddressDeny=any`, `After=sockowld.service`) is made in S17.
+    `busctl` is called by its full path `/usr/bin/busctl`. The worker
+    sends each result back; the main loop marks the list as set only
+    after `busctl` succeeds. After a failure it keeps the old list and
+    tries again after 5 s, doubling up to 10 min.
+  - Hub addresses: `check_addr` (S15) now refuses loopback (127.0.0.0/8,
+    `::1`) and link-local (169.254.0.0/16, `fe80::/10`). A loopback hub
+    address would open the local machine in the guard entries and in
+    `IPAddressAllow` on every host, not the hub. A link-local address
+    needs an interface, which the manifest cannot carry, and names a
+    different machine on each link. The relay on the hub machine dials
+    the hub's own manifest address.
+  - A verified seed is the head even when it cannot be stored (the state
+    directory is unsafe or full); the store failure is a start message,
+    and the next start reads the seed again.
+  - `FileTimestampStore` reads its file and its lock file only if each is
+    a regular file owned by the effective user and not writable by the
+    group or others.
   - One file `TimestampStore` per Noise key:
     `sockowl_transport::FileTimestampStore`. It takes `flock` on
     `<file>.lock`, reads the file again in `store` and refuses a value
@@ -1409,8 +1439,15 @@ network code. They ship together as release 2.
     `sockowld` has no listening TCP and no UDP socket (the socket server,
     a session, the main loop with the fake kernel and the fleet run in a
     child test process, which then checks `/proc/self/net` against its own
-    socket inodes). Fuzz target `sockowl-fleet/fuzz` (`genesis_file`),
-    not run in CI.
+    socket inodes). After the security review: the peer kind comes from
+    the name at connect time (a relay made or made again later; an unknown
+    `sockowl-` user is refused); a full relay slot refuses the relay but
+    not the aggregator or a UI; deliveries per second, one "busy", then
+    no reply; the reply has the digest, not the bytes; a failed `busctl`
+    is tried again after the wait; a seed that cannot be stored is still
+    the head; loopback and link-local hub addresses are refused; a
+    timestamp file open to the group or others is refused. Fuzz target
+    `sockowl-fleet/fuzz` (`genesis_file`), not run in CI.
   - Follow-ups: the keepalive test in the netns harness needs the relay
     and the hub (S17, S18); the S13 channel already sends keepalives.
     "A hub move changes the property without a relay restart" cannot
@@ -1418,8 +1455,13 @@ network code. They ship together as release 2.
     the addresses change"; a live test comes with the manifest chain
     (phase 1b). To check live as root: that systemd resets the list on
     the empty array, and that the `sockowld` sandbox can reach the system
-    bus. The reply to `DeliverManifest` carries the request, so up to
-    1 MiB goes back to the relay.
+    bus. The no-socket test runs `bind`, `accept` and `serve`, but not the
+    start path of `run()` (root, the real monitor). Phase 1 never sets an
+    empty address list for the relay (a head always has a hub address);
+    revisit when a head can rotate the hub away. The relay is
+    `head_only` now (security review of PR #36), so S17 cannot read
+    snapshots and log events on its relay connection: S17 must decide how
+    the relay gets the monitor stream (see its task).
   Release note: UI, notifier and `sockowld` must all be of protocol 20.
 
 ### S17 – `sockowl-relay`
@@ -1431,13 +1473,18 @@ network code. They ship together as release 2.
 - Tasks:
   - Reads the verified head from `sockowld`, dials the hub addresses in
     order, keeps one long-lived session with keepalive.
-  - Reads full snapshots and log events as a normal client (one of the
-    16 `MAX_CLIENTS`), computes deltas, sends at the steady rate.
+  - Reads full snapshots and log events, computes deltas, sends at the
+    steady rate. Since S16 the `sockowl-relay` uid gets only its hello
+    and its own answers (`head_only`) and has 2 slots of its own, not one
+    of the 16 `MAX_CLIENTS`: this step must add a read-only stream right
+    for the relay peer (no requests beyond the fleet ones) and test it.
   - Passes received manifest data to `sockowld` as bytes. Parses only
     handshake bytes before the handshake has proved the peer.
   - Unit: own user `sockowl-relay`, `ProtectSystem=strict`, no
     capabilities, Noise key via `LoadCredential=`. Off until the host
-    has a fleet config.
+    has a fleet config. The unit must ship with `IPAddressDeny=any`:
+    without it the `IPAddressAllow` that `sockowld` sets restricts
+    nothing.
 - From the S14 review:
   - The hello is the first envelope of the first update, exactly once;
     a second hello closes the session.

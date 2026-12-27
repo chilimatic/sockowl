@@ -9,9 +9,11 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use sockowl_common::{DIR_OUT, IPPROTO_TCP};
 use sockowl_fleet::host::{Delivered, FLEET_PORT, HostFleet, HostPaths};
+use sockowl_proto::Hash;
 
 use crate::{
     monitor::Monitor,
@@ -23,33 +25,120 @@ use crate::{
 /// The systemd unit of the relay; its `IPAddressAllow` is set here.
 pub(crate) const RELAY_UNIT: &str = "sockowl-relay.service";
 
-/// Manifest deliveries carried out per round of the main loop. More wait
-/// for the next round: root parses these bytes, so a busy relay cannot
-/// keep the main loop from its tick. (From the S14 review: a fixed
-/// number of updates per tick.)
-pub(crate) const MAX_DELIVERIES_PER_ROUND: usize = 4;
+/// `busctl` by its full path: root never runs a program found by `PATH`.
+pub(crate) const BUSCTL: &str = "/usr/bin/busctl";
 
-/// Sets the addresses the relay unit may reach.
-pub(crate) type RelayAllow = Box<dyn FnMut(&[IpAddr])>;
+/// Manifest deliveries checked per second, and at once. More get "busy":
+/// root parses these bytes, so a busy relay cannot keep the main loop
+/// from its tick. (From the S14 review: a fixed number of updates per
+/// tick.)
+pub(crate) const DELIVERIES_PER_SEC: f64 = 4.0;
+const DELIVERY_BURST: f64 = 4.0;
+
+/// First wait before setting `IPAddressAllow` again after a failure; it
+/// doubles up to `MAX_ALLOW_RETRY`.
+const ALLOW_RETRY: Duration = Duration::from_secs(5);
+const MAX_ALLOW_RETRY: Duration = Duration::from_secs(600);
+
+/// At most one log line about deliveries per this time.
+const LOG_EVERY: Duration = Duration::from_secs(1);
+
+/// Sets the addresses of the relay unit; `Err` with the reason.
+pub(crate) type Runner = Box<dyn FnMut(&[IpAddr]) -> Result<(), String> + Send>;
+
+/// A worker thread that runs a `Runner`, so the main loop never waits for
+/// D-Bus. Only the newest list is set when several wait; each result comes
+/// back with its list.
+pub(crate) struct RelayAllow {
+    tx: mpsc::Sender<Vec<IpAddr>>,
+    rx: mpsc::Receiver<(Vec<IpAddr>, Result<(), String>)>,
+}
+
+impl RelayAllow {
+    pub(crate) fn spawn(mut run: Runner) -> RelayAllow {
+        let (tx, jobs) = mpsc::channel::<Vec<IpAddr>>();
+        let (done, rx) = mpsc::channel();
+        let worker = std::thread::Builder::new().name("relay-allow".into()).spawn(move || {
+            while let Ok(mut addrs) = jobs.recv() {
+                while let Ok(newer) = jobs.try_recv() {
+                    addrs = newer;
+                }
+                let r = run(&addrs);
+                if done.send((addrs, r)).is_err() {
+                    break;
+                }
+            }
+        });
+        if let Err(e) = worker {
+            // The send below then fails, and every result is missing: the
+            // addresses stay unset and the log says why.
+            eprintln!("sockowld: no thread for IPAddressAllow of {RELAY_UNIT}: {e}");
+        }
+        RelayAllow { tx, rx }
+    }
+}
+
+/// A token bucket over `Instant`.
+struct Bucket {
+    tokens: f64,
+    last: Instant,
+}
+
+impl Bucket {
+    fn take(&mut self, now: Instant) -> bool {
+        let dt = now.saturating_duration_since(self.last).as_secs_f64();
+        self.last = self.last.max(now);
+        self.tokens = (self.tokens + dt * DELIVERIES_PER_SEC).min(DELIVERY_BURST);
+        if self.tokens < 1.0 {
+            return false;
+        }
+        self.tokens -= 1.0;
+        true
+    }
+}
 
 /// The fleet of this host as `sockowld` runs it.
 pub(crate) struct DaemonFleet {
     host: HostFleet,
-    /// Deliveries in this round.
-    deliveries: usize,
-    /// The addresses last given to `relay_allow`.
+    deliveries: Bucket,
+    /// The addresses the relay unit has, confirmed by the runner.
     allowed: Option<Vec<IpAddr>>,
+    /// The addresses sent to the runner, without a result yet.
+    pending: Option<Vec<IpAddr>>,
+    /// After a failure: no new try before this time.
+    retry_at: Option<Instant>,
+    backoff: Duration,
     relay_allow: RelayAllow,
+    /// The time of the last delivery log line and the lines left out since.
+    logged: Option<Instant>,
+    skipped: u64,
+    /// A "busy" reply went out since the last checked delivery: more
+    /// deliveries over the limit are dropped without a reply.
+    busy_sent: bool,
 }
 
 impl DaemonFleet {
     /// Reads the pin and the head. None without a pin file (no fleet: the
     /// host runs as before) and on a broken fleet config, which is a
     /// message: the firewall starts all the same.
-    pub(crate) fn load(paths: HostPaths, relay_allow: RelayAllow) -> (Option<DaemonFleet>, Vec<String>) {
+    pub(crate) fn load(paths: HostPaths, relay_allow: RelayAllow, now: Instant) -> (Option<DaemonFleet>, Vec<String>) {
         match HostFleet::load(paths) {
             Ok(None) => (None, Vec::new()),
-            Ok(Some((host, notes))) => (Some(DaemonFleet { host, deliveries: 0, allowed: None, relay_allow }), notes),
+            Ok(Some((host, notes))) => (
+                Some(DaemonFleet {
+                    host,
+                    deliveries: Bucket { tokens: DELIVERY_BURST, last: now },
+                    allowed: None,
+                    pending: None,
+                    retry_at: None,
+                    backoff: ALLOW_RETRY,
+                    relay_allow,
+                    logged: None,
+                    skipped: 0,
+                    busy_sent: false,
+                }),
+                notes,
+            ),
             Err(e) => (None, vec![format!("fleet off: {e}")]),
         }
     }
@@ -62,61 +151,117 @@ impl DaemonFleet {
     }
 
     /// Puts the verified head in force: the guard entries, and the
-    /// addresses of the relay unit when they changed (always the first
-    /// time, so a restart of `sockowld` sets them again). Messages for the
-    /// log and the UIs.
-    pub(crate) fn apply<K: Kernel>(&mut self, mon: &mut Monitor<K>) -> Vec<String> {
+    /// addresses of the relay unit when they differ from the confirmed
+    /// ones (always the first time, so a restart of `sockowld` sets them
+    /// again). Messages for the log and the UIs.
+    pub(crate) fn apply<K: Kernel>(&mut self, mon: &mut Monitor<K>, now: Instant) -> Vec<String> {
         let mut msgs = Vec::new();
         let (out, ports) = self.guard();
         match mon.set_fleet_guard(&out, &ports) {
             Ok(m) => msgs.extend(m),
             Err(e) => msgs.push(format!("fleet guard entries not set: {e:#}")),
         }
-        let addrs = self.host.hub_addrs();
-        if !addrs.is_empty() && self.allowed.as_ref() != Some(&addrs) {
-            (self.relay_allow)(&addrs);
-            self.allowed = Some(addrs);
-        }
+        self.sync_allow(now);
         msgs
     }
 
-    /// A new round of the main loop.
-    pub(crate) fn round(&mut self) {
-        self.deliveries = 0;
+    /// Sends the hub addresses to the runner unless the relay unit has
+    /// them, they are on the way, or a failure waits for its retry time.
+    /// Phase 1 never sends an empty list: a head always has a hub address.
+    fn sync_allow(&mut self, now: Instant) {
+        let addrs = self.host.hub_addrs();
+        if addrs.is_empty() || self.allowed.as_ref() == Some(&addrs) || self.pending.as_ref() == Some(&addrs) {
+            return;
+        }
+        if self.retry_at.is_some_and(|t| now < t) {
+            return;
+        }
+        if self.relay_allow.tx.send(addrs.clone()).is_ok() {
+            self.pending = Some(addrs);
+        }
     }
 
-    /// Answers a fleet request: the reply and whether the snapshot changed
-    /// (new guard entries). None for any other request.
-    pub(crate) fn request<K: Kernel>(&mut self, req: &Request, mon: &mut Monitor<K>) -> Option<(ToClient, bool)> {
-        match req {
-            Request::ReadVerifiedHead => Some((ToClient::Head(self.host.verified_head()), false)),
-            Request::DeliverManifest(bytes) => {
-                if self.deliveries >= MAX_DELIVERIES_PER_ROUND {
-                    return Some((reply(req, "busy: too many manifests at once, send it again".into()), false));
+    /// Each round of the main loop: takes the results of the runner. A
+    /// failure keeps the old confirmed list and tries again later, with a
+    /// growing wait.
+    pub(crate) fn tick(&mut self, now: Instant) {
+        while let Ok((addrs, r)) = self.relay_allow.rx.try_recv() {
+            if self.pending.as_ref() == Some(&addrs) {
+                self.pending = None;
+            }
+            match r {
+                Ok(()) => {
+                    eprintln!("sockowld: {RELAY_UNIT} may reach {addrs:?}");
+                    self.allowed = Some(addrs);
+                    self.retry_at = None;
+                    self.backoff = ALLOW_RETRY;
                 }
-                self.deliveries += 1;
+                Err(e) => {
+                    eprintln!("sockowld: setting IPAddressAllow of {RELAY_UNIT} failed, next try in {}s: {e}", self.backoff.as_secs());
+                    self.retry_at = Some(now + self.backoff);
+                    self.backoff = (self.backoff * 2).min(MAX_ALLOW_RETRY);
+                }
+            }
+        }
+        self.sync_allow(now);
+    }
+
+    /// A delivery log line, at most one per `LOG_EVERY`.
+    fn log(&mut self, now: Instant, msg: &str) {
+        if self.logged.is_some_and(|t| now.saturating_duration_since(t) < LOG_EVERY) {
+            self.skipped += 1;
+            return;
+        }
+        match std::mem::take(&mut self.skipped) {
+            0 => eprintln!("sockowld: {msg}"),
+            n => eprintln!("sockowld: {msg} ({n} more delivery lines not logged)"),
+        }
+        self.logged = Some(now);
+    }
+
+    /// Answers a fleet request: the reply, if any, and whether the snapshot
+    /// changed (new guard entries). None for any other request. Over the
+    /// delivery limit only the first delivery gets "busy"; the next ones
+    /// get no reply until a delivery is checked again, and are counted in
+    /// the next log line.
+    pub(crate) fn request<K: Kernel>(&mut self, req: &Request, mon: &mut Monitor<K>, now: Instant) -> Option<(Option<ToClient>, bool)> {
+        match req {
+            Request::ReadVerifiedHead => Some((Some(ToClient::Head(self.host.verified_head())), false)),
+            Request::DeliverManifest(bytes) => {
+                if !self.deliveries.take(now) {
+                    self.skipped += 1;
+                    if std::mem::replace(&mut self.busy_sent, true) {
+                        return Some((None, false));
+                    }
+                    return Some((Some(delivery_reply("busy: too many manifests, send it again later".into())), false));
+                }
+                self.busy_sent = false;
+                let digest = Hash::of(bytes);
                 let (msg, changed) = match self.host.deliver(bytes) {
-                    Ok(Delivered::Unchanged) => ("manifest unchanged".to_string(), false),
+                    Ok(Delivered::Unchanged) => ("unchanged".to_string(), false),
                     Ok(Delivered::NewHead) => {
-                        let mut msg = format!("manifest stored: fleet {}", self.host.pin());
-                        for m in self.apply(mon) {
+                        let mut msg = format!("stored: fleet {}", self.host.pin());
+                        for m in self.apply(mon, now) {
                             msg = format!("{msg}; {m}");
                         }
                         (msg, true)
                     }
-                    Err(e) => (format!("manifest refused: {e}"), false),
+                    Err(e) => (format!("refused: {e}"), false),
                 };
-                eprintln!("sockowld: {msg}");
-                Some((reply(req, msg), changed))
+                let msg = format!("manifest {digest} {msg}");
+                self.log(now, &msg);
+                Some((Some(delivery_reply(msg)), changed))
             }
             _ => None,
         }
     }
 }
 
-/// The reply to a delivery. It carries the request as every reply does.
-fn reply(req: &Request, msg: String) -> ToClient {
-    ToClient::Reply { req: req.clone(), msg }
+/// The reply to a delivery. It names the delivery with an empty
+/// `DeliverManifest`, not with its bytes, so up to 1 MiB does not go back
+/// to the relay; the message has the BLAKE3 digest of the bytes.
+pub(crate) fn delivery_reply(msg: String) -> ToClient {
+    ToClient::Reply { req: Request::DeliverManifest(Vec::new()), msg }
 }
 
 /// The `busctl` arguments that set `IPAddressAllow` of `unit` to exactly
@@ -145,33 +290,20 @@ pub(crate) fn allow_args(unit: &str, addrs: &[IpAddr]) -> Vec<String> {
     a
 }
 
-/// Sets `IPAddressAllow` of the relay unit with `busctl`, on its own
-/// thread, so the main loop never waits for D-Bus. Only the newest list is
-/// set when several wait. A failure (no relay unit, no D-Bus) is a log
-/// line.
-pub(crate) fn busctl_relay_allow() -> RelayAllow {
-    let (tx, rx) = mpsc::channel::<Vec<IpAddr>>();
-    let worker = std::thread::Builder::new().name("relay-allow".into()).spawn(move || {
-        while let Ok(mut addrs) = rx.recv() {
-            while let Ok(newer) = rx.try_recv() {
-                addrs = newer;
-            }
-            let out = std::process::Command::new("busctl")
-                .args(allow_args(RELAY_UNIT, &addrs))
-                .stdin(std::process::Stdio::null())
-                .output();
-            match out {
-                Ok(o) if o.status.success() => eprintln!("sockowld: {RELAY_UNIT} may reach {addrs:?}"),
-                Ok(o) => eprintln!("sockowld: setting IPAddressAllow of {RELAY_UNIT} failed: {}", String::from_utf8_lossy(&o.stderr).trim()),
-                Err(e) => eprintln!("sockowld: setting IPAddressAllow of {RELAY_UNIT} failed: busctl: {e}"),
-            }
+/// The runner of `sockowld`: `busctl` sets `IPAddressAllow` of the
+/// relay unit. A failure (no relay unit, no D-Bus) is an `Err`.
+pub(crate) fn busctl_runner() -> Runner {
+    Box::new(|addrs: &[IpAddr]| {
+        let o = std::process::Command::new(BUSCTL)
+            .args(allow_args(RELAY_UNIT, addrs))
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| format!("{BUSCTL}: {e}"))?;
+        if o.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&o.stderr).trim().to_string())
         }
-    });
-    if let Err(e) = worker {
-        eprintln!("sockowld: no thread for IPAddressAllow of {RELAY_UNIT}: {e}");
-    }
-    Box::new(move |addrs: &[IpAddr]| {
-        let _ = tx.send(addrs.to_vec());
     })
 }
 
@@ -181,7 +313,14 @@ pub(crate) mod tests {
     use sockowl_fleet::manifest::{Genesis, HubAddr, Key32, MemberKind, MemberV1, Role};
     use sockowl_fleet::{KeyKind, Secret, SecretKey};
     use sockowl_proto::event::ActorId;
-    use std::{cell::RefCell, os::unix::fs::PermissionsExt, path::Path, rc::Rc};
+    use std::{
+        os::unix::fs::PermissionsExt,
+        path::Path,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
 
     fn ed(kind: KeyKind, seed: u8) -> Key32 {
         Key32(SecretKey::new(kind, &Secret::from_bytes([seed; 32])).unwrap().public().to_bytes())
@@ -234,13 +373,6 @@ pub(crate) mod tests {
         p
     }
 
-    /// A `RelayAllow` that records each call.
-    pub(crate) fn recorder() -> (RelayAllow, Rc<RefCell<Vec<Vec<IpAddr>>>>) {
-        let calls = Rc::new(RefCell::new(Vec::new()));
-        let c = calls.clone();
-        (Box::new(move |a: &[IpAddr]| c.borrow_mut().push(a.to_vec())), calls)
-    }
-
     #[test]
     fn allow_args_set_exactly_the_hub_addresses() {
         let addrs: Vec<IpAddr> = vec!["192.0.2.10".parse().unwrap(), "2001:db8::1".parse().unwrap()];
@@ -285,10 +417,10 @@ pub(crate) mod tests {
         let p = paths(&d.0, &g);
         std::fs::remove_file(p.config.join(sockowl_fleet::host::PIN_FILE)).unwrap();
         std::fs::write(p.config.join(sockowl_fleet::host::SEED_FILE), g.to_file().unwrap()).unwrap();
-        let (allow, calls) = recorder();
-        let (fleet, notes) = DaemonFleet::load(p.clone(), allow);
+        let (allow, calls) = runner(Arc::default());
+        let (fleet, notes) = DaemonFleet::load(p.clone(), allow, now());
         assert!(fleet.is_none() && notes.is_empty(), "{notes:?}");
-        assert!(calls.borrow().is_empty(), "no IPAddressAllow");
+        assert!(calls.lock().unwrap().is_empty(), "no IPAddressAllow");
         assert!(!p.state.exists(), "no state directory");
         let (m, _) = crate::monitor::tests::monitor();
         assert!(m.snapshot().rules.fleet_guard.is_empty());
@@ -300,10 +432,38 @@ pub(crate) mod tests {
         let g = genesis(&["192.0.2.10"]);
         let p = paths(&d.0, &g);
         std::fs::write(p.config.join(sockowl_fleet::host::PIN_FILE), "nonsense").unwrap();
-        let (allow, _) = recorder();
-        let (fleet, notes) = DaemonFleet::load(p, allow);
+        let (allow, _) = runner(Arc::default());
+        let (fleet, notes) = DaemonFleet::load(p, allow, now());
         assert!(fleet.is_none());
         assert!(notes[0].starts_with("fleet off:"), "{notes:?}");
+    }
+
+    fn now() -> Instant {
+        Instant::now()
+    }
+
+    /// The `Runner` of a test: records each list and answers from `fail`
+    /// (true: the next run fails).
+    pub(crate) fn runner(fail: Arc<AtomicBool>) -> (RelayAllow, Arc<Mutex<Vec<Vec<IpAddr>>>>) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let c = calls.clone();
+        let run: Runner = Box::new(move |a: &[IpAddr]| {
+            c.lock().unwrap().push(a.to_vec());
+            if fail.load(Ordering::SeqCst) { Err("no D-Bus".into()) } else { Ok(()) }
+        });
+        (RelayAllow::spawn(run), calls)
+    }
+
+    /// Waits for the worker of `fleet` to give `n` results back.
+    fn settle(fleet: &mut DaemonFleet, calls: &Mutex<Vec<Vec<IpAddr>>>, n: usize, at: Instant) {
+        for _ in 0..500 {
+            if calls.lock().unwrap().len() >= n && fleet.pending.is_none() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+            fleet.tick(at);
+        }
+        panic!("the runner did not run {n} times");
     }
 
     /// The seed is verified, stored and put in force: one outbound entry
@@ -317,77 +477,118 @@ pub(crate) mod tests {
         let p = paths(&d.0, &g);
         std::fs::write(p.config.join(sockowl_fleet::host::SEED_FILE), g.to_file().unwrap()).unwrap();
         for _restart in 0..2 {
-            let (allow, calls) = recorder();
-            let (fleet, notes) = DaemonFleet::load(p.clone(), allow);
+            let (allow, calls) = runner(Arc::default());
+            let (fleet, notes) = DaemonFleet::load(p.clone(), allow, now());
             let mut fleet = fleet.unwrap();
             assert!(notes.is_empty(), "{notes:?}");
             let (mut m, _) = crate::monitor::tests::monitor();
-            assert!(fleet.apply(&mut m).is_empty());
+            assert!(fleet.apply(&mut m, now()).is_empty());
             assert_eq!(m.snapshot().rules.fleet_guard, out(&hubs));
+            settle(&mut fleet, &calls, 1, now());
             let want: Vec<IpAddr> = hubs.iter().map(|a| a.parse().unwrap()).collect();
-            assert_eq!(*calls.borrow(), std::slice::from_ref(&want), "set at each start");
-            fleet.apply(&mut m);
-            assert_eq!(calls.borrow().len(), 1, "unchanged addresses are not set again");
-            let Some((ToClient::Head(Some(h)), false)) = fleet.request(&Request::ReadVerifiedHead, &mut m) else { panic!() };
+            assert_eq!(*calls.lock().unwrap(), std::slice::from_ref(&want), "set at each start");
+            assert_eq!(fleet.allowed.as_ref(), Some(&want));
+            fleet.apply(&mut m, now());
+            fleet.tick(now());
+            assert_eq!(calls.lock().unwrap().len(), 1, "unchanged addresses are not set again");
+            let Some((Some(ToClient::Head(Some(h))), false)) = fleet.request(&Request::ReadVerifiedHead, &mut m, now()) else { panic!() };
             assert_eq!((h.fleet, h.hub_addrs, h.port), (g.fingerprint(), want, FLEET_PORT));
         }
     }
 
+    /// A failed `busctl` keeps the old confirmed list and runs again after
+    /// the wait, not at once and not never.
+    #[test]
+    fn a_failed_relay_allow_is_tried_again() {
+        let d = Dir::new("retry");
+        let g = genesis(&["192.0.2.10"]);
+        let p = paths(&d.0, &g);
+        std::fs::write(p.config.join(sockowl_fleet::host::SEED_FILE), g.to_file().unwrap()).unwrap();
+        let fail = Arc::new(AtomicBool::new(true));
+        let (allow, calls) = runner(fail.clone());
+        let t0 = now();
+        let mut fleet = DaemonFleet::load(p, allow, t0).0.unwrap();
+        let (mut m, _) = crate::monitor::tests::monitor();
+        fleet.apply(&mut m, t0);
+        settle(&mut fleet, &calls, 1, t0);
+        assert_eq!(fleet.allowed, None, "not confirmed");
+        fleet.tick(t0 + ALLOW_RETRY / 2);
+        std::thread::sleep(Duration::from_millis(20));
+        fleet.tick(t0 + ALLOW_RETRY / 2);
+        assert_eq!(calls.lock().unwrap().len(), 1, "no try before the wait");
+        fail.store(false, Ordering::SeqCst);
+        settle(&mut fleet, &calls, 2, t0 + ALLOW_RETRY);
+        assert_eq!(fleet.allowed, Some(vec!["192.0.2.10".parse().unwrap()]));
+    }
+
     /// Design acceptance: a manifest with a bad signature is not stored and
-    /// makes no guard entry; the real one does, once.
+    /// makes no guard entry; the real one does, once. The reply has the
+    /// digest, never the bytes.
     #[test]
     fn a_bad_manifest_is_not_stored_and_makes_no_guard_entry() {
         let d = Dir::new("deliver");
         let g = genesis(&["192.0.2.10"]);
         let p = paths(&d.0, &g);
-        let (allow, calls) = recorder();
-        let (fleet, notes) = DaemonFleet::load(p.clone(), allow);
+        let (allow, calls) = runner(Arc::default());
+        let (fleet, notes) = DaemonFleet::load(p.clone(), allow, now());
         let mut fleet = fleet.unwrap();
         assert_eq!(notes.len(), 1, "waiting for the relay: {notes:?}");
         let (mut m, _) = crate::monitor::tests::monitor();
-        assert!(fleet.apply(&mut m).is_empty());
-        assert!(m.snapshot().rules.fleet_guard.is_empty() && calls.borrow().is_empty());
+        assert!(fleet.apply(&mut m, now()).is_empty());
+        assert!(m.snapshot().rules.fleet_guard.is_empty() && fleet.pending.is_none());
         let file = g.to_file().unwrap();
         let mut bad = file.clone();
         *bad.last_mut().unwrap() ^= 0x40;
-        let req = Request::DeliverManifest(bad);
-        let Some((ToClient::Reply { req: r, msg }, false)) = fleet.request(&req, &mut m) else { panic!() };
-        assert_eq!(r, req);
-        assert!(msg.starts_with("manifest refused"), "{msg}");
+        let req = Request::DeliverManifest(bad.clone());
+        let Some((Some(ToClient::Reply { req: r, msg }), false)) = fleet.request(&req, &mut m, now()) else { panic!() };
+        assert_eq!(r, Request::DeliverManifest(Vec::new()), "the bytes do not go back");
+        assert!(msg.starts_with(&format!("manifest {} refused", Hash::of(&bad))), "{msg}");
         assert!(m.snapshot().rules.fleet_guard.is_empty(), "no guard entry");
-        assert!(calls.borrow().is_empty(), "no relay address");
+        assert!(fleet.pending.is_none() && calls.lock().unwrap().is_empty(), "no relay address");
         assert!(!p.state.join(sockowl_fleet::host::HEAD_FILE).exists(), "not stored");
-        let Some((ToClient::Head(None), _)) = fleet.request(&Request::ReadVerifiedHead, &mut m) else { panic!() };
+        let Some((Some(ToClient::Head(None)), _)) = fleet.request(&Request::ReadVerifiedHead, &mut m, now()) else { panic!() };
 
         let good = Request::DeliverManifest(file);
-        let Some((ToClient::Reply { msg, .. }, true)) = fleet.request(&good, &mut m) else { panic!() };
-        assert!(msg.starts_with("manifest stored"), "{msg}");
+        let Some((Some(ToClient::Reply { msg, .. }), true)) = fleet.request(&good, &mut m, now()) else { panic!() };
+        assert!(msg.contains(" stored: fleet"), "{msg}");
         assert_eq!(m.snapshot().rules.fleet_guard, out(&["192.0.2.10"]));
-        assert_eq!(calls.borrow().len(), 1);
+        settle(&mut fleet, &calls, 1, now());
         assert!(p.state.join(sockowl_fleet::host::HEAD_FILE).exists());
-        let Some((ToClient::Reply { msg, .. }, false)) = fleet.request(&good, &mut m) else { panic!() };
-        assert_eq!(msg, "manifest unchanged");
-        assert!(fleet.request(&Request::SaveRules, &mut m).is_none(), "not a fleet request");
+        let Some((Some(ToClient::Reply { msg, .. }), false)) = fleet.request(&good, &mut m, now()) else { panic!() };
+        assert!(msg.ends_with(" unchanged"), "{msg}");
+        assert!(fleet.request(&Request::SaveRules, &mut m, now()).is_none(), "not a fleet request");
     }
 
-    /// At most MAX_DELIVERIES_PER_ROUND manifests are checked per round.
+    /// Deliveries are limited by time, not by rounds of the main loop: a
+    /// burst of DELIVERY_BURST, then DELIVERIES_PER_SEC. Over the limit one
+    /// "busy", then no reply until a delivery is checked again.
     #[test]
-    fn deliveries_per_round_are_limited() {
-        let d = Dir::new("round");
+    fn deliveries_are_limited_per_second() {
+        let d = Dir::new("rate");
         let g = genesis(&["192.0.2.10"]);
-        let (allow, _) = recorder();
-        let mut fleet = DaemonFleet::load(paths(&d.0, &g), allow).0.unwrap();
+        let (allow, _) = runner(Arc::default());
+        let t0 = now();
+        let mut fleet = DaemonFleet::load(paths(&d.0, &g), allow, t0).0.unwrap();
         let (mut m, _) = crate::monitor::tests::monitor();
         let junk = Request::DeliverManifest(vec![0; 8]);
-        let msg = |f: &mut DaemonFleet, m: &mut Monitor<_>| match f.request(&junk, m) {
-            Some((ToClient::Reply { msg, .. }, _)) => msg,
+        let mut send = |f: &mut DaemonFleet, at: Instant| match f.request(&junk, &mut m, at) {
+            Some((Some(ToClient::Reply { msg, .. }), _)) => Some(msg),
+            Some((None, false)) => None,
             _ => panic!(),
         };
-        for _ in 0..MAX_DELIVERIES_PER_ROUND {
-            assert!(msg(&mut fleet, &mut m).starts_with("manifest refused"));
+        for _ in 0..DELIVERY_BURST as usize {
+            assert!(send(&mut fleet, t0).unwrap().contains(" refused: "));
         }
-        assert!(msg(&mut fleet, &mut m).starts_with("busy"));
-        fleet.round();
-        assert!(msg(&mut fleet, &mut m).starts_with("manifest refused"));
+        assert!(send(&mut fleet, t0).unwrap().starts_with("busy"));
+        for _ in 0..100 {
+            assert_eq!(send(&mut fleet, t0), None, "no busy flood");
+            fleet.tick(t0);
+        }
+        let t1 = t0 + Duration::from_secs_f64(1.0 / DELIVERIES_PER_SEC);
+        assert!(send(&mut fleet, t1).unwrap().contains(" refused: "), "one more after 1/rate s");
+        assert!(send(&mut fleet, t1).unwrap().starts_with("busy"));
+        // One log line in this second: 3 more checked, 1 + 1 busy, 100
+        // dropped and 1 checked wait for the next line.
+        assert_eq!(fleet.skipped, 106, "dropped and busy deliveries are counted for the log");
     }
 }

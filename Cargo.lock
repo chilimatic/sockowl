@@ -5920,6 +5920,7 @@ dependencies = [
  "blake2",
  "curve25519-dalek",
  "libc",
+ "rustix 1.1.7",
  "snow",
  "sockowl-fleet",
  "sockowl-proto",
