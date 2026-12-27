@@ -270,17 +270,24 @@ fn clock_step_back_on_the_initiator_still_connects() {
     let now = Instant::now();
     p.connect(wall(0), now).unwrap();
     let first = p.resp_store.last(p.initiator_key.public()).unwrap();
-    // The clock of the initiator steps back one hour.
-    let (mut i, mut r) = p.connect(wall(-3600), now).unwrap();
+    // The clock of the initiator steps back 30 minutes.
+    let (mut i, mut r) = p.connect(wall(-1800), now).unwrap();
     let second = p.resp_store.last(p.initiator_key.public()).unwrap();
     assert_eq!(second, first.succ());
     assert_eq!(send(&mut i, &mut r, b"x", now), b"x");
-    // And once more, still one step further.
-    p.connect(wall(-7200), now).unwrap();
+    // And once more, up to MAX_FUTURE_SKEW back, still one step further.
+    p.connect(wall(-3599), now).unwrap();
     assert_eq!(
         p.resp_store.last(p.initiator_key.public()).unwrap(),
         second.succ()
     );
+    // A step back of more than MAX_FUTURE_SKEW is a clear local error;
+    // nothing is sent.
+    let rs = *p.responder.public();
+    assert!(matches!(
+        Initiator::start(&p.initiator_key, &rs, &mut p.init_store, wall(-7200), now),
+        Err(HandshakeError::StoreAhead)
+    ));
 }
 
 #[test]
@@ -301,6 +308,9 @@ fn store_error_sends_nothing() {
             None
         }
         fn store(&mut self, _: &[u8; 32], _: Tai64N) -> io::Result<()> {
+            Err(io::Error::other("disk full"))
+        }
+        fn reset(&mut self, _: &[u8; 32]) -> io::Result<()> {
             Err(io::Error::other("disk full"))
         }
     }
@@ -377,7 +387,7 @@ fn rate_limit_per_source_address() {
     // Another address is not affected.
     assert!(l.allow(IpAddr::V4(Ipv4Addr::new(10, 77, 0, 3)), t0));
     // One token comes back after 1 / RATE_PER_SECOND seconds.
-    let step = Duration::from_nanos(TOKEN_NANOS);
+    let step = Duration::from_nanos(SOURCE_RATE.cost);
     assert!(!l.allow(a, t0 + step - Duration::from_nanos(1)));
     assert!(l.allow(a, t0 + step));
     assert!(!l.allow(a, t0 + step));
@@ -426,24 +436,27 @@ fn fill_from_one_48(l: &mut RateLimiter, now: Instant) {
 }
 
 #[test]
-fn full_table_puts_new_sources_in_one_overflow_bucket() {
+fn full_table_never_locks_out_a_new_source() {
     let mut l = RateLimiter::default();
     let t0 = Instant::now();
+    // The table is full of buckets that are not idle.
     fill_from_one_48(&mut l, t0);
-    // Full and nothing is idle: new addresses share the overflow bucket.
-    for i in 0..RATE_BURST as u32 {
-        assert!(l.allow(IpAddr::V4(Ipv4Addr::from(0xc000_0200 + i)), t0));
+    // Every new address still gets its own bucket at once, also after
+    // many new addresses (as an attacker that keeps cycling would send).
+    for i in 0..1000u32 {
+        assert!(l.allow(IpAddr::V4(Ipv4Addr::from(0xc000_0000 + i)), t0));
     }
-    assert!(!l.allow(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)), t0));
     assert_eq!(l.tracked(), RATE_MAX_SOURCES);
-    // The overflow bucket refills like any other.
-    let step = Duration::from_nanos(TOKEN_NANOS);
-    assert!(l.allow(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)), t0 + step));
-    // Once the buckets are full again, a sweep removes them and a new
-    // address gets its own bucket.
+    let new = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+    for _ in 0..RATE_BURST {
+        assert!(l.allow(new, t0));
+    }
+    // The new source is limited like any other.
+    assert!(!l.allow(new, t0));
+    // Once the buckets are idle, a sweep removes them.
     let later = t0 + Duration::from_secs(10);
     assert!(l.allow(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 3)), later));
-    assert_eq!(l.tracked(), 1);
+    assert!(l.tracked() <= 2);
 }
 
 #[test]
@@ -452,12 +465,11 @@ fn confirmed_source_is_not_locked_out_by_a_full_table() {
     let t0 = Instant::now();
     let member = addr();
     assert_eq!(l.admit(member, t0), Some(Admission::General));
-    l.confirmed(member, t0);
+    l.confirmed(member, &[1; 32], t0);
     fill_from_one_48(&mut l, t0);
     for i in 0..RATE_BURST as u32 {
         l.allow(IpAddr::V4(Ipv4Addr::from(0xc000_0200 + i)), t0);
     }
-    assert!(!l.allow(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)), t0));
     // The member still has its own bucket (one token used before).
     for _ in 1..RATE_BURST {
         assert_eq!(l.admit(member, t0), Some(Admission::Exempt));
@@ -474,7 +486,7 @@ fn confirmation_does_not_refill_and_expires() {
     for _ in 0..RATE_BURST {
         assert!(l.allow(a, t0));
     }
-    l.confirmed(a, t0);
+    l.confirmed(a, &[1; 32], t0);
     assert_eq!(l.tracked(), 0);
     assert_eq!(l.tracked_confirmed(), 1);
     assert_eq!(l.admit(a, t0), None);
@@ -492,13 +504,17 @@ fn confirmed_table_is_bounded_and_drops_the_oldest() {
     let mut l = RateLimiter::default();
     let t0 = Instant::now();
     for i in 0..RATE_MAX_CONFIRMED as u32 {
+        // One member key per address, so the per-key limit does not act.
+        let mut member = [0u8; 32];
+        member[..4].copy_from_slice(&i.to_be_bytes());
         l.confirmed(
             IpAddr::V4(Ipv4Addr::from(i)),
+            &member,
             t0 + Duration::from_millis(u64::from(i)),
         );
     }
     let last = t0 + Duration::from_secs(3600);
-    l.confirmed(IpAddr::V4(Ipv4Addr::from(u32::MAX)), last);
+    l.confirmed(IpAddr::V4(Ipv4Addr::from(u32::MAX)), &[0xff; 32], last);
     assert_eq!(l.tracked_confirmed(), RATE_MAX_CONFIRMED);
     // The oldest (address 0) is gone, the next one is still there.
     assert_eq!(
@@ -511,16 +527,116 @@ fn confirmed_table_is_bounded_and_drops_the_oldest() {
     );
 }
 
+/// An IPv4 source in its own /24.
+fn own_prefix(i: u32) -> IpAddr {
+    IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + (i << 8)))
+}
+
 #[test]
 fn global_budget_refills() {
     let mut l = RateLimiter::default();
     let t0 = Instant::now();
-    for _ in 0..GLOBAL_WORK_BURST {
-        assert!(l.take_work(t0));
+    for i in 0..GLOBAL_WORK_BURST as u32 {
+        assert!(l.take_work(own_prefix(i), Admission::General, t0));
     }
-    assert!(!l.take_work(t0));
+    let src = own_prefix(GLOBAL_WORK_BURST as u32);
+    assert!(!l.take_work(src, Admission::General, t0));
     assert_eq!(l.busy(), 1);
-    assert!(l.take_work(t0 + Duration::from_nanos(GLOBAL_TOKEN_NANOS)));
+    assert!(l.take_work(
+        src,
+        Admission::General,
+        t0 + Duration::from_nanos(GLOBAL_RATE.cost)
+    ));
+}
+
+#[test]
+fn one_prefix_gets_only_its_share_of_the_work() {
+    let mut l = RateLimiter::default();
+    let t0 = Instant::now();
+    // Many sources of one /24 (or one /48) share one work bucket.
+    for i in 0..PREFIX_WORK_BURST as u32 {
+        assert!(l.take_work(
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, i as u8)),
+            Admission::General,
+            t0
+        ));
+    }
+    assert!(!l.take_work(
+        IpAddr::V4(Ipv4Addr::new(203, 0, 113, 250)),
+        Admission::General,
+        t0
+    ));
+    let v6 = |a: u16, b: u16| IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 7, a, b, 0, 0, 1));
+    for i in 0..PREFIX_WORK_BURST as u16 {
+        assert!(l.take_work(v6(i, i), Admission::General, t0));
+    }
+    assert!(!l.take_work(v6(0xffff, 1), Admission::General, t0));
+    // Another prefix is not affected.
+    assert!(l.take_work(
+        IpAddr::V4(Ipv4Addr::new(203, 0, 114, 1)),
+        Admission::General,
+        t0
+    ));
+    // The share comes back at PREFIX_WORK_PER_SECOND.
+    let step = Duration::from_nanos(PREFIX_RATE.cost);
+    assert!(l.take_work(
+        IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)),
+        Admission::General,
+        t0 + step
+    ));
+}
+
+#[test]
+fn exempt_budget_is_limited_and_falls_back_to_the_general_one() {
+    let mut l = RateLimiter::default();
+    let t0 = Instant::now();
+    let shared = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1));
+    for _ in 0..EXEMPT_WORK_BURST {
+        assert!(l.take_work(shared, Admission::Exempt, t0));
+    }
+    // Then the prefix and global budgets, like any other source.
+    for _ in 0..PREFIX_WORK_BURST {
+        assert!(l.take_work(shared, Admission::Exempt, t0));
+    }
+    assert!(!l.take_work(shared, Admission::Exempt, t0));
+    assert_eq!(l.busy(), 1);
+    assert!(l.take_work(
+        shared,
+        Admission::Exempt,
+        t0 + Duration::from_nanos(EXEMPT_RATE.cost)
+    ));
+}
+
+#[test]
+fn confirmed_entries_per_member_key_are_capped() {
+    let mut l = RateLimiter::default();
+    let t0 = Instant::now();
+    let bad = [7u8; 32];
+    let good = [8u8; 32];
+    l.confirmed(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 200)), &good, t0);
+    for i in 0..20u8 {
+        l.confirmed(
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, i)),
+            &bad,
+            t0 + Duration::from_secs(u64::from(i) + 1),
+        );
+    }
+    // The bad key keeps only its newest RATE_CONFIRMED_PER_KEY entries.
+    assert_eq!(l.tracked_confirmed(), RATE_CONFIRMED_PER_KEY + 1);
+    let now = t0 + Duration::from_secs(30);
+    assert_eq!(
+        l.admit(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 0)), now),
+        Some(Admission::General)
+    );
+    assert_eq!(
+        l.admit(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 19)), now),
+        Some(Admission::Exempt)
+    );
+    // The other key's entry was never removed.
+    assert_eq!(
+        l.admit(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 200)), now),
+        Some(Admission::Exempt)
+    );
 }
 
 #[test]
@@ -529,13 +645,12 @@ fn replayed_message1_from_many_sources_hits_the_global_budget() {
     let now = Instant::now();
     let (_init, m1) = p.msg1(wall(0), now);
     for i in 0..GLOBAL_WORK_BURST as u32 {
-        let src = IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + i));
         p.responder
-            .read_initiation(&m1, src, now, rw(), &p.resp_store)
+            .read_initiation(&m1, own_prefix(i), now, rw(), &p.resp_store)
             .unwrap();
     }
     let ops = p.responder.curve_ops();
-    let src = IpAddr::V4(Ipv4Addr::new(10, 200, 0, 1));
+    let src = own_prefix(GLOBAL_WORK_BURST as u32);
     assert!(matches!(
         p.responder
             .read_initiation(&m1, src, now, rw(), &p.resp_store),
@@ -551,10 +666,47 @@ fn replayed_message1_from_many_sources_hits_the_global_budget() {
             .read_initiation(&bad, src, now, rw(), &p.resp_store),
         Err(HandshakeError::BadMac1)
     ));
-    // A source with a confirmed session skips the budget.
-    p.responder.confirmed(addr(), now);
+    // A source with a confirmed session uses the exempt budget.
+    let me = *p.initiator_key.public();
+    p.responder.confirmed(addr(), &me, now);
     let (mut i, mut r) = p.connect(wall(1), now).unwrap();
     assert_eq!(send(&mut i, &mut r, b"in", now), b"in");
+}
+
+#[test]
+fn initiator_clock_five_days_fast_then_fixed() {
+    let mut p = Pair::new();
+    let now = Instant::now();
+    let five_days = 5 * 24 * 3600;
+    // The initiator clock is 5 days fast: the responder refuses and
+    // stores nothing.
+    let (_i, m1) = p.msg1(wall(five_days), now);
+    assert!(matches!(
+        p.responder
+            .read_initiation(&m1, addr(), now, rw(), &p.resp_store),
+        Err(HandshakeError::ClockAhead)
+    ));
+    assert_eq!(p.resp_store.last(p.initiator_key.public()), None);
+    // NTP fixes the clock: a clear local error, nothing sent or stored.
+    let rs = *p.responder.public();
+    let stored = p.init_store.last(&rs);
+    let r = Initiator::start(&p.initiator_key, &rs, &mut p.init_store, wall(0), now);
+    assert!(matches!(r, Err(HandshakeError::StoreAhead)));
+    assert_eq!(p.init_store.last(&rs), stored);
+    // After a reset of the stored value it connects.
+    p.init_store.reset(&rs).unwrap();
+    let (mut i, mut r) = p.connect(wall(0), now).unwrap();
+    assert_eq!(send(&mut i, &mut r, b"ok", now), b"ok");
+}
+
+#[test]
+fn initiator_store_slightly_ahead_still_connects() {
+    let mut p = Pair::new();
+    let now = Instant::now();
+    // Sent while the clock was 30 minutes fast, then corrected: within
+    // MAX_FUTURE_SKEW the initiator sends last + 1 and connects.
+    p.connect(wall(1800), now).unwrap();
+    p.connect(wall(0), now).unwrap();
 }
 
 #[test]
@@ -814,7 +966,8 @@ fn random_and_damaged_message1_never_panics_and_never_passes() {
     let mut src = 0u32;
     let mut next_src = || {
         src += 1;
-        IpAddr::V4(Ipv4Addr::from(src))
+        // One /24 per source, so the prefix budget does not hide the code.
+        IpAddr::V4(Ipv4Addr::from(src << 8))
     };
 
     for _ in 0..2000 {
@@ -887,7 +1040,7 @@ fn golden_messages() -> (Vec<u8>, Vec<u8>) {
     let responder = Responder::new(resp);
     let now = Instant::now();
     let mut store = MemoryTimestampStore::default();
-    FIXED_E.with(|c| c.set(Some(GOLDEN_E_INIT)));
+    let guard = FixedE::set(GOLDEN_E_INIT);
     let (init, m1) = Initiator::start(
         &init_key,
         &rs,
@@ -896,9 +1049,11 @@ fn golden_messages() -> (Vec<u8>, Vec<u8>) {
         now,
     )
     .unwrap();
-    FIXED_E.with(|c| c.set(Some(GOLDEN_E_RESP)));
+    drop(guard);
+    let guard = FixedE::set(GOLDEN_E_RESP);
     let inc = responder.read_initiation(&m1, addr(), now, rw(), &store);
-    FIXED_E.with(|c| c.set(None));
+    drop(guard);
+    assert_eq!(FIXED_E.with(|c| c.get()), None);
     let (m2, _r) = inc.unwrap().accept(&mut store, now, |_| true).unwrap();
     init.finish(&m2, now).unwrap();
     (m1.to_vec(), m2.to_vec())
@@ -944,4 +1099,47 @@ fn golden_handshake_v1() {
     assert_eq!(m1.len(), MSG1_LEN);
     let m2 = unhex(lines.next().unwrap().strip_prefix("msg2 ").unwrap()).unwrap();
     assert_eq!(m2.len(), MSG2_LEN);
+}
+
+/// Measures X25519 and the responder handshake on this machine. Run with
+/// `cargo test --release -p sockowl-transport -- --ignored --nocapture
+/// bench_`; the numbers size `GLOBAL_WORK_*`.
+#[test]
+#[ignore]
+fn bench_x25519_and_responder_handshake() {
+    let n = 2000u32;
+    let peer = MontgomeryPoint(*key(9).public());
+    let t = Instant::now();
+    let mut acc = 0u8;
+    for i in 0..n {
+        let mut s = [0x42u8; 32];
+        s[0] = i as u8;
+        acc ^= peer.mul_clamped(s).to_bytes()[0];
+    }
+    let dt = t.elapsed();
+    println!(
+        "x25519: {:.0} ops/s ({:?} each) [{acc}]",
+        f64::from(n) / dt.as_secs_f64(),
+        dt / n
+    );
+
+    let mut p = Pair::new();
+    let now = Instant::now();
+    let msgs: Vec<_> = (0..n).map(|i| p.msg1(wall(i64::from(i)), now).1).collect();
+    let t = Instant::now();
+    for (i, m1) in msgs.iter().enumerate() {
+        let src = IpAddr::V4(Ipv4Addr::from(i as u32));
+        p.responder.confirmed(src, p.initiator_key.public(), now);
+        let inc = p
+            .responder
+            .read_initiation(m1, src, now, wall(0), &p.resp_store)
+            .unwrap();
+        inc.accept(&mut p.resp_store, now, |_| true).unwrap();
+    }
+    let dt = t.elapsed();
+    println!(
+        "responder handshake (read + accept): {:.0} /s ({:?} each)",
+        f64::from(n) / dt.as_secs_f64(),
+        dt / n
+    );
 }

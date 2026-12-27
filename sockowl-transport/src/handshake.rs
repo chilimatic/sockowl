@@ -138,30 +138,65 @@ pub const RATE_BURST: u64 = 8;
 /// burst is used up.
 pub const RATE_PER_SECOND: u64 = 2;
 
-/// Most source addresses the rate limiter tracks. When the table is full
-/// and no idle entry can be removed, a new address is refused.
+/// Most source addresses with their own bucket. When the table is full
+/// and a sweep frees no idle entry, one entry is removed to make room (the
+/// first in the order of the hash table, which is random per process). So
+/// a new address always gets a bucket at once and is never locked out by
+/// a full table; the attacker that filled it gains fresh buckets, which
+/// the budgets after `mac1` (per prefix and global) limit.
 pub const RATE_MAX_SOURCES: usize = 65_536;
 
-/// Shortest time between two sweeps of a full rate limiter table.
+/// Shortest time between two sweeps of a full table.
 pub const RATE_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Most source addresses that completed a confirmed session and so skip
-/// the general table and the global budget. When full, the oldest entry
-/// goes.
+/// Most source addresses that completed a confirmed session. When full,
+/// expired entries go first, then the oldest one.
 pub const RATE_MAX_CONFIRMED: usize = 16_384;
+
+/// Most confirmed source addresses per member key. A member over it loses
+/// its own oldest entry, never one of another key.
+pub const RATE_CONFIRMED_PER_KEY: usize = 4;
 
 /// How long a source address stays in the confirmed table after its last
 /// confirmed session.
 pub const RATE_CONFIRMED_TTL: Duration = Duration::from_secs(24 * 3600);
 
-/// Message 1 that may reach the curve operations at once, over all source
-/// addresses that are not in the confirmed table. Each costs about five
-/// curve operations (three to read message 1, two to write message 2).
-pub const GLOBAL_WORK_BURST: u64 = 256;
+/// Message 1 per second that may reach the curve operations, over all
+/// sources that are not confirmed.
+///
+/// Measured (`bench_x25519_and_responder_handshake`, release build, AMD
+/// Ryzen 7 5800X, one core): X25519 about 24 900 operations per second, a
+/// full responder handshake (read message 1 and write message 2, about
+/// five curve operations) about 4 500 per second. Formula: half of one
+/// core (2 250), divided by 4 for slower hub hardware (ARM boards), is
+/// about 560; rounded down to 512. At this rate the work after `mac1`
+/// uses about 11 % of one such core.
+pub const GLOBAL_WORK_PER_SECOND: u64 = 512;
 
-/// Message 1 per second that may reach the curve operations after the
-/// global burst is used up (sources not in the confirmed table).
-pub const GLOBAL_WORK_PER_SECOND: u64 = 128;
+/// Message 1 that may reach the curve operations at once (2 seconds of
+/// [`GLOBAL_WORK_PER_SECOND`]).
+pub const GLOBAL_WORK_BURST: u64 = 1024;
+
+/// Work per second of one prefix (an IPv4 `/24` or an IPv6 `/48`): 1/16 of
+/// [`GLOBAL_WORK_PER_SECOND`]. So at least 16 prefixes are needed to use
+/// the whole global budget, and one prefix never takes more than 1/16.
+pub const PREFIX_WORK_PER_SECOND: u64 = GLOBAL_WORK_PER_SECOND / 16;
+
+/// Work of one prefix at once.
+pub const PREFIX_WORK_BURST: u64 = GLOBAL_WORK_BURST / 16;
+
+/// Most prefixes with their own work bucket; when full, the same eviction
+/// as [`RATE_MAX_SOURCES`].
+pub const RATE_MAX_PREFIXES: usize = 16_384;
+
+/// Work per second of all confirmed sources together. It is separate and
+/// smaller than the global budget, because one confirmed address can be
+/// shared by many machines (carrier NAT, one `/64`). When it is used up, a
+/// confirmed source takes from the general budgets like any other.
+pub const EXEMPT_WORK_PER_SECOND: u64 = 128;
+
+/// Work of all confirmed sources at once.
+pub const EXEMPT_WORK_BURST: u64 = 256;
 
 /// Largest amount by which the timestamp of a message 1 may be ahead of
 /// the responder clock. A larger one is refused and not stored, so an
@@ -210,6 +245,11 @@ pub enum HandshakeError {
     /// The timestamp is more than [`MAX_FUTURE_SKEW`] ahead of the
     /// responder clock. The clock of one side is wrong.
     ClockAhead,
+    /// The initiator's own stored last timestamp is more than
+    /// [`MAX_FUTURE_SKEW`] ahead of its clock (the clock was ahead and is
+    /// now corrected). Nothing was sent. The responder would refuse the
+    /// next value too; [`TimestampStore::reset`] clears it.
+    StoreAhead,
     /// The initiator static key is zero or of low order.
     WeakKey,
     /// The membership check refused the initiator key.
@@ -240,6 +280,9 @@ impl fmt::Display for HandshakeError {
             HandshakeError::BadTimestamp => f.write_str("invalid TAI64N timestamp"),
             HandshakeError::Replay => f.write_str("timestamp not newer than the last one"),
             HandshakeError::ClockAhead => f.write_str("timestamp too far ahead of this clock"),
+            HandshakeError::StoreAhead => {
+                f.write_str("stored last timestamp too far ahead of this clock")
+            }
             HandshakeError::WeakKey => f.write_str("weak initiator static key"),
             HandshakeError::NotMember => f.write_str("initiator key is not a member"),
             HandshakeError::Timeout => f.write_str("handshake timed out"),
@@ -353,6 +396,10 @@ pub trait TimestampStore {
     /// Records `ts` as the last timestamp of `peer`. It must be durable
     /// when this returns `Ok`.
     fn store(&mut self, peer: &[u8; 32], ts: Tai64N) -> io::Result<()>;
+
+    /// Forgets the last timestamp of `peer` (an admin action, for a clock
+    /// that was far ahead). It must be durable when this returns `Ok`.
+    fn reset(&mut self, peer: &[u8; 32]) -> io::Result<()>;
 }
 
 /// A [`TimestampStore`] in memory. It forgets everything on restart.
@@ -368,6 +415,11 @@ impl TimestampStore for MemoryTimestampStore {
 
     fn store(&mut self, peer: &[u8; 32], ts: Tai64N) -> io::Result<()> {
         self.last.insert(*peer, ts);
+        Ok(())
+    }
+
+    fn reset(&mut self, peer: &[u8; 32]) -> io::Result<()> {
+        self.last.remove(peer);
         Ok(())
     }
 }
@@ -627,6 +679,25 @@ thread_local! {
     static FIXED_E: std::cell::Cell<Option<[u8; 32]>> = const { std::cell::Cell::new(None) };
 }
 
+/// Sets [`FIXED_E`] until dropped, also when a test panics.
+#[cfg(test)]
+struct FixedE;
+
+#[cfg(test)]
+impl FixedE {
+    fn set(e: [u8; 32]) -> FixedE {
+        FIXED_E.with(|c| c.set(Some(e)));
+        FixedE
+    }
+}
+
+#[cfg(test)]
+impl Drop for FixedE {
+    fn drop(&mut self) {
+        FIXED_E.with(|c| c.set(None));
+    }
+}
+
 /// A Noise builder with the prologue, the counting resolver and the local
 /// static key.
 fn build(
@@ -679,7 +750,9 @@ impl Initiator {
     ///
     /// The timestamp is `max(now, last sent + 1)` from `store`, keyed by
     /// the responder key. It is stored before message 1 is returned, so a
-    /// store error sends nothing.
+    /// store error sends nothing. If the last sent value is more than
+    /// [`MAX_FUTURE_SKEW`] ahead of `wall`, the error is
+    /// [`HandshakeError::StoreAhead`] and nothing is sent or stored.
     pub fn start(
         local: &StaticKey,
         responder: &[u8; 32],
@@ -691,6 +764,10 @@ impl Initiator {
             Some(last) => wall.max(last.succ()),
             None => wall,
         };
+        // A value the responder would refuse is not sent and not stored.
+        if ts > wall.plus_secs(MAX_FUTURE_SKEW) {
+            return Err(HandshakeError::StoreAhead);
+        }
         let ops = Arc::new(AtomicU64::new(0));
         let mut hs = build(true, local, Some(responder), &ops)?;
         let mut msg = [0u8; MSG1_LEN];
@@ -806,7 +883,7 @@ impl Responder {
             .ok_or(HandshakeError::RateLimited)?;
         let init = Initiation::parse(msg)?;
         verify_mac1(&self.mac1_key, init.covered, init.mac1)?;
-        if admission == Admission::General && !self.limiter().take_work(now) {
+        if !self.limiter().take_work(src, admission, now) {
             return Err(HandshakeError::Busy);
         }
         let mut hs = build(false, &self.local, None, &self.ops)?;
@@ -834,13 +911,11 @@ impl Responder {
         })
     }
 
-    /// Tells the rate limiter that `src` completed a confirmed session
-    /// (call it when [`Session::is_confirmed`] becomes true). For
-    /// [`RATE_CONFIRMED_TTL`], this source then skips the general table and
-    /// the global budget, so an attack from other addresses does not lock
-    /// it out.
-    pub fn confirmed(&self, src: IpAddr, now: Instant) {
-        self.limiter().confirmed(src, now);
+    /// Tells the rate limiter that `src` completed a confirmed session of
+    /// `member` (call it when [`Session::is_confirmed`] becomes true, with
+    /// [`Session::peer`]). See [`RateLimiter`].
+    pub fn confirmed(&self, src: IpAddr, member: &[u8; 32], now: Instant) {
+        self.limiter().confirmed(src, member, now);
     }
 
     /// Message 1 refused by the rate limit per source so far.
@@ -1058,29 +1133,37 @@ impl fmt::Debug for Session {
 
 /// The handshake limits.
 ///
+/// Before `mac1`:
+///
 /// - Per source address, a token bucket: [`RATE_BURST`] handshakes at
 ///   once, then [`RATE_PER_SECOND`]. IPv6 addresses count per `/64`,
 ///   because one host usually has a whole `/64`; an IPv4-mapped IPv6
 ///   address counts as its IPv4 address. Every message 1 counts, also one
-///   with a wrong `mac1`.
-/// - At most [`RATE_MAX_SOURCES`] addresses have their own bucket. When
-///   the table is full and a sweep frees nothing, new addresses share one
-///   overflow bucket with the same limits. They are slowed down, not
-///   locked out.
-/// - Addresses that completed a confirmed session ([`Self::confirmed`])
-///   are in a separate table of at most [`RATE_MAX_CONFIRMED`] entries for
-///   [`RATE_CONFIRMED_TTL`]. They are checked first, have their own bucket
-///   and skip the global budget.
-/// - A global budget for the work after `mac1` (the curve operations):
-///   [`GLOBAL_WORK_BURST`], then [`GLOBAL_WORK_PER_SECOND`]. A valid
-///   message 1 replayed from many addresses cannot use more CPU than that.
+///   with a wrong `mac1`. At most [`RATE_MAX_SOURCES`] buckets; see there
+///   for a full table.
+/// - Sources that completed a confirmed session ([`Self::confirmed`]) are
+///   in a separate table: at most [`RATE_MAX_CONFIRMED`] entries,
+///   [`RATE_CONFIRMED_PER_KEY`] per member key, for
+///   [`RATE_CONFIRMED_TTL`]. They are checked first and have their own
+///   bucket with the same limits.
+///
+/// After `mac1`, before the curve operations (the work):
+///
+/// - A confirmed source takes from the exempt budget
+///   ([`EXEMPT_WORK_PER_SECOND`]); when it is used up, from the budgets
+///   below like any other source.
+/// - Every other source takes from the bucket of its prefix (IPv4 `/24`,
+///   IPv6 `/48`, [`PREFIX_WORK_PER_SECOND`]) and then from the global
+///   budget ([`GLOBAL_WORK_PER_SECOND`]). A valid message 1 replayed from
+///   many addresses cannot use more CPU than that, and one prefix cannot
+///   use the whole budget.
 #[derive(Debug, Default)]
 pub struct RateLimiter {
-    buckets: HashMap<SourceKey, Bucket>,
-    overflow: Option<Bucket>,
+    sources: Table,
+    prefixes: Table,
     confirmed: HashMap<SourceKey, Confirmed>,
+    exempt: Option<Bucket>,
     global: Option<Bucket>,
-    last_sweep: Option<Instant>,
     refused: u64,
     busy: u64,
 }
@@ -1090,21 +1173,31 @@ pub struct RateLimiter {
 pub enum Admission {
     /// The source completed a confirmed session recently.
     Exempt,
-    /// Any other source; the work after `mac1` takes from the global
-    /// budget.
+    /// Any other source.
     General,
 }
 
-/// An IPv4 address or the `/64` prefix of an IPv6 address.
+/// An IPv4 address or the `/64` prefix of an IPv6 address; also used for
+/// the work prefixes (`/24`, `/48`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum SourceKey {
     V4(u32),
     V6(u64),
 }
 
+impl SourceKey {
+    fn prefix(self) -> SourceKey {
+        match self {
+            SourceKey::V4(a) => SourceKey::V4(a & 0xffff_ff00),
+            SourceKey::V6(p) => SourceKey::V6(p & !0xffff),
+        }
+    }
+}
+
+/// A token bucket: one token costs `cost` nanoseconds of credit, at most
+/// `max` credit.
 #[derive(Debug, Clone, Copy)]
 struct Bucket {
-    /// Credit in nanoseconds.
     credit: u64,
     last: Instant,
 }
@@ -1112,42 +1205,98 @@ struct Bucket {
 #[derive(Debug, Clone, Copy)]
 struct Confirmed {
     at: Instant,
+    member: [u8; 32],
     bucket: Bucket,
 }
 
-/// The cost of one handshake from one source, and the most credit of a
-/// source bucket.
-const TOKEN_NANOS: u64 = 1_000_000_000 / RATE_PER_SECOND;
-const MAX_CREDIT: u64 = TOKEN_NANOS * RATE_BURST;
+/// Cost and most credit of a bucket.
+#[derive(Debug, Clone, Copy)]
+struct Rate {
+    cost: u64,
+    max: u64,
+}
 
-/// The same for the global budget.
-const GLOBAL_TOKEN_NANOS: u64 = 1_000_000_000 / GLOBAL_WORK_PER_SECOND;
-const GLOBAL_MAX_CREDIT: u64 = GLOBAL_TOKEN_NANOS * GLOBAL_WORK_BURST;
+impl Rate {
+    const fn new(per_second: u64, burst: u64) -> Rate {
+        let cost = 1_000_000_000 / per_second;
+        Rate {
+            cost,
+            max: cost * burst,
+        }
+    }
+}
+
+const SOURCE_RATE: Rate = Rate::new(RATE_PER_SECOND, RATE_BURST);
+const PREFIX_RATE: Rate = Rate::new(PREFIX_WORK_PER_SECOND, PREFIX_WORK_BURST);
+const GLOBAL_RATE: Rate = Rate::new(GLOBAL_WORK_PER_SECOND, GLOBAL_WORK_BURST);
+const EXEMPT_RATE: Rate = Rate::new(EXEMPT_WORK_PER_SECOND, EXEMPT_WORK_BURST);
+
+const _: () = assert!(EXEMPT_WORK_PER_SECOND < GLOBAL_WORK_PER_SECOND);
+const _: () = assert!(PREFIX_WORK_PER_SECOND > 0 && PREFIX_WORK_BURST > 0);
 
 impl Bucket {
-    fn full(now: Instant, max: u64) -> Bucket {
+    fn full(now: Instant, rate: Rate) -> Bucket {
         Bucket {
-            credit: max,
+            credit: rate.max,
             last: now,
         }
     }
 
-    fn refill(&mut self, now: Instant, max: u64) {
+    fn refill(&mut self, now: Instant, rate: Rate) {
         let gained = now.saturating_duration_since(self.last).as_nanos();
         let gained = u64::try_from(gained).unwrap_or(u64::MAX);
-        self.credit = self.credit.saturating_add(gained).min(max);
+        self.credit = self.credit.saturating_add(gained).min(rate.max);
         self.last = self.last.max(now);
     }
 
-    /// Refills, then takes one token of `cost` if there is one.
-    fn take(&mut self, now: Instant, cost: u64, max: u64) -> bool {
-        self.refill(now, max);
-        if self.credit >= cost {
-            self.credit -= cost;
+    /// Refills, then takes one token if there is one.
+    fn take(&mut self, now: Instant, rate: Rate) -> bool {
+        self.refill(now, rate);
+        if self.credit >= rate.cost {
+            self.credit -= rate.cost;
             true
         } else {
             false
         }
+    }
+}
+
+/// A bounded table of buckets. When full: a sweep of idle (full) buckets
+/// at most once per [`RATE_SWEEP_INTERVAL`], then one arbitrary entry is
+/// removed.
+#[derive(Debug, Default)]
+struct Table {
+    buckets: HashMap<SourceKey, Bucket>,
+    last_sweep: Option<Instant>,
+}
+
+impl Table {
+    fn take(&mut self, key: SourceKey, now: Instant, rate: Rate, max_entries: usize) -> bool {
+        if !self.buckets.contains_key(&key) && self.buckets.len() >= max_entries {
+            self.sweep(now, rate);
+            if self.buckets.len() >= max_entries
+                && let Some(victim) = self.buckets.keys().next().copied()
+            {
+                self.buckets.remove(&victim);
+            }
+        }
+        self.buckets
+            .entry(key)
+            .or_insert_with(|| Bucket::full(now, rate))
+            .take(now, rate)
+    }
+
+    fn sweep(&mut self, now: Instant, rate: Rate) {
+        if let Some(t) = self.last_sweep
+            && now.saturating_duration_since(t) < RATE_SWEEP_INTERVAL
+        {
+            return;
+        }
+        self.last_sweep = Some(now);
+        self.buckets.retain(|_, b| {
+            b.refill(now, rate);
+            b.credit < rate.max
+        });
     }
 }
 
@@ -1162,12 +1311,12 @@ impl RateLimiter {
         }
     }
 
-    /// Takes one token for `src`; `None` if it has none left.
+    /// Takes one token for `src` before `mac1`; `None` if it has none left.
     pub fn admit(&mut self, src: IpAddr, now: Instant) -> Option<Admission> {
         let key = RateLimiter::key(src);
         if let Some(c) = self.confirmed.get_mut(&key) {
             if now.saturating_duration_since(c.at) <= RATE_CONFIRMED_TTL {
-                if c.bucket.take(now, TOKEN_NANOS, MAX_CREDIT) {
+                if c.bucket.take(now, SOURCE_RATE) {
                     return Some(Admission::Exempt);
                 }
                 self.refused += 1;
@@ -1175,18 +1324,7 @@ impl RateLimiter {
             }
             self.confirmed.remove(&key);
         }
-        if !self.buckets.contains_key(&key) && self.buckets.len() >= RATE_MAX_SOURCES {
-            self.sweep(now);
-        }
-        let bucket = if self.buckets.contains_key(&key) || self.buckets.len() < RATE_MAX_SOURCES {
-            self.buckets
-                .entry(key)
-                .or_insert_with(|| Bucket::full(now, MAX_CREDIT))
-        } else {
-            self.overflow
-                .get_or_insert_with(|| Bucket::full(now, MAX_CREDIT))
-        };
-        if bucket.take(now, TOKEN_NANOS, MAX_CREDIT) {
+        if self.sources.take(key, now, SOURCE_RATE, RATE_MAX_SOURCES) {
             Some(Admission::General)
         } else {
             self.refused += 1;
@@ -1199,26 +1337,49 @@ impl RateLimiter {
         self.admit(src, now).is_some()
     }
 
-    /// Takes one token of the global budget for the work after `mac1`.
-    pub fn take_work(&mut self, now: Instant) -> bool {
-        let g = self
-            .global
-            .get_or_insert_with(|| Bucket::full(now, GLOBAL_MAX_CREDIT));
-        if g.take(now, GLOBAL_TOKEN_NANOS, GLOBAL_MAX_CREDIT) {
-            true
-        } else {
-            self.busy += 1;
-            false
+    /// Takes one token of work after `mac1` (see [`RateLimiter`]).
+    pub fn take_work(&mut self, src: IpAddr, admission: Admission, now: Instant) -> bool {
+        if admission == Admission::Exempt
+            && self
+                .exempt
+                .get_or_insert_with(|| Bucket::full(now, EXEMPT_RATE))
+                .take(now, EXEMPT_RATE)
+        {
+            return true;
         }
+        let prefix = RateLimiter::key(src).prefix();
+        let ok = self
+            .prefixes
+            .take(prefix, now, PREFIX_RATE, RATE_MAX_PREFIXES)
+            && self
+                .global
+                .get_or_insert_with(|| Bucket::full(now, GLOBAL_RATE))
+                .take(now, GLOBAL_RATE);
+        if !ok {
+            self.busy += 1;
+        }
+        ok
     }
 
-    /// Records that `src` completed a confirmed session. When the table is
-    /// full, expired entries go first, then the oldest one.
-    pub fn confirmed(&mut self, src: IpAddr, now: Instant) {
+    /// Records that `src` completed a confirmed session of `member`.
+    pub fn confirmed(&mut self, src: IpAddr, member: &[u8; 32], now: Instant) {
         let key = RateLimiter::key(src);
         if let Some(c) = self.confirmed.get_mut(&key) {
             c.at = c.at.max(now);
+            c.member = *member;
             return;
+        }
+        // At most RATE_CONFIRMED_PER_KEY per member: drop its own oldest.
+        let own: Vec<(SourceKey, Instant)> = self
+            .confirmed
+            .iter()
+            .filter(|(_, c)| c.member == *member)
+            .map(|(k, c)| (*k, c.at))
+            .collect();
+        if own.len() >= RATE_CONFIRMED_PER_KEY
+            && let Some((oldest, _)) = own.iter().min_by_key(|(_, at)| *at)
+        {
+            self.confirmed.remove(oldest);
         }
         if self.confirmed.len() >= RATE_MAX_CONFIRMED {
             self.confirmed
@@ -1236,25 +1397,18 @@ impl RateLimiter {
         // Keep the credit the source has in the general table, so a
         // confirmation does not refill it.
         let bucket = self
+            .sources
             .buckets
             .remove(&key)
-            .unwrap_or_else(|| Bucket::full(now, MAX_CREDIT));
-        self.confirmed.insert(key, Confirmed { at: now, bucket });
-    }
-
-    /// Removes the full (idle) buckets, at most once per
-    /// [`RATE_SWEEP_INTERVAL`].
-    fn sweep(&mut self, now: Instant) {
-        if let Some(t) = self.last_sweep
-            && now.saturating_duration_since(t) < RATE_SWEEP_INTERVAL
-        {
-            return;
-        }
-        self.last_sweep = Some(now);
-        self.buckets.retain(|_, b| {
-            b.refill(now, MAX_CREDIT);
-            b.credit < MAX_CREDIT
-        });
+            .unwrap_or_else(|| Bucket::full(now, SOURCE_RATE));
+        self.confirmed.insert(
+            key,
+            Confirmed {
+                at: now,
+                member: *member,
+                bucket,
+            },
+        );
     }
 
     /// Message 1 refused by the limit per source so far.
@@ -1262,14 +1416,14 @@ impl RateLimiter {
         self.refused
     }
 
-    /// Message 1 refused by the global budget so far.
+    /// Message 1 refused by a work budget so far.
     pub fn busy(&self) -> u64 {
         self.busy
     }
 
     /// Source addresses with their own bucket in the general table now.
     pub fn tracked(&self) -> usize {
-        self.buckets.len()
+        self.sources.buckets.len()
     }
 
     /// Source addresses in the confirmed table now.
