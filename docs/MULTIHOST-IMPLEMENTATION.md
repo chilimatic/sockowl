@@ -42,7 +42,9 @@ The D1 finding: [REVIEW4.md](REVIEW4.md).
   enables them.
 - New crates go into `[workspace] members` and `default-members` in the
   root `Cargo.toml`, so `cargo test` runs them. They never depend on
-  `aya` or `ratatui`.
+  `aya` or `ratatui`. Exception: `sockowl-desktop` (`docs/DESKTOP-UI.md`)
+  is never in `default-members`, so `cargo test` and the release build
+  need no Slint; its own CI job is a required check.
 - Golden files are never changed after a release. A changed type gets a
   new version and a new golden file.
 - Every state change goes through one transition function with a
@@ -784,7 +786,8 @@ network code. They ship together as release 2.
 - Touches: `sockowl/src/daemon.rs` (`allowed`, `peer_cred`,
   `MAX_CLIENTS`), `sockowl/src/bin/sockowld.rs`, new
   `sockowl/src/fleet.rs`, `sockowl/src/monitor/ruleset.rs`,
-  `sockowl/Cargo.toml` (feature `fleet`), `sockowl-proto/src/local.rs`.
+  `sockowl/Cargo.toml` (feature `fleet`), `sockowl-proto/src/local.rs`,
+  `sockowl-desktop` (wire aliases, see `docs/DESKTOP-UI.md`).
 - Tasks:
   - `allowed()` checks the peer uid `sockowl-relay` first, then
     `sockowl-aggregator`, then the group. The relay may send read
@@ -813,7 +816,9 @@ network code. They ship together as release 2.
   with a bad signature is not stored and makes no guard entry; a test
   checks that `sockowld` has no listening TCP or UDP socket; a machine
   without fleet config starts as today.
-- Proto and versions: `sockowl/local/request` v3; `proto::VERSION` 18.
+- Proto and versions: the next `sockowl/local/request` version and
+  `proto::VERSION` + 1. S08 and S09 already used request v2 and v3, so
+  on main 966bf47 this is request v4 and `VERSION` 20.
 - Risks: root parses manifest bytes. Strict limits from S01 and a fuzz
   target for the manifest decoder.
 
@@ -1114,7 +1119,8 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
 - Branch: `feature/write-conflicts`. Depends on: S23. Size: M.
 - Touches: `sockowl/src/fleet.rs`, `sockowl/src/ledger.rs`,
   `sockowl/src/fleet_cli.rs`, `sockowl/src/monitor/asks.rs`,
-  `sockowl-proto/src/local.rs`, `sockowl-proto/src/net.rs`.
+  `sockowl-proto/src/local.rs`, `sockowl-proto/src/net.rs`,
+  `sockowl-desktop` (wire aliases, see `docs/DESKTOP-UI.md`).
 - Tasks:
   - Signed `applied` ack (`sockowl/ack/v1`) with the new revision;
     signed `conflict` (`sockowl/conflict/v1`) with the full rule set and
@@ -1129,8 +1135,9 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     content.
 - Tests and acceptance: two controllers on the same `base_rev` give one
   `applied` and one `conflict`; two answers to one ask: the first wins.
-- Proto and versions: `sockowl/ack/v1`, `sockowl/conflict/v1`;
-  `sockowl/local/request` v4.
+- Proto and versions: `sockowl/ack/v1`, `sockowl/conflict/v1`; the
+  next `sockowl/local/request` version after S16 (v5 if nothing else
+  bumps it first) and `proto::VERSION` + 1.
 - Risks: the CLI is a stop-gap until S40. Keep it small.
 
 ### S25 – State statements, head beacons, head lag
@@ -1482,6 +1489,9 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
 - Risks: none beyond S36.
 
 ## Phase 2 – The UI with many hosts
+
+S38-S42 change the terminal UI only. The desktop UI stays single-host
+until a phase 2 desktop plan (`docs/DESKTOP-UI.md`, "Multi-host").
 
 ### S38 – UI session to the hub, one state per host
 
