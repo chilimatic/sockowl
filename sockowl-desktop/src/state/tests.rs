@@ -119,6 +119,9 @@ enum End {
     /// Reads one request line, passes it on like a hello, answers it
     /// with a `Reply`, then holds the connection.
     Reply(&'static str),
+    /// Waits until the test sends on the gate, writes the line, then
+    /// closes.
+    Gate(Receiver<()>, Vec<u8>),
 }
 
 /// A daemon that, for the n-th connection, reads one line (the hello)
@@ -179,6 +182,10 @@ fn fake(name: &str, scripts: Vec<(bool, Vec<Vec<u8>>, End)>) -> Fake {
                 }
                 match end {
                     End::Close => {}
+                    End::Gate(gate, l) => {
+                        let _ = gate.recv();
+                        let _ = w.write_all(&l);
+                    }
                     End::Hold => {
                         let _ = rel.lock().unwrap().recv();
                     }
@@ -677,14 +684,26 @@ fn stale_retry_clicks_do_not_reconnect() {
             End::Close,
         )
     };
-    let f = fake("staleretry", vec![refuse(), refuse(), refuse(), refuse()]);
-    let (c, shared, _) = start(fast(&f.path));
+    // The second refusal waits until all three clicks are queued, so
+    // clicks 2 and 3 are provably older than the error they would answer.
+    let (gate, gate_rx) = mpsc::channel();
+    let gated = (
+        false,
+        Vec::new(),
+        End::Gate(gate_rx, line(&ToClient::Error("not allowed".into()))),
+    );
+    let f = fake("staleretry", vec![refuse(), gated, refuse(), refuse()]);
+    let mut cfg = fast(&f.path);
+    // The gated try must not time out while the test thread is slow.
+    cfg.handshake = Duration::from_secs(10);
+    let (c, shared, _) = start(cfg);
     assert!(wait_for(&shared, |s| matches!(s.phase, Phase::Fatal(_))));
     // Three quick clicks: the first tries again, the other two are stale
     // when the second error comes.
     c.retry();
     c.retry();
     c.retry();
+    gate.send(()).unwrap();
     assert!(wait_for(&shared, |_| f.accepts.load(Ordering::SeqCst) == 2));
     assert!(wait_for(&shared, |s| matches!(s.phase, Phase::Fatal(_))));
     std::thread::sleep(Duration::from_millis(300));
