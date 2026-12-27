@@ -46,12 +46,24 @@ pub struct Row {
     pub q: Prompt,
 }
 
-/// The cells of a question row, for the screen.
+/// What [`Row::layout`] compares: exe, pid, `comm`, user, and each
+/// destination with its name.
+type Layout<'a> = (
+    &'a RawStr,
+    u32,
+    &'a RawStr,
+    &'a RawStr,
+    Vec<(DestId, Option<&'a RawStr>)>,
+);
+
+/// The cells of a question row, for the screen. A cell is cut at its end
+/// when it is too wide, so the parts a program cannot choose come first.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Cells {
-    /// The full exe path: the main label.
+    /// The exe: the main label. The file name, then the directory
+    /// ("curl   in /usr/bin"); the detail pane has the full path.
     pub exe: String,
-    /// `comm`, pid and user: secondary.
+    /// pid, user, then `comm`: secondary.
     pub who: String,
     pub dests: String,
 }
@@ -73,15 +85,47 @@ impl Row {
         !self.q.exe.is_empty()
     }
 
+    /// What a change of the question would change on the screen or in an
+    /// answer: the program and the set of destinations with their names.
+    /// Not the connections: a program that retries adds one with each
+    /// try, and Allow would never work.
+    fn layout(&self) -> Layout<'_> {
+        let q = &self.q;
+        let dests = q
+            .dests
+            .iter()
+            .map(|d| (dest_id(d), d.host.as_ref()))
+            .collect();
+        (&q.exe, q.pid, &q.comm, &q.user, dests)
+    }
+
+    /// The exe path in full (`display()` form), or why there is none.
+    fn exe_full(&self) -> String {
+        if self.has_exe() {
+            self.q.exe.display()
+        } else if self.q.pid == 0 {
+            "unknown process (no local socket: forwarded, container or VM traffic)".into()
+        } else {
+            "exe unknown".into()
+        }
+    }
+
     /// Every cell through `display()`.
     pub fn cells(&self) -> Cells {
         let q = &self.q;
         let exe = if self.has_exe() {
-            q.exe.display()
-        } else if q.pid == 0 {
-            "unknown process (no local socket: forwarded, container or VM traffic)".into()
+            // Split the shown() form: display() may cut the path.
+            let path = q.exe.shown();
+            match path.rsplit_once('/') {
+                Some((dir, name)) => format!(
+                    "{}   in {}",
+                    rawstr::display(name),
+                    rawstr::display(if dir.is_empty() { "/" } else { dir })
+                ),
+                None => rawstr::display(&path),
+            }
         } else {
-            "exe unknown".into()
+            self.exe_full()
         };
         let user = if q.user.is_empty() {
             "-".into()
@@ -91,7 +135,7 @@ impl Row {
         let conns: usize = q.dests.iter().map(|d| d.conns.len()).sum();
         Cells {
             exe,
-            who: format!("{} (pid {}, user {user})", q.comm.display(), q.pid),
+            who: format!("pid {}, user {user}: {}", q.pid, q.comm.display()),
             dests: format!("{conns} connections to {} destinations", q.dests.len()),
         }
     }
@@ -113,19 +157,22 @@ fn dest_id(d: &Dest) -> DestId {
     }
 }
 
-/// One destination line, `display()` form: "example.com (1.1.1.1)  tcp
-/// 443  ×2", as the terminal UI's question shows it.
+/// One destination line, `display()` form: "1.1.1.1  tcp 443  ×2
+/// example.com". The name comes last: a long one is cut, never the
+/// address.
 pub fn dest_label(d: &Dest) -> String {
-    let target = match &d.host {
-        Some(h) => format!("{} ({})", h.display(), d.remote),
-        None => d.remote.to_string(),
-    };
-    format!(
-        "{target}  {} {}  ×{}",
+    let mut s = format!(
+        "{}  {} {}  ×{}",
+        d.remote,
         proto_name(d.proto),
         d.port,
         d.conns.len()
-    )
+    );
+    if let Some(h) = &d.host {
+        s.push_str("  ");
+        s.push_str(&h.display());
+    }
+    s
 }
 
 /// The next time of a rule answer: until sockowld stops, 1 hour, always.
@@ -252,7 +299,7 @@ impl Asks {
     }
 
     /// Selects the question at `i` of the shown rows, with its first
-    /// destination, the program scope (port without an exe) and the time
+    /// destination, the program scope (destination without an exe) and the time
     /// "until sockowld stops". A click on the selected question changes
     /// nothing.
     pub fn select(&mut self, i: usize, now: Instant) {
@@ -262,10 +309,11 @@ impl Asks {
         }
         self.selected = Some(r.id());
         self.dest = r.q.dests.first().map(dest_id);
+        // Without an exe a rule covers every process: the narrowest scope.
         self.scope = if r.has_exe() {
             Scope::Program
         } else {
-            Scope::Port
+            Scope::Destination
         };
         self.time = RuleTime::Session;
         self.arm(now);
@@ -327,7 +375,7 @@ impl Asks {
                 self.dest = None;
                 self.armed = None;
             }
-            (Some(b), Some(a)) if b == *a => {}
+            (Some(b), Some(a)) if b.layout() == a.layout() => {}
             (_, Some(_)) => {
                 if self.picked().is_none() {
                     self.dest = None;
@@ -440,7 +488,7 @@ impl Asks {
             None if self.picked().is_none() => "pick a destination".into(),
             None => "process unknown: no program rule, pick port or destination".into(),
         };
-        let mut lines = vec![c.exe, c.who, c.dests];
+        let mut lines = vec![r.exe_full(), c.who, c.dests];
         if let Some((_, d)) = self.picked() {
             lines.push(format!("selected: {}", dest_label(d)));
         }

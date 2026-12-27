@@ -176,12 +176,16 @@ export component MainWindow inherits Window {
     callback ask-time-next();
     // answer(allow, once)
     callback answer(bool, bool);
+    // What lies under the pointer changed (tab, popup): Allow waits again.
+    callback layout-changed();
 
     about := PopupWindow {
         x: (root.width - self.width) / 2;
         y: 40px;
         width: min(root.width - 40px, 480px);
-        close-policy: close-on-click-outside;
+        // Only its buttons close it, so each close makes Allow wait
+        // again (Slint 1.16 has no "popup closed" event).
+        close-policy: no-auto-close;
 
         Rectangle {
             background: Palette.background;
@@ -214,6 +218,7 @@ export component MainWindow inherits Window {
                         text: "Close";
                         clicked => {
                             about.close();
+                            root.layout-changed();
                         }
                     }
                 }
@@ -225,7 +230,9 @@ export component MainWindow inherits Window {
         x: (root.width - self.width) / 2;
         y: 60px;
         width: min(root.width - 40px, 720px);
-        close-policy: close-on-click-outside;
+        // Only its buttons close it, so each close makes Allow wait
+        // again (Slint 1.16 has no "popup closed" event).
+        close-policy: no-auto-close;
 
         Rectangle {
             background: Palette.background;
@@ -273,6 +280,7 @@ export component MainWindow inherits Window {
                         clicked => {
                             root.menu-add(true);
                             menu.close();
+                            root.layout-changed();
                         }
                     }
 
@@ -282,6 +290,7 @@ export component MainWindow inherits Window {
                         clicked => {
                             root.menu-add(false);
                             menu.close();
+                            root.layout-changed();
                         }
                     }
 
@@ -289,6 +298,7 @@ export component MainWindow inherits Window {
                         text: "Cancel";
                         clicked => {
                             menu.close();
+                            root.layout-changed();
                         }
                     }
                 }
@@ -316,12 +326,18 @@ export component MainWindow inherits Window {
                 text: "About";
                 clicked => {
                     about.show();
+                    root.layout-changed();
                 }
             }
         }
 
         TabWidget {
             vertical-stretch: 1;
+            // Another tab puts other buttons under the pointer; AT-SPI can
+            // switch tabs too.
+            changed current-index => {
+                root.layout-changed();
+            }
             Tab {
                 title: "Connections";
                 VerticalBox {
@@ -558,6 +574,7 @@ export component MainWindow inherits Window {
                             clicked => {
                                 if (root.open-menu()) {
                                     menu.show();
+                                    root.layout-changed();
                                 }
                             }
                         }

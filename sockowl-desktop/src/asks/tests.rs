@@ -257,8 +257,8 @@ fn labels_carry_the_scope_and_the_time() {
     );
     assert_eq!(
         a.detail(),
-        "/usr/bin/curl\ncurl (pid 101, user j)\n1 connections to 1 destinations\n\
-         selected: example.com (1.1.1.1)  tcp 443  ×1\n\
+        "/usr/bin/curl\npid 101, user j: curl\n1 connections to 1 destinations\n\
+         selected: 1.1.1.1  tcp 443  ×1  example.com\n\
          rule: out exe /usr/bin/curl tcp port 443 host 1.1.1.1"
     );
     let Request::Answer { scope, answer, .. } = a.request(true, false, later(t)).unwrap() else {
@@ -285,13 +285,13 @@ fn without_an_exe_there_is_no_program_rule() {
     a.update(&[q], 1, t, |_| {});
     assert!(a.rows()[0].cells().exe.starts_with("unknown process"));
     a.select(0, t);
-    // The pick starts with the port scope.
-    assert_eq!(a.scope(), &Scope::Port);
+    // The pick starts with the narrowest scope: a rule without an exe
+    // covers every process.
+    assert_eq!(a.scope(), &Scope::Destination);
     assert_eq!(
         a.rule_label(true),
-        "Allow any process to tcp port 53, any host until sockowld stops"
+        "Allow any process to the selected destination until sockowld stops"
     );
-    a.next_scope(t);
     a.next_scope(t);
     assert_eq!(a.scope(), &Scope::Program);
     assert!(!a.can_rule() && a.can_answer());
@@ -308,14 +308,28 @@ fn text_is_shown_through_display_and_sent_in_the_shown_form() {
     q.comm = "c\u{202e}m".into();
     a.update(&[q], 1, t, |_| {});
     let c = a.rows()[0].cells();
-    assert_eq!(c.exe, RawStr::from(long.as_str()).display());
+    // The file name first, the directory after it; display() cuts.
+    assert!(
+        c.exe.starts_with("xxx") && c.exe.ends_with("   in /tmp/a?b"),
+        "{}",
+        c.exe
+    );
     assert!(
         c.exe.chars().count() < long.chars().count(),
         "display() cuts"
     );
-    assert!(c.who.starts_with("c?m (pid 101"));
+    assert_eq!(c.who, "pid 101, user j: c?m");
     a.select(0, t);
-    assert!(a.detail().contains("ev?il (1.1.1.1)"), "{}", a.detail());
+    // The detail has the full path (display() form) first.
+    assert!(
+        a.detail()
+            .starts_with(&RawStr::from(long.as_str()).display())
+    );
+    assert!(
+        a.detail().contains("1.1.1.1  tcp 443  ×1  ev?il"),
+        "{}",
+        a.detail()
+    );
     // The request carries the full shown() path, never the cut one.
     let Request::Answer { exe, .. } = a.request(false, true, t).unwrap() else {
         panic!()
@@ -360,4 +374,52 @@ fn a_lost_race_reads_already_answered() {
         msg: "question already answered or timed out".into(),
     };
     assert_eq!(reply_text(&r), "question already answered or timed out");
+}
+
+#[test]
+fn what_a_program_controls_comes_last_in_a_row() {
+    let q = prompt(
+        1,
+        "/usr/bin/curl",
+        vec![dest("1.1.1.1", 443, Some("example.com"))],
+    );
+    let r = Row::new(&q);
+    let c = r.cells();
+    assert_eq!(c.exe, "curl   in /usr/bin");
+    assert_eq!(c.who, "pid 101, user j: curl");
+    assert_eq!(dest_label(&q.dests[0]), "1.1.1.1  tcp 443  ×1  example.com");
+    assert_eq!(
+        dest_label(&dest("1.1.1.1", 443, None)),
+        "1.1.1.1  tcp 443  ×1"
+    );
+    assert_eq!(
+        Row::new(&prompt(2, "/init", Vec::new())).cells().exe,
+        "init   in /"
+    );
+}
+
+#[test]
+fn retries_keep_allow_armed_and_a_new_destination_rearms() {
+    let t = Instant::now();
+    let mut a = Asks::default();
+    let mut q = prompt(1, "/usr/bin/curl", vec![dest("1.1.1.1", 443, None)]);
+    a.update(std::slice::from_ref(&q), 1, t, |_| {});
+    a.select(0, t);
+    let t1 = later(t);
+    assert!(a.allow_ready(t1));
+    // The program retries: each try adds a connection, every snapshot.
+    for n in 2..10 {
+        q.dests[0].conns.push(conn(40_000 + n as u16));
+        q.since = n * 1000;
+        a.update(std::slice::from_ref(&q), n, t1, |_| {});
+        assert!(a.allow_ready(t1), "snapshot {n}");
+    }
+    // A new destination re-arms; so does a changed name.
+    q.dests.push(dest("2.2.2.2", 443, None));
+    a.update(std::slice::from_ref(&q), 20, t1, |_| {});
+    assert!(!a.allow_ready(t1));
+    let t2 = later(t1);
+    q.dests[0].host = Some("example.com".into());
+    a.update(std::slice::from_ref(&q), 21, t2, |_| {});
+    assert!(!a.allow_ready(t2));
 }

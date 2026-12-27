@@ -145,6 +145,27 @@ fn window(args: Args) -> Result<(), String> {
     connect_table(&ui, &shared, &view, &client);
     connect_rules(&ui, &shared, &view, &client);
     connect_asks(&ui, &view, &client);
+    // The window gets the focus back, or is no longer covered (a restore
+    // from minimized, another window moved away): what is under the
+    // pointer may be new to the user, so Allow waits again.
+    {
+        use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
+        let weak = ui.as_weak();
+        ui.window().on_winit_window_event(move |_, ev| {
+            if matches!(
+                ev,
+                WindowEvent::Focused(true) | WindowEvent::Occluded(false)
+            ) && let Some(ui) = weak.upgrade()
+            {
+                VIEW.with(|v| {
+                    if let Some(v) = v.borrow().as_ref() {
+                        v.rearm(&ui);
+                    }
+                });
+            }
+            EventResult::Propagate
+        });
+    }
     // No diff runs while the window is hidden or minimized, and nothing
     // wakes the window when it shows again: look once a second.
     let timer = slint::Timer::default();
@@ -220,6 +241,14 @@ impl View {
             arm_timer: slint::Timer::default(),
             hidden: Cell::new(true),
         }
+    }
+
+    /// What is under the pointer changed (the window showed again, a tab
+    /// or popup changed): Allow waits again.
+    fn rearm(&self, ui: &MainWindow) {
+        let now = Instant::now();
+        self.asks.borrow_mut().rearm(now);
+        self.show_ask(ui, now);
     }
 
     /// Shows the selected question, its destinations and which answer
@@ -537,9 +566,26 @@ fn connect_asks(ui: &MainWindow, view: &Rc<View>, client: &Rc<Client>) {
             v.show_ask(&ui, now);
         }
     });
+    let (weak, v) = (ui.as_weak(), view.clone());
+    ui.on_layout_changed(move || {
+        if let Some(ui) = weak.upgrade() {
+            v.rearm(&ui);
+        }
+    });
     let (weak, v, c) = (ui.as_weak(), view.clone(), client.clone());
     ui.on_answer(move |allow, once| {
         let Some(ui) = weak.upgrade() else { return };
+        // The 1 s poll in `refresh` can miss a hide and show between two
+        // polls; look here too.
+        let w = ui.window();
+        if !w.is_visible() || w.is_minimized() {
+            v.hidden.set(true);
+            ui.set_reply("the window is hidden: nothing sent".into());
+            return;
+        }
+        if v.hidden.replace(false) {
+            v.rearm(&ui);
+        }
         let req = v.asks.borrow().request(allow, once, Instant::now());
         send(&ui, &c, req);
     });
@@ -597,8 +643,7 @@ fn refresh(ui: &MainWindow, shared: &Arc<Shared>, view: &View) {
     // The window shows again: what is under the pointer is new to the
     // user, so Allow waits again.
     if view.hidden.replace(false) {
-        view.asks.borrow_mut().rearm(now);
-        view.show_ask(ui, now);
+        view.rearm(ui);
     }
     let Some(snapshot) = &s.snapshot else { return };
     let mut table = view.table.borrow_mut();
@@ -1105,8 +1150,8 @@ mod tests {
         refresh(&ui, &shared, &view);
         let rows = ui.get_asks();
         assert_eq!(rows.row_count(), 2);
-        assert_eq!(rows.row_data(1).unwrap().exe, "/usr/bin/b?");
-        assert_eq!(rows.row_data(1).unwrap().who, "curl (pid 102, user j)");
+        assert_eq!(rows.row_data(1).unwrap().exe, "b?   in /usr/bin");
+        assert_eq!(rows.row_data(1).unwrap().who, "pid 102, user j: curl");
         // Nothing is selected: no question gets an answer by default.
         assert_eq!(ui.get_ask_selected(), -1);
         assert!(!ui.get_ask_deny_once() && !ui.get_ask_allow_once() && !ui.get_ask_allow_rule());
@@ -1116,7 +1161,7 @@ mod tests {
         ui.invoke_select_ask(1);
         assert_eq!(ui.get_ask_selected(), 1);
         assert!(
-            ui.get_ask_detail().starts_with("/usr/bin/b?\ncurl"),
+            ui.get_ask_detail().starts_with("/usr/bin/b?\npid 102"),
             "{}",
             ui.get_ask_detail()
         );
@@ -1150,7 +1195,7 @@ mod tests {
         );
         refresh(&ui, &shared, &view);
         assert_eq!(ui.get_ask_selected(), 0);
-        assert_eq!(ui.get_asks().row_data(1).unwrap().exe, "/evil");
+        assert_eq!(ui.get_asks().row_data(1).unwrap().exe, "evil   in /");
         std::thread::sleep(asks::ARM_DELAY + Duration::from_millis(50));
         // The timer of the delay would do this.
         view.show_ask(&ui, Instant::now());
@@ -1199,6 +1244,13 @@ mod tests {
         if let Some(close) = ElementHandle::find_by_accessible_label(&ui, "Close").next() {
             close.invoke_accessible_default_action();
         }
+        // The event loop runs `changed` handlers (the tab switches) on
+        // each turn; here by hand. The tab and popup changes made Allow
+        // wait again.
+        slint::platform::update_timers_and_animations();
+        assert!(!ui.get_ask_allow_once());
+        std::thread::sleep(asks::ARM_DELAY + Duration::from_millis(50));
+        view.show_ask(&ui, Instant::now());
         let allow = ElementHandle::find_by_accessible_label(
             &ui,
             "Allow this program to any destination until sockowld stops",
@@ -1255,16 +1307,68 @@ mod tests {
         assert_eq!(ui.get_reply(), "no question selected");
         allow.mock_single_click(PointerEventButton::Left);
         none_sent("a question that went away");
-        // A window shown again makes Allow wait again.
+        // What lies under the pointer changes: Allow waits again, and a
+        // click in the delay is refused.
         ui.invoke_select_ask(0);
-        std::thread::sleep(asks::ARM_DELAY + Duration::from_millis(50));
-        view.show_ask(&ui, Instant::now());
+        let armed = || {
+            std::thread::sleep(asks::ARM_DELAY + Duration::from_millis(50));
+            view.show_ask(&ui, Instant::now());
+            assert!(ui.get_ask_allow_once());
+        };
+        let refused = |why: &str| {
+            assert!(!ui.get_ask_allow_once(), "{why}");
+            ui.invoke_answer(true, true);
+            assert!(
+                ui.get_reply().starts_with("Allow works 1 s after"),
+                "{why}: {}",
+                ui.get_reply()
+            );
+            none_sent(why);
+        };
+        let tab = |label: &str| {
+            ElementHandle::find_by_accessible_label(&ui, label)
+                .find(|e| e.accessible_role() == Some(i_slint_backend_testing::AccessibleRole::Tab))
+                .unwrap()
+                .invoke_accessible_default_action();
+            slint::platform::update_timers_and_animations();
+        };
+        // A tab switch away and back (AT-SPI can do it).
+        armed();
+        tab("Rules");
+        tab("Questions (1)");
+        refused("tab switch");
+        // The About popup opens and closes.
+        armed();
+        ElementHandle::find_by_accessible_label(&ui, "About")
+            .next()
+            .unwrap()
+            .invoke_accessible_default_action();
+        refused("About opened");
+        armed();
+        ElementHandle::find_by_accessible_label(&ui, "Close")
+            .next()
+            .unwrap()
+            .invoke_accessible_default_action();
+        refused("About closed");
+        // The window is hidden and shown again between two polls: the
+        // click handler sees it.
+        armed();
+        ui.hide().unwrap();
+        ui.invoke_answer(true, true);
+        assert_eq!(ui.get_reply(), "the window is hidden: nothing sent");
+        none_sent("hidden window");
+        ui.show().unwrap();
+        // No poll ran: the click itself sees the window shown again.
         assert!(ui.get_ask_allow_once());
+        ui.invoke_answer(true, true);
+        refused("shown again, seen by the click");
+        // The same through the poll.
+        armed();
         ui.hide().unwrap();
         refresh(&ui, &shared, &view);
         ui.show().unwrap();
         refresh(&ui, &shared, &view);
-        assert!(!ui.get_ask_allow_once());
+        refused("shown again, seen by the poll");
         ui.hide().unwrap();
     }
 

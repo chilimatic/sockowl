@@ -46,6 +46,13 @@ processes can reach a GUI without the socket:
   Wayland too. Answers and rule changes need a real pointer press and
   release, if Slint can tell it from an accessibility action. Checked in
   U3: it can (see "U3", "As built"), so accessibility is on since U3.
+  What AT-SPI gives a process of the session: it reads the whole window
+  (flows, rules, questions; a member of group `sockowl` can read them
+  from the socket anyway), switches tabs, opens and closes the About
+  popup, toggles the check boxes and edits the filter. It never sends a
+  request. A tab switch or a popup re-arms the Allow delay (U3). A stalled
+  or hostile AT-SPI bus could at most block the window's UI (not
+  verified).
 - No URL scheme, no MIME type, no `%u` or `%f` in the `.desktop` file.
   No command-line option sends a request.
 - Single-instance IPC (U6) may only raise the window.
@@ -664,26 +671,50 @@ against `sockowl-demo --ask`.
   - The pick: the question, one of its destinations, the scope and the
     time, kept by `AskId` and destination, never by index. Nothing is
     picked until the user clicks a question; the pick starts with its
-    first destination, the program scope (port when the exe is unknown:
-    a program rule would match all traffic) and "until sockowld stops".
+    first destination, the program scope (the destination scope, the
+    narrowest, when the exe is unknown: such a rule covers every process)
+    and "until sockowld stops".
     When the picked question or destination goes away, nothing is picked
     and every answer button is off; nothing moves to another question.
-  - Allow (rule and once) waits `ARM_DELAY` (1 s) after the pick, after
-    any change of the picked question in a snapshot (destinations added
-    or gone), after a change of destination, scope or time, and when the
-    window shows again after it was hidden or minimized. A single-shot
-    timer turns Allow on when the delay ends. The click handler checks the
-    delay itself, so a disabled button is not the only guard. Deny works
-    at once.
+  - Allow (rule and once) waits `ARM_DELAY` (1 s) after:
+    - the pick;
+    - a change of the picked question in a snapshot: its exe, pid, `comm`
+      or user, or its set of destinations or their names. Not a new
+      connection to a known destination: a program that retries adds one
+      with each try, and Allow would never work;
+    - a change of destination, scope or time;
+    - a tab switch (`changed current-index`; AT-SPI can switch tabs), and
+      the About popup or the rule menu opening or closing. Both popups now
+      close only by their buttons (`no-auto-close`): Slint 1.16 has no
+      "popup closed" event, so a click outside would close one unseen;
+    - the window shown again after it was hidden or minimized: seen by the
+      1 s poll and by the click handler itself, which refuses every answer
+      while the window is hidden or minimized;
+    - winit's `Focused(true)` and `Occluded(false)` (feature
+      `unstable-winit-030`, `on_winit_window_event`; no new crate): the
+      window gets the focus back or is no longer covered. The testing
+      backend has no winit window, so this path is not tested.
+
+    Not triggers: losing the focus, a workspace switch that does not
+    change the focus or the occlusion, a window partly covered. X11
+    input injection (XTEST) is out of scope ("Trust boundary"). A
+    single-shot timer turns Allow on when the delay ends. The click
+    handler checks the delay itself, so a disabled button is not the
+    only guard. Deny works at once.
   - Buttons: "Scope: …" and "Time: …" step the pick; "Deny/Allow this
     program to any destination until sockowld stops" (the scope and the
     time are in the text: "to tcp port 443, any host", "to the selected
     destination"; "any process" without an exe); "Deny once / Allow once
     (selected destination)". No daemon text is in a button. The buttons
     sit at a fixed place above the detail pane: a longer detail or a new
-    question does not move them. The detail pane shows the exe in full
-    (main label; `comm`, pid and user secondary), the picked destination
-    and the rule an answer adds (`rules::match_label`), all `display()`.
+    question does not move them. The detail pane shows the exe in full,
+    pid, user and `comm`, the picked destination and the rule an answer
+    adds (`rules::match_label`), all `display()`.
+  - A cell that is too wide is cut at its end, so what the program cannot
+    choose comes first. Question row: the exe's file name, then its
+    directory ("curl   in /usr/bin"); then "pid 101, user j: curl" with
+    `comm` last. Destination row: "1.1.1.1  tcp 443  ×2  example.com",
+    the name (from DNS) last.
   - `Answer` carries the `AskId` of the selected question as received,
     the `shown()` form of its exe (the daemon accepts it,
     `monitor/asks.rs`), the picked destination, the scope, and `Once` or
@@ -721,7 +752,11 @@ against `sockowl-demo --ask`.
     Allow refused during the delay, the answer after the list changed,
     Tab/Enter/Space and every accessibility action in each tab send
     nothing, a pointer click on Allow sends, a question that goes away
-    turns every button off, a window shown again waits again.
+    turns every button off; Allow refused after a tab switch away and
+    back, the About popup opening and closing, and the window hidden and
+    shown (seen by the click and by the poll); a retrying program
+    (growing connection list) keeps Allow armed, a new destination or
+    name re-arms; row order; destination scope for an unknown exe.
   - Not in U3: keyboard navigation of the questions; a countdown to the
     daemon's timeout (30 s, `ASK_TIMEOUT` in `sockowl`, not on the wire).
 
