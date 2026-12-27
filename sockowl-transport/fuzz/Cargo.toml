@@ -1,0 +1,25 @@
+# cargo-fuzz targets of sockowl-transport. Not part of the workspace and
+# not built in CI. Run with: cargo +nightly fuzz run message1
+[package]
+name = "sockowl-transport-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+sockowl-fleet = { path = "../../sockowl-fleet" }
+sockowl-transport = { path = ".." }
+
+[[bin]]
+name = "message1"
+path = "fuzz_targets/message1.rs"
+test = false
+doc = false
+bench = false
+
+# Its own workspace, so the root workspace never builds it.
+[workspace]
