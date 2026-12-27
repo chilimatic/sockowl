@@ -228,3 +228,23 @@ reader with one wake-up; rule per message; tray host loss.
     not S26. Status: S21 now touches `sockowl-proto/src/local.rs` and
     `sockowl-desktop`; the parity table has a row for the fleet requests
     and fields.
+
+## Final code review (round 7, at 32d7e41)
+
+31. **S21 has no version bump** (CR7-1). Status: S21 "Proto and
+    versions" now asks for new snapshot and to-client versions and
+    `VERSION` + 1.
+32. **U9 test against the request rule** (CR7-2). Status: the U9 test
+    now checks the `shown()` form.
+33. **Wrong reason for the request rule** (CR7-3). The wire `Request`
+    has `RawStr` fields. Status: fixed in "Text": the desktop builds each
+    request `RawStr` from the `shown()` string.
+34. **Lists over `MAX_LIST`** (CR7-4). Status: fixed in "Reader and
+    state": keep the first `MAX_LIST` rows, count the rest, stay
+    connected.
+35. **PKGBUILD globals in a split package** (CR7-5). Status: fixed in
+    "Packaging": `provides`, `conflicts`, `replaces` and `install` move
+    into `package_sockowl-git()`; the desktop package gets its own.
+
+After round 7 the plan is merged. Remaining edge cases found later go
+into the step that implements them, not into this note.

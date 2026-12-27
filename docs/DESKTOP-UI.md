@@ -162,8 +162,12 @@ This keeps the logic testable without a display.
   gigabytes, which guards nothing. A longer line is a fatal error, not a reason to reconnect: the daemon
   would send the same snapshot again and the client would loop. The
   window shows the error with the line size and a "Retry" button; there
-  is no automatic reconnect after it. Lists in a message are checked
-  against `limits::MAX_LIST`.
+  is no automatic reconnect after it.
+- The daemon does not bound its snapshot lists, so a busy host can send
+  more than `limits::MAX_LIST` (65,536) rows. A longer list is neither
+  refused nor fatal: the reader keeps the first `MAX_LIST` rows, counts
+  the rest, and the table shows "N more rows not shown". The connection
+  stays up.
 - The reader does not queue one closure per message: the queue of
   `slint::invoke_from_event_loop` has no limit, and a slow UI thread
   would let it grow without end. The reader writes into a shared state,
@@ -199,9 +203,12 @@ Every string from the daemon is a `RawStr` (`Error` too). Rules:
   the screen only.
 - One rule for requests: text fields (`exe`, host patterns) carry the
   `shown()` form, never the `display()` form; ids and hashes (rule `id`,
-  `local::rule_hash`, `AskId`) are sent as received. `Request` text
-  fields are `String`, so a raw non-UTF-8 value cannot be sent as it
-  is anyway. The daemon accepts an `Answer` whose `exe` equals either
+  `local::rule_hash`, `AskId`) are sent as received. In the wire
+  `Request` most text fields are `RawStr` (`BlockHost.pattern`,
+  `comment`, `Answer.exe`, `SetLimit.exe`, `LoadProfile`, the `AddRules`
+  comments), so raw bytes could be sent. The desktop never copies a
+  received `RawStr` into a request: it builds each request `RawStr` from
+  the `shown()` string, as the terminal UI does. The daemon accepts an `Answer` whose `exe` equals either
   the raw path or its `shown()` form (`monitor/asks.rs`), so the
   `shown()` form always matches. A cut or changed value would make a
   rule that matches nothing.
@@ -282,8 +289,16 @@ From U5 on:
   server that installs `sockowl` gets no GUI libraries.
 - Arch: `packaging/arch/PKGBUILD` builds `sockowl-git`. It becomes a
   split package: `pkgname=(sockowl-git sockowl-desktop-git)`, with
-  `package_sockowl-git()` and `package_sockowl-desktop-git()`, and
-  `depends=("sockowl-git=$pkgver-$pkgrel")` for the desktop package.
+  `package_sockowl-git()` and `package_sockowl-desktop-git()`. The
+  globals `provides=('sockowl')`, `conflicts=('sockowl' 'netmon-git')`,
+  `replaces=('netmon-git')` and `install=sockowl.install` move into
+  `package_sockowl-git()`: as globals they would apply to the desktop
+  package too, which would then conflict with `sockowl-git` and, on
+  removal, run `pre_remove` (`systemctl disable --now sockowld`).
+  `package_sockowl-desktop-git()` gets its own `pkgdesc`, the GUI
+  libraries as `depends`, `depends+=("sockowl-git=$pkgver-$pkgrel")`,
+  `provides=('sockowl-desktop')`, `conflicts=('sockowl-desktop')` and no
+  install script. The GUI build libraries go into `makedepends`.
   `prepare()` runs `cargo fetch --locked`, which downloads the Slint
   tree too (it fetches the whole lock file); `build()` runs with
   `--locked --frozen`, so the fetch must stay. `build()` gets the second
@@ -527,7 +542,7 @@ against `sockowl-demo --ask`.
 |------|---------|------|-------|--------------|
 | U7 `sockowl-client` | See "Shared client logic"; before S38 and before U11 | M | terminal UI tests pass unchanged; moved code keeps its tests | many hosts |
 | U8 Processes, Interfaces | both tabs; `ToggleBlock` of exe and QUIC; `SetLimit` | M | limit steps match `next_limit` | many hosts |
-| U9 Hosts | `BlockHost`, `RemoveHost`, `ReloadBlocklists` | S | a pattern from untrusted text is sent raw | editing block list files |
+| U9 Hosts | `BlockHost`, `RemoveHost`, `ReloadBlocklists` | S | a pattern from untrusted text carries the `shown()` form, not the `display()` form or raw bytes | editing block list files |
 | U10 Devices | `ScanDevices`, `WakeDevice`, `CheckPorts` | S | requests carry the MAC of the selected row | many hosts |
 | U11 Capture | on `sockowl-client`; `StartCapture`, `StopCapture`, filter, TCP stream, `.pcap` save; two pull requests if too large | L | packet ring bounded; decoded text sanitized | capture on other hosts |
 | U12 Profiles, learning | profile picker (`profiles_dir` of the snapshot), `LoadProfile`; suggestions from the connection log, `AddRules` `Learn`/`Bottom` | M | suggestions equal the terminal UI's for the same log | editing profile files |

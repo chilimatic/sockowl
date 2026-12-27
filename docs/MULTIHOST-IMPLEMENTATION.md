@@ -1038,6 +1038,9 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   refused; a ledger directory with data and no key never gets a new key;
   `rules.toml` on a fleet host is 0600.
 - Proto and versions: the ledger event types v1, golden file per type.
+  The revision in the snapshot needs the next `sockowl/local/snapshot`
+  and `sockowl/local/to-client` versions (upcast from the old ones with
+  no revision) and `proto::VERSION` + 1, with new golden files.
 - Risks: two truths (`rules.toml` and the ledger) on a fleet host. The
   ledger wins; the file is written from the fold in step 6 (Saved) of
   the write transaction, and a file that equals the fold of the revision
