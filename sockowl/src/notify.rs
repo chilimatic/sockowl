@@ -30,6 +30,7 @@ use crate::{
     proto::{self, DestId, Request, ToClient},
     remote::Remote,
     rules::{RuleTime, proto_name},
+    text,
 };
 
 /// Shows the questions of sockowld (ask mode) as desktop notifications.
@@ -126,11 +127,11 @@ fn serve(mut remote: Remote, questions: Vec<Prompt>, listeners: bool, alerts: bo
         for m in msgs {
             match m {
                 ToClient::Snapshot(s) => questions = s.questions,
-                ToClient::Reply { req: Request::Answer { .. }, msg } => note("sockowl", &msg),
-                ToClient::Error(e) => note("sockowl", &e),
+                ToClient::Reply { req: Request::Answer { .. }, msg } => note("sockowl", &text::display(&msg)),
+                ToClient::Error(e) => note("sockowl", &text::display(&e)),
                 ToClient::Alert(a) if alerts => {
                     let _ = Command::new("notify-send")
-                        .args(["-a", "sockowl", "-u", "normal", "-t", &LISTENER_MS.to_string(), "--", "sockowl alert", &escape(&a)])
+                        .args(["-a", "sockowl", "-u", "normal", "-t", &LISTENER_MS.to_string(), "--", "sockowl alert", &escape(&text::display(&a))])
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
                         .status();
@@ -248,17 +249,16 @@ pub(crate) fn requests(q: &Prompt, action: &str) -> Vec<Request> {
 
 /// The title: who wants to connect. Titles are plain text, without markup.
 pub(crate) fn summary(q: &Prompt) -> String {
-    let comm: String = q.comm.chars().map(|c| if c.is_control() { '?' } else { c }).collect();
-    format!("{comm} wants to connect")
+    format!("{} wants to connect", text::display(&q.comm))
 }
 
 /// The text: the program and its destinations. Escaped, because the
 /// server reads markup, and process names and hostnames are not trusted.
 pub(crate) fn body(q: &Prompt) -> String {
-    let who = if q.exe.is_empty() { format!("pid {} (program unknown)", q.pid) } else { q.exe.clone() };
-    let mut lines = vec![format!("{who}, user {}", q.user)];
+    let who = if q.exe.is_empty() { format!("pid {} (program unknown)", q.pid) } else { text::display(&q.exe) };
+    let mut lines = vec![format!("{who}, user {}", text::display(&q.user))];
     for d in q.dests.iter().take(LISTED_DESTS) {
-        let host = d.host.clone().unwrap_or_else(|| d.remote.to_string());
+        let host = d.host.as_deref().map_or_else(|| d.remote.to_string(), text::display);
         lines.push(format!("{host} {} {}", proto_name(d.proto), d.port));
     }
     if q.dests.len() > LISTED_DESTS {
@@ -273,9 +273,8 @@ pub(crate) fn body(q: &Prompt) -> String {
 /// Title and text of a new-listener notification. The text is escaped,
 /// the title is plain text.
 pub(crate) fn listener_text(l: &crate::monitor::listen::NewListener) -> (String, String) {
-    let comm: String = l.comm.chars().map(|c| if c.is_control() { '?' } else { c }).collect();
-    let title = format!("{comm} opened {} port {}", proto_name(l.proto), l.addr.port());
-    let exe = if l.exe.is_empty() { "program unknown".to_string() } else { l.exe.clone() };
+    let title = format!("{} opened {} port {}", text::display(&l.comm), proto_name(l.proto), l.addr.port());
+    let exe = if l.exe.is_empty() { "program unknown".to_string() } else { text::display(&l.exe) };
     (title, escape(&format!("on {}, pid {}\n{exe}", l.addr.ip(), l.pid)))
 }
 
@@ -383,6 +382,17 @@ mod tests {
         let q = prompt("", 1);
         assert!(matches!(requests(&q, "deny")[0], Request::Answer { scope: Scope::Destination, .. }));
         assert!(body(&q).contains("pid 42 (program unknown)"));
+    }
+
+    #[test]
+    fn long_exe_is_cut_on_screen_but_not_in_the_request() {
+        let exe = format!("/opt/{}/app", "d".repeat(5000));
+        let q = prompt(&exe, 1);
+        let Request::Answer { exe: sent, .. } = &requests(&q, "allow")[0] else { panic!("no answer") };
+        assert_eq!(sent, &exe, "the request carries the full shown() path");
+        let first = body(&q).lines().next().unwrap().to_string();
+        assert!(first.contains('…') && first.ends_with("/app, user j"), "the file name stays: {first}");
+        assert!(first.chars().count() < exe.chars().count());
     }
 
     #[test]

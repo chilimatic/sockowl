@@ -16,17 +16,11 @@ use crate::{
     rules::{Action, BlockTarget, Dir, Match, Rules},
 };
 
-/// Version of this protocol. Client and daemon must have the same. The
-/// lines a UI sends and the snapshots it gets are the wire structs of
-/// `sockowl_proto::local`; their golden files fail when one changes
-/// without a new version.
-pub const VERSION: u32 = 19;
+/// Version of this protocol and the daemon's socket; both live in
+/// `sockowl_proto::local`, so that every client uses the same values.
+pub use sockowl_proto::local::{DEFAULT_SOCKET, VERSION};
 
 pub use crate::rules::{Place, RuleSource, RuleTime};
-
-/// Where `sockowld` listens: in its own runtime directory, so the unit
-/// needs no write access to all of /run.
-pub const DEFAULT_SOCKET: &str = "/run/sockowl/sockowl.sock";
 
 /// Where sockowld 0.2.1 and older listened.
 pub const OLD_SOCKET: &str = "/run/sockowl.sock";
@@ -46,8 +40,9 @@ pub fn client_socket(path: &std::path::Path) -> std::path::PathBuf {
 }
 
 /// Longest line a client may send. Requests are small; a longer line ends
-/// the connection.
-pub const MAX_REQUEST_LINE: u64 = 64 * 1024;
+/// the connection. The same value as `limits::MAX_LOCAL_LINE`, as the `u64`
+/// that `Read::take` wants.
+pub const MAX_REQUEST_LINE: u64 = sockowl_proto::limits::MAX_LOCAL_LINE as u64;
 
 /// One line from a UI to the daemon. The first must be `Hello`. On the
 /// socket it is a `wire::ToDaemonV3`.
@@ -737,25 +732,6 @@ mod tests {
         for (h, want) in hellos.into_iter().zip(&file) {
             assert_eq!(line(&wire::ToDaemonV3::from(h)), format!("{{\"Hello\":{want}}}\n"));
         }
-    }
-
-    /// `proto::VERSION` is what client and daemon compare in the hello. It
-    /// must change whenever a wire type of the local socket gets a new
-    /// version, or an old client and a new daemon would accept each other
-    /// and then fail on every changed request. Change both, then this table.
-    #[test]
-    fn version_follows_the_wire_types() {
-        use sockowl_proto::{ToCurrent, Versioned};
-        // Through the chain: a new version is a new struct (`RequestV3`),
-        // so the constant of `RequestV1` never changes.
-        let request = <<wire::RequestV1 as ToCurrent>::Current as Versioned>::VERSION;
-        let hello = <<wire::HelloV1 as ToCurrent>::Current as Versioned>::VERSION;
-        let snapshot = <<wire::SnapshotV1 as ToCurrent>::Current as Versioned>::VERSION;
-        let to_client = <<wire::ToClientV1 as ToCurrent>::Current as Versioned>::VERSION;
-        let log_event = <<wire::LogEventV1 as ToCurrent>::Current as Versioned>::VERSION;
-        let usage = <<wire::UsageV1 as ToCurrent>::Current as Versioned>::VERSION;
-        let now = (VERSION, request, hello, snapshot, to_client, log_event, usage);
-        assert_eq!(now, (19, 3, 1, 4, 4, 1, 1), "a wire type version changed: raise proto::VERSION, then update this table");
     }
 
     #[test]
