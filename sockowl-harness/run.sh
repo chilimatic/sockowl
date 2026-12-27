@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Runs the multi-node harness tests as root. The build runs as the
+# Runs the multi-node harness tests as root, and the unit tests of the
+# harness with them (--include-ignored). The build runs as the
 # calling user, so no file in target/ belongs to root; only the compiled
 # test binaries run under sudo.
 #
@@ -13,6 +14,9 @@ export AYA_BUILD_SKIP="${AYA_BUILD_SKIP:-1}"
 
 cargo build --locked -p sockowl --features demo --bins
 cargo build --locked -p sockowl-harness --bins
+# Build the tests first as a plain command: inside the process
+# substitution below, set -e does not see a failed build.
+cargo test --locked -p sockowl-harness --no-run
 mapfile -t tests < <(
     cargo test --locked -p sockowl-harness --no-run --message-format=json \
         | grep '"reason":"compiler-artifact"' \
@@ -32,8 +36,8 @@ for t in "${tests[@]}"; do
         # ip netns needs a writable /run/netns: a private tmpfs on /run.
         SOCKOWL_HARNESS_BIN_DIR="$bin_dir" unshare -Urmn --propagation private \
             sh -c 'mount -t tmpfs none /run && mkdir /run/netns && exec "$@"' sh \
-            "$t" --ignored --test-threads=1 "$@"
+            "$t" --include-ignored --test-threads=1 "$@"
     else
-        sudo env "SOCKOWL_HARNESS_BIN_DIR=$bin_dir" "$t" --ignored --test-threads=1 "$@"
+        sudo env "SOCKOWL_HARNESS_BIN_DIR=$bin_dir" "$t" --include-ignored --test-threads=1 "$@"
     fi
 done

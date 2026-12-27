@@ -395,7 +395,9 @@ impl Harness {
         let node = &mut self.nodes[i];
         let child = node.child.insert(child);
         let t0 = Instant::now();
-        while !sock.exists() {
+        // The socket file exists after bind() but before listen(): wait
+        // until a connect works, not until the file is there.
+        while UnixStream::connect(&sock).is_err() {
             if let Some(st) = child.try_wait()? {
                 node.child = None;
                 bail!(
