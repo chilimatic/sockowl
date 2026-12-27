@@ -128,6 +128,20 @@ fn defaults_are_valid_and_bad_settings_are_refused() {
             max_queued: MAX_MAX_QUEUED + 1,
             ..d.clone()
         },
+        Settings {
+            update_timeout: d.lifetime + S,
+            ..d.clone()
+        },
+        // 4 MiB at the default rate takes about 4 s, plus two ticks.
+        Settings {
+            update_timeout: 5 * S,
+            ..d.clone()
+        },
+        // A slow rate needs a longer timeout.
+        Settings {
+            bytes_per_second: 64 * 1024,
+            ..d.clone()
+        },
     ];
     for (n, s) in bad.into_iter().enumerate() {
         assert!(s.check().is_err(), "case {n}");
@@ -229,6 +243,55 @@ fn large_update_is_paced_to_the_byte_rate() {
     assert_eq!(ticks, 3);
     assert_eq!(got, vec![update]);
     assert_eq!(i.queued(), 0);
+}
+
+/// From the S13 review: a peer cannot keep a split update open with
+/// tiny data frames for longer than the update timeout.
+#[test]
+fn a_split_update_must_complete_in_time() {
+    let t0 = Instant::now();
+    let s = Settings::default();
+    let (mut i, mut r) = confirmed(&s, t0);
+    // 4 MiB at 1 MiB/s with the frame overhead: 5 s, plus two ticks.
+    let ok = Settings {
+        update_timeout: 7 * S,
+        ..s.clone()
+    };
+    assert!(ok.check().is_ok());
+    // One data frame with "more", then nothing but valid frames that keep
+    // the session alive would come too late.
+    let plain = frame::encode(Kind::Data, true, 1, b"x", &s.classes).unwrap();
+    let msg = raw(&mut i.session, &plain);
+    let t1 = t0 + S;
+    assert!(r.receive(&msg, t1).unwrap().is_none());
+    assert_eq!(
+        r.next_wakeup(),
+        [t1 + s.update_timeout + Duration::from_nanos(1), r.next_tick]
+            .into_iter()
+            .min()
+            .unwrap()
+    );
+    let mut now = t1;
+    for seq in 2..60 {
+        now += S;
+        let plain = frame::encode(Kind::Data, true, seq, b"x", &s.classes).unwrap();
+        let msg = raw(&mut i.session, &plain);
+        r.receive(&msg, now).unwrap();
+    }
+    assert!(r.check(t1 + s.update_timeout).is_ok());
+    assert!(matches!(
+        r.check(t1 + s.update_timeout + Duration::from_millis(1)),
+        Err(FrameError::UpdateTimeout)
+    ));
+    assert!(r.is_closed());
+
+    // A complete update clears the deadline.
+    let (mut i, mut r) = confirmed(&s, t0);
+    let update = vec![7u8; 3 * (MAX_FRAME - FRAME_HEADER)];
+    i.queue(&update).unwrap();
+    let (_, got) = tick(&mut i, &mut r, t0 + S);
+    assert_eq!(got, vec![update]);
+    assert!(r.partial_since.is_none());
 }
 
 #[test]
@@ -371,6 +434,8 @@ fn byte_rate_limit_per_session() {
     let s = Settings {
         bytes_per_second: (MAX_TRANSPORT + LEN_PREFIX) as u64,
         bytes_burst: (MAX_TRANSPORT + LEN_PREFIX) as u64,
+        // The slowest rate needs about 130 s for a full update.
+        update_timeout: Duration::from_secs(3600),
         ..Settings::default()
     };
     let (mut iraw, rs) = sessions(t0);

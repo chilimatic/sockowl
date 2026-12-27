@@ -101,6 +101,8 @@ pub enum FrameError {
     /// A message on the stream did not arrive in time (from the TCP accept
     /// to a full message 1, or to message 2).
     Timeout,
+    /// A split update was not complete within the update timeout.
+    UpdateTimeout,
     /// The session is over its lifetime or its message count. A new
     /// handshake is needed.
     Expired,
@@ -125,6 +127,7 @@ impl fmt::Display for FrameError {
             FrameError::RateExceeded => f.write_str("peer sent too many bytes per second"),
             FrameError::KeepaliveTimeout => f.write_str("no message from the peer in time"),
             FrameError::Timeout => f.write_str("message did not arrive in time"),
+            FrameError::UpdateTimeout => f.write_str("split update not complete in time"),
             FrameError::Expired => f.write_str("session lifetime over"),
             FrameError::QueueFull => f.write_str("send queue full"),
             FrameError::Settings => f.write_str("invalid transport settings"),

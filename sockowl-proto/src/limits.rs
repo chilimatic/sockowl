@@ -52,7 +52,38 @@ pub const MAX_GAP: usize = 4096;
 /// Deepest nesting of lists, maps and structs in a message.
 pub const MAX_DEPTH: usize = 32;
 
+/// Bytes of the big-endian length before each envelope in an update on
+/// the network ([`crate::net`]).
+pub const ENVELOPE_LEN_PREFIX: usize = 4;
+
+/// Most entries in the string table of one direction of a session
+/// ([`crate::delta`]). A sender that would go over starts a new table
+/// with a full snapshot.
+pub const MAX_STRINGS: usize = MAX_LIST;
+
+/// Most bytes of all strings in the string table of one direction of a
+/// session.
+pub const MAX_STRING_BYTES: usize = 8 * 1024 * 1024;
+
+/// Most nodes (values, keys, list and map items) of the snapshot tree a
+/// delta decoder builds, copies of unchanged parts included. A first
+/// value: about 10 000 flows. Measure on a busy host (step S19).
+pub const MAX_TREE_NODES: usize = 2 * 1024 * 1024;
+
+/// Most bytes of all strings in the snapshot tree a delta decoder builds,
+/// copies included.
+pub const MAX_TREE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Most message types in a hello ([`crate::hello`]).
+pub const MAX_HELLO_TYPES: usize = 64;
+
+/// Longest type name, for example `sockowl/net/host-to-hub`.
+pub const MAX_TYPE_NAME: usize = 64;
+
 const _: () = assert!(MAX_FRAME + 16 <= MAX_NOISE_MESSAGE);
 const _: () = assert!(MAX_STRING <= MAX_FRAME_PAYLOAD);
 const _: () = assert!(MAX_FRAME <= MAX_UPDATE);
 const _: () = assert!(MAX_REPLY_LINE > MAX_LOCAL_LINE);
+const _: () = assert!(MAX_STRING_BYTES >= MAX_UPDATE);
+const _: () = assert!(MAX_TREE_BYTES >= MAX_STRING_BYTES);
+const _: () = assert!(MAX_TYPE_NAME <= MAX_STRING);

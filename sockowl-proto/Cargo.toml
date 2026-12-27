@@ -10,6 +10,8 @@ description = "Wire types of sockowl: versioned structs, limits and pure convers
 blake3 = { version = "1.8.9", default-features = false }
 ciborium = { version = "0.2.2", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
+zeroize = "1.9.2"
+zstd = { version = "0.14.6", default-features = false }
 
 [dev-dependencies]
 serde_json = "1.0.154"

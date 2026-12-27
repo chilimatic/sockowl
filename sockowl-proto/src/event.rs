@@ -124,6 +124,20 @@ impl ActorId {
     }
 }
 
+/// As text; the decoder checks the rules of [`ActorId::new`].
+impl Serialize for ActorId {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for ActorId {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        ActorId::new(&s).map_err(de::Error::custom)
+    }
+}
+
 /// A stream. In CBOR it is its name as text, for example `ledger/web1`.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum StreamId {
