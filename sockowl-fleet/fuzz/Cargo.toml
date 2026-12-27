@@ -1,0 +1,24 @@
+# cargo-fuzz targets of sockowl-fleet. Not part of the workspace and not
+# built in CI. Run with: cargo +nightly fuzz run genesis_file
+[package]
+name = "sockowl-fleet-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+sockowl-fleet = { path = ".." }
+
+[[bin]]
+name = "genesis_file"
+path = "fuzz_targets/genesis_file.rs"
+test = false
+doc = false
+bench = false
+
+# Its own workspace, so the root workspace never builds it.
+[workspace]

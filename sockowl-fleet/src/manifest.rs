@@ -647,7 +647,7 @@ pub(crate) mod tests {
     }
 
     /// Fixed members from fixed seeds: a controller, a hub, two hosts.
-    fn members() -> Vec<MemberV1> {
+    pub(crate) fn members() -> Vec<MemberV1> {
         let mut ctl = empty("laptop-j", MemberKind::User, Role::Control, xk(0x01));
         ctl.capture = true;
         ctl.request_key = Some(edk(KeyKind::Request, 0x02));
@@ -667,7 +667,7 @@ pub(crate) mod tests {
 
     const ISSUED: u64 = 1_798_329_600_000;
 
-    fn genesis() -> Genesis {
+    pub(crate) fn genesis() -> Genesis {
         Genesis::sign(
             ISSUED,
             edk(KeyKind::Recovery, 0x0a),

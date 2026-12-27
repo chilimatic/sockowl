@@ -86,7 +86,7 @@ impl Remote {
 
     /// Sends `msg` as its wire struct.
     fn send_line(&mut self, msg: ToDaemon) -> anyhow::Result<()> {
-        let msg = sockowl_proto::local::ToDaemonV3::from(msg);
+        let msg = sockowl_proto::local::ToDaemonV4::from(msg);
         self.stream.write_all(proto::line(&msg).as_bytes()).context("send to sockowld")
     }
 

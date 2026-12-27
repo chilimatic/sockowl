@@ -4,8 +4,8 @@ use super::*;
 use sockowl_proto::{
     limits::MAX_REPLY_LINE,
     local::{
-        Action, AlertConfig, Collector, DaemonHello, FleetGuard, LogKind, Names, RequestV3, Rules,
-        UsageCount, VERSION, current::ToDaemon,
+        Action, AlertConfig, Collector, DaemonHello, FleetGuard, LogKind, Names, Rules, UsageCount,
+        VERSION, current::ToDaemon,
     },
 };
 use std::{
@@ -433,7 +433,7 @@ fn message_rules() {
     second.rules.next_id = 42;
     let reply = |m: &str| {
         line(&ToClient::Reply(Reply {
-            req: RequestV3::SaveRules,
+            req: Request::SaveRules,
             msg: m.into(),
         }))
     };
@@ -709,7 +709,7 @@ fn toggle_block_goes_out_through_the_writer_and_the_reply_arrives() {
     let (c, shared, _) = start(fast(&f.path));
     assert!(wait_for(&shared, |s| s.phase == Phase::Connected));
     let _hello = f.hellos.recv().unwrap();
-    let req = RequestV3::ToggleBlock(sockowl_proto::local::BlockTarget::Net(
+    let req = Request::ToggleBlock(sockowl_proto::local::BlockTarget::Net(
         IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
         32,
     ));
@@ -732,10 +732,10 @@ fn a_request_without_a_connection_gets_a_reply_that_says_so() {
         s.phase,
         Phase::NotRunning(_)
     )));
-    c.send(RequestV3::SaveRules);
+    c.send(Request::SaveRules);
     assert!(wait_for(&shared, |s| !s.replies.is_empty()));
     let r = shared.take().replies.remove(0);
-    assert_eq!(r.req, RequestV3::SaveRules);
+    assert_eq!(r.req, Request::SaveRules);
     assert_eq!(r.msg.display(), "not sent: not connected to sockowld");
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -811,7 +811,7 @@ fn a_rule_request_round_trips_and_its_refusal_is_the_reply() {
     let snapshot_rule = shared.take().snapshot.as_ref().unwrap().rules.rules[0].clone();
     assert_eq!(
         got,
-        RequestV3::RemoveRule {
+        Request::RemoveRule {
             id: 5,
             hash: rule_hash(&snapshot_rule).unwrap()
         }
@@ -865,7 +865,7 @@ fn an_answer_round_trips_and_a_lost_race_reads_already_answered() {
     assert_eq!(got, req);
     // The id as received, the shown() form of the exe, the picked
     // destination.
-    let RequestV3::Answer {
+    let Request::Answer {
         question,
         exe,
         dest,

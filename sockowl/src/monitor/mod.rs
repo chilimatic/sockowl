@@ -33,7 +33,7 @@ pub(crate) mod listen;
 mod logging;
 mod ruleset;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub(crate) use containers::{ContainerResult, container_of, container_reader};
 pub use ruleset::RulesFileError;
@@ -420,6 +420,9 @@ impl<K: Kernel> Monitor<K> {
                 Some(d) => d.scan(),
                 None => "device discovery is off (sockowld --no-devices)".into(),
             },
+            // `sockowld` answers these itself (daemon.rs) and never passes
+            // them here; local mode and the demo have no fleet.
+            Request::DeliverManifest(_) | Request::ReadVerifiedHead => "no fleet here: fleet requests go to sockowld".into(),
         }
     }
 

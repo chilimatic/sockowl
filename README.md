@@ -516,6 +516,16 @@ lockout guard, which the Rules tab shows as `guard (fleet)` rows. They
 are not rules. No release sets them yet. UI, `sockowl-notify` and
 `sockowld` must all be of this version.
 
+Changed in protocol version 20: two fleet requests, `DeliverManifest`
+and `ReadVerifiedHead`, for the fleet relay of a later release.
+`sockowld` knows the relay (user `sockowl-relay`) and a site aggregator
+(user `sockowl-aggregator`) by the user id of the socket peer: these
+users may send only fleet requests, even though they are in group
+`sockowl`. A member of the group cannot send manifest data. Without the
+cargo feature `fleet` and without `/etc/sockowl/fleet/fleet.pin`
+nothing changes. UI, `sockowl-notify` and `sockowld` must all be of
+this version.
+
 Options of the daemon: `--socket PATH`,
 `--group NAME` (the group that can connect, default `sockowl`), `--log PATH`
 (the connection log, default `/var/log/sockowl/connections.log`),
@@ -1759,7 +1769,8 @@ The protocol is one JSON object per line (`sockowl/src/proto.rs`):
 4. The client sends requests: block, remove rule, set the end time of a
    rule, save rules, answer, start and stop a capture. Each reply goes to the client that asked.
 
-A request line can be 64 KiB at most. A malformed line, a second `Hello` or
+A request line can be 64 KiB at most (2 MiB for the fleet relay and
+root, which may send manifest data). A malformed line, a second `Hello` or
 a wrong version ends the connection. Up to 16 clients can connect. A slow
 client never stops the monitor, and its memory has a limit:
 

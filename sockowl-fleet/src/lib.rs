@@ -10,6 +10,8 @@
 //! - [`manifest`]: member entries and the static genesis manifest.
 //! - [`init`]: `sockowl fleet init`: the members file, the controller
 //!   keys, the recovery key and the genesis file.
+//! - [`host`]: the fleet state `sockowld` keeps on a host: the pinned
+//!   fleet and the manifest head it verified itself.
 //! - [`clock`]: the wall clock, with a test offset under the feature
 //!   `test-clock`.
 //! - [`show_path`]: how a path is shown in every signing prompt.
@@ -17,6 +19,7 @@
 #![forbid(unsafe_code)]
 
 pub mod clock;
+pub mod host;
 pub mod init;
 pub mod keyfile;
 pub mod keys;

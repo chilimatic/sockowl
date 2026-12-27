@@ -1329,6 +1329,98 @@ network code. They ship together as release 2.
   on main 966bf47 this is request v4 and `VERSION` 20.
 - Risks: root parses manifest bytes. Strict limits from S01 and a fuzz
   target for the manifest decoder.
+- As built:
+  - Versions: `sockowl/local/request` v4 (`RequestV4`: the requests of v3,
+    then `DeliverManifest(Bytes)` and `ReadVerifiedHead`; v3 upcasts
+    without loss), the line type `ToDaemonV4`, `sockowl/local/to-client`
+    v5 (`ToClientV5`: its `Reply` carries a `RequestV4`, the old reply is
+    now `ReplyV3`; new `Head(Option<VerifiedHeadV1>)`), the new type
+    `sockowl/local/verified-head` v1 (`fleet`, `head`, `rev`, `hub_noise`
+    (32 bytes), `hub_addrs`, `port`) and `proto::VERSION` 20. New golden
+    files `request/v4`, `to-client/v5` and `verified-head/v1`, with
+    synthetic bytes only; the old files are unchanged. The `current`
+    aliases point to the new types; `sockowl-desktop` uses them and
+    ignores `Head` (fleet requests wait for a phase 2 desktop plan).
+  - Peer uid: `sockowld` looks up the uids of `sockowl-relay` and
+    `sockowl-aggregator` at start (`getpwnam`; a uid 0 is ignored with a
+    warning). `allowed()` returns a `Peer`: relay uid first, then
+    aggregator uid, then root, then the group. The uid comes only from
+    `SO_PEERCRED`. The relay may send `DeliverManifest` and
+    `ReadVerifiedHead`; the aggregator only `ReadVerifiedHead`, and it gets
+    only its hello and its own answers (no snapshot, no broadcast). A
+    group member may send everything but `DeliverManifest`; root
+    everything. A request that the peer may not send closes the
+    connection, as for a light client. This check is not behind the
+    cargo feature `fleet`: a `sockowl-relay` user is limited in every
+    build.
+  - Limits: `limits::MAX_MANIFEST` (1 MiB) per delivery and
+    `limits::MAX_RELAY_LINE` (base64 of 1 MiB plus 64 KiB) for lines of
+    the relay and root; every other client keeps 64 KiB. At most 4
+    deliveries are checked per round of the main loop (the S14 review
+    item: a fixed number of updates per tick); more get "busy".
+  - Verification (`sockowl_fleet::host`, tested without the cargo
+    feature): `HostFleet` holds the pinned fleet and the verified head.
+    Bytes go through `UnpinnedGenesis::from_file` and `pin`, then the head
+    is stored. In phase 1 the head is the genesis, so `rev` is 0 and
+    `head` is the fleet.
+  - Decision: the pin is the new file `/etc/sockowl/fleet/fleet.pin` (64
+    lowercase hex digits). The plan named no place for the pin before
+    `fleet join` (S27). Without this file the host is in no fleet and
+    `sockowld` starts as before. A broken pin or fleet config is a start
+    message ("fleet off: ..."), never a failed start of the firewall.
+  - A first head comes from `/var/lib/sockowl/fleet/head.manifest` (the
+    stored one) or else from `/etc/sockowl/fleet/genesis.manifest`, which
+    the admin copies there from `fleet init`; or from the relay.
+    `/var/lib/sockowl/fleet` is made with `keys::make_dir` (0700, owner
+    and parent checks), the head with `keyfile::write_file` (0600,
+    atomic). Every file is read only if it is a regular file, not a
+    symlink, owned by the effective user (root), not writable by the
+    group or others, in a directory with the same rules; so root never
+    reads a file the relay owns.
+  - Guard entries from the verified head: each hub address, port 7466,
+    TCP, `DIR_OUT`. The local port 7466 only on the hub machine, which
+    `sockowld` knows from the file `hub-noise.key` in
+    `/etc/sockowl/fleet` (it checks only that the name exists and never
+    reads the key). They are set before `READY=1` and after each new
+    head.
+  - `IPAddressAllow`: deviation: through `busctl call ...
+    SetUnitProperties` (the systemd D-Bus API, runtime true), not a D-Bus
+    library, so the root daemon gets no new dependency. One call holds an
+    empty list (reset) and then the hub addresses. It runs on its own
+    thread (the newest list wins), at each start and when the addresses
+    change. No file and no `daemon-reload`. `dist/sockowl-relay.service`
+    (`IPAddressDeny=any`, `After=sockowld.service`) is made in S17.
+  - One file `TimestampStore` per Noise key:
+    `sockowl_transport::FileTimestampStore`. It takes `flock` on
+    `<file>.lock`, reads the file again in `store` and refuses a value
+    that is not greater (another process of the same key sent it); the
+    initiator then sends nothing and starts again. Format v1: magic
+    `sowlts\0\x01`, then sorted entries of key (32 bytes) and TAI64N (12
+    bytes), at most 1 024. Nothing uses it yet: the relay (S17) and the
+    fleet UI will.
+  - Tests: the relay uid cannot send `AddRules` or `SaveRules` (real
+    `SO_PEERCRED` on a socket pair, this process as the relay); the
+    aggregator gets only `ReadVerifiedHead`; a group member cannot send
+    `DeliverManifest`; long lines only for the relay; a manifest with a
+    bad signature or of another fleet is not stored and makes no guard
+    entry; random, truncated and bit-flipped manifests never panic;
+    unsafe files are not read; no pin starts as today (no file, no
+    `busctl`, no guard entry); a restart sets `IPAddressAllow` again;
+    `sockowld` has no listening TCP and no UDP socket (the socket server,
+    a session, the main loop with the fake kernel and the fleet run in a
+    child test process, which then checks `/proc/self/net` against its own
+    socket inodes). Fuzz target `sockowl-fleet/fuzz` (`genesis_file`),
+    not run in CI.
+  - Follow-ups: the keepalive test in the netns harness needs the relay
+    and the hub (S17, S18); the S13 channel already sends keepalives.
+    "A hub move changes the property without a relay restart" cannot
+    happen with a static genesis; the unit test covers "set again when
+    the addresses change"; a live test comes with the manifest chain
+    (phase 1b). To check live as root: that systemd resets the list on
+    the empty array, and that the `sockowld` sandbox can reach the system
+    bus. The reply to `DeliverManifest` carries the request, so up to
+    1 MiB goes back to the relay.
+  Release note: UI, notifier and `sockowld` must all be of protocol 20.
 
 ### S17 – `sockowl-relay`
 
