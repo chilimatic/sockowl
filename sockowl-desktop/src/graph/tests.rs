@@ -5,8 +5,8 @@ use super::*;
 use std::collections::BTreeMap;
 
 use sockowl_proto::local::{
-    Action, AlertConfig, Collector, ConnState, FlowKey, FlowStats, Names, Owner, OwnerSource,
-    ProcDetails, Rules,
+    Action, AlertConfig, Collector, ConnState, FlowKey, FlowStats, HostBlock, Match, Names, Origin,
+    Owner, OwnerSource, ProcDetails, Rule, Rules,
 };
 
 fn flow(n: u32, remote: [u8; 4], rate: f64, comm: &str, exe: &str) -> Flow {
@@ -133,7 +133,10 @@ fn groups_of(procs: usize, remotes: usize) -> Groups {
     for p in 0..procs {
         let r = g.entry(format!("p{p:02}")).or_default();
         for i in 0..remotes {
-            r.insert(format!("10.0.0.{i}"), agg((i + 1) as f64 * 100.0));
+            r.insert(
+                (Kind::Remote, format!("10.0.0.{i}")),
+                agg((i + 1) as f64 * 100.0),
+            );
         }
     }
     g
@@ -348,7 +351,7 @@ fn labels_are_sanitized_and_cut() {
     assert!(d.ends_with("Block acts on: program /usr/bin/e?vil"), "{d}");
     // The request carries the shown() form of the whole exe.
     assert_eq!(
-        t.block(),
+        t.block(&sample().rules),
         Ok(Request::ToggleBlock(BlockTarget::Exe(
             "/usr/bin/e?vil".into()
         )))
@@ -365,19 +368,19 @@ fn block_from_a_node() {
     t.update(&sample(), 1, |_| {});
     let at = |t: &Table, label: &str| t.rows().iter().position(|r| r.text == label).unwrap();
     // Nothing selected: nothing to send.
-    assert_eq!(t.block(), Err("no node selected".into()));
+    assert_eq!(t.block(&sample().rules), Err("no node selected".into()));
     t.select(0);
-    assert!(t.block().is_err(), "this host");
+    assert!(t.block(&sample().rules).is_err(), "this host");
     t.select(at(&t, "firefox"));
     assert_eq!(
-        t.block(),
+        t.block(&sample().rules),
         Ok(Request::ToggleBlock(BlockTarget::Exe(
             "/usr/lib/firefox/firefox".into()
         )))
     );
     t.select(at(&t, "www.example.com"));
     assert_eq!(
-        t.block(),
+        t.block(&sample().rules),
         Ok(Request::BlockHost {
             pattern: "www.example.com".into(),
             comment: "".into()
@@ -385,7 +388,7 @@ fn block_from_a_node() {
     );
     t.select(at(&t, "9.9.9.9"));
     assert_eq!(
-        t.block(),
+        t.block(&sample().rules),
         Ok(Request::ToggleBlock(BlockTarget::Net(
             "9.9.9.9".parse().unwrap(),
             32
@@ -404,7 +407,7 @@ fn block_from_a_node() {
     t.update(&s, 3, |_| {});
     assert_eq!(t.selected(), None);
     assert_eq!(t.detail(), "");
-    assert_eq!(t.block(), Err("no node selected".into()));
+    assert_eq!(t.block(&sample().rules), Err("no node selected".into()));
     // Names off: the remote end is its address.
     t.set_options(Options {
         show_hosts: false,
@@ -413,7 +416,7 @@ fn block_from_a_node() {
     t.update(&s, 4, |_| {});
     t.select(at(&t, "1.1.1.1"));
     assert!(matches!(
-        t.block(),
+        t.block(&sample().rules),
         Ok(Request::ToggleBlock(BlockTarget::Net(..)))
     ));
 }
@@ -428,7 +431,7 @@ fn one_label_with_two_exes_blocks_nothing() {
     t.update(&s, 1, |_| {});
     t.select(1);
     assert_eq!(t.rows()[1].text, "python");
-    assert!(t.block().is_err());
+    assert!(t.block(&sample().rules).is_err());
     assert!(
         t.detail()
             .ends_with("Block: nothing to block for this node")
@@ -462,7 +465,7 @@ fn levels_and_virtual_flows() {
         .unwrap();
     t.select(d);
     assert_eq!(
-        t.block(),
+        t.block(&sample().rules),
         Ok(Request::BlockHost {
             pattern: "*.example.com".into(),
             comment: "".into()
@@ -476,7 +479,7 @@ fn levels_and_virtual_flows() {
     t.update(&s, 1, |_| {});
     assert_eq!(t.rows()[1].text, "host processes");
     t.select(1);
-    assert!(t.block().is_err());
+    assert!(t.block(&sample().rules).is_err());
     assert!(t.detail().starts_with("container "));
     assert_eq!(domain("news.bbc.co.uk."), "bbc.co.uk");
     assert_eq!(domain("localhost"), "localhost");
@@ -566,4 +569,141 @@ fn the_chart_mirrors_download_and_upload() {
     assert_eq!(c.down.matches('M').count(), 1);
     assert_eq!(c.up.matches('M').count(), 0);
     assert_eq!(c.down_label, "↓ 4B/s  peak 4B/s");
+}
+
+fn deny(m: Match) -> Rule {
+    Rule {
+        id: 1,
+        action: Action::Deny,
+        m,
+        comment: "".into(),
+        hits: 0,
+        hits_base: 0,
+        temporary: true,
+        until: None,
+        origin: Origin::Local { user: "j".into() },
+    }
+}
+
+const NO_MATCH: Match = Match {
+    net: None,
+    proto: None,
+    ports: None,
+    exe: None,
+    dir: None,
+};
+
+#[test]
+fn block_says_unblock_when_a_block_exists_and_checks_at_click_time() {
+    let mut s = sample();
+    s.rules.rules = vec![
+        deny(Match {
+            exe: Some("/usr/lib/firefox/firefox".into()),
+            ..NO_MATCH
+        }),
+        // Not exactly the address: a /24 is not the /32 of the node.
+        deny(Match {
+            net: Some(("9.9.9.0".parse().unwrap(), 24)),
+            ..NO_MATCH
+        }),
+    ];
+    s.rules.hosts = vec![HostBlock {
+        id: 3,
+        pattern: "www.example.com".into(),
+        comment: "".into(),
+        addrs: Vec::new(),
+        hits: 0,
+    }];
+    let mut t = Table::default();
+    t.update(&s, 1, |_| {});
+    let at = |t: &Table, label: &str| t.rows().iter().position(|r| r.text == label).unwrap();
+    // A deny rule for exactly the exe: the button lifts it, and says so.
+    t.select(at(&t, "firefox"));
+    assert_eq!(t.block_state(), BlockState::Unblock);
+    assert_eq!(t.block_state().button(), "Unblock");
+    assert!(
+        t.detail().ends_with(
+            "Unblock acts on: program /usr/lib/firefox/firefox (a deny rule for it exists)"
+        ),
+        "{}",
+        t.detail()
+    );
+    assert_eq!(
+        t.block(&s.rules),
+        Ok(Request::ToggleBlock(BlockTarget::Exe(
+            "/usr/lib/firefox/firefox".into()
+        )))
+    );
+    // The rule went before the click: Unblock would add a block; refused.
+    assert!(
+        t.block(&sample().rules)
+            .unwrap_err()
+            .contains("changed since")
+    );
+    // The address: only a /24, so Block blocks.
+    t.select(at(&t, "9.9.9.9"));
+    assert_eq!(t.block_state(), BlockState::Block);
+    assert!(t.detail().ends_with("Block acts on: address 9.9.9.9/32"));
+    assert!(t.block(&s.rules).is_ok());
+    // A /32 rule came before the click: Block would lift it; refused.
+    let mut later = s.rules.clone();
+    later.rules.push(deny(Match {
+        net: Some(("9.9.9.9".parse().unwrap(), 32)),
+        ..NO_MATCH
+    }));
+    assert!(t.block(&later).unwrap_err().contains("changed since"));
+    // A host block exists: BlockHost only adds; nothing to do.
+    t.select(at(&t, "www.example.com"));
+    assert_eq!(t.block_state(), BlockState::HostBlocked);
+    assert_eq!(t.block_state().button(), "Block");
+    assert!(
+        t.detail()
+            .ends_with("Block: hostname www.example.com is already blocked")
+    );
+    assert!(t.block(&s.rules).is_err());
+    // After the next snapshot without the host block it says Block again.
+    t.update(&sample(), 2, |_| {});
+    assert_eq!(t.block_state(), BlockState::Block);
+    assert!(t.block(&sample().rules).is_ok());
+}
+
+#[test]
+fn a_name_shaped_like_an_address_is_not_that_address() {
+    // One flow to 9.9.9.9 without a name, one to 1.1.1.1 whose name (from
+    // DNS or SNI, which a program can choose) is "9.9.9.9". In either
+    // order, each node keeps its own target.
+    for flip in [false, true] {
+        let plain = flow(1, [9, 9, 9, 9], 10.0, "curl", "/usr/bin/curl");
+        let mut named = flow(2, [1, 1, 1, 1], 10.0, "curl", "/usr/bin/curl");
+        named.host = Some("9.9.9.9".into());
+        let flows = if flip {
+            vec![named, plain]
+        } else {
+            vec![plain, named]
+        };
+        let mut t = Table::default();
+        t.update(&snapshot(flows), 1, |_| {});
+        let texts: Vec<&str> = t.rows().iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(texts, ["this host", "curl", "9.9.9.9", "name 9.9.9.9"]);
+        assert_eq!(t.rows()[2].kind, Kind::Remote);
+        assert_eq!(t.rows()[3].kind, Kind::Name);
+        let rules = sample().rules;
+        t.select(2);
+        assert_eq!(
+            t.block(&rules),
+            Ok(Request::ToggleBlock(BlockTarget::Net(
+                "9.9.9.9".parse().unwrap(),
+                32
+            )))
+        );
+        t.select(3);
+        assert_eq!(
+            t.block(&rules),
+            Ok(Request::BlockHost {
+                pattern: "9.9.9.9".into(),
+                comment: "".into()
+            })
+        );
+        assert!(t.detail().starts_with("remote name "), "{}", t.detail());
+    }
 }

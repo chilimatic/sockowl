@@ -391,10 +391,12 @@ impl View {
         let t = self.graph.borrow();
         ui.set_graph_selected(t.selected().map_or(-1, |i| i as i32));
         ui.set_graph_detail(t.detail().into());
-        ui.set_graph_can_block(
-            t.selected_node()
-                .is_some_and(|n| n.target != graph::Target::None),
-        );
+        let b = t.block_state();
+        ui.set_graph_can_block(matches!(
+            b,
+            graph::BlockState::Block | graph::BlockState::Unblock
+        ));
+        ui.set_graph_block_text(b.button().into());
         ui.set_graph_open(t.selected_open());
         ui.set_graph_level(t.options().level.label().into());
         ui.set_graph_hidden(match t.hidden() {
@@ -880,7 +882,7 @@ fn slint_node(r: &graph::NodeRow) -> GraphNode {
         kind: match r.kind {
             graph::Kind::Host => 0,
             graph::Kind::Process => 1,
-            graph::Kind::Remote => 2,
+            graph::Kind::Remote | graph::Kind::Name => 2,
             graph::Kind::More => 3,
         },
         x: r.x,
@@ -920,10 +922,15 @@ fn connect_graph(ui: &MainWindow, shared: &Arc<Shared>, view: &Rc<View>, client:
             v.show_graph_selection(&ui);
         }
     });
-    let (weak, v, c) = (ui.as_weak(), view.clone(), client.clone());
+    let (weak, v, c, s) = (ui.as_weak(), view.clone(), client.clone(), shared.clone());
     ui.on_graph_block(move || {
         let Some(ui) = weak.upgrade() else { return };
-        let req = v.graph.borrow().block();
+        // Checked against the newest snapshot's rules: what the button
+        // said must still be true.
+        let req = match &s.take().snapshot {
+            Some(snap) => v.graph.borrow().block(&snap.rules),
+            None => Err("no snapshot".into()),
+        };
         send(&ui, &c, req);
     });
     let (weak, v, s) = (ui.as_weak(), view.clone(), shared.clone());
@@ -1806,6 +1813,13 @@ mod tests {
             .unwrap()
             .invoke_accessible_default_action();
         refused("About closed");
+        // The chart above the tabs is turned off: every button moves.
+        armed();
+        ElementHandle::find_by_accessible_label(&ui, "Chart")
+            .next()
+            .unwrap()
+            .invoke_accessible_default_action();
+        refused("chart turned off");
         // The window is hidden and shown again between two polls: the
         // click handler sees it.
         armed();
@@ -2219,9 +2233,45 @@ mod tests {
             sent(&client_shared),
             Request::ToggleBlock(BlockTarget::Net("9.9.9.9".parse().unwrap(), 32))
         );
+        // The block exists now: the button says Unblock.
+        assert_eq!(ui.get_graph_block_text(), "Block");
+        {
+            let mut s = shared.take();
+            let snap = s.snapshot.as_mut().unwrap();
+            snap.rules.rules.push(sockowl_proto::local::Rule {
+                id: 1,
+                action: Action::Deny,
+                m: sockowl_proto::local::Match {
+                    net: Some(("9.9.9.9".parse().unwrap(), 32)),
+                    proto: None,
+                    ports: None,
+                    exe: None,
+                    dir: None,
+                },
+                comment: "".into(),
+                hits: 0,
+                hits_base: 0,
+                temporary: true,
+                until: None,
+                origin: sockowl_proto::local::Origin::Local { user: "j".into() },
+            });
+            s.snapshots = 4;
+        }
+        refresh(&ui, &shared, &view);
+        assert_eq!(ui.get_graph_block_text(), "Unblock");
+        assert!(ui.get_graph_can_block());
+        // The rule goes again before the click: nothing is sent.
+        shared.take().snapshot.as_mut().unwrap().rules.rules.clear();
+        ui.invoke_graph_block();
+        assert!(
+            ui.get_reply().contains("changed since"),
+            "{}",
+            ui.get_reply()
+        );
+        none_sent("a block state that changed");
         // Another tab: the node goes, the graph waits.
         ui.set_current_tab(0);
-        set(vec![flow(1, 10.0, &evil)], vec![], 4);
+        set(vec![flow(1, 10.0, &evil)], vec![], 5);
         refresh(&ui, &shared, &view);
         assert_eq!(ui.get_graph_nodes().row_count(), 5);
         // Back on the Graph tab it catches up; the selection is gone, not

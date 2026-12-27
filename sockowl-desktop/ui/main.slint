@@ -277,6 +277,8 @@ export component MainWindow inherits Window {
     // The selected node in full (`display()` form) and what Block acts on.
     in property <string> graph-detail;
     in property <bool> graph-can-block;
+    // "Block" or "Unblock": what the button does to the node's target.
+    in property <string> graph-block-text: "Block";
     // The selected node's process shows all its remote ends.
     in property <bool> graph-open;
     in property <string> graph-level: "process";
@@ -449,8 +451,10 @@ export component MainWindow inherits Window {
             CheckBox {
                 text: "Chart";
                 checked <=> root.show-chart;
+                // The chart above the tabs moves every button under it.
                 toggled => {
                     root.chart-changed();
+                    root.layout-changed();
                 }
             }
 
@@ -1054,7 +1058,7 @@ export component MainWindow inherits Window {
                             padding: 0;
                             // Pointer clicks only; no key sends a request.
                             PointerButton {
-                                text: "Block";
+                                text: root.graph-block-text;
                                 enabled: root.graph-can-block && root.connected;
                                 clicked => {
                                     root.graph-block();

@@ -15,7 +15,11 @@ use std::{
 };
 
 use sockowl_proto::{
-    local::{BlockTarget, Flow, Kind as IfKind, current::Request, current::Snapshot},
+    RawStr,
+    local::{
+        Action, BlockTarget, Flow, Kind as IfKind, Match, Rules, current::Request,
+        current::Snapshot,
+    },
     rawstr,
 };
 
@@ -55,7 +59,11 @@ const ACTION_ASK: u8 = 3;
 pub enum Kind {
     Host,
     Process,
+    /// A remote end by its address.
     Remote,
+    /// A remote end by its hostname or `*.domain`. A name that looks like
+    /// an address is not that address: the two never share a node.
+    Name,
     /// Several remote ends of one process.
     More,
 }
@@ -212,13 +220,17 @@ impl Default for Options {
 
 /// Process label -> remote label -> traffic. Labels hold the `shown()`
 /// form.
-pub type Groups = BTreeMap<String, BTreeMap<String, Agg>>;
+pub type Groups = BTreeMap<String, BTreeMap<RemoteKey, Agg>>;
+
+/// A remote end: [`Kind::Remote`] (address) or [`Kind::Name`], and its
+/// label. The kind keeps a name shaped like an address apart from it.
+pub type RemoteKey = (Kind, String);
 
 /// Block targets of the labels of both rings.
 #[derive(Default)]
 pub struct Targets {
     pub inner: HashMap<String, Target>,
-    pub outer: HashMap<String, Target>,
+    pub outer: HashMap<RemoteKey, Target>,
 }
 
 /// The process label of a flow, as `owner_cols` of the terminal UI.
@@ -280,10 +292,10 @@ pub fn groups(s: &Snapshot, o: &Options) -> (Groups, Targets) {
         let (remote, outer) = match host {
             Some(h) if o.level == Level::Domain => {
                 let d = format!("*.{}", domain(&h));
-                (d.clone(), Target::Host(d))
+                ((Kind::Name, d.clone()), Target::Host(d))
             }
-            Some(h) => (h.clone(), Target::Host(h)),
-            None => (ip.to_string(), Target::Addr(ip)),
+            Some(h) => ((Kind::Name, h.clone()), Target::Host(h)),
+            None => ((Kind::Remote, ip.to_string()), Target::Addr(ip)),
         };
         t.outer.insert(remote.clone(), outer);
         let a = Agg {
@@ -320,8 +332,87 @@ pub struct Node {
     pub y: f64,
     pub traffic: Agg,
     pub target: Target,
+    /// What Block does to `target` with the rules of the snapshot.
+    pub block: BlockState,
     /// The process node of a remote end or of "+n more".
     pub parent: Option<usize>,
+}
+
+/// What the block button does to a node's target, by the rules of the
+/// snapshot. `ToggleBlock` lifts a block that exists (`find_block` in
+/// `sockowl/src/rules.rs`: a deny rule whose match is exactly the
+/// target); `BlockHost` only adds, and the daemon refuses a pattern it
+/// has.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BlockState {
+    /// No target: nothing to do.
+    #[default]
+    None,
+    /// The target is not blocked: the button blocks it.
+    Block,
+    /// A deny rule for exactly the target exists: the button lifts it.
+    Unblock,
+    /// A host block for the pattern exists. The desktop has no request
+    /// that lifts it (the Hosts tab comes in U9): nothing to do.
+    HostBlocked,
+}
+
+impl BlockState {
+    /// The state of `target` under `rules`.
+    pub fn of(target: &Target, rules: &Rules) -> Self {
+        let deny = |m: Match| {
+            rules.rules.iter().any(|r| {
+                r.action == Action::Deny
+                    && r.m.net == m.net
+                    && r.m.proto == m.proto
+                    && r.m.ports == m.ports
+                    && r.m.dir == m.dir
+                    && r.m.exe.as_ref().map(RawStr::shown) == m.exe.as_ref().map(RawStr::shown)
+            })
+        };
+        let none = Match {
+            net: None,
+            proto: None,
+            ports: None,
+            exe: None,
+            dir: None,
+        };
+        let toggle = |blocked: bool| {
+            if blocked {
+                BlockState::Unblock
+            } else {
+                BlockState::Block
+            }
+        };
+        match target {
+            Target::None => BlockState::None,
+            Target::Exe(e) => toggle(deny(Match {
+                exe: Some(e.as_str().into()),
+                ..none
+            })),
+            Target::Addr(ip) => toggle(deny(Match {
+                net: Some((*ip, if ip.is_ipv4() { 32 } else { 128 })),
+                ..none
+            })),
+            Target::Host(h) => {
+                // `host_pattern` of the daemon: no dot at the end, lower case.
+                let p = h.trim().trim_end_matches('.').to_ascii_lowercase();
+                if rules.hosts.iter().any(|b| b.pattern.shown() == p) {
+                    BlockState::HostBlocked
+                } else {
+                    BlockState::Block
+                }
+            }
+        }
+    }
+
+    /// The button's text: fixed, never daemon text.
+    pub fn button(self) -> &'static str {
+        match self {
+            BlockState::Unblock => "Unblock",
+            _ => "Block",
+        }
+    }
 }
 
 /// From a process node to a remote node. `tx` flows outward.
@@ -345,8 +436,8 @@ pub struct Graph {
 /// stays the same. Each process gets a sector of the outer ring for its
 /// remote ends; the open process shows up to MAX_OPEN_REMOTES of them.
 pub fn layout(groups: &Groups, open: Option<&str>) -> Graph {
-    let mut procs: Vec<(&String, &BTreeMap<String, Agg>)> = groups.iter().collect();
-    let total = |r: &BTreeMap<String, Agg>| r.values().map(Agg::rate).sum::<f64>();
+    let mut procs: Vec<(&String, &BTreeMap<RemoteKey, Agg>)> = groups.iter().collect();
+    let total = |r: &BTreeMap<RemoteKey, Agg>| r.values().map(Agg::rate).sum::<f64>();
     procs.sort_by(|a, b| total(b.1).total_cmp(&total(a.1)).then(a.0.cmp(b.0)));
     let hidden = procs.len().saturating_sub(MAX_PROCS);
     procs.truncate(MAX_PROCS);
@@ -369,6 +460,7 @@ pub fn layout(groups: &Groups, open: Option<&str>) -> Graph {
         y: 0.0,
         traffic: host,
         target: Target::None,
+        block: BlockState::None,
         parent: None,
     });
     let n = procs.len().max(1) as f64;
@@ -387,6 +479,7 @@ pub fn layout(groups: &Groups, open: Option<&str>) -> Graph {
             y: PROC_RING * angle.sin(),
             traffic,
             target: Target::None,
+            block: BlockState::None,
             parent: None,
         });
         // The busiest remote ends, then the rest in one node.
@@ -395,18 +488,23 @@ pub fn layout(groups: &Groups, open: Option<&str>) -> Graph {
         } else {
             MAX_REMOTES
         };
-        let mut list: Vec<(&String, &Agg)> = remotes.iter().collect();
-        list.sort_by(|a, b| b.1.rate().total_cmp(&a.1.rate()).then(a.0.cmp(b.0)));
+        let mut list: Vec<(&RemoteKey, &Agg)> = remotes.iter().collect();
+        list.sort_by(|a, b| {
+            b.1.rate()
+                .total_cmp(&a.1.rate())
+                .then(a.0.1.cmp(&b.0.1))
+                .then(a.0.0.cmp(&b.0.0))
+        });
         let mut shown: Vec<(Kind, String, Agg)> = Vec::new();
         let mut rest = Agg::default();
-        for (k, (label, a)) in list.iter().enumerate() {
+        for (k, ((kind, label), a)) in list.iter().enumerate() {
             if k < max || list.len() == max + 1 {
-                shown.push((Kind::Remote, (*label).clone(), **a));
+                shown.push((*kind, label.clone(), **a));
             } else {
                 rest.add(a);
             }
         }
-        shown.sort_by(|a, b| a.1.cmp(&b.1));
+        shown.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
         if rest.conns > 0 {
             shown.push((Kind::More, format!("+{} more", list.len() - max), rest));
         }
@@ -426,6 +524,7 @@ pub fn layout(groups: &Groups, open: Option<&str>) -> Graph {
                 y: REMOTE_RING * a.sin(),
                 traffic,
                 target: Target::None,
+                block: BlockState::None,
                 parent: Some(p),
             });
             g.edges.push(Edge {
@@ -445,9 +544,14 @@ pub fn build(s: &Snapshot, o: &Options, open: Option<&str>) -> Graph {
     for n in &mut g.nodes {
         n.target = match n.kind {
             Kind::Process => targets.inner.get(&n.label).cloned().unwrap_or_default(),
-            Kind::Remote => targets.outer.get(&n.label).cloned().unwrap_or_default(),
+            Kind::Remote | Kind::Name => targets
+                .outer
+                .get(&(n.kind, n.label.clone()))
+                .cloned()
+                .unwrap_or_default(),
             Kind::Host | Kind::More => Target::None,
         };
+        n.block = BlockState::of(&n.target, &s.rules);
     }
     g
 }
@@ -507,7 +611,12 @@ fn rows(g: &Graph) -> Vec<NodeRow> {
             NodeRow {
                 id: node_id(g, i),
                 kind: n.kind,
-                text: label_text(&n.label),
+                // A name shaped like an address says it is a name.
+                text: if n.kind == Kind::Name && n.label.parse::<IpAddr>().is_ok() {
+                    label_text(&format!("name {}", n.label))
+                } else {
+                    label_text(&n.label)
+                },
                 x: x as f32,
                 y: y as f32,
                 left: n.x < -0.05,
@@ -732,7 +841,8 @@ impl Table {
             Kind::Host => "this host",
             Kind::Process if self.options.level == Level::Container => "container",
             Kind::Process => "process",
-            Kind::Remote => "remote end",
+            Kind::Remote => "remote address",
+            Kind::Name => "remote name",
             Kind::More => "remote ends not shown",
         };
         let mut lines = vec![format!(
@@ -743,30 +853,54 @@ impl Table {
             a.verdict.label(),
             rawstr::display(&n.label)
         )];
-        lines.push(match n.target.label() {
-            Some(t) => format!("Block acts on: {t}"),
-            None => "Block: nothing to block for this node".into(),
+        lines.push(match (n.target.label(), n.block) {
+            (Some(t), BlockState::Unblock) => {
+                format!("Unblock acts on: {t} (a deny rule for it exists)")
+            }
+            (Some(t), BlockState::HostBlocked) => {
+                format!("Block: {t} is already blocked")
+            }
+            (Some(t), _) => format!("Block acts on: {t}"),
+            (None, _) => "Block: nothing to block for this node".into(),
         });
         lines.join("\n")
     }
 
     /// The request of the block button for the selected node: built from
     /// its target, never from shown text.
-    pub fn block(&self) -> Result<Request, String> {
-        match self.selected_node().map(|n| &n.target) {
-            Some(Target::Exe(e)) => Ok(Request::ToggleBlock(BlockTarget::Exe(e.as_str().into()))),
-            Some(Target::Host(h)) => Ok(Request::BlockHost {
+    /// What the block button of the selected node does, as shown.
+    pub fn block_state(&self) -> BlockState {
+        self.selected_node().map_or(BlockState::None, |n| n.block)
+    }
+
+    /// The request of the block button for the selected node, built from
+    /// its target, never from shown text. `rules` are those of the
+    /// newest snapshot: if the target's block state changed since the
+    /// window showed the node, nothing is sent, so Block never lifts a
+    /// block and Unblock never adds one.
+    pub fn block(&self, rules: &Rules) -> Result<Request, String> {
+        let Some(n) = self.selected_node() else {
+            return Err("no node selected".into());
+        };
+        if n.block == BlockState::HostBlocked {
+            return Err("this hostname is already blocked: nothing sent".into());
+        }
+        if n.target != Target::None && BlockState::of(&n.target, rules) != n.block {
+            return Err("the block state changed since the window showed it: nothing sent".into());
+        }
+        match &n.target {
+            Target::Exe(e) => Ok(Request::ToggleBlock(BlockTarget::Exe(e.as_str().into()))),
+            Target::Host(h) => Ok(Request::BlockHost {
                 pattern: h.as_str().into(),
                 comment: "".into(),
             }),
-            Some(Target::Addr(ip)) => Ok(Request::ToggleBlock(BlockTarget::Net(
+            Target::Addr(ip) => Ok(Request::ToggleBlock(BlockTarget::Net(
                 *ip,
                 if ip.is_ipv4() { 32 } else { 128 },
             ))),
-            Some(Target::None) => {
+            Target::None => {
                 Err("nothing to block for this node: select a process or a remote end".into())
             }
-            None => Err("no node selected".into()),
         }
     }
 }

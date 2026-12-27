@@ -877,7 +877,14 @@ against `sockowl-demo --ask`.
     address). At most `MAX_NODES` (133) nodes for any snapshot. Rates
     from the wire that are not finite or below 0 count as 0.
   - Diffing: node rows are keyed by (process label, kind, label), "+n
-    more" without its count. A row holds the label and the position, not
+    more" without its count. A remote end is an address node or a
+    name node (kind `Remote` or `Name`), and its block target is keyed by
+    kind and label: a name shaped like an address ("9.9.9.9" from DNS or
+    SNI, which a program can choose) is its own node, shown as "name
+    9.9.9.9", and never takes the address's target. Follow-up for the
+    terminal UI: `groups` in `sockowl/src/graph.rs` keys `Targets::outer`
+    by label only, so there such a name and the address share one node
+    and its target depends on the flow order. A row holds the label and the position, not
     the rates, so a snapshot that changes only rates rewrites no row; the
     edge paths and the detail follow the rates. The selection is kept by
     node id and never moves: a node that goes leaves no selection (the
@@ -891,8 +898,18 @@ against `sockowl-demo --ask`.
     per snapshot from the newest 120 samples (a longer list from the wire
     is cut), and not at all while the "Chart" check box is off.
   - A click on a node only selects it and fills the detail pane. The
-    only request is Block, a `PointerButton`, off while no node with a
-    target is selected; its text holds no daemon text. The detail pane
+    only request is the block button, a `PointerButton`, off while no
+    node with a target is selected; its text is fixed ("Block" or
+    "Unblock"), never daemon text. `ToggleBlock` lifts a deny rule whose
+    match is exactly the target (`find_block` in `sockowl/src/rules.rs`),
+    so the window reads the snapshot's rules: with such a rule (exe
+    compared by its `shown()` form, address as /32 or /128) the button
+    says "Unblock" and the pane "Unblock acts on: …". `BlockHost` only
+    adds (the daemon refuses a pattern it has): with a host block for the
+    pattern the button is off and the pane says "already blocked"; the
+    desktop lifts host blocks in U9. At the click the state is checked
+    again against the newest snapshot's rules; if it changed since the
+    window showed the node, nothing is sent and the reply says so. The detail pane
     puts what the program cannot choose first: "process   ↑ 1.0K/s  ↓
     0B/s   2 connections, allowed:  curl", then "Block acts on: program
     /usr/bin/curl". Labels are `display()` cut to 24 characters with `…`
@@ -900,7 +917,8 @@ against `sockowl-demo --ask`.
   - The throughput chart sits above the tabs, as in the terminal UI:
     mirrored bars, download above the line, upload below, each half
     with its own scale; the newest sample on the right; now and peak as
-    text. The "Chart" check box (the terminal UI's `g`) hides it.
+    text. The "Chart" check box (the terminal UI's `g`) hides it; turning it on
+    or off moves every button below it, so it makes Allow wait again.
   - Not in U4b: the moving dots on the edges (the terminal UI animates
     them between snapshots; the window redraws only per snapshot);
     Enter on a node to filter the Connections tab; keyboard selection of
@@ -917,8 +935,13 @@ against `sockowl-demo --ask`.
     a window test under the testing backend (no graph work while the tab
     is closed, catch-up when it opens, the chart off does no work, a
     node click sends nothing, a pointer click on Block sends the node's
-    block, a node that goes leaves no selection, the level button), and
-    the Graph tab in the accessibility and tab-switch checks of U3.
+    block, "Unblock" when the block exists and nothing sent when the
+    state changed before the click, a node that goes leaves no
+    selection, the level button); unit tests for Block, Unblock, an
+    existing host block and both click-time refusals, and for a name
+    shaped like an address in either flow order; the Graph tab in the
+    accessibility and tab-switch checks of U3, and the Chart check box
+    re-arms Allow.
   - Not verified: how the paths look on a real screen (the testing
     backend does not render).
 
