@@ -155,9 +155,15 @@ This keeps the logic testable without a display.
 - One background thread reads the socket and decodes lines. Requests go
   over a channel to a writer thread. The UI thread never blocks on the
   socket.
-- Lines are capped at `MAX_REPLY_LINE` (U0). A longer line ends the
-  connection with an error, then the reconnect starts. Lists in a
-  message are checked against `limits::MAX_LIST`.
+- Lines are capped at `MAX_REPLY_LINE` (U0). The cap is a memory
+  guard, not a size estimate: the daemon does not bound its snapshot
+  (lists are capped only at `limits::MAX_LIST`, 65,536 entries), so the
+  value comes from that worst case, not from measured snapshots. A
+  longer line is a fatal error, not a reason to reconnect: the daemon
+  would send the same snapshot again and the client would loop. The
+  window shows the error with the line size and a "Retry" button; there
+  is no automatic reconnect after it. Lists in a message are checked
+  against `limits::MAX_LIST`.
 - The reader does not queue one closure per message: the queue of
   `slint::invoke_from_event_loop` has no limit, and a slow UI thread
   would let it grow without end. The reader writes into a shared state,
@@ -187,7 +193,15 @@ This keeps the logic testable without a display.
 
 Every string from the daemon is a `RawStr` (`Error` too). Rules:
 
-- Text only through `RawStr::shown()`, which sanitizes (fixed in U0).
+- Text is shown only through `RawStr::display()` (new in U0): the
+  `shown()` form plus the display rules (U+2028/U+2029 replaced, long
+  runs of combining characters cut, a length cut). `display()` is for
+  the screen only.
+- Requests carry the `shown()` form, never the `display()` form. The
+  daemon checks an `Answer` against `RawStr::from(exe).shown()`
+  (`monitor/asks.rs`), and rules match the `shown()` form of paths and
+  host names. A cut or changed value in a request would make a rule
+  that matches nothing.
 - Plain `Text` elements only: no styled or rich text, no links. Check in
   U1b which Slint elements parse markup, and use none of them.
 - Long text is elided by width, with the full sanitized text in a
@@ -402,23 +416,33 @@ against `sockowl-demo --ask`.
     `sockowl-proto` (`local.rs`); `sockowl::proto` re-exports them.
     `limits::MAX_LOCAL_LINE` already has the value of
     `MAX_REQUEST_LINE` (64 KiB): keep one constant, not two.
-  - Add `limits::MAX_REPLY_LINE`. A snapshot can be several MB
-    (`remote.rs` reads without a limit today), so the value comes from
-    the largest snapshot the demo and a busy machine make, with room.
+  - Add `limits::MAX_REPLY_LINE`, derived from the worst case:
+    `MAX_LIST` rows times the largest row the snapshot can hold. The
+    doc comment shows the sum. `remote.rs` reads without a limit today
+    and stays so in U0.
   - Add `local::current` with aliases `ToDaemon`, `Request`, `ToClient`,
     `Snapshot`, `Hello`, `LogEvent`, `Usage`, and a test that each alias
     is the `Current` of its chain.
   - Move the test `version_follows_the_wire_types` from
     `sockowl/src/proto.rs` to `sockowl-proto`.
-  - Fix `rawstr::sanitize`: U+2028 and U+2029 become `?`; a length cut;
-    a limit on runs of combining characters (general categories Mn and
-    Me). The limits go in the doc comment. This changes what the
-    terminal UI and `sockowl-notify` show, and makes `MULTIHOST.md`
-    ("`text::sanitize`") true.
+  - `rawstr::sanitize` and `RawStr::shown()` do not change: their
+    output is what requests carry and what the daemon matches against.
+    Changing them would change requests without a `VERSION` bump.
+  - Add `RawStr::display()` (and `text::display`) for the screen only:
+    the `shown()` form, then U+2028 and U+2029 become `?`, runs of
+    combining characters (general categories Mn and Me) are cut, and
+    the text is cut to a maximum length with `…`. The limits go in the
+    doc comment.
+  - The terminal UI and `sockowl-notify` use `display()` where they draw
+    text, and keep `shown()` where they build requests. Correct
+    `MULTIHOST.md` ("`text::sanitize`") so it names `display()` for the
+    display rules.
   - `OLD_SOCKET` and `client_socket()` stay in `sockowl`: file-system
     access does not belong in `sockowl-proto`.
-- Tests: the moved version test; new `sanitize` cases for each rule;
-  existing tests pass unchanged.
+- Tests: the moved version test; `display()` cases for each rule;
+  `shown()` output is unchanged for the existing cases; a request built
+  from a long exe path carries the full `shown()` path; existing tests
+  pass unchanged.
 - Out of scope: any Slint code; any wire change (`VERSION` stays 19).
 
 ### U1a – Skeleton, reader, CI (M)
@@ -429,8 +453,9 @@ against `sockowl-demo --ask`.
   the Slint credit; the `desktop` CI job with `cargo deny` and the smoke
   test.
 - Tests: each handshake case and each message rule against a fake
-  daemon; a line over `MAX_REPLY_LINE`; reconnect after the fake daemon
-  closes; smoke test in CI.
+  daemon; a line over `MAX_REPLY_LINE` stops with an error and does not
+  reconnect; reconnect after the fake daemon closes; smoke test in
+  CI.
 - Out of scope: tables, requests.
 
 ### U1b – Connections table (M)
@@ -438,7 +463,8 @@ against `sockowl-demo --ask`.
 - Content: the connections table with filter and sort; model diffing by
   `FlowKey`; the text rules; `ToggleBlock` of address and port.
 - Tests: diffing keeps the selection across snapshots; elided text has
-  a sanitized tooltip; a request carries the raw values.
+  a tooltip in the `display()` form; a request carries the `shown()`
+  form of a long value, not the cut one.
 - Out of scope: the rule menu, host blocks.
 
 ### U2 – Rules (M)
@@ -517,4 +543,5 @@ against `sockowl-demo --ask`.
 - `ksni` threading model and the `watcher_offline` name: check in U6.
 - Whether Slint can tell a pointer click from an AT-SPI action: check in
   U3.
-- The value of `MAX_REPLY_LINE`: set in U0 from measured snapshots.
+- Should `sockowld` bound its snapshot size, so `MAX_REPLY_LINE` can be
+  smaller than the worst case? A daemon change, outside this plan.

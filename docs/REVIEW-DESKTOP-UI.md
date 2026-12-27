@@ -112,7 +112,7 @@ reader with one wake-up; rule per message; tray host loss.
     `sanitize`; all text through `RawStr::shown()`; plain `Text` only
     (no styled text, no links); elide by width with a sanitized
     tooltip; punycode next to non-ASCII host names.
-    Status: fixed in the note: "Text"; `sanitize` fix moved to step U0.
+    Status: fixed in the note: "Text"; display rules in step U0 as `RawStr::display()`, not in `sanitize` (see 26).
 11. **Slint features and run-time libraries** (CR4-2, C5). Default
     features include the Qt backend; femtovg needs libGL/libEGL. Fix:
     U1 fixes the feature list (`default-features = false`, winit
@@ -198,3 +198,18 @@ reader with one wake-up; rule per message; tray host loss.
   is an accepted alternative to `AboutSlint`. Check before U5.
 - `ksni` threading model and the `watcher_offline` name. Check in U6.
 - Whether Slint can tell a pointer click from an AT-SPI action.
+
+## Final code review (round 5, at 0e7524e)
+
+26. **The `sanitize` fix would change requests** (CR5-1). The terminal
+    UI and `sockowl-notify` build requests from `shown()`, and the
+    daemon matches answers and rules against `shown()`. A length cut in
+    `sanitize` would send cut paths without a `VERSION` bump. Status:
+    fixed in the note: `shown()` stays unchanged; U0 adds a display-only
+    `RawStr::display()`; requests carry `shown()`.
+27. **An oversized snapshot loops the reconnect** (CR5-2). The daemon
+    does not bound the snapshot, so a too-small `MAX_REPLY_LINE` gives an
+    endless reconnect. Status: fixed in the note: the value comes from
+    the `MAX_LIST` worst case; a line over it is fatal with a "Retry"
+    button, no automatic reconnect; a daemon-side bound is an open
+    question.
