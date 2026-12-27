@@ -615,12 +615,25 @@ against `sockowl-demo --ask`.
   - `src/rulemenu.rs` (no Slint): the rule menu of a connection,
     `sockowl/src/rulemenu.rs` on wire types: the same lines, the
     addresses from trusted names only, at most 16, the selected address
-    first; no port line for an inbound connection. Allow and Deny send
+    first; no port line for an inbound connection. A connection is
+    inbound by the kernel's direction when the flow has one; only
+    without kernel state does a remote port of 32768 or more to a lower
+    local port count as a client. Follow-up for the terminal UI:
+    `rule_menu` in `sockowl/src/client.rs` ORs the two, so an outbound
+    flow from a low local port to a high remote port (an NTP client on
+    port 123) loses its port line there. Allow and Deny send
     `AddRules` (`Top`, `Local`) with the chosen time; Deny always on
     "all programs to" a name sends `BlockHost`. The menu is built once
     when it opens, as in the terminal UI; the label says "Deny always"
     where the terminal UI says "d always". Exe paths, comments and host
     patterns are built from the `shown()` strings.
+  - Rules match the exe by its `shown()` form (invalid UTF-8 as U+FFFD,
+    control and format characters as `?`), as in the terminal UI: the
+    daemon's flows carry `d.exe.shown()` (`collector.rs`). So a rule for
+    `/tmp/a<U+200B>b` is stored as `/tmp/a?b` and also matches a file
+    really named `/tmp/a?b`. This is the existing design, not new in U2.
+    Follow-up, an owner decision: match the exe by its raw bytes (or an
+    exe id) in a later protocol change.
   - `BlockHost` of a connection (terminal UI `H`): the `shown()` form of
     its hostname, no comment.
   - Every new button is a `PointerButton`; no key sends a request.

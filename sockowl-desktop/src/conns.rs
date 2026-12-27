@@ -311,10 +311,13 @@ fn row(f: &Flow, s: &Snapshot, show_hosts: bool) -> Row {
             ),
             None => String::new(),
         },
-        // Without kernel state, a remote port in the ephemeral range to a
-        // lower local port is a client too, as in the terminal UI.
-        inbound: f.conn.as_ref().is_some_and(|c| c.dir == DIR_IN)
-            || (f.key.remote_port >= EPHEMERAL_PORTS && f.key.local_port < EPHEMERAL_PORTS),
+        // The kernel's direction when it has one. Without kernel state, a
+        // remote port in the ephemeral range to a lower local port is a
+        // client.
+        inbound: match &f.conn {
+            Some(c) => c.dir == DIR_IN,
+            None => f.key.remote_port >= EPHEMERAL_PORTS && f.key.local_port < EPHEMERAL_PORTS,
+        },
     }
 }
 

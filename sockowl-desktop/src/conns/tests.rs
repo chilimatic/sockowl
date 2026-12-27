@@ -396,3 +396,40 @@ fn block_requests_come_from_the_flow_key_not_the_shown_text() {
         Request::ToggleBlock(BlockTarget::Net("1.2.3.4".parse().unwrap(), 32))
     );
 }
+
+#[test]
+fn inbound_from_the_kernel_direction_else_from_the_ports() {
+    let state = |dir| ConnState {
+        generation: 1,
+        dir,
+        action: 1,
+        exe_known: 1,
+        answered: 0,
+        tgid: 0,
+    };
+    let inbound = |f: Flow| {
+        let mut s = sample();
+        s.collector.flows = vec![f];
+        rows(&s, &Options::default())[0].inbound
+    };
+    // Low local port, remote port in the ephemeral range.
+    let k = key(123, [1, 1, 1, 1], 40000, 2);
+    // No kernel state: the ports say a client connected in.
+    assert!(inbound(flow(k.clone(), 1, 1, 0.0, None)));
+    // The kernel says out (an NTP client on port 123): outbound.
+    let mut out = flow(k.clone(), 1, 1, 0.0, None);
+    out.conn = Some(state(1));
+    assert!(!inbound(out));
+    // The kernel says in, whatever the ports.
+    let mut f = flow(key(40000, [1, 1, 1, 1], 443, 2), 1, 1, 0.0, None);
+    f.conn = Some(state(DIR_IN));
+    assert!(inbound(f));
+    // No kernel state, ordinary client ports: outbound.
+    assert!(!inbound(flow(
+        key(40000, [1, 1, 1, 1], 443, 2),
+        1,
+        1,
+        0.0,
+        None
+    )));
+}
