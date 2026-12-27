@@ -7,7 +7,10 @@
 //! `sockowl/src/ui/logs.rs`, and `BlockLogEntry`, `BlockDnsName` and
 //! `log_block` in `sockowl/src/client.rs`. Nothing here knows Slint.
 
-use std::net::{IpAddr, SocketAddr};
+use std::{
+    collections::VecDeque,
+    net::{IpAddr, SocketAddr},
+};
 
 use sockowl_proto::{
     local::{
@@ -19,7 +22,6 @@ use sockowl_proto::{
 
 use crate::{
     conns::{human, punycode},
-    diff::{self, Op},
     state::Ring,
 };
 
@@ -265,7 +267,26 @@ impl LogRow {
         if !bytes.is_empty() {
             lines.push(bytes);
         }
+        lines.push(self.targets());
         lines.join("\n")
+    }
+
+    /// What each block button toggles for this line, from the values its
+    /// request carries ([`block`]).
+    pub fn targets(&self) -> String {
+        let d = |s: &str| rawstr::display(s);
+        let ip = self.remote.to_canonical();
+        let addr = format!("{ip}/{}", if ip.is_ipv4() { 32 } else { 128 });
+        let port = match (self.proto, self.port) {
+            (p @ (6 | 17), port) if port != 0 => format!("{} port {port}", proto_name(p)),
+            _ => "none".into(),
+        };
+        let or_none = |s: &str| if s.is_empty() { "none".into() } else { d(s) };
+        format!(
+            "buttons act on: address {addr}; port {port}; hostname {}; program {}",
+            or_none(&self.host),
+            or_none(&self.exe)
+        )
     }
 }
 
@@ -452,6 +473,7 @@ impl DnsRow {
         if self.blocked {
             lines.push("blocked by a host block or block list".into());
         }
+        lines.push(format!("Block name acts on: {}", d(&self.name)));
         lines.join("\n")
     }
 }
@@ -465,38 +487,69 @@ pub fn block_name(r: &DnsRow) -> Request {
     }
 }
 
-/// The lines the window shows and the selected one, kept by their number
-/// in the ring. See [`crate::conns::Table`]: the same diff, and the
-/// selection never moves to another line.
+/// One change to the window's model of a log table.
+#[derive(Debug, PartialEq)]
+pub enum LogOp<'a, R> {
+    /// Keep the first `n` rows: the older ones left the ring.
+    Truncate(usize),
+    /// Put these rows, newest first, on top.
+    Prepend(&'a [R]),
+    /// Replace every row (a new filter).
+    Reset(&'a [R]),
+}
+
+/// The lines the window shows, newest first, and the selected one, kept
+/// by their number in the ring. The selection never moves to another
+/// line.
+///
+/// An update costs what changed, not the ring's size: a row is built once
+/// per ring entry ([`Line::new`]), new rows go on top in one
+/// [`LogOp::Prepend`], and rows whose entries left the ring go from the
+/// end ([`LogOp::Truncate`]). While the table is frozen (the pointer is
+/// over the list, or a line is selected) nothing goes on top, so no row
+/// moves to another index; the new entries wait and are counted
+/// ([`Table::pending`]). Removal from the end moves no row either.
 #[derive(Debug)]
 pub struct Table<R> {
-    rows: Vec<R>,
+    rows: VecDeque<R>,
     selected: Option<u64>,
-    /// `pushed` and length of the ring at the newest diff.
+    /// Ring entries below this number have been looked at.
+    next: u64,
+    /// `pushed` and length of the ring at the newest update.
     applied: Option<(u64, usize)>,
     /// Lower case.
     filter: String,
     dirty: bool,
+    hover: bool,
+    /// Apply the waiting entries at the next update, frozen or not.
+    show: bool,
+    pending: u64,
+    built: u64,
 }
 
 impl<R> Default for Table<R> {
     fn default() -> Self {
         Table {
-            rows: Vec::new(),
+            rows: VecDeque::new(),
             selected: None,
+            next: 0,
             applied: None,
             filter: String::new(),
             dirty: false,
+            hover: false,
+            show: false,
+            pending: 0,
+            built: 0,
         }
     }
 }
 
 impl<R: Line> Table<R> {
-    pub fn rows(&self) -> &[R] {
+    pub fn rows(&self) -> &VecDeque<R> {
         &self.rows
     }
 
-    /// A new filter takes effect at the next diff.
+    /// A new filter takes effect at the next update.
     pub fn set_filter(&mut self, f: &str) {
         let f = f.to_lowercase();
         if f != self.filter {
@@ -505,7 +558,42 @@ impl<R: Line> Table<R> {
         }
     }
 
-    /// Whether the ring or the filter changed since the newest diff.
+    /// The pointer is over the list (or left it).
+    pub fn set_hover(&mut self, hover: bool) {
+        if hover != self.hover {
+            self.hover = hover;
+            self.applied = None;
+        }
+    }
+
+    /// No row moves: the pointer is over the list or a line is selected.
+    pub fn frozen(&self) -> bool {
+        self.hover || self.selected.is_some()
+    }
+
+    /// The user asks for the waiting lines (a click outside the list):
+    /// the next update puts them on top, also with a line selected. Not
+    /// while the pointer is over the list.
+    pub fn show_pending(&mut self) {
+        if !self.hover && self.pending > 0 {
+            self.show = true;
+            self.applied = None;
+        }
+    }
+
+    /// New entries that wait while the table is frozen (before the
+    /// filter).
+    pub fn pending(&self) -> u64 {
+        self.pending
+    }
+
+    /// Rows built so far ([`Line::new`] calls).
+    pub fn built(&self) -> u64 {
+        self.built
+    }
+
+    /// Whether the ring, the filter or the freeze changed since the newest
+    /// update.
     pub fn stale(&self, ring: &Ring<R::Entry>) -> bool {
         self.dirty || self.applied != Some((ring.pushed, ring.items.len()))
     }
@@ -513,11 +601,13 @@ impl<R: Line> Table<R> {
     pub fn select(&mut self, i: usize) {
         if let Some(r) = self.rows.get(i) {
             self.selected = Some(r.n());
+            self.applied = None;
         }
     }
 
     pub fn unselect(&mut self) {
         self.selected = None;
+        self.applied = None;
     }
 
     pub fn selected(&self) -> Option<usize> {
@@ -530,19 +620,53 @@ impl<R: Line> Table<R> {
         self.selected().map(|i| &self.rows[i])
     }
 
-    /// Diffs the ring's lines, newest first, against the shown ones and
-    /// calls `apply` for each change.
-    pub fn update(&mut self, ring: &Ring<R::Entry>, apply: impl FnMut(Op<R>)) {
-        let new: Vec<R> = ring
-            .numbered()
-            .rev()
-            .map(|(n, e)| R::new(n, e))
-            .filter(|r| r.matches(&self.filter))
-            .collect();
-        let reset = self.dirty;
+    fn build(&mut self, ring: &Ring<R::Entry>, from: u64) -> Vec<R> {
+        let mut new: Vec<R> = ring.since(from).map(|(n, e)| R::new(n, e)).collect();
+        self.built += new.len() as u64;
+        new.retain(|r| r.matches(&self.filter));
+        new.reverse();
+        new
+    }
+
+    /// Brings the shown lines up to the ring and calls `apply` for each
+    /// change.
+    pub fn update(&mut self, ring: &Ring<R::Entry>, mut apply: impl FnMut(LogOp<R>)) {
+        let first = ring.pushed - ring.items.len() as u64;
         self.applied = Some((ring.pushed, ring.items.len()));
-        self.dirty = false;
-        diff::update(&mut self.rows, new, reset, R::n, apply);
+        if std::mem::take(&mut self.dirty) {
+            self.rows = self.build(ring, first).into();
+            self.next = ring.pushed;
+            self.pending = 0;
+            self.show = false;
+            apply(LogOp::Reset(self.rows.make_contiguous()));
+        } else {
+            let before = self.rows.len();
+            while self.rows.back().is_some_and(|r| r.n() < first) {
+                self.rows.pop_back();
+            }
+            if self.rows.len() < before {
+                apply(LogOp::Truncate(self.rows.len()));
+            }
+            // A selected line that left the ring leaves no selection, and
+            // no longer holds the list.
+            if self.selected().is_none() {
+                self.selected = None;
+            }
+            let from = self.next.max(first);
+            if !self.frozen() || std::mem::take(&mut self.show) {
+                let new = self.build(ring, from);
+                self.next = ring.pushed;
+                self.pending = 0;
+                if !new.is_empty() {
+                    apply(LogOp::Prepend(&new));
+                    for r in new.into_iter().rev() {
+                        self.rows.push_front(r);
+                    }
+                }
+            } else {
+                self.pending = ring.pushed - from;
+            }
+        }
         if self.selected().is_none() {
             self.selected = None;
         }

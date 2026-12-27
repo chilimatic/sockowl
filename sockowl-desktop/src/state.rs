@@ -135,6 +135,14 @@ impl<T> Ring<T> {
         self.dropped = 0;
     }
 
+    /// The entries numbered `n` and later, oldest first, with their
+    /// numbers; costs the entries it yields, not the ring's length.
+    pub fn since(&self, n: u64) -> impl Iterator<Item = (u64, &T)> {
+        let first = self.pushed - self.items.len() as u64;
+        let skip = n.saturating_sub(first).min(self.items.len() as u64);
+        (first + skip..).zip(self.items.range(skip as usize..))
+    }
+
     /// The entries, oldest first, each with its number: the count of
     /// entries added before it. The number is the identity of an entry in
     /// a table; two equal entries get two numbers.

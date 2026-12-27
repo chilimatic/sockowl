@@ -783,10 +783,26 @@ against `sockowl-demo --ask`.
     (`Ring::numbered`). A new connection clears the rings before the
     daemon's backlog comes again, so the backlog gets new numbers: the
     lines of the old connection go, none shows twice, and no selection
-    carries over. New lines go on top, so each new batch rewrites the
-    shown slots in place (`diff.rs`, `Set`); more than 64 lines dropped
-    at once replace the rows in one go, and the scroll position may reset
-    then.
+    carries over.
+  - Cost: an update costs what changed, not the 5,000 lines. A row is
+    built once per ring entry (`Ring::since`); new lines go on top of the
+    model (`VecModel::insert` at 0, or one `set_vec` for more than 64);
+    lines that left the ring go from the end. Only the shown view (log or
+    DNS) is updated, and nothing while the Log tab is not open; it catches
+    up when the tab or the view opens.
+  - Held list (also the "pause" of the terminal UI's `p`, for this tab):
+    while the pointer is over the list (`has-hover` of a `TouchArea`
+    around it) or a line is selected, no new line goes on top, so no row
+    moves to another index under the pointer. Lines that leave the ring
+    still go from the end, which moves no row. A button "N new lines,
+    click to show" (a `PointerButton` in a row of fixed height) puts them
+    on top in one go; it does nothing while the pointer is over the list.
+    The selection stays on its line. A selected line that leaves the ring
+    leaves no selection and frees the list.
+  - The block buttons act on the selected line's own values. The detail
+    pane names each target: "buttons act on: address 192.0.2.7/32; port
+    tcp port 443; hostname example.com; program /usr/bin/curl", and in the
+    DNS log "Block name acts on: NAME".
   - The drop count of the shown ring is under the table ("N older lines
     dropped (the window keeps 5000)").
   - Blocking from a line, with the fields of `log_block` and
@@ -814,7 +830,8 @@ against `sockowl-demo --ask`.
     The tab sends no request. `State::usage_updates` counts the changes,
     so the table diffs only after a new `Usage` or a reconnect.
   - Not in U4a: the per-day bar chart under the Usage table (the chart
-    drawing is chosen in U4b); a pause of the log.
+    drawing is chosen in U4b); a pause key (the held list above covers
+    the case that matters, a click on a moving list).
   - Tests: labels, sort and filter against sample entries as the terminal
     UI shows them; `display()` for every cell and detail; selection kept
     across new lines, cleared when its line or name goes; no duplicates
@@ -822,7 +839,11 @@ against `sockowl-demo --ask`.
     block request with the terminal UI's fields, a `BlockHost` round trip
     against the fake daemon; a window test under the testing backend (no
     selection sends nothing, a pointer click sends, an accessibility
-    action does not, the Log and Usage tabs re-arm Allow).
+    action does not, the Log and Usage tabs re-arm Allow); one new line on
+    a full ring builds one row and makes two model changes (one removal
+    from the end, one row on top); a held list keeps every row at its
+    index, the button acts on the selected line, and the waiting lines
+    come in one go.
 
 ### U4b – Graph and throughput chart (M)
 

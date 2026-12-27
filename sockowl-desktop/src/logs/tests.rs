@@ -134,7 +134,8 @@ fn log_rows_are_newest_first_with_the_terminal_ui_labels() {
          name example.com\n\
          pid 42   exe /usr/bin/curl   comm curl\n\
          parent pid 9   exe /usr/bin/bash\n\
-         2.0K↑ 10B↓"
+         2.0K↑ 10B↓\n\
+         buttons act on: address 192.0.2.7/32; port tcp port 443; hostname example.com; program /usr/bin/curl"
     );
 }
 
@@ -190,7 +191,7 @@ fn the_filter_matches_any_column_as_the_terminal_ui() {
         t.set_filter(f);
         assert!(t.stale(&r));
         let mut reset = false;
-        t.update(&r, |op| reset |= matches!(op, Op::Reset(_)));
+        t.update(&r, |op| reset |= matches!(op, LogOp::Reset(_)));
         assert!(reset, "a new filter replaces the rows");
         assert_eq!(t.rows().len(), n, "{f}");
     }
@@ -208,15 +209,24 @@ fn new_lines_keep_the_selection_and_a_line_that_goes_away_clears_it() {
     );
     let mut t: Table<LogRow> = table(&r);
     t.select(1);
+    assert!(t.frozen());
     assert_eq!(t.selected_row().unwrap().port, 1);
-    // A new line goes on top; the selection follows its line.
+    // A new line waits: a selected line holds the list, so no row moves.
     r.extend([event(LogKind::Opened, 3, "", "")]);
     assert!(t.stale(&r));
     t.update(&r, |_| {});
-    assert_eq!(t.selected(), Some(2));
-    assert_eq!(t.selected_row().unwrap().port, 1);
-    // The ring drops the oldest line, the selected one: no selection, and
-    // none of the lines now at its index is picked.
+    assert_eq!(t.rows().iter().map(|l| l.port).collect::<Vec<_>>(), [2, 1]);
+    assert_eq!((t.selected(), t.pending()), (Some(1), 1));
+    // The block buttons still name and act on the selected line.
+    let sel = t.selected_row().unwrap();
+    assert_eq!(sel.port, 1);
+    assert!(sel.targets().contains("tcp port 1;"), "{}", sel.targets());
+    assert_eq!(
+        block(sel, Block::Port),
+        Ok(Request::ToggleBlock(BlockTarget::Port(6, 1)))
+    );
+    // The ring drops the oldest line, the selected one: no selection, the
+    // list is free again and the waiting lines go on top.
     r.extend([event(LogKind::Opened, 4, "", "")]);
     t.update(&r, |_| {});
     assert_eq!(r.dropped, 1);
@@ -226,6 +236,7 @@ fn new_lines_keep_the_selection_and_a_line_that_goes_away_clears_it() {
         t.rows().iter().map(|l| l.port).collect::<Vec<_>>(),
         [4, 3, 2]
     );
+    assert_eq!(t.pending(), 0);
     // Two equal entries are two lines.
     r.extend([event(LogKind::Opened, 4, "", "")]);
     t.update(&r, |_| {});
@@ -233,6 +244,87 @@ fn new_lines_keep_the_selection_and_a_line_that_goes_away_clears_it() {
         t.rows().iter().map(|l| l.port).collect::<Vec<_>>(),
         [4, 4, 3]
     );
+}
+
+#[test]
+fn a_frozen_list_keeps_every_row_at_its_index_until_shown() {
+    let mut r = ring(
+        10,
+        vec![
+            event(LogKind::Opened, 1, "", ""),
+            event(LogKind::Opened, 2, "", ""),
+        ],
+    );
+    let mut t: Table<LogRow> = table(&r);
+    // The pointer is over the list.
+    t.set_hover(true);
+    for p in 3..6 {
+        r.extend([event(LogKind::Opened, p, "", "")]);
+        assert!(t.stale(&r));
+        let mut ops = Vec::new();
+        t.update(&r, |op| ops.push(format!("{op:?}")));
+        assert!(ops.is_empty(), "{ops:?}");
+        assert_eq!(t.rows().iter().map(|l| l.port).collect::<Vec<_>>(), [2, 1]);
+    }
+    assert_eq!(t.pending(), 3);
+    // A click outside the list cannot show them while the pointer is over
+    // it; the pointer leaves, they go on top in one change.
+    t.show_pending();
+    t.update(&r, |_| {});
+    assert_eq!(t.rows().len(), 2);
+    t.set_hover(false);
+    assert!(t.stale(&r));
+    let mut prepends = Vec::new();
+    t.update(&r, |op| {
+        if let LogOp::Prepend(rows) = op {
+            prepends.push(rows.iter().map(|l| l.port).collect::<Vec<_>>());
+        }
+    });
+    assert_eq!(prepends, [vec![5, 4, 3]]);
+    assert_eq!(t.pending(), 0);
+    // With a line selected, the button shows the waiting lines and keeps
+    // the selection on its line.
+    t.select(4);
+    r.extend([event(LogKind::Opened, 6, "", "")]);
+    t.update(&r, |_| {});
+    assert_eq!((t.selected(), t.pending()), (Some(4), 1));
+    t.show_pending();
+    t.update(&r, |_| {});
+    assert_eq!(t.rows()[0].port, 6);
+    assert_eq!(t.selected_row().unwrap().port, 1);
+}
+
+#[test]
+fn one_new_line_on_a_full_ring_builds_one_row() {
+    use crate::state::LOG_ENTRIES;
+    let mut r = ring(
+        LOG_ENTRIES,
+        (0..LOG_ENTRIES)
+            .map(|i| event(LogKind::Opened, i as u16, "", ""))
+            .collect(),
+    );
+    let mut t: Table<LogRow> = table(&r);
+    assert_eq!(
+        (t.built(), t.rows().len()),
+        (LOG_ENTRIES as u64, LOG_ENTRIES)
+    );
+    r.extend([event(LogKind::Opened, 9, "", "")]);
+    let mut ops = Vec::new();
+    t.update(&r, |op| {
+        ops.push(match op {
+            LogOp::Truncate(n) => format!("truncate {n}"),
+            LogOp::Prepend(rows) => format!("prepend {}", rows.len()),
+            LogOp::Reset(rows) => format!("reset {}", rows.len()),
+        })
+    });
+    assert_eq!(t.built(), LOG_ENTRIES as u64 + 1, "one row built");
+    assert_eq!(
+        ops,
+        [format!("truncate {}", LOG_ENTRIES - 1), "prepend 1".into()]
+    );
+    assert_eq!((t.rows().len(), t.rows()[0].port), (LOG_ENTRIES, 9));
+    // Nothing new: nothing built, no change.
+    assert!(!t.stale(&r));
 }
 
 #[test]
@@ -357,7 +449,8 @@ fn dns_rows_have_the_terminal_ui_labels() {
         "2026-12-27 10:05:09 UTC  A from server 127.0.0.53\n\
          name example.com\n\
          pid 7   program /usr/bin/firefox\n\
-         result 93.184.216.34 2606:2800::1"
+         result 93.184.216.34 2606:2800::1\n\
+         Block name acts on: example.com"
     );
     // Without a pid: the file name only.
     let mut e = dns("a.example", "ok", &[], false);

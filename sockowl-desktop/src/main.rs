@@ -669,6 +669,34 @@ fn slint_log(r: &LogRow) -> LogLine {
     }
 }
 
+/// The index of the Log tab in the window's tab bar.
+const LOG_TAB: i32 = 2;
+
+/// Applies one change of a log table to its model. New lines go on top
+/// row by row, and lines that left the ring go from the end, so the rows
+/// in between keep their data; a large batch replaces the rows at once
+/// (the list is not frozen then, see `logs::Table`).
+fn apply_log_op<R, L: Clone + 'static>(m: &VecModel<L>, op: logs::LogOp<R>, line: fn(&R) -> L) {
+    match op {
+        logs::LogOp::Truncate(n) => {
+            for i in (n..m.row_count()).rev() {
+                m.remove(i);
+            }
+        }
+        logs::LogOp::Prepend(rows) if rows.len() > diff::MAX_REMOVALS => {
+            let mut v: Vec<L> = rows.iter().map(line).collect();
+            v.extend(m.iter());
+            m.set_vec(v);
+        }
+        logs::LogOp::Prepend(rows) => {
+            for r in rows.iter().rev() {
+                m.insert(0, line(r));
+            }
+        }
+        logs::LogOp::Reset(rows) => m.set_vec(rows.iter().map(line).collect::<Vec<_>>()),
+    }
+}
+
 fn slint_dns(r: &DnsRow) -> DnsLine {
     let c = r.cells();
     DnsLine {
@@ -730,6 +758,30 @@ fn connect_logs(ui: &MainWindow, shared: &Arc<Shared>, view: &Rc<View>, client: 
             v.log.borrow_mut().unselect();
             v.dns.borrow_mut().unselect();
             v.show_log_selection(&ui);
+            refresh(&ui, &s, &v);
+        }
+    });
+    // The pointer over the list holds it: no new line moves a row under
+    // the pointer.
+    let (weak, v, s) = (ui.as_weak(), view.clone(), shared.clone());
+    ui.on_log_hover(move |hover| {
+        if let Some(ui) = weak.upgrade() {
+            v.log.borrow_mut().set_hover(hover);
+            v.dns.borrow_mut().set_hover(hover);
+            refresh(&ui, &s, &v);
+        }
+    });
+    let (weak, v, s) = (ui.as_weak(), view.clone(), shared.clone());
+    ui.on_show_new_lines(move || {
+        if let Some(ui) = weak.upgrade() {
+            v.log.borrow_mut().show_pending();
+            v.dns.borrow_mut().show_pending();
+            refresh(&ui, &s, &v);
+        }
+    });
+    let (weak, v, s) = (ui.as_weak(), view.clone(), shared.clone());
+    ui.on_tab_changed(move || {
+        if let Some(ui) = weak.upgrade() {
             refresh(&ui, &s, &v);
         }
     });
@@ -857,30 +909,28 @@ fn refresh(ui: &MainWindow, shared: &Arc<Shared>, view: &View) {
     } else {
         Default::default()
     });
-    let (mut log, mut dns_t) = (view.log.borrow_mut(), view.dns.borrow_mut());
-    if log.stale(&s.log) || dns_t.stale(&s.dns) {
-        let m = &view.log_model;
-        log.update(&s.log, |op| match op {
-            diff::Op::Remove(i) => {
-                m.remove(i);
+    // The log costs only while its tab is open; it catches up when the
+    // tab opens. Only the shown view and only a changed ring.
+    if ui.get_current_tab() == LOG_TAB {
+        let pending = if dns {
+            let mut t = view.dns.borrow_mut();
+            if t.stale(&s.dns) {
+                t.update(&s.dns, |op| apply_log_op(&view.dns_model, op, slint_dns));
             }
-            diff::Op::Set(i, r) => m.set_row_data(i, slint_log(r)),
-            diff::Op::Push(r) => m.push(slint_log(r)),
-            diff::Op::Reset(rows) => m.set_vec(rows.iter().map(slint_log).collect::<Vec<_>>()),
-        });
-        let m = &view.dns_model;
-        dns_t.update(&s.dns, |op| match op {
-            diff::Op::Remove(i) => {
-                m.remove(i);
+            t.pending()
+        } else {
+            let mut t = view.log.borrow_mut();
+            if t.stale(&s.log) {
+                t.update(&s.log, |op| apply_log_op(&view.log_model, op, slint_log));
             }
-            diff::Op::Set(i, r) => m.set_row_data(i, slint_dns(r)),
-            diff::Op::Push(r) => m.push(slint_dns(r)),
-            diff::Op::Reset(rows) => m.set_vec(rows.iter().map(slint_dns).collect::<Vec<_>>()),
+            t.pending()
+        };
+        ui.set_log_pending(if pending > 0 {
+            format!("{pending} new lines, click to show").into()
+        } else {
+            Default::default()
         });
-        drop((log, dns_t));
         view.show_log_selection(ui);
-    } else {
-        drop((log, dns_t));
     }
     let mut u = view.usage.borrow_mut();
     if u.stale(s.usage_updates) {
@@ -1734,6 +1784,10 @@ mod tests {
         }
         ui.show().unwrap();
         refresh(&ui, &shared, &view);
+        // The Log tab is not open: no log work.
+        assert_eq!(ui.get_log_lines().row_count(), 0);
+        ui.set_current_tab(LOG_TAB);
+        refresh(&ui, &shared, &view);
         // The log: newest first, the terminal UI's labels, display() form.
         let lines = ui.get_log_lines();
         assert_eq!(lines.row_count(), 2);
@@ -1744,10 +1798,8 @@ mod tests {
         );
         assert!(l0.denied);
         assert_eq!(lines.row_data(1).unwrap().host, "example.com");
-        assert_eq!(
-            ui.get_dns_lines().row_data(0).unwrap().result,
-            "blocked: no address"
-        );
+        // Only the shown view is built.
+        assert_eq!(ui.get_dns_lines().row_count(), 0);
         // Nothing selected: the buttons send nothing.
         assert_eq!(
             (ui.get_log_selected(), ui.get_log_detail()),
@@ -1775,13 +1827,32 @@ mod tests {
             sent(&client_shared),
             Request::ToggleBlock(BlockTarget::Port(6, 443))
         );
-        // A new line goes on top: the selection follows its line.
+        // The detail names what each button toggles.
+        assert!(
+            ui.get_log_detail().contains(
+                "buttons act on: address 192.0.2.7/32; port tcp port 443; \
+                 hostname example.com; program /usr/bin/curl"
+            ),
+            "{}",
+            ui.get_log_detail()
+        );
+        // A new line waits while a line is selected: no row changes at
+        // any index, and the button still acts on the selected line.
+        let rows = |ui: &MainWindow| -> Vec<LogLine> { ui.get_log_lines().iter().collect() };
+        let before = rows(&ui);
         shared
             .take()
             .log
             .extend([event(LogKind::Closed, 22, "", "")]);
         refresh(&ui, &shared, &view);
-        assert_eq!(ui.get_log_selected(), 2);
+        assert_eq!(rows(&ui), before);
+        assert_eq!(ui.get_log_selected(), 1);
+        assert_eq!(ui.get_log_pending(), "1 new lines, click to show");
+        ui.invoke_log_block(1);
+        assert_eq!(
+            sent(&client_shared),
+            Request::ToggleBlock(BlockTarget::Port(6, 443))
+        );
         // The ring drops the selected line: no selection, buttons off,
         // nothing sent; the drop count shows.
         shared
@@ -1800,6 +1871,31 @@ mod tests {
         ui.invoke_log_block(0);
         assert_eq!(ui.get_reply(), "no log line selected");
         none_sent("a line that went away");
+        // The pointer over the list holds it too; the button cannot show
+        // the new lines while it is there. When it leaves, they come in
+        // one go.
+        assert_eq!(ui.get_log_pending(), "");
+        ui.invoke_log_hover(true);
+        let before = rows(&ui);
+        shared.take().log.extend([
+            event(LogKind::Opened, 1, "", ""),
+            event(LogKind::Opened, 2, "", ""),
+        ]);
+        refresh(&ui, &shared, &view);
+        assert_eq!(ui.get_log_pending(), "2 new lines, click to show");
+        ui.invoke_show_new_lines();
+        // The ring (3 lines here) dropped its two oldest: they go from the
+        // end; every row left keeps its index.
+        assert_eq!(rows(&ui), before[..1]);
+        ui.invoke_log_hover(false);
+        assert_eq!(ui.get_log_pending(), "");
+        assert_eq!(
+            rows(&ui)
+                .iter()
+                .map(|l| l.remote.to_string())
+                .collect::<Vec<_>>(),
+            ["192.0.2.7:2", "192.0.2.7:1", "192.0.2.7:8080"]
+        );
         // The DNS log: switching clears the selection of both views.
         ui.invoke_select_log(0);
         ui.set_show_dns(true);
@@ -1811,8 +1907,16 @@ mod tests {
         ui.invoke_block_dns_name();
         assert_eq!(ui.get_reply(), "no DNS entry selected");
         none_sent("DNS log, nothing selected");
+        assert_eq!(
+            ui.get_dns_lines().row_data(0).unwrap().result,
+            "blocked: no address"
+        );
         ui.invoke_select_dns(0);
         assert!(ui.get_log_detail().contains("name ads.example"));
+        assert!(
+            ui.get_log_detail()
+                .ends_with("Block name acts on: ads.example")
+        );
         // Only a pointer click on the button sends; the Log tab is open.
         ElementHandle::find_by_accessible_label(&ui, "Log")
             .find(|e| e.accessible_role() == Some(i_slint_backend_testing::AccessibleRole::Tab))
@@ -1836,6 +1940,9 @@ mod tests {
         ui.set_log_filter("nothing".into());
         ui.invoke_log_options_changed();
         assert_eq!(ui.get_dns_lines().row_count(), 0);
+        // The hidden view catches up when it shows.
+        ui.set_show_dns(false);
+        ui.invoke_log_view_changed();
         assert_eq!(ui.get_log_lines().row_count(), 0);
         // Usage: today's download first, the terminal UI's titles.
         let u = ui.get_usage_lines();
