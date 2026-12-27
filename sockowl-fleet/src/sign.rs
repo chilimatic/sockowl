@@ -60,11 +60,15 @@ pub enum Context {
     Expected,
     /// Acceptance of a new model or reference model.
     Model,
+    /// The genesis manifest: the first version, signed by the first
+    /// controller. Its `fleet` is [`Hash::ZERO`], because the fleet is its
+    /// hash; every other context needs a fleet that is not zero.
+    Genesis,
 }
 
 impl Context {
     /// Every context, in the order of the design table.
-    pub const ALL: [Context; 14] = [
+    pub const ALL: [Context; 15] = [
         Context::Manifest,
         Context::Remove,
         Context::Alive,
@@ -79,6 +83,7 @@ impl Context {
         Context::Ack,
         Context::Expected,
         Context::Model,
+        Context::Genesis,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -97,6 +102,7 @@ impl Context {
             Context::Ack => "sockowl/ack/v1",
             Context::Expected => "sockowl/expected/v1",
             Context::Model => "sockowl/model/v1",
+            Context::Genesis => "sockowl/genesis/v1",
         }
     }
 
@@ -131,6 +137,12 @@ pub enum KeyKind {
     Recovery,
     /// The data key (X25519, HPKE). It never signs.
     Data,
+    /// A Noise static key (X25519) of a host relay, a hub, an aggregator
+    /// or a user. It never signs.
+    Noise,
+    /// The hub disk key: the root of the subkeys of the hub store. It
+    /// never signs.
+    Disk,
 }
 
 impl KeyKind {
@@ -143,9 +155,9 @@ impl KeyKind {
         match self {
             KeyKind::Host => &[Approval, Join, Ledger, Conflict, Baseline, State, Ack],
             KeyKind::Request => &[Join, Write, Beacon],
-            KeyKind::Controller => &[Manifest, Remove, Alive, Write, Expected, Model],
+            KeyKind::Controller => &[Manifest, Remove, Alive, Write, Expected, Model, Genesis],
             KeyKind::Recovery => &[Manifest],
-            KeyKind::Data => &[],
+            KeyKind::Data | KeyKind::Noise | KeyKind::Disk => &[],
         }
     }
 
@@ -161,6 +173,8 @@ impl KeyKind {
             KeyKind::Controller => 3,
             KeyKind::Recovery => 4,
             KeyKind::Data => 5,
+            KeyKind::Noise => 6,
+            KeyKind::Disk => 7,
         }
     }
 }
@@ -180,6 +194,8 @@ pub enum SignError {
     MissingSignature,
     /// Not deterministic CBOR, or no `ctx` and `fleet` keys.
     Cbor(CborError),
+    /// A public key that is not a valid point, or one of small order.
+    WeakKey,
 }
 
 impl fmt::Display for SignError {
@@ -191,6 +207,7 @@ impl fmt::Display for SignError {
             SignError::BadSignature => f.write_str("bad signature"),
             SignError::MissingSignature => f.write_str("no signature"),
             SignError::Cbor(e) => write!(f, "signed structure: {e}"),
+            SignError::WeakKey => f.write_str("invalid or weak public key"),
         }
     }
 }
@@ -211,10 +228,10 @@ pub struct SecretKey {
 }
 
 impl SecretKey {
-    /// The key of `kind` with the 32-byte seed `secret`. The data key is
-    /// not a signing key and is refused.
+    /// The key of `kind` with the 32-byte seed `secret`. A kind that
+    /// signs nothing (data, Noise, disk) is refused.
     pub fn new(kind: KeyKind, secret: &Secret) -> Result<SecretKey, SignError> {
-        if kind == KeyKind::Data {
+        if kind.contexts().is_empty() {
             return Err(SignError::WrongKeyType);
         }
         Ok(SecretKey {
@@ -262,11 +279,17 @@ pub struct PublicKey {
 }
 
 impl PublicKey {
+    /// The key of `kind` from its 32 bytes. A kind that signs nothing is
+    /// refused, and so is a point that is not valid or of small order: no
+    /// signature checks against it with `verify_strict` anyway.
     pub fn from_bytes(kind: KeyKind, bytes: &[u8; 32]) -> Result<PublicKey, SignError> {
-        if kind == KeyKind::Data {
+        if kind.contexts().is_empty() {
             return Err(SignError::WrongKeyType);
         }
-        let key = VerifyingKey::from_bytes(bytes).map_err(|_| SignError::BadSignature)?;
+        let key = VerifyingKey::from_bytes(bytes).map_err(|_| SignError::WeakKey)?;
+        if key.is_weak() {
+            return Err(SignError::WeakKey);
+        }
         Ok(PublicKey { kind, key })
     }
 
@@ -278,7 +301,7 @@ impl PublicKey {
         self.key.to_bytes()
     }
 
-    fn hex(&self) -> String {
+    pub(crate) fn hex(&self) -> String {
         cbor::hex(&self.to_bytes())
     }
 
@@ -303,10 +326,15 @@ struct Header {
     fleet: Hash,
 }
 
-/// Reads `ctx` and `fleet` of a signed structure.
+/// Reads `ctx` and `fleet` of a signed structure. The fleet is zero for
+/// the genesis and only for the genesis, so no other structure can pass
+/// as a genesis and a genesis never passes as anything else.
 fn header(raw: &[u8]) -> Result<(Context, Hash), SignError> {
     let h: Header = cbor::from_slice(raw)?;
     let ctx = Context::parse(&h.ctx).ok_or(SignError::WrongContext)?;
+    if (ctx == Context::Genesis) != (h.fleet == Hash::ZERO) {
+        return Err(SignError::WrongFleet);
+    }
     Ok((ctx, h.fleet))
 }
 
@@ -416,7 +444,7 @@ pub fn verify_event(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use sockowl_proto::StreamId;
     use std::io::Write;
@@ -444,6 +472,8 @@ mod tests {
             KeyKind::Controller => 0x33,
             KeyKind::Recovery => 0x44,
             KeyKind::Data => 0x55,
+            KeyKind::Noise => 0x66,
+            KeyKind::Disk => 0x77,
         };
         SecretKey::new(kind, &Secret::from_bytes([seed; 32])).unwrap()
     }
@@ -460,10 +490,19 @@ mod tests {
         key(SIGNERS.into_iter().find(|k| k.may_sign(ctx)).unwrap())
     }
 
+    /// The fleet of a context: zero for the genesis only.
+    fn fleet_of(ctx: Context) -> Hash {
+        if ctx == Context::Genesis {
+            Hash::ZERO
+        } else {
+            fleet()
+        }
+    }
+
     fn sample(ctx: Context) -> Sample {
         Sample {
             ctx,
-            fleet: fleet(),
+            fleet: fleet_of(ctx),
             id: u64::MAX,
             note: "/usr/bin/curl".into(),
         }
@@ -472,7 +511,7 @@ mod tests {
     /// Compares `now` with a known-answer file under `testdata/`, like
     /// `fixed_file` in `sockowl-proto`: `UPDATE_GOLDEN=1` (without `CI`)
     /// creates a missing file, and never replaces one.
-    fn fixed_file(rel: &str, now: &[u8]) {
+    pub(crate) fn fixed_file(rel: &str, now: &[u8]) {
         let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("testdata")
             .join(rel);
@@ -521,6 +560,7 @@ mod tests {
                 "sockowl/ack/v1",
                 "sockowl/expected/v1",
                 "sockowl/model/v1",
+                "sockowl/genesis/v1",
             ]
         );
         for c in Context::ALL {
@@ -528,7 +568,30 @@ mod tests {
             assert!(SIGNERS.iter().any(|k| k.may_sign(c)), "{c:?} has no signer");
         }
         assert_eq!(Context::parse("sockowl/manifest/v2"), None);
-        assert!(KeyKind::Data.contexts().is_empty());
+        for k in [KeyKind::Data, KeyKind::Noise, KeyKind::Disk] {
+            assert!(k.contexts().is_empty());
+            assert_eq!(
+                SecretKey::new(k, &Secret::from_bytes([1; 32])).unwrap_err(),
+                SignError::WrongKeyType
+            );
+        }
+    }
+
+    #[test]
+    fn weak_public_keys_are_refused() {
+        // The identity point and a point of order 8 (both small order).
+        let mut identity = [0u8; 32];
+        identity[0] = 1;
+        let mut order8 = [0u8; 32];
+        order8[31] = 0x80;
+        for weak in [identity, order8] {
+            assert_eq!(
+                PublicKey::from_bytes(KeyKind::Host, &weak).unwrap_err(),
+                SignError::WeakKey
+            );
+        }
+        let good = key(KeyKind::Host).public().to_bytes();
+        PublicKey::from_bytes(KeyKind::Host, &good).unwrap();
     }
 
     #[test]
@@ -541,13 +604,46 @@ mod tests {
             let back: Signed<Sample> = verify(
                 &key.public(),
                 ctx,
-                &fleet(),
+                &fleet_of(ctx),
                 signed.raw().to_vec(),
                 signed.sig(),
             )
             .unwrap();
             assert_eq!(back.value(), &sample(ctx));
         }
+    }
+
+    #[test]
+    fn zero_fleet_is_for_the_genesis_only() {
+        let key = key(KeyKind::Controller);
+        // A manifest change with a zero fleet is never signed or accepted.
+        let mut change = sample(Context::Manifest);
+        change.fleet = Hash::ZERO;
+        assert_eq!(
+            sign(&key, change.clone()).unwrap_err(),
+            SignError::WrongFleet
+        );
+        let s = sign(&key, sample(Context::Genesis)).unwrap();
+        let raw = cbor::to_vec(&change).unwrap();
+        assert_eq!(
+            verify::<Sample>(&key.public(), Context::Manifest, &Hash::ZERO, raw, s.sig())
+                .unwrap_err(),
+            SignError::WrongFleet
+        );
+        // A genesis with a fleet is refused as well.
+        let mut g = sample(Context::Genesis);
+        g.fleet = fleet();
+        assert_eq!(sign(&key, g).unwrap_err(), SignError::WrongFleet);
+        // Only a controller signs a genesis; the recovery key does not.
+        assert!(!KeyKind::Recovery.may_sign(Context::Genesis));
+        verify::<Sample>(
+            &key.public(),
+            Context::Genesis,
+            &Hash::ZERO,
+            s.raw().to_vec(),
+            s.sig(),
+        )
+        .unwrap();
     }
 
     #[test]

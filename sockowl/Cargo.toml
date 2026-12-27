@@ -8,6 +8,7 @@ rust-version.workspace = true
 [dependencies]
 sockowl-common = { path = "../sockowl-common", features = ["user"] }
 sockowl-proto = { path = "../sockowl-proto" }
+sockowl-fleet = { path = "../sockowl-fleet", optional = true }
 aya = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
@@ -49,3 +50,6 @@ required-features = ["demo"]
 [features]
 # sockowl-demo: a stand-in daemon with made-up data, for screenshots.
 demo = []
+# `sockowl fleet ...`: fleet keys and the genesis manifest. Off by
+# default until step S28 of docs/MULTIHOST-IMPLEMENTATION.md.
+fleet = ["dep:sockowl-fleet"]

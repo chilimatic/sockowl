@@ -21,7 +21,13 @@
 //!
 //! Writing is atomic: a new temporary file `.<name>.<16 hex>.tmp` with
 //! mode 0600 in the same directory, fsync, rename, fsync of the
-//! directory. A crash before the rename can leave a temporary file with
+//! directory. The `_new` writers ([`write_plain_new`],
+//! [`write_locked_new`]) never replace a file: they put the temporary
+//! file in place with a hard link, which fails if the name exists (also
+//! as a symlink), and then remove the temporary name.
+//!
+//! A passphrase file needs a passphrase of at least
+//! [`MIN_PASSPHRASE`] bytes. A crash before the rename can leave a temporary file with
 //! the secret, so every write first removes the stale temporary files of
 //! the same key name: only names of exactly that pattern, and only
 //! regular files owned by the effective user.
@@ -105,6 +111,10 @@ pub enum KeyFileError {
     /// is gone, but the fsync of the directory failed: the rename may be
     /// lost on a crash.
     ReplacedNotSynced(io::Error),
+    /// The file exists, and this write never replaces a file.
+    Exists,
+    /// The passphrase is shorter than [`MIN_PASSPHRASE`] bytes.
+    ShortPassphrase,
 }
 
 impl fmt::Display for KeyFileError {
@@ -139,6 +149,10 @@ impl fmt::Display for KeyFileError {
             KeyFileError::ReplacedNotSynced(e) => {
                 write!(f, "key file replaced, but the directory sync failed: {e}")
             }
+            KeyFileError::Exists => f.write_str("file exists, refusing to replace it"),
+            KeyFileError::ShortPassphrase => {
+                write!(f, "passphrase too short: at least {MIN_PASSPHRASE} bytes")
+            }
         }
     }
 }
@@ -169,12 +183,15 @@ pub const DEFAULT_COST: Cost = Cost {
 // The default never drops below 64 MiB and 3 iterations.
 const _: () = assert!(DEFAULT_COST.m_kib >= 64 * 1024 && DEFAULT_COST.t >= 3);
 
+/// The shortest passphrase a new passphrase file accepts, in bytes.
+pub const MIN_PASSPHRASE: usize = 12;
+
 /// The lowest cost a file may have: 64 MiB and 3 iterations.
 #[cfg(not(test))]
 const MIN_COST: Cost = DEFAULT_COST;
 /// Unit tests only: a low cost, so that tests run fast.
 #[cfg(test)]
-const MIN_COST: Cost = Cost {
+pub(crate) const MIN_COST: Cost = Cost {
     m_kib: 8,
     t: 1,
     p: 1,
@@ -204,8 +221,30 @@ fn needs_passphrase(kind: KeyKind) -> bool {
     )
 }
 
+/// Whether a write may replace an existing file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Replace {
+    Yes,
+    No,
+}
+
 /// Writes a plain key file (mode 0600).
 pub fn write_plain(path: &Path, kind: KeyKind, secret: &Secret) -> Result<(), KeyFileError> {
+    write_plain_with(path, kind, secret, Replace::Yes)
+}
+
+/// Writes a new plain key file (mode 0600). Refuses with
+/// [`KeyFileError::Exists`] if `path` exists.
+pub fn write_plain_new(path: &Path, kind: KeyKind, secret: &Secret) -> Result<(), KeyFileError> {
+    write_plain_with(path, kind, secret, Replace::No)
+}
+
+fn write_plain_with(
+    path: &Path,
+    kind: KeyKind,
+    secret: &Secret,
+    replace: Replace,
+) -> Result<(), KeyFileError> {
     if needs_passphrase(kind) {
         return Err(KeyFileError::NeedsPassphrase);
     }
@@ -214,7 +253,7 @@ pub fn write_plain(path: &Path, kind: KeyKind, secret: &Secret) -> Result<(), Ke
     out.push(FORMAT_VERSION);
     out.push(kind.code());
     out.extend_from_slice(secret.expose());
-    write_atomic(path, &out)
+    write_file(path, &out, 0o600, replace)
 }
 
 /// Reads a plain key file of `kind`.
@@ -230,22 +269,38 @@ pub fn read_plain(path: &Path, kind: KeyKind) -> Result<Secret, KeyFileError> {
 }
 
 /// Writes a passphrase key file (mode 0600) with [`DEFAULT_COST`].
+/// Refuses a passphrase shorter than [`MIN_PASSPHRASE`].
 pub fn write_locked(
     path: &Path,
     kind: KeyKind,
     secret: &Secret,
     passphrase: &[u8],
 ) -> Result<(), KeyFileError> {
-    write_locked_with(path, kind, secret, passphrase, DEFAULT_COST)
+    write_locked_with(path, kind, secret, passphrase, DEFAULT_COST, Replace::Yes)
 }
 
-fn write_locked_with(
+/// [`write_locked`] for a new file: refuses with [`KeyFileError::Exists`]
+/// if `path` exists.
+pub fn write_locked_new(
+    path: &Path,
+    kind: KeyKind,
+    secret: &Secret,
+    passphrase: &[u8],
+) -> Result<(), KeyFileError> {
+    write_locked_with(path, kind, secret, passphrase, DEFAULT_COST, Replace::No)
+}
+
+pub(crate) fn write_locked_with(
     path: &Path,
     kind: KeyKind,
     secret: &Secret,
     passphrase: &[u8],
     cost: Cost,
+    replace: Replace,
 ) -> Result<(), KeyFileError> {
+    if passphrase.len() < MIN_PASSPHRASE {
+        return Err(KeyFileError::ShortPassphrase);
+    }
     check_cost(cost)?;
     let mut salt = [0u8; 16];
     let mut nonce = [0u8; 24];
@@ -269,7 +324,7 @@ fn write_locked_with(
         .map_err(|_| KeyFileError::Format)?;
     out.extend_from_slice(&buf[..]);
     out.extend_from_slice(&tag);
-    write_atomic(path, &out)
+    write_file(path, &out, 0o600, replace)
 }
 
 /// Reads a passphrase key file of `kind`.
@@ -404,15 +459,46 @@ fn parent(path: &Path) -> &Path {
 }
 
 /// Writes `data` to `path` atomically with mode 0600.
+#[cfg(test)]
 fn write_atomic(path: &Path, data: &[u8]) -> Result<(), KeyFileError> {
-    write_atomic_with(path, data, |dir| File::open(dir)?.sync_all())
+    write_file(path, data, 0o600, Replace::Yes)
 }
 
-/// [`write_atomic`] with the directory fsync as a parameter, so a test
+/// Writes `data` to `path` atomically with `mode` (before the umask). With
+/// [`Replace::No`] an existing `path` is never replaced.
+pub(crate) fn write_file(
+    path: &Path,
+    data: &[u8],
+    mode: u32,
+    replace: Replace,
+) -> Result<(), KeyFileError> {
+    write_atomic_with(path, data, mode, replace, |dir| {
+        #[cfg(test)]
+        if FAIL_DIR_SYNC.with(|f| {
+            let n = f.get();
+            f.set(n.saturating_sub(1));
+            n == 1
+        }) {
+            return Err(io::Error::other("injected directory sync failure"));
+        }
+        File::open(dir)?.sync_all()
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests only: when set to n > 0, the n-th directory fsync of
+    /// [`write_file`] on this thread from now fails.
+    pub(crate) static FAIL_DIR_SYNC: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// [`write_file`] with the directory fsync as a parameter, so a test
 /// can make it fail.
 fn write_atomic_with(
     path: &Path,
     data: &[u8],
+    mode: u32,
+    replace: Replace,
     sync_dir: impl FnOnce(&Path) -> io::Result<()>,
 ) -> Result<(), KeyFileError> {
     let name = path.file_name().ok_or(KeyFileError::NotAFile)?;
@@ -428,16 +514,28 @@ fn write_atomic_with(
     let mut f = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(0o600)
+        .mode(mode)
         .custom_flags(libc::O_NOFOLLOW)
         .open(&tmp)?;
     let done = (|| {
         f.write_all(data)?;
         f.sync_all()?;
-        fs::rename(&tmp, path)
+        match replace {
+            Replace::Yes => fs::rename(&tmp, path),
+            // link(2) fails with EEXIST if `path` exists, also as a
+            // dangling symlink, so a racing writer is never replaced.
+            Replace::No => {
+                let linked = fs::hard_link(&tmp, path);
+                let _ = fs::remove_file(&tmp);
+                linked
+            }
+        }
     })();
     if let Err(e) = done {
         let _ = fs::remove_file(&tmp);
+        if e.kind() == io::ErrorKind::AlreadyExists {
+            return Err(KeyFileError::Exists);
+        }
         return Err(e.into());
     }
     sync_dir(dir).map_err(KeyFileError::ReplacedNotSynced)
@@ -489,6 +587,7 @@ mod tests {
     use std::path::PathBuf;
 
     const TEST_COST: Cost = MIN_COST;
+    const PASS: &[u8] = b"twelve bytes ok";
 
     /// A fresh directory with mode 0700, removed on drop.
     struct TempDir(PathBuf);
@@ -646,6 +745,7 @@ mod tests {
             &secret(),
             b"correct horse",
             TEST_COST,
+            Replace::Yes,
         )
         .unwrap();
         assert_eq!(mode(&p), 0o600);
@@ -664,9 +764,17 @@ mod tests {
     fn wrong_passphrase_fails() {
         let d = TempDir::new("wrongpass");
         let p = d.0.join("recovery.key");
-        write_locked_with(&p, KeyKind::Recovery, &secret(), b"right", TEST_COST).unwrap();
+        write_locked_with(
+            &p,
+            KeyKind::Recovery,
+            &secret(),
+            PASS,
+            TEST_COST,
+            Replace::Yes,
+        )
+        .unwrap();
         assert!(matches!(
-            read_locked(&p, KeyKind::Recovery, b"wrong"),
+            read_locked(&p, KeyKind::Recovery, b"wrong passphrase"),
             Err(KeyFileError::BadPassphrase)
         ));
     }
@@ -675,14 +783,14 @@ mod tests {
     fn changed_header_fails() {
         let d = TempDir::new("aad");
         let p = d.0.join("data.key");
-        write_locked_with(&p, KeyKind::Data, &secret(), b"pw", TEST_COST).unwrap();
+        write_locked_with(&p, KeyKind::Data, &secret(), PASS, TEST_COST, Replace::Yes).unwrap();
         let good = fs::read(&p).unwrap();
         // One more iteration: a valid cost, but the tag covers the head.
         let mut t = good.clone();
         t[17] += 1;
         write_atomic(&p, &t).unwrap();
         assert!(matches!(
-            read_locked(&p, KeyKind::Data, b"pw"),
+            read_locked(&p, KeyKind::Data, PASS),
             Err(KeyFileError::BadPassphrase)
         ));
         // A flipped salt byte.
@@ -690,7 +798,7 @@ mod tests {
         s[30] ^= 1;
         write_atomic(&p, &s).unwrap();
         assert!(matches!(
-            read_locked(&p, KeyKind::Data, b"pw"),
+            read_locked(&p, KeyKind::Data, PASS),
             Err(KeyFileError::BadPassphrase)
         ));
     }
@@ -712,12 +820,20 @@ mod tests {
         // runs.
         let d = TempDir::new("cost");
         let p = d.0.join("controller.key");
-        write_locked_with(&p, KeyKind::Controller, &secret(), b"pw", TEST_COST).unwrap();
+        write_locked_with(
+            &p,
+            KeyKind::Controller,
+            &secret(),
+            PASS,
+            TEST_COST,
+            Replace::Yes,
+        )
+        .unwrap();
         let mut f = fs::read(&p).unwrap();
         f[10..14].copy_from_slice(&u32::MAX.to_be_bytes());
         write_atomic(&p, &f).unwrap();
         assert!(matches!(
-            read_locked(&p, KeyKind::Controller, b"pw"),
+            read_locked(&p, KeyKind::Controller, PASS),
             Err(KeyFileError::BadCost)
         ));
     }
@@ -751,7 +867,9 @@ mod tests {
         let d = TempDir::new("sync");
         let p = d.0.join("host.key");
         write_plain(&p, KeyKind::Host, &secret()).unwrap();
-        let got = write_atomic_with(&p, b"new", |_| Err(io::Error::other("injected")));
+        let got = write_atomic_with(&p, b"new", 0o600, Replace::Yes, |_| {
+            Err(io::Error::other("injected"))
+        });
         assert!(matches!(got, Err(KeyFileError::ReplacedNotSynced(_))));
         assert_eq!(fs::read(&p).unwrap(), b"new");
         assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1);
@@ -784,6 +902,63 @@ mod tests {
         assert!(fs::symlink_metadata(&link).is_ok());
         assert!(is_temp_of(b".host.key.0123456789abcdef.tmp", b"host.key"));
         assert!(!is_temp_of(b".host.key..tmp", b"host.key"));
+    }
+
+    #[test]
+    fn short_passphrases_are_refused() {
+        let d = TempDir::new("short");
+        let p = d.0.join("controller.key");
+        for pass in [&b""[..], b"x", &PASS[..MIN_PASSPHRASE - 1]] {
+            assert!(matches!(
+                write_locked(&p, KeyKind::Controller, &secret(), pass),
+                Err(KeyFileError::ShortPassphrase)
+            ));
+            assert!(matches!(
+                write_locked_new(&p, KeyKind::Controller, &secret(), pass),
+                Err(KeyFileError::ShortPassphrase)
+            ));
+        }
+        assert!(!p.exists());
+        write_locked_with(
+            &p,
+            KeyKind::Controller,
+            &secret(),
+            &PASS[..MIN_PASSPHRASE],
+            TEST_COST,
+            Replace::No,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn new_files_never_replace() {
+        let d = TempDir::new("new");
+        let p = d.0.join("host.key");
+        write_plain_new(&p, KeyKind::Host, &secret()).unwrap();
+        assert_eq!(mode(&p), 0o600);
+        assert!(matches!(
+            write_plain_new(&p, KeyKind::Host, &Secret::from_bytes([1; 32])),
+            Err(KeyFileError::Exists)
+        ));
+        assert_eq!(
+            read_plain(&p, KeyKind::Host).unwrap().expose(),
+            secret().expose()
+        );
+        // A dangling symlink is not followed and not replaced.
+        let link = d.0.join("request.key");
+        symlink(d.0.join("missing"), &link).unwrap();
+        assert!(matches!(
+            write_plain_new(&link, KeyKind::Request, &secret()),
+            Err(KeyFileError::Exists)
+        ));
+        assert!(!d.0.join("missing").exists());
+        // link(2) refuses, and no temporary file is left.
+        let q = d.0.join("noise.key");
+        write_atomic_with(&q, b"new", 0o600, Replace::No, |_| Ok(())).unwrap();
+        let got = write_atomic_with(&q, b"other", 0o600, Replace::No, |_| Ok(()));
+        assert!(matches!(got, Err(KeyFileError::Exists)));
+        assert_eq!(fs::read(&q).unwrap(), b"new");
+        assert_eq!(fs::read_dir(&d.0).unwrap().count(), 3);
     }
 
     #[test]

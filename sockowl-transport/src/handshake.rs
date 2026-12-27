@@ -625,45 +625,11 @@ impl Dh for CountingDh {
     }
 }
 
-/// The Curve25519 points of low order, as in libsodium: 0, 1, the two
-/// points of order 8, p - 1, p and p + 1 (little endian). Bit 255 is
-/// ignored when comparing, as X25519 ignores it.
-const LOW_ORDER: [[u8; 32]; 7] = [
-    [0; 32],
-    [
-        1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0,
-    ],
-    [
-        0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f, 0xc4,
-        0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16, 0x5f, 0x49,
-        0xb8, 0x00,
-    ],
-    [
-        0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24, 0xb1, 0xd0, 0xb1, 0x55, 0x9c, 0x83, 0xef,
-        0x5b, 0x04, 0x44, 0x5c, 0xc4, 0x58, 0x1c, 0x8e, 0x86, 0xd8, 0x22, 0x4e, 0xdd, 0xd0, 0x9f,
-        0x11, 0x57,
-    ],
-    low_order_near_p(0xec),
-    low_order_near_p(0xed),
-    low_order_near_p(0xee),
-];
-
-/// `p - 1`, `p` or `p + 1` for a first byte of 0xec, 0xed or 0xee.
-const fn low_order_near_p(first: u8) -> [u8; 32] {
-    let mut b = [0xff; 32];
-    b[0] = first;
-    b[31] = 0x7f;
-    b
-}
-
-/// True if `key` is zero or another point of low order, also in a
-/// non-canonical encoding (bit 255 set, or `p` and `p + 1`).
-fn is_low_order(key: &[u8; 32]) -> bool {
-    let mut k = *key;
-    k[31] &= 0x7f;
-    LOW_ORDER.contains(&k)
-}
+// The Curve25519 points of low order are shared with the key checks of
+// the manifest (`sockowl_fleet::keys`).
+#[cfg(test)]
+use sockowl_fleet::keys::LOW_ORDER;
+use sockowl_fleet::keys::x25519_low_order as is_low_order;
 
 fn params() -> Result<NoiseParams, HandshakeError> {
     NOISE_PARAMS.parse().map_err(|_| HandshakeError::Internal)
