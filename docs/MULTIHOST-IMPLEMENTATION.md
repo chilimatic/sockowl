@@ -692,6 +692,106 @@ network code. They ship together as release 2.
 - Proto and versions: handshake format v1, golden bytes with fixed keys.
 - Risks: crypto misuse. Ask for a review of this step by a second
   person.
+- As built: the crate `sockowl-transport` uses `snow` 0.10.3 with only
+  the ChaCha20-Poly1305, BLAKE2s, Curve25519 and `getrandom` parts. It
+  does no I/O and starts no threads; the caller gives the bytes, the
+  source address and the time (`Instant`). The format v1 is documented
+  at the top of `sockowl-transport/src/handshake.rs`: message 1 is 128
+  bytes (type 1, version 1, two zero bytes, the Noise message of 108
+  bytes, `mac1` of 16 bytes), message 2 is 52 bytes (type 2, version 1,
+  two zero bytes, the Noise message of 48 bytes). Both lengths are
+  exact, so the parser reads nothing else. There is no sender index,
+  because one TCP connection carries one session. The Noise prologue
+  `sockowl/transport/handshake/v1` binds the version into the handshake
+  hash. `mac1` is as in WireGuard: keyed BLAKE2s-128 over bytes 0 to
+  111, with the key BLAKE2s-256 of `mac1----` and the responder public
+  key. It is checked in constant time before any Noise state is made.
+  A counting wrapper around the curve code counts every DH, key
+  generation and key set; the tests show that a wrong `mac1` leaves the
+  count at its old value. The TAI64N label is `2^62 + 10` plus the Unix
+  seconds, and the low 24 bits of the nanoseconds are cleared, as in
+  WireGuard. `Tai64N::now()` uses `sockowl_fleet::clock::now()`; the
+  crate feature `test-clock` passes on to `sockowl-fleet`. One store
+  interface, `TimestampStore`, keeps the last value per peer key on
+  both sides (the initiator keys it by the responder key). The
+  initiator stores its value before it returns message 1, so a store
+  error sends nothing. The responder reads message 1 in two steps:
+  `read_initiation` checks everything but stores nothing, so the caller
+  can first check the initiator key against the manifest; `accept`
+  checks the timestamp again, stores it and writes message 2. So a key
+  that is not a member cannot fill the store. The payload of message 2
+  must be empty. A responder session refuses to send until the first
+  transport message of the initiator decrypted; so the initiator always
+  sends first (an empty message is enough). Any read error closes the
+  session. Timeout: 5 s from message 1 to message 2 (initiator) and to
+  key confirmation (responder). Rate limit: a token bucket per source
+  address, 8 at once, then 2 per second; IPv6 counts per `/64`, an
+  IPv4-mapped address as its IPv4 address. Every message 1 counts, also
+  one with a wrong `mac1`. At most 65 536 addresses have their own
+  bucket; when the table is full, idle entries are removed at most once
+  a second, else one arbitrary entry (hash table order, random per
+  process) is removed. So a new address gets its own bucket at once even
+  when an attacker fills the table; the attacker gains fresh buckets,
+  but the budgets after `mac1` limit what that costs. An address that
+  completed a confirmed session (the caller calls
+  `Responder::confirmed(addr, member key, now)`) goes into a second
+  table of at most 16 384 entries, at most 4 per member key (a member
+  over it loses its own oldest entry, never one of another key), for 24
+  hours: it is checked first and keeps its own bucket. After `mac1` and
+  before any curve operation, a confirmed source takes from an exempt
+  budget (128 per second, 256 at once; smaller, because one confirmed
+  address can be a carrier NAT or a shared `/64`) and then from the
+  general budgets. Every other source takes from the budget of its
+  prefix (IPv4 `/24`, IPv6 `/48`; 32 per second, 64 at once, 1/16 of
+  the global one; at most 16 384 prefixes, same eviction) and then from
+  the global budget (512 per second, 1024 at once; error `Busy`). The
+  global rate comes from a measurement on an AMD Ryzen 7 5800X (release
+  build, test `bench_x25519_and_responder_handshake`, `#[ignore]`):
+  X25519 about 23 000 to 25 000 per second, a full responder handshake
+  about 4 400 to 4 500 per second on one core; half a core, divided by
+  4 for slower hub hardware, is about 550, rounded down to 512. This is the protection
+  until the cookie with `mac2` ("Later" in the design). Remaining risk:
+  an attacker with valid `mac1` bytes (the hub public key is enough)
+  from 16 or more prefixes, each with enough addresses, can use the
+  whole global budget and so slow down every source that is not
+  confirmed, for example right after a hub restart, when the confirmed
+  table is empty (S18 seeds it). Confirmed sources then still have the
+  exempt budget. `Responder` takes `&self` everywhere; the rate limiter has its own
+  short lock, so handshakes can run on several threads. Golden bytes with
+  fixed static and ephemeral keys and a fixed timestamp are in
+  `sockowl-transport/testdata/sockowl/transport/handshake/v1.hex`. The
+  cargo-fuzz target `sockowl-transport/fuzz` (target `message1`) is its
+  own workspace and is not built in CI; a plain test feeds random,
+  truncated and bit-flipped messages to the parser and the responder.
+  X25519 is our own small wrapper around `curve25519-dalek` in place of
+  the one in `snow`: it keeps the private key in `Zeroizing` (cleared on
+  drop; the one in `snow` was a plain array and stayed in freed memory)
+  and refuses a DH result of all zeros. The responder also refuses an
+  initiator static key that is zero or of low order (the seven points
+  of libsodium, bit 255 ignored; error `WeakKey`). A timestamp more
+  than 1 hour ahead of the responder clock is refused and not stored
+  (error `ClockAhead`, so the caller can show a clock note). `accept`
+  takes the membership check as a closure; a key that is not a member
+  gets `NotMember` and nothing is stored. The fixed ephemeral key of
+  the golden test exists only in test builds. Limits: the hash and
+  cipher states of `snow`, its DH output buffer and copies on the stack
+  are not cleared; the hub unit sets `LimitCORE=0` (S18). `mac1` is not
+  on message 2: the initiator already knows the responder key (open
+  question). The initiator never refuses because of its
+  clock, as the design says: it always sends `max(now, last + 1)`, so a
+  clock that stepped back (also by hours) still connects. When that
+  value is more than 1 hour ahead of its own clock,
+  `Initiator::clock_warning()` is true and the relay shows a clock note;
+  the hub decides with its own clock (`ClockAhead`). After a clock that
+  was far ahead and is fixed now, the hub keeps refusing until its
+  clock passes the stored value; `TimestampStore::reset` on the
+  initiator ends that at once. Use it only then (an admin step), never
+  routinely. The golden
+  test sets its fixed ephemeral key through a guard that clears it on
+  drop, also on a panic. Left for
+  S13: the length prefix on the TCP stream, frames and padding of the
+  transport messages. Left for S18: a `TimestampStore` on disk in the
+  hub store, and the red problem "store rolled back".
 
 ### S13 – Transport: frames, padding, steady rate
 
@@ -708,6 +808,11 @@ network code. They ship together as release 2.
   - Steady rate: one message per second, a padded heartbeat when idle.
   - Per-session sequence numbers and keepalive. Limits: bytes per second
     per session, sessions per member.
+  - Limits that S12 left out: a timeout from the TCP accept to a full
+    message 1 (a slow sender must not hold a connection open), a
+    lifetime per session with a new handshake (rekey) before it ends.
+  - The length prefix of each handshake and transport message on the
+    TCP stream.
 - Tests and acceptance: round trip of sizes around every class border;
   a frame over the limit closes the session with an error value, never
   a panic; fuzz target for the frame decoder.
@@ -794,6 +899,12 @@ network code. They ship together as release 2.
     requests, manifest data and (from S23) signed writes only. The
     aggregator may only read the verified head.
   - Requests `DeliverManifest(bytes)` and `ReadVerifiedHead`.
+  - One initiator `TimestampStore` per Noise key (S12). Processes that
+    share a key (the UI and `sockowl-notify` of one person) share it
+    through one file under `flock`, or use separate keys. Otherwise one
+    of them can send a timestamp that is not newer and gets a
+    "replay" refusal. The same rule holds for every later initiator
+    that shares a key.
   - Store under `/var/lib/sockowl/fleet/` (root, 0700). Root never reads
     a file the relay owns.
   - Build the S10 fleet guard entries from the verified head.
@@ -873,6 +984,19 @@ network code. They ship together as release 2.
   - Hub store: manifest chain, last TAI64N per member, last state
     statement and beacon counter per member, open proposals (empty in
     phase 1). No host data.
+  - A `TimestampStore` (S12) on this store, durable before `store`
+    returns. An admin command resets the stored TAI64N of one member
+    (for a member whose clock was far ahead).
+  - Call `Responder::confirmed(addr, member key, now)` when a session
+    becomes confirmed (S12). Persist the confirmed table, or seed it at
+    start from the last confirmed address of each member, so a hub
+    restart does not put every member behind the general budgets.
+  - The hub needs a synchronized clock (NTP). When the hub refuses many
+    members with `ClockAhead`, it shows the red problem "hub clock
+    behind". The relay shows `clock_warning()` as a clock note and, when the
+    hub refuses it, offers the reset of its stored timestamp.
+  - The hub unit sets `LimitCORE=0`, so a core dump never holds the hub
+    Noise key.
   - Fleet metrics of the design; `sockowl fleet status` prints them.
   - Runs as user `sockowl-hub`, no root.
 - Tests and acceptance: proposals, heads and timestamps survive a hub
