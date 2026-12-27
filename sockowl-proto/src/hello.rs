@@ -83,13 +83,39 @@ pub struct HelloV1 {
     /// The Noise handshake hash of the session this hello is for.
     pub handshake: Hash,
     /// Per message type, the highest version the sender reads and writes.
-    /// At most [`MAX_HELLO_TYPES`] entries, each version at least 1.
+    /// At most [`MAX_HELLO_TYPES`] entries (the decoder stops at one
+    /// more), each version at least 1.
+    #[serde(deserialize_with = "bounded_versions")]
     pub versions: BTreeMap<TypeName, u16>,
     /// The manifest head the sender knows; None before it has a manifest.
     pub head: Option<ManifestHead>,
     /// The sender's wall clock, in milliseconds since the Unix epoch. Used
     /// only for the clock skew check.
     pub clock_ms: u64,
+}
+
+/// Reads the versions of a hello and fails at more than
+/// [`MAX_HELLO_TYPES`] entries, before it reads the rest.
+fn bounded_versions<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<TypeName, u16>, D::Error> {
+    struct V;
+    impl<'de> de::Visitor<'de> for V {
+        type Value = BTreeMap<TypeName, u16>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "a map of at most {MAX_HELLO_TYPES} types")
+        }
+        fn visit_map<A: de::MapAccess<'de>>(self, mut m: A) -> Result<Self::Value, A::Error> {
+            let mut out = BTreeMap::new();
+            while let Some(name) = m.next_key::<TypeName>()? {
+                if out.len() >= MAX_HELLO_TYPES {
+                    return Err(de::Error::custom("too many types in the hello"));
+                }
+                let v: u16 = m.next_value()?;
+                out.insert(name, v);
+            }
+            Ok(out)
+        }
+    }
+    d.deserialize_map(V)
 }
 
 impl Versioned for HelloV1 {
@@ -427,6 +453,12 @@ mod tests {
                 .insert(TypeName::new(&format!("t/{i}")).unwrap(), 1);
         }
         assert_eq!(h.verify(&HH), Err(HelloError::TooManyTypes));
+        // The decoder stops at the first type over the limit.
+        let raw = crate::cbor::to_vec(&h).unwrap();
+        assert!(crate::cbor::from_slice::<HelloV1>(&raw).is_err());
+        h.versions.pop_last();
+        let raw = crate::cbor::to_vec(&h).unwrap();
+        assert_eq!(crate::cbor::from_slice::<HelloV1>(&raw).unwrap(), h);
         let zero = peer(&[("sockowl/net/a", 0)]);
         assert_eq!(zero.verify(&HH), Err(HelloError::ZeroVersion));
         for bad in ["", "/a", "a/", "a//b", "A/b", "a b", "ä", &"a".repeat(65)] {

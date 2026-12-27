@@ -101,6 +101,10 @@ pub enum NetError {
     WrongVersion { got: u16, want: u16 },
     /// A version this build cannot read or write.
     UnknownVersion(u16),
+    /// More than one snapshot update in one transport update (per host,
+    /// for `HubToUi`). Each update can make the receiver copy and decode
+    /// a whole tree, so one per transport update bounds that work.
+    TooManyUpdates,
     /// Bytes that are not deterministic CBOR or not the message type.
     Cbor(CborError),
 }
@@ -117,6 +121,7 @@ impl fmt::Display for NetError {
                 write!(f, "version {got}, negotiated {want}")
             }
             NetError::UnknownVersion(v) => write!(f, "unknown version {v}"),
+            NetError::TooManyUpdates => f.write_str("more than one snapshot update"),
             NetError::Cbor(e) => write!(f, "message: {e}"),
         }
     }
@@ -246,6 +251,47 @@ envelope_fns!(UiToHubV1);
 envelope_fns!(HubToUiV1);
 envelope_fns!(HelloV1);
 
+/// The messages of one transport update from a host's relay, in order.
+/// Every envelope must be a `HostToHub` of the negotiated `version` (the
+/// caller takes the hello out of the first update before), and at most
+/// one is an [`HostToHubV1::Update`].
+pub fn host_to_hub(
+    envelopes: &[NetEnvelopeV1],
+    version: u16,
+) -> Result<Vec<HostToHubV1>, NetError> {
+    let mut out = Vec::with_capacity(envelopes.len());
+    let mut updates = 0usize;
+    for e in envelopes {
+        let m = HostToHubV1::from_envelope(e, version)?;
+        if matches!(m, HostToHubV1::Update(_)) {
+            updates += 1;
+            if updates > 1 {
+                return Err(NetError::TooManyUpdates);
+            }
+        }
+        out.push(m);
+    }
+    Ok(out)
+}
+
+/// The messages of one transport update from the hub to a UI, in order:
+/// every envelope a `HubToUi` of the negotiated `version`, and at most one
+/// [`HubToUiV1::Host`] per host.
+pub fn hub_to_ui(envelopes: &[NetEnvelopeV1], version: u16) -> Result<Vec<HubToUiV1>, NetError> {
+    let mut out = Vec::with_capacity(envelopes.len());
+    let mut hosts = std::collections::HashSet::new();
+    for e in envelopes {
+        let m = HubToUiV1::from_envelope(e, version)?;
+        if let HubToUiV1::Host { host, .. } = &m
+            && !hosts.insert(host.clone())
+        {
+            return Err(NetError::TooManyUpdates);
+        }
+        out.push(m);
+    }
+    Ok(out)
+}
+
 /// From a host's relay to the hub.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -261,8 +307,10 @@ pub enum HostToHubV1 {
     /// A program bound a port that other hosts can reach.
     Listener(NetListener),
     /// A problem the host found itself, for example a clock that is not
-    /// synchronized. Shown only; it never changes the hub.
-    Problem(ProblemV1),
+    /// synchronized. Shown only; it never changes the hub. Untrusted: it
+    /// has no subject and no severity; the hub makes the [`ProblemV1`]
+    /// with [`HostProblem::into_problem`].
+    Problem(HostProblem),
     /// A signed ack of a write (step S24): the signed CBOR bytes.
     Ack(Bytes),
     /// A signed state statement, `sockowl/state/v1` (step S25): the
@@ -547,6 +595,44 @@ pub struct ProblemV1 {
     /// More text, for example `cannot read manifest v4`. Untrusted when
     /// it comes from a host.
     pub detail: RawStr,
+}
+
+/// A problem a host reports about itself. It has no subject and no
+/// severity: the hub sets the subject to the sending host and the
+/// severity to the default of the kind ([`HostProblem::into_problem`]),
+/// so a host cannot report a problem of another member or raise a color.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostProblem {
+    pub kind: ProblemKind,
+    /// Milliseconds since the problem started, when it was sent.
+    pub age_ms: u64,
+    /// More text. Untrusted.
+    pub detail: RawStr,
+}
+
+/// The kinds a host may report about itself. The hub finds the others
+/// itself.
+pub const HOST_REPORTABLE: [ProblemKind; 8] = [
+    ProblemKind::ClockSkew,
+    ProblemKind::Drift,
+    ProblemKind::ManifestUndecodable,
+    ProblemKind::ProtocolTooOld,
+    ProblemKind::UnknownVersion,
+    ProblemKind::BadMessage,
+    ProblemKind::NoHeadBeacon,
+    ProblemKind::LedgerRolledBack,
+];
+
+impl HostProblem {
+    /// The problem as the hub shows it: about `host` (the sender of the
+    /// session), with the default severity of its kind. None for a kind
+    /// a host may not report ([`HOST_REPORTABLE`]).
+    pub fn into_problem(self, host: ActorId) -> Option<ProblemV1> {
+        HOST_REPORTABLE
+            .contains(&self.kind)
+            .then(|| ProblemV1::new(self.kind, Some(host), self.age_ms, self.detail))
+    }
 }
 
 impl ProblemV1 {

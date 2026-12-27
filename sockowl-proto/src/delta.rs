@@ -17,9 +17,17 @@
 //! the number part is compressed with zstd. It holds numbers, the shape
 //! of the snapshot and string indexes, but no string bytes.
 //!
-//! Residual leak: a chosen string that is equal to a string already in
-//! the table adds nothing to the table, so the size shows that the guess
-//! was right in full. It does not show a partly right guess.
+//! Residual leaks, accepted (padding and the steady rate of the transport
+//! hide most of them):
+//!
+//! - A chosen string that is equal to a string already in the table adds
+//!   nothing to the table, so the size shows that the guess was right in
+//!   full. It does not show a partly right guess.
+//! - The number part is not free of secrets: it holds the addresses,
+//!   ports and counters of all flows, and an attacker can add flows with
+//!   chosen addresses and ports (by connecting to the host). The
+//!   compressed size can show if a chosen address or port is equal to
+//!   that of another flow, a small oracle of the same kind as CRIME.
 //!
 //! # The number part, format v1
 //!
@@ -50,7 +58,10 @@
 //! `at i` (an op against item `i` of the base list) or a new value. An
 //! entry of a map patch is `at i` (key `i` of the base map, and an op
 //! against its value) or a new key and a new value. The ops say nothing
-//! about entries of the base that are not named: they are gone.
+//! about entries of the base that are not named: they are gone. One patch
+//! names each `i` at most once, and no map (patched or new) has a key
+//! twice. A float must be finite; the sender writes a NaN or an infinity
+//! as 0.
 //!
 //! # Limits
 //!
@@ -81,7 +92,7 @@
 
 use ciborium::Value;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
@@ -119,6 +130,26 @@ pub struct UpdateV1 {
     pub numbers: Bytes,
 }
 
+/// Bytes of a transport update around the strings and the number part of
+/// an [`UpdateV1`]: the envelope length, the envelope and message CBOR, a
+/// host id of `HubToUi`, the other fields. Generous; a test checks it.
+const UPDATE_OVERHEAD: usize = 512;
+
+/// CBOR head of one table string (at most [`MAX_STRING`] bytes).
+const STRING_HEAD: usize = 3;
+
+impl UpdateV1 {
+    /// An upper bound of the bytes of this update in a transport update,
+    /// as `HostToHub::Update` or `HubToUi::Host`, with its envelope.
+    pub fn wire_len_bound(&self) -> usize {
+        self.strings
+            .iter()
+            .fold(UPDATE_OVERHEAD + 5 + self.numbers.0.len(), |acc, s| {
+                acc.saturating_add(STRING_HEAD + s.0.len())
+            })
+    }
+}
+
 /// Why an update cannot be made or applied.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeltaError {
@@ -128,6 +159,12 @@ pub enum DeltaError {
     /// A delta while the receiver has no tree (after a gap). Not a
     /// protocol error: drop it and wait for the full snapshot.
     NeedFull,
+    /// The same `at i` twice in one patch, or a map with a key twice.
+    Repeated,
+    /// A float that is NaN or infinite.
+    BadFloat,
+    /// An update with `seq` 0.
+    BadSeq,
     /// The number part, before or after compression, is over its limit.
     TooLarge,
     /// The string table would go over [`MAX_STRINGS`] or
@@ -177,6 +214,9 @@ impl fmt::Display for DeltaError {
         let s = match self {
             DeltaError::Gap => "delta does not follow the last update",
             DeltaError::NeedFull => "delta without a full snapshot before it",
+            DeltaError::Repeated => "index or map key twice",
+            DeltaError::BadFloat => "float not finite",
+            DeltaError::BadSeq => "sequence number 0",
             DeltaError::TooLarge => "number part too large",
             DeltaError::TableFull => "string table full",
             DeltaError::StringTooLong => "string too long",
@@ -338,6 +378,8 @@ impl Writer<'_> {
                 }
             }
             Value::Float(f) => {
+                // The receiver refuses a NaN or an infinity.
+                let f = if f.is_finite() { *f } else { 0.0 };
                 self.out.push(FLOAT);
                 self.out.extend_from_slice(&f.to_bits().to_be_bytes());
             }
@@ -379,12 +421,28 @@ impl Writer<'_> {
         match (old, new) {
             (Value::Array(o), Value::Array(n)) => {
                 self.count(LIST_PATCH, n.len())?;
-                let index = fingerprints(o.iter());
+                // Each index of the base at most once: equal items of the
+                // new list take the equal items of the base in order.
+                let mut index: HashMap<Vec<u8>, std::collections::VecDeque<usize>> = HashMap::new();
+                for (i, y) in o.iter().enumerate() {
+                    index.entry(fingerprint(y)).or_default().push_back(i);
+                }
+                let mut used = vec![false; o.len()];
                 for (j, x) in n.iter().enumerate() {
-                    if let Some(&i) = index.get(&fingerprint(x)) {
+                    let same = index.get_mut(&fingerprint(x)).and_then(|q| {
+                        while let Some(i) = q.pop_front() {
+                            if !used[i] {
+                                return Some(i);
+                            }
+                        }
+                        None
+                    });
+                    if let Some(i) = same {
+                        used[i] = true;
                         self.at(i);
                         self.out.push(KEEP);
-                    } else if let Some(y) = o.get(j).filter(|y| same_kind(y, x)) {
+                    } else if let Some(y) = o.get(j).filter(|y| !used[j] && same_kind(y, x)) {
+                        used[j] = true;
                         self.at(j);
                         self.op(y, x, depth + 1)?;
                     } else {
@@ -515,6 +573,13 @@ impl Encoder {
             None => to_tree(snapshot)?,
         };
         let traffic_due = old_traffic.is_none();
+        // The receiver refuses a tree over its limits (copies made by
+        // `keep` count, so its size is the size of the whole tree): refuse
+        // it here, before anything is sent.
+        let (nodes, bytes) = sent_size(&tree);
+        if nodes > MAX_TREE_NODES || bytes > MAX_TREE_BYTES {
+            return Err(DeltaError::TreeTooLarge);
+        }
 
         let (full, added, tokens) = match self.last.as_ref().filter(|_| !full) {
             Some(last) => match write(&mut self.table, |w| w.op(last, &tree, 0)) {
@@ -537,23 +602,26 @@ impl Encoder {
         }
         let numbers = zstd::bulk::compress(&tokens, ZSTD_LEVEL)
             .map_err(|e| DeltaError::Encode(e.to_string()))?;
-        if numbers.len() > MAX_UPDATE {
-            return Err(DeltaError::TooLarge);
-        }
-        self.seq = self.seq.saturating_add(1);
-        self.last = Some(tree);
-        self.full_next = false;
-        if traffic_due {
-            self.traffic = Some((snapshot.collector.clone(), now));
-        }
-        Ok(UpdateV1 {
-            seq: self.seq,
+        let update = UpdateV1 {
+            seq: self.seq.saturating_add(1),
             full,
             age_ms,
             strings: added,
             numbers_len: tokens.len() as u32,
             numbers: Bytes(numbers),
-        })
+        };
+        // The whole message, strings included, must fit in one transport
+        // update; else nothing is committed.
+        if update.wire_len_bound() > MAX_UPDATE {
+            return Err(DeltaError::TooLarge);
+        }
+        self.seq = update.seq;
+        self.last = Some(tree);
+        self.full_next = false;
+        if traffic_due {
+            self.traffic = Some((snapshot.collector.clone(), now));
+        }
+        Ok(update)
     }
 }
 
@@ -619,8 +687,11 @@ impl Decoder {
 
     fn check_seq(&mut self, seq: u64, full: bool) -> Result<(), DeltaError> {
         if full {
-            if seq == 0 || seq <= self.seq {
-                return Err(DeltaError::Gap);
+            // A full update always starts over, whatever came before: the
+            // peer may have a new encoder (a reconnect or a new
+            // subscription). Noise already refuses replayed messages.
+            if seq == 0 {
+                return Err(DeltaError::BadSeq);
             }
             return Ok(());
         }
@@ -824,7 +895,11 @@ impl Reader<'_> {
                 let mut a = [0u8; 8];
                 a.copy_from_slice(raw);
                 self.pos = end;
-                Value::Float(f64::from_bits(u64::from_be_bytes(a)))
+                let f = f64::from_bits(u64::from_be_bytes(a));
+                if !f.is_finite() {
+                    return Err(DeltaError::BadFloat);
+                }
+                Value::Float(f)
             }
             TEXT => {
                 let s = self.string()?;
@@ -850,8 +925,12 @@ impl Reader<'_> {
             MAP => {
                 let n = self.count()?;
                 let mut entries = Vec::with_capacity(n.min(1024));
+                let mut keys = HashSet::with_capacity(n.min(1024));
                 for _ in 0..n {
                     let k = self.value(depth + 1)?;
+                    if !keys.insert(fingerprint(&k)) {
+                        return Err(DeltaError::Repeated);
+                    }
                     let v = self.value(depth + 1)?;
                     entries.push((k, v));
                 }
@@ -877,10 +956,14 @@ impl Reader<'_> {
                 self.charge(1, 0)?;
                 let n = self.count()?;
                 let mut items = Vec::with_capacity(n.min(1024));
+                let mut used = HashSet::new();
                 for _ in 0..n {
                     if self.peek()? == AT {
                         self.pos += 1;
                         let i = self.index(old.len())?;
+                        if !used.insert(i) {
+                            return Err(DeltaError::Repeated);
+                        }
                         items.push(self.op(Some(&old[i]), depth + 1)?);
                     } else {
                         items.push(self.value(depth + 1)?);
@@ -892,6 +975,9 @@ impl Reader<'_> {
                 self.charge(1, 0)?;
                 let n = self.count()?;
                 let mut entries = Vec::with_capacity(n.min(1024));
+                // Fingerprints of the keys, so no key comes twice (also not
+                // a new key equal to a key taken with `at`).
+                let mut keys = HashSet::with_capacity(n.min(1024));
                 for _ in 0..n {
                     if self.peek()? == AT {
                         self.pos += 1;
@@ -899,10 +985,16 @@ impl Reader<'_> {
                         let (k, v) = &old[i];
                         let (nodes, bytes) = size(k);
                         self.charge(nodes, bytes)?;
+                        if !keys.insert(fingerprint(k)) {
+                            return Err(DeltaError::Repeated);
+                        }
                         let k = k.clone();
                         entries.push((k, self.op(Some(v), depth + 1)?));
                     } else {
                         let k = self.value(depth + 1)?;
+                        if !keys.insert(fingerprint(&k)) {
+                            return Err(DeltaError::Repeated);
+                        }
                         let v = self.value(depth + 1)?;
                         entries.push((k, v));
                     }
@@ -920,6 +1012,28 @@ impl Reader<'_> {
             Ok(i) if i < len => Ok(i),
             _ => Err(DeltaError::BadIndex),
         }
+    }
+}
+
+/// [`size`] of a tree the encoder will send: strings as the sender cuts
+/// them to [`MAX_STRING`] bytes.
+fn sent_size(v: &Value) -> (usize, usize) {
+    match v {
+        Value::Text(s) => (1, s.len().min(MAX_STRING)),
+        Value::Bytes(b) => (1, b.len().min(MAX_STRING)),
+        Value::Array(items) => items.iter().fold((1, 0), |(n, b), x| {
+            let (xn, xb) = sent_size(x);
+            (n.saturating_add(xn), b.saturating_add(xb))
+        }),
+        Value::Map(entries) => entries.iter().fold((1, 0), |(n, b), (k, x)| {
+            let (kn, kb) = sent_size(k);
+            let (xn, xb) = sent_size(x);
+            (
+                n.saturating_add(kn).saturating_add(xn),
+                b.saturating_add(kb).saturating_add(xb),
+            )
+        }),
+        _ => (1, 0),
     }
 }
 

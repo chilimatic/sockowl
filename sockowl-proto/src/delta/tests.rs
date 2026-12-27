@@ -215,8 +215,8 @@ fn a_gap_needs_a_full_snapshot() {
     let mut d = Decoder::new();
     let first = e.encode(&s, 0, now).unwrap();
     d.apply(&first).unwrap();
-    // The same full update again is old.
-    assert_eq!(d.apply(&first), Err(DeltaError::Gap));
+    // A full update always starts over, also one with an old seq.
+    assert_eq!(d.apply(&first).unwrap(), busy(5));
     step(&mut s, 1);
     let _lost = e.encode(&s, 0, now).unwrap();
     step(&mut s, 2);
@@ -239,7 +239,28 @@ fn a_gap_needs_a_full_snapshot() {
     // A delta with seq 0 or a full update with seq 0 is refused.
     let mut zero = full.clone();
     zero.seq = 0;
-    assert_eq!(Decoder::new().apply(&zero), Err(DeltaError::Gap));
+    assert_eq!(Decoder::new().apply(&zero), Err(DeltaError::BadSeq));
+}
+
+/// A decoder that outlives its encoder (the host reconnects, a UI
+/// subscribes again) takes the full update of the new encoder.
+#[test]
+fn a_new_encoder_after_a_reconnect() {
+    let now = Instant::now();
+    let mut s = busy(5);
+    let mut old = Encoder::new(every_time()).unwrap();
+    let mut d = Decoder::new();
+    for k in 0..50 {
+        step(&mut s, k);
+        d.apply(&old.encode(&s, 0, now).unwrap()).unwrap();
+    }
+    let mut new = Encoder::new(every_time()).unwrap();
+    step(&mut s, 99);
+    let first = new.encode(&s, 0, now).unwrap();
+    assert_eq!(first.seq, 1);
+    assert_eq!(d.apply(&first).unwrap(), s);
+    step(&mut s, 100);
+    assert_eq!(d.apply(&new.encode(&s, 0, now).unwrap()).unwrap(), s);
 }
 
 /// Design "What an observer on the network still sees": strings are
@@ -398,21 +419,101 @@ fn bad_number_parts_are_refused() {
     assert_eq!(op("05 0000", None), Err(DeltaError::Truncated));
 }
 
+#[test]
+fn repeated_indexes_and_keys_are_refused() {
+    let list = Value::Array(vec![
+        Value::Integer(1u64.into()),
+        Value::Integer(2u64.into()),
+    ]);
+    let map = Value::Map(vec![
+        (Value::Text("a".into()), Value::Integer(1u64.into())),
+        (Value::Text("b".into()), Value::Integer(2u64.into())),
+    ]);
+    let strings = [Bytes(b"a".to_vec()), Bytes(b"b".to_vec())];
+    let op = |hex_str: &str, base: Option<&Value>| {
+        let b = tokens(hex_str);
+        reader(&b, &strings).op(base, 0)
+    };
+    assert!(op("1102 1300 10 1301 10", Some(&list)).is_ok());
+    assert_eq!(
+        op("1102 1300 10 1300 10", Some(&list)),
+        Err(DeltaError::Repeated)
+    );
+    assert!(op("1202 1300 10 1301 10", Some(&map)).is_ok());
+    assert_eq!(
+        op("1202 1301 10 1301 10", Some(&map)),
+        Err(DeltaError::Repeated)
+    );
+    // A new key equal to a key taken with `at`.
+    assert_eq!(
+        op("1202 1300 10 0600 0300", Some(&map)),
+        Err(DeltaError::Repeated)
+    );
+    // A new map with a key twice.
+    assert_eq!(
+        op("0902 0600 0300 0600 0301", None),
+        Err(DeltaError::Repeated)
+    );
+    assert!(op("0902 0600 0300 0601 0301", None).is_ok());
+}
+
+/// Equal items (zeros in a history) take each base index once.
+#[test]
+fn equal_items_round_trip() {
+    let now = Instant::now();
+    let mut s = samples().remove(0);
+    s.collector.total_history = vec![(0.0, 0.0); 6];
+    let mut e = Encoder::new(every_time()).unwrap();
+    let mut d = Decoder::new();
+    d.apply(&e.encode(&s, 0, now).unwrap()).unwrap();
+    s.collector
+        .total_history
+        .extend([(0.0, 0.0), (1.0, 0.0), (0.0, 0.0)]);
+    assert_eq!(d.apply(&e.encode(&s, 0, now).unwrap()).unwrap(), s);
+    s.collector.total_history.drain(..4);
+    assert_eq!(d.apply(&e.encode(&s, 0, now).unwrap()).unwrap(), s);
+}
+
+#[test]
+fn floats_must_be_finite() {
+    for bits in [
+        f64::NAN.to_bits(),
+        f64::INFINITY.to_bits(),
+        f64::NEG_INFINITY.to_bits(),
+    ] {
+        let mut b = vec![FLOAT];
+        b.extend_from_slice(&bits.to_be_bytes());
+        assert_eq!(reader(&b, &[]).op(None, 0), Err(DeltaError::BadFloat));
+    }
+    // The sender writes a NaN rate as 0.
+    let mut s = samples().remove(0);
+    s.collector.flows[0].tx_rate = f64::NAN;
+    s.collector.flows[0].rx_rate = f64::INFINITY;
+    let u = Encoder::new(Settings::default())
+        .unwrap()
+        .encode(&s, 0, Instant::now())
+        .unwrap();
+    let got = Decoder::new().apply(&u).unwrap();
+    assert_eq!(got.collector.flows[0].tx_rate, 0.0);
+    assert_eq!(got.collector.flows[0].rx_rate, 0.0);
+}
+
 /// `keep` copies count: a small delta cannot make a tree over the limit.
 #[test]
 fn copies_count_against_the_tree_limit() {
-    let big = Value::Array(vec![Value::Text("x".repeat(1000)); 4096]);
-    let base = Value::Array(vec![big]);
-    // A list patch with MAX_LIST copies of item 0.
+    // A base over the byte limit (built here, not by a decoder): keeping
+    // each item once is refused when the copies pass the limit.
+    let n = MAX_TREE_BYTES / MAX_STRING + 10;
+    let base = Value::Array(vec![Value::Text("x".repeat(MAX_STRING)); n]);
     let mut w = Writer {
         table: &mut Table::default(),
         added: Vec::new(),
         out: Zeroizing::new(Vec::new()),
     };
     w.out.push(LIST_PATCH);
-    w.varint(MAX_LIST as u64);
-    for _ in 0..MAX_LIST {
-        w.at(0);
+    w.varint(n as u64);
+    for i in 0..n {
+        w.at(i);
         w.out.push(KEEP);
     }
     let b = w.out.to_vec();
@@ -604,5 +705,64 @@ impl Rng {
 
     fn below(&mut self, n: usize) -> usize {
         (self.next() % n as u64) as usize
+    }
+}
+
+/// The encoder refuses what the receiver would refuse, and commits
+/// nothing: the next update is full and has the next seq.
+#[test]
+fn the_encoder_checks_the_limits_of_the_receiver() {
+    let now = Instant::now();
+    let mut e = Encoder::new(every_time()).unwrap();
+    let small = busy(3);
+    e.encode(&small, 0, now).unwrap();
+
+    // Over the node limit of the receiver's tree.
+    let huge = busy(MAX_TREE_NODES / 100);
+    assert_eq!(
+        to_tree(&huge).map(|t| sent_size(&t).0 > MAX_TREE_NODES),
+        Ok(true)
+    );
+    assert_eq!(e.encode(&huge, 0, now), Err(DeltaError::TreeTooLarge));
+
+    // Strings over one transport update: 1 500 distinct strings of 4 KiB
+    // (6 MiB) fit the table, not the update.
+    let mut big = busy(1500);
+    for (i, f) in big.collector.flows.iter_mut().enumerate() {
+        let mut name = format!("{i:08}").into_bytes();
+        name.resize(MAX_STRING, b'x');
+        f.host = Some(crate::RawStr::from_bytes(name));
+    }
+    assert_eq!(e.encode(&big, 0, now), Err(DeltaError::TooLarge));
+
+    let next = e.encode(&small, 0, now).unwrap();
+    assert!(next.full);
+    assert_eq!(next.seq, 2);
+}
+
+/// [`UpdateV1::wire_len_bound`] is an upper bound of the real bytes, also
+/// with the longest host id towards a UI.
+#[test]
+fn the_wire_length_bound_holds() {
+    use crate::net::{HubToUiV1, write_update};
+    let now = Instant::now();
+    let mut u = Encoder::new(Settings::default())
+        .unwrap()
+        .encode(&busy(50), u64::MAX, now)
+        .unwrap();
+    u.seq = u64::MAX;
+    u.numbers_len = u32::MAX;
+    let host = crate::event::ActorId::new(&"h".repeat(crate::event::MAX_ACTOR_ID)).unwrap();
+    for env in [
+        HostToHubV1::Update(u.clone()).to_envelope(1).unwrap(),
+        HubToUiV1::Host {
+            host: host.clone(),
+            update: u.clone(),
+        }
+        .to_envelope(1)
+        .unwrap(),
+    ] {
+        let real = write_update(&[env]).unwrap().len();
+        assert!(real <= u.wire_len_bound(), "{real} {}", u.wire_len_bound());
     }
 }

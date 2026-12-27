@@ -28,10 +28,11 @@
 //! - Keepalive: a full message from the peer at least every
 //!   [`Settings::keepalive_timeout`]. A sender that drips the bytes of a
 //!   message slower than that is closed too.
-//! - One split update must be complete within
-//!   [`Settings::update_timeout`] of its first frame
-//!   ([`FrameError::UpdateTimeout`]), so a peer cannot keep one open for
-//!   hours with tiny data frames.
+//! - A split update must make progress: at most
+//!   [`Settings::update_timeout`] between two of its frames
+//!   ([`FrameError::UpdateTimeout`]). It is a stall timeout, not a
+//!   deadline for the whole update, so a slow link still gets a large
+//!   update through; the lifetime bounds how long one update can take.
 //! - Lifetime: the initiator makes a new session (a new TCP connection
 //!   and handshake) when [`Channel::needs_rekey`] is true, after
 //!   [`Settings::rekey_after`] or [`REKEY_AFTER_MESSAGES`]. Both sides
@@ -101,9 +102,9 @@ pub const REKEY_AFTER_MESSAGES: u64 = 1 << 40;
 /// the Noise nonce limit of `2^64 - 1`.
 pub const REJECT_AFTER_MESSAGES: u64 = 1 << 48;
 
-/// Default time from the first frame of a split update to its last.
-/// An update of [`MAX_UPDATE`] bytes takes about 4 s at the default rate.
-pub const DEFAULT_UPDATE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Default longest time between two frames of one split update. The
+/// sender sends at least one frame per tick while an update is queued.
+pub const DEFAULT_UPDATE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Default most confirmed sessions of one member key at once: the old
 /// and the new one during a rekey.
@@ -133,7 +134,7 @@ pub struct Settings {
     pub bytes_burst: u64,
     /// Most bytes of queued updates.
     pub max_queued: usize,
-    /// Longest time from the first frame of a split update to its last.
+    /// Longest time between two frames of one split update.
     pub update_timeout: Duration,
 }
 
@@ -165,18 +166,11 @@ impl Settings {
     /// - the bytes of one tick hold the largest frame on the stream, and
     ///   the burst holds one tick and the largest message;
     /// - the queue holds a full update and is at most [`MAX_MAX_QUEUED`];
-    /// - the update timeout is at most the lifetime, and at least the time
-    ///   an update of [`MAX_UPDATE`] bytes (with its frame overhead) takes
-    ///   at `bytes_per_second`, plus two ticks. A slow rate needs a longer
-    ///   timeout.
+    /// - the update timeout is at least two ticks and at most the
+    ///   lifetime.
     pub fn check(&self) -> Result<(), FrameError> {
         let largest_wire = (self.classes.largest() + TAG_LEN + LEN_PREFIX) as u64;
         let per_tick = tick_budget(self.bytes_per_second, self.tick);
-        let frames = MAX_UPDATE.div_ceil(self.classes.largest() - FRAME_HEADER) as u64;
-        let update_wire = frames.saturating_mul(largest_wire);
-        let update_secs = update_wire.div_ceil(self.bytes_per_second.max(1));
-        let update_min =
-            Duration::from_secs(update_secs).saturating_add(self.tick.saturating_mul(2));
         let ok = (MIN_TICK..=MAX_TICK).contains(&self.tick)
             && self.keepalive_timeout >= self.tick.saturating_mul(3)
             && self.keepalive_timeout <= MAX_KEEPALIVE_TIMEOUT
@@ -187,7 +181,7 @@ impl Settings {
             && self.bytes_burst >= per_tick
             && self.bytes_burst >= (MAX_TRANSPORT + LEN_PREFIX) as u64
             && (MAX_UPDATE..=MAX_MAX_QUEUED).contains(&self.max_queued)
-            && self.update_timeout >= update_min
+            && self.update_timeout >= self.tick.saturating_mul(2)
             && self.update_timeout <= self.lifetime;
         if ok {
             Ok(())
@@ -214,7 +208,7 @@ pub struct Channel {
     rx_seq: u64,
     /// The frames of an update that is not complete yet.
     partial: Zeroizing<Vec<u8>>,
-    /// When the first frame of `partial` came.
+    /// When the last frame of `partial` came.
     partial_since: Option<Instant>,
     queue: VecDeque<Zeroizing<Vec<u8>>>,
     queued: usize,
@@ -404,7 +398,7 @@ impl Channel {
                 }
                 extend_zeroizing(&mut self.partial, f.body);
                 if f.more {
-                    self.partial_since.get_or_insert(now);
+                    self.partial_since = Some(now);
                     Ok(None)
                 } else {
                     self.partial_since = None;

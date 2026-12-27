@@ -88,7 +88,11 @@ fn host_to_hub() -> Vec<HostToHubV1> {
                 exe: "/usr/bin/avahi-daemon".into(),
             },
         }),
-        HostToHubV1::Problem(problem()),
+        HostToHubV1::Problem(HostProblem {
+            kind: ProblemKind::ManifestUndecodable,
+            age_ms: u64::MAX,
+            detail: "cannot read manifest v4".into(),
+        }),
         HostToHubV1::Ack(Bytes(vec![0xa1, 0x01, 0x02])),
         HostToHubV1::State(Bytes(vec![0xa1, 0x03, 0x04])),
     ];
@@ -546,4 +550,60 @@ fn log_events_go_as_ages() {
     );
     // A time in the future of the host is age 0.
     assert_eq!(NetLogEvent::from_local(local, 10).age_ms, 0);
+}
+
+/// One snapshot update per transport update (per host towards a UI): a
+/// second one is a protocol error.
+#[test]
+fn one_snapshot_update_per_transport_update() {
+    let up = HostToHubV1::Update(update()).to_envelope(1).unwrap();
+    let log = HostToHubV1::Log(vec![log_event()]).to_envelope(1).unwrap();
+    let ok = [up.clone(), log.clone()];
+    assert_eq!(super::host_to_hub(&ok, 1).unwrap().len(), 2);
+    assert_eq!(
+        super::host_to_hub(&[up.clone(), log, up], 1),
+        Err(NetError::TooManyUpdates)
+    );
+    let other = HubToHostV1::NeedSnapshot.to_envelope(1).unwrap();
+    assert!(matches!(
+        super::host_to_hub(&[other], 1),
+        Err(NetError::WrongType(_))
+    ));
+
+    let host = |h: &str| {
+        HubToUiV1::Host {
+            host: id(h),
+            update: update(),
+        }
+        .to_envelope(1)
+        .unwrap()
+    };
+    assert_eq!(
+        super::hub_to_ui(&[host("a"), host("b")], 1).unwrap().len(),
+        2
+    );
+    assert_eq!(
+        super::hub_to_ui(&[host("a"), host("b"), host("a")], 1),
+        Err(NetError::TooManyUpdates)
+    );
+}
+
+/// A host cannot name another subject or raise a severity, and reports
+/// only its own kinds.
+#[test]
+fn host_problems_get_their_subject_and_color_from_the_hub() {
+    let p = HostProblem {
+        kind: ProblemKind::Drift,
+        age_ms: 5,
+        detail: "x".into(),
+    };
+    let shown = p.into_problem(id("web1")).unwrap();
+    assert_eq!(shown.subject, Some(id("web1")));
+    assert_eq!(shown.severity, Severity::Yellow);
+    let other = HostProblem {
+        kind: ProblemKind::Objection,
+        age_ms: 5,
+        detail: "x".into(),
+    };
+    assert_eq!(other.into_problem(id("web1")), None);
 }
