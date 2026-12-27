@@ -28,6 +28,12 @@ sockowld (root) ──unix socket── sockowl        (terminal UI)
   `ToClientV4`, `SnapshotV4`, `LogEventV1`, `UsageV1`). The new crate
   depends on `sockowl-proto` only. It never depends on `sockowl`, which
   pulls in `aya` and `ratatui`.
+- The daemon accepts only its own protocol version: a hello with any
+  other `version` gets `protocol N not supported, sockowld speaks M` and
+  the connection ends. So `sockowl-desktop` is built from the same
+  workspace and released together with `sockowld`, in the same package
+  set and with the same version. The desktop UI shows that error text to
+  the user as it is, with a hint to update the package.
 - Without `sockowld` the desktop UI shows "daemon not running" and how to
   start it. It never loads eBPF programs itself.
 
@@ -62,7 +68,7 @@ ratatui) that both UIs use. That move is its own pull request.
 | U2 | Rules view: list with origin, add, remove, timer; block and unblock a program | M |
 | U3 | Ask mode: a dialog per question with scope and answer; works next to `sockowl-notify` | M |
 | U4 | Log and usage views; the graph | M |
-| U5 | Packaging: desktop file, icon, install next to `sockowl-notify`; screenshots from `sockowl-demo` | S |
+| U5 | Packaging: desktop file, icon, install next to `sockowl-notify` and released with `sockowld` (same version); screenshots from `sockowl-demo` | S |
 
 Each step is one `feature/<slug>` branch and one pull request, with the
 same review flow as the multi-host steps. Screenshots come only from
@@ -78,10 +84,12 @@ planned for the desktop UI too.
 
 - Slint license. sockowl is MIT OR Apache-2.0. Slint is offered under
   GPLv3, a royalty-free license for desktop apps (with an attribution
-  requirement), or a paid license. The plan is the royalty-free license
-  with the attribution it asks for (for example the `AboutSlint` widget
-  in an About dialog). Confirm the exact terms before the first release
-  that ships `sockowl-desktop`.
+  requirement), or a paid license. Decided: the royalty-free license.
+  The About dialog shows the Slint credit (the `AboutSlint` widget). The
+  owner is open to a more visible credit, for example in the status bar
+  or on the start screen, if the design has a good place for it. Confirm
+  the exact license terms before the first release that ships
+  `sockowl-desktop`.
 - Tray icon: Slint has none built in. Options are a small tray crate or
   no tray at first. Decide in U3.
 - Should the desktop UI also show ask-mode notifications, so a user can
