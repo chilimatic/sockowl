@@ -2324,6 +2324,7 @@ name = "sockowl-transport"
 version = "0.2.1"
 dependencies = [
  "blake2",
+ "curve25519-dalek",
  "snow",
  "sockowl-fleet",
  "sockowl-proto",

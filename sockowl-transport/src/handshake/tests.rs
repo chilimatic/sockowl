@@ -7,6 +7,11 @@ fn key(b: u8) -> StaticKey {
     StaticKey::new(Secret::from_bytes([b; 32])).unwrap()
 }
 
+/// The responder clock in the tests.
+fn rw() -> Tai64N {
+    wall(0)
+}
+
 fn addr() -> IpAddr {
     IpAddr::V4(Ipv4Addr::new(10, 77, 0, 2))
 }
@@ -49,8 +54,8 @@ impl Pair {
         let (init, m1) = self.msg1(w, now);
         let inc = self
             .responder
-            .read_initiation(&m1, addr(), now, &self.resp_store)?;
-        let (m2, rs) = inc.accept(&mut self.resp_store, now)?;
+            .read_initiation(&m1, addr(), now, rw(), &self.resp_store)?;
+        let (m2, rs) = inc.accept(&mut self.resp_store, now, |_| true)?;
         let is = init.finish(&m2, now)?;
         Ok((is, rs))
     }
@@ -120,10 +125,12 @@ fn replayed_message1_is_refused() {
     let (_init, m1) = p.msg1(wall(0), now);
     let inc = p
         .responder
-        .read_initiation(&m1, addr(), now, &p.resp_store)
+        .read_initiation(&m1, addr(), now, rw(), &p.resp_store)
         .unwrap();
-    inc.accept(&mut p.resp_store, now).unwrap();
-    let again = p.responder.read_initiation(&m1, addr(), now, &p.resp_store);
+    inc.accept(&mut p.resp_store, now, |_| true).unwrap();
+    let again = p
+        .responder
+        .read_initiation(&m1, addr(), now, rw(), &p.resp_store);
     assert!(matches!(again, Err(HandshakeError::Replay)));
 }
 
@@ -134,15 +141,15 @@ fn replay_read_before_accept_is_refused_at_accept() {
     let (_init, m1) = p.msg1(wall(0), now);
     let a = p
         .responder
-        .read_initiation(&m1, addr(), now, &p.resp_store)
+        .read_initiation(&m1, addr(), now, rw(), &p.resp_store)
         .unwrap();
     let b = p
         .responder
-        .read_initiation(&m1, addr(), now, &p.resp_store)
+        .read_initiation(&m1, addr(), now, rw(), &p.resp_store)
         .unwrap();
-    a.accept(&mut p.resp_store, now).unwrap();
+    a.accept(&mut p.resp_store, now, |_| true).unwrap();
     assert!(matches!(
-        b.accept(&mut p.resp_store, now),
+        b.accept(&mut p.resp_store, now, |_| true),
         Err(HandshakeError::Replay)
     ));
 }
@@ -172,12 +179,12 @@ fn older_timestamp_after_a_newer_one_is_refused() {
     .unwrap();
     let inc = p
         .responder
-        .read_initiation(&new, addr(), now, &p.resp_store)
+        .read_initiation(&new, addr(), now, rw(), &p.resp_store)
         .unwrap();
-    inc.accept(&mut p.resp_store, now).unwrap();
+    inc.accept(&mut p.resp_store, now, |_| true).unwrap();
     assert!(matches!(
         p.responder
-            .read_initiation(&old, addr(), now, &p.resp_store),
+            .read_initiation(&old, addr(), now, rw(), &p.resp_store),
         Err(HandshakeError::Replay)
     ));
 }
@@ -193,7 +200,7 @@ fn wrong_mac1_costs_no_curve_operation() {
     bad[MSG1_LEN - 1] ^= 1;
     assert!(matches!(
         p.responder
-            .read_initiation(&bad, addr(), now, &p.resp_store),
+            .read_initiation(&bad, addr(), now, rw(), &p.resp_store),
         Err(HandshakeError::BadMac1)
     ));
     // A changed Noise byte also breaks mac1, before any DH.
@@ -201,7 +208,7 @@ fn wrong_mac1_costs_no_curve_operation() {
     bad[HEADER_LEN + 40] ^= 0x80;
     assert!(matches!(
         p.responder
-            .read_initiation(&bad, addr(), now, &p.resp_store),
+            .read_initiation(&bad, addr(), now, rw(), &p.resp_store),
         Err(HandshakeError::BadMac1)
     ));
     // A message 1 for another responder key.
@@ -216,14 +223,14 @@ fn wrong_mac1_costs_no_curve_operation() {
     .unwrap();
     assert!(matches!(
         p.responder
-            .read_initiation(&m_other, addr(), now, &p.resp_store),
+            .read_initiation(&m_other, addr(), now, rw(), &p.resp_store),
         Err(HandshakeError::BadMac1)
     ));
     assert_eq!(p.responder.curve_ops(), before);
 
     // A good message 1 does curve operations: set s, es, ss.
     p.responder
-        .read_initiation(&m1, addr(), now, &p.resp_store)
+        .read_initiation(&m1, addr(), now, rw(), &p.resp_store)
         .unwrap();
     assert!(p.responder.curve_ops() >= before + 3);
 }
@@ -238,20 +245,20 @@ fn bad_header_or_length_is_malformed() {
         bad[i] ^= 0x40;
         assert!(matches!(
             p.responder
-                .read_initiation(&bad, addr(), now, &p.resp_store),
+                .read_initiation(&bad, addr(), now, rw(), &p.resp_store),
             Err(HandshakeError::Malformed)
         ));
     }
     assert!(matches!(
         p.responder
-            .read_initiation(&m1[..MSG1_LEN - 1], addr(), now, &p.resp_store),
+            .read_initiation(&m1[..MSG1_LEN - 1], addr(), now, rw(), &p.resp_store),
         Err(HandshakeError::Malformed)
     ));
     let mut long = m1.to_vec();
     long.push(0);
     assert!(matches!(
         p.responder
-            .read_initiation(&long, addr(), now, &p.resp_store),
+            .read_initiation(&long, addr(), now, rw(), &p.resp_store),
         Err(HandshakeError::Malformed)
     ));
     assert_eq!(p.responder.curve_ops(), 0);
@@ -319,9 +326,9 @@ fn handshake_timeout() {
     let (init, m1) = p.msg1(wall(0), t0);
     let inc = p
         .responder
-        .read_initiation(&m1, addr(), t0, &p.resp_store)
+        .read_initiation(&m1, addr(), t0, rw(), &p.resp_store)
         .unwrap();
-    let (m2, _r) = inc.accept(&mut p.resp_store, t0).unwrap();
+    let (m2, _r) = inc.accept(&mut p.resp_store, t0, |_| true).unwrap();
     assert!(matches!(
         init.finish(&m2, late),
         Err(HandshakeError::Timeout)
@@ -331,10 +338,10 @@ fn handshake_timeout() {
     let (_init, m1) = p.msg1(wall(1), t0);
     let inc = p
         .responder
-        .read_initiation(&m1, addr(), t0, &p.resp_store)
+        .read_initiation(&m1, addr(), t0, rw(), &p.resp_store)
         .unwrap();
     assert!(matches!(
-        inc.accept(&mut p.resp_store, late),
+        inc.accept(&mut p.resp_store, late, |_| true),
         Err(HandshakeError::Timeout)
     ));
 
@@ -408,21 +415,267 @@ fn rate_limit_ipv6_counts_per_64_and_mapped_ipv4_as_ipv4() {
     assert!(!l.allow(IpAddr::V4(v4), t0));
 }
 
-#[test]
-fn rate_limit_table_is_bounded() {
-    let mut l = RateLimiter::default();
-    let t0 = Instant::now();
-    for i in 0..RATE_MAX_SOURCES as u32 {
-        assert!(l.allow(IpAddr::V4(Ipv4Addr::from(i)), t0));
+/// Fills the general table with one /64 per entry from one IPv6 /48, as
+/// one attacker can.
+fn fill_from_one_48(l: &mut RateLimiter, now: Instant) {
+    for i in 0..RATE_MAX_SOURCES as u64 {
+        let a = Ipv6Addr::from((0x2001_0db8_0007_0000u128 + i as u128) << 64);
+        assert!(l.allow(IpAddr::V6(a), now));
     }
     assert_eq!(l.tracked(), RATE_MAX_SOURCES);
-    let new = IpAddr::V4(Ipv4Addr::from(u32::MAX));
-    // Full and nothing is idle: a new address is refused.
-    assert!(!l.allow(new, t0));
-    // Once the buckets are full again, a sweep removes them.
+}
+
+#[test]
+fn full_table_puts_new_sources_in_one_overflow_bucket() {
+    let mut l = RateLimiter::default();
+    let t0 = Instant::now();
+    fill_from_one_48(&mut l, t0);
+    // Full and nothing is idle: new addresses share the overflow bucket.
+    for i in 0..RATE_BURST as u32 {
+        assert!(l.allow(IpAddr::V4(Ipv4Addr::from(0xc000_0200 + i)), t0));
+    }
+    assert!(!l.allow(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)), t0));
+    assert_eq!(l.tracked(), RATE_MAX_SOURCES);
+    // The overflow bucket refills like any other.
+    let step = Duration::from_nanos(TOKEN_NANOS);
+    assert!(l.allow(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)), t0 + step));
+    // Once the buckets are full again, a sweep removes them and a new
+    // address gets its own bucket.
     let later = t0 + Duration::from_secs(10);
-    assert!(l.allow(new, later));
+    assert!(l.allow(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 3)), later));
     assert_eq!(l.tracked(), 1);
+}
+
+#[test]
+fn confirmed_source_is_not_locked_out_by_a_full_table() {
+    let mut l = RateLimiter::default();
+    let t0 = Instant::now();
+    let member = addr();
+    assert_eq!(l.admit(member, t0), Some(Admission::General));
+    l.confirmed(member, t0);
+    fill_from_one_48(&mut l, t0);
+    for i in 0..RATE_BURST as u32 {
+        l.allow(IpAddr::V4(Ipv4Addr::from(0xc000_0200 + i)), t0);
+    }
+    assert!(!l.allow(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)), t0));
+    // The member still has its own bucket (one token used before).
+    for _ in 1..RATE_BURST {
+        assert_eq!(l.admit(member, t0), Some(Admission::Exempt));
+    }
+    // It is still limited per source.
+    assert_eq!(l.admit(member, t0), None);
+}
+
+#[test]
+fn confirmation_does_not_refill_and_expires() {
+    let mut l = RateLimiter::default();
+    let t0 = Instant::now();
+    let a = addr();
+    for _ in 0..RATE_BURST {
+        assert!(l.allow(a, t0));
+    }
+    l.confirmed(a, t0);
+    assert_eq!(l.tracked(), 0);
+    assert_eq!(l.tracked_confirmed(), 1);
+    assert_eq!(l.admit(a, t0), None);
+    // Within the time to live it is exempt.
+    let t1 = t0 + RATE_CONFIRMED_TTL;
+    assert_eq!(l.admit(a, t1), Some(Admission::Exempt));
+    // After it, the source is general again.
+    let t2 = t1 + Duration::from_secs(1);
+    assert_eq!(l.admit(a, t2), Some(Admission::General));
+    assert_eq!(l.tracked_confirmed(), 0);
+}
+
+#[test]
+fn confirmed_table_is_bounded_and_drops_the_oldest() {
+    let mut l = RateLimiter::default();
+    let t0 = Instant::now();
+    for i in 0..RATE_MAX_CONFIRMED as u32 {
+        l.confirmed(
+            IpAddr::V4(Ipv4Addr::from(i)),
+            t0 + Duration::from_millis(u64::from(i)),
+        );
+    }
+    let last = t0 + Duration::from_secs(3600);
+    l.confirmed(IpAddr::V4(Ipv4Addr::from(u32::MAX)), last);
+    assert_eq!(l.tracked_confirmed(), RATE_MAX_CONFIRMED);
+    // The oldest (address 0) is gone, the next one is still there.
+    assert_eq!(
+        l.admit(IpAddr::V4(Ipv4Addr::from(0)), last),
+        Some(Admission::General)
+    );
+    assert_eq!(
+        l.admit(IpAddr::V4(Ipv4Addr::from(1)), last),
+        Some(Admission::Exempt)
+    );
+}
+
+#[test]
+fn global_budget_refills() {
+    let mut l = RateLimiter::default();
+    let t0 = Instant::now();
+    for _ in 0..GLOBAL_WORK_BURST {
+        assert!(l.take_work(t0));
+    }
+    assert!(!l.take_work(t0));
+    assert_eq!(l.busy(), 1);
+    assert!(l.take_work(t0 + Duration::from_nanos(GLOBAL_TOKEN_NANOS)));
+}
+
+#[test]
+fn replayed_message1_from_many_sources_hits_the_global_budget() {
+    let mut p = Pair::new();
+    let now = Instant::now();
+    let (_init, m1) = p.msg1(wall(0), now);
+    for i in 0..GLOBAL_WORK_BURST as u32 {
+        let src = IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + i));
+        p.responder
+            .read_initiation(&m1, src, now, rw(), &p.resp_store)
+            .unwrap();
+    }
+    let ops = p.responder.curve_ops();
+    let src = IpAddr::V4(Ipv4Addr::new(10, 200, 0, 1));
+    assert!(matches!(
+        p.responder
+            .read_initiation(&m1, src, now, rw(), &p.resp_store),
+        Err(HandshakeError::Busy)
+    ));
+    assert_eq!(p.responder.curve_ops(), ops);
+    assert_eq!(p.responder.busy_refused(), 1);
+    // A wrong mac1 is refused before the budget is asked.
+    let mut bad = m1;
+    bad[MSG1_LEN - 1] ^= 1;
+    assert!(matches!(
+        p.responder
+            .read_initiation(&bad, src, now, rw(), &p.resp_store),
+        Err(HandshakeError::BadMac1)
+    ));
+    // A source with a confirmed session skips the budget.
+    p.responder.confirmed(addr(), now);
+    let (mut i, mut r) = p.connect(wall(1), now).unwrap();
+    assert_eq!(send(&mut i, &mut r, b"in", now), b"in");
+}
+
+#[test]
+fn timestamp_far_ahead_is_refused_and_not_stored() {
+    let mut p = Pair::new();
+    let now = Instant::now();
+    let (_init, m1) = p.msg1(wall(3601), now);
+    assert!(matches!(
+        p.responder
+            .read_initiation(&m1, addr(), now, rw(), &p.resp_store),
+        Err(HandshakeError::ClockAhead)
+    ));
+    assert_eq!(p.resp_store.last(p.initiator_key.public()), None);
+    // Exactly MAX_FUTURE_SKEW ahead is still accepted.
+    let mut p = Pair::new();
+    p.connect(wall(MAX_FUTURE_SKEW.as_secs() as i64), now)
+        .unwrap();
+}
+
+#[test]
+fn non_member_is_refused_and_nothing_is_stored() {
+    let mut p = Pair::new();
+    let now = Instant::now();
+    let (_init, m1) = p.msg1(wall(0), now);
+    let me = *p.initiator_key.public();
+    let inc = p
+        .responder
+        .read_initiation(&m1, addr(), now, rw(), &p.resp_store)
+        .unwrap();
+    let mut asked = None;
+    let r = inc.accept(&mut p.resp_store, now, |k| {
+        asked = Some(*k);
+        false
+    });
+    assert!(matches!(r, Err(HandshakeError::NotMember)));
+    assert_eq!(asked, Some(me));
+    assert_eq!(p.resp_store.last(&me), None);
+    // The same message 1 is accepted once the key is a member.
+    let inc = p
+        .responder
+        .read_initiation(&m1, addr(), now, rw(), &p.resp_store)
+        .unwrap();
+    inc.accept(&mut p.resp_store, now, |k| *k == me).unwrap();
+}
+
+#[test]
+fn low_order_points_are_listed_and_give_a_zero_dh() {
+    let secret = [0x5au8; 32];
+    for p in LOW_ORDER {
+        // Each listed point really is of low order: X25519 gives zero.
+        let zero = MontgomeryPoint(p).mul_clamped(secret).to_bytes();
+        assert_eq!(zero, [0u8; 32], "{}", hex(&p));
+        assert!(is_low_order(&p));
+        let mut high = p;
+        high[31] |= 0x80;
+        assert!(is_low_order(&high));
+    }
+    assert!(!is_low_order(key(1).public()));
+    assert!(!is_low_order(&[9u8; 32]));
+
+    // Our X25519 refuses a zero result.
+    let ops = Arc::new(AtomicU64::new(0));
+    let mut dh = CountingDh {
+        privkey: Zeroizing::new([0; 32]),
+        pubkey: [0; 32],
+        ops,
+    };
+    dh.set(&secret);
+    let mut out = [0u8; 32];
+    for p in LOW_ORDER {
+        assert!(dh.dh(&p, &mut out).is_err());
+    }
+    assert!(dh.dh(&[1u8; 31], &mut out).is_err());
+}
+
+#[test]
+fn own_x25519_matches_snow() {
+    let ops = Arc::new(AtomicU64::new(0));
+    let mut ours = CountingDh {
+        privkey: Zeroizing::new([0; 32]),
+        pubkey: [0; 32],
+        ops: Arc::clone(&ops),
+    };
+    let mut theirs = DefaultResolver.resolve_dh(&DHChoice::Curve25519).unwrap();
+    ours.set(&[7u8; 32]);
+    theirs.set(&[7u8; 32]);
+    assert_eq!(ours.pubkey(), theirs.pubkey());
+    let peer = *key(9).public();
+    let (mut a, mut b) = ([0u8; 32], [0u8; 32]);
+    ours.dh(&peer, &mut a).unwrap();
+    theirs.dh(&peer, &mut b).unwrap();
+    assert_eq!(a, b);
+    assert_eq!(ops.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        StaticKey::new(Secret::from_bytes([7u8; 32]))
+            .unwrap()
+            .public()[..],
+        *theirs.pubkey()
+    );
+}
+
+#[test]
+fn low_order_ephemeral_in_message1_is_refused() {
+    let mut p = Pair::new();
+    let now = Instant::now();
+    let (_init, mut m1) = p.msg1(wall(0), now);
+    // Put a low-order point as `e` and make mac1 valid again.
+    m1[HEADER_LEN..HEADER_LEN + 32].copy_from_slice(&LOW_ORDER[2]);
+    let mac = compute_mac1(&mac1_key(p.responder.public()), &m1[..MSG1_LEN - MAC1_LEN]).unwrap();
+    m1[MSG1_LEN - MAC1_LEN..].copy_from_slice(&mac);
+    assert!(matches!(
+        p.responder
+            .read_initiation(&m1, addr(), now, rw(), &p.resp_store),
+        Err(HandshakeError::Decrypt)
+    ));
+}
+
+#[test]
+fn responder_can_be_shared_between_threads() {
+    fn sync<T: Sync + Send>() {}
+    sync::<Responder>();
 }
 
 #[test]
@@ -433,16 +686,17 @@ fn responder_refuses_handshakes_over_the_rate_limit_before_parsing() {
     for _ in 0..RATE_BURST {
         assert!(matches!(
             p.responder
-                .read_initiation(&junk, addr(), now, &p.resp_store),
+                .read_initiation(&junk, addr(), now, rw(), &p.resp_store),
             Err(HandshakeError::Malformed)
         ));
     }
     let (_init, m1) = p.msg1(wall(0), now);
     assert!(matches!(
-        p.responder.read_initiation(&m1, addr(), now, &p.resp_store),
+        p.responder
+            .read_initiation(&m1, addr(), now, rw(), &p.resp_store),
         Err(HandshakeError::RateLimited)
     ));
-    assert_eq!(p.responder.limiter().refused(), 1);
+    assert_eq!(p.responder.rate_refused(), 1);
     assert_eq!(p.responder.curve_ops(), 0);
 }
 
@@ -458,9 +712,9 @@ fn bad_message2_is_refused() {
         let (init, m1) = p.msg1(wall(i as i64), now);
         let inc = p
             .responder
-            .read_initiation(&m1, addr(), now, &p.resp_store)
+            .read_initiation(&m1, addr(), now, rw(), &p.resp_store)
             .unwrap();
-        let (mut m2, _) = inc.accept(&mut p.resp_store, now).unwrap();
+        let (mut m2, _) = inc.accept(&mut p.resp_store, now, |_| true).unwrap();
         m2_good.get_or_insert(m2);
         m2[flip] ^= 1;
         let e = init.finish(&m2, now).unwrap_err();
@@ -572,7 +826,7 @@ fn random_and_damaged_message1_never_panics_and_never_passes() {
         let _ = Initiation::parse(&buf);
         assert!(
             p.responder
-                .read_initiation(&buf, next_src(), now, &p.resp_store)
+                .read_initiation(&buf, next_src(), now, rw(), &p.resp_store)
                 .is_err()
         );
     }
@@ -581,7 +835,7 @@ fn random_and_damaged_message1_never_panics_and_never_passes() {
     for len in 0..MSG1_LEN {
         assert!(
             p.responder
-                .read_initiation(&m1[..len], next_src(), now, &p.resp_store)
+                .read_initiation(&m1[..len], next_src(), now, rw(), &p.resp_store)
                 .is_err()
         );
     }
@@ -592,7 +846,7 @@ fn random_and_damaged_message1_never_panics_and_never_passes() {
         bad[i / 8] ^= 1 << (i % 8);
         assert!(
             p.responder
-                .read_initiation(&bad, next_src(), now, &p.resp_store)
+                .read_initiation(&bad, next_src(), now, rw(), &p.resp_store)
                 .is_err()
         );
     }
@@ -610,7 +864,7 @@ fn random_and_damaged_message1_never_panics_and_never_passes() {
         msg[MSG1_LEN - MAC1_LEN..].copy_from_slice(&mac);
         assert!(matches!(
             p.responder
-                .read_initiation(&msg, next_src(), now, &p.resp_store),
+                .read_initiation(&msg, next_src(), now, rw(), &p.resp_store),
             Err(HandshakeError::Decrypt)
         ));
     }
@@ -630,22 +884,22 @@ fn golden_messages() -> (Vec<u8>, Vec<u8>) {
     let init_key = key(1);
     let resp = key(2);
     let rs = *resp.public();
-    let mut responder = Responder::new(resp);
+    let responder = Responder::new(resp);
     let now = Instant::now();
     let mut store = MemoryTimestampStore::default();
-    let (init, m1) = Initiator::start_inner(
+    FIXED_E.with(|c| c.set(Some(GOLDEN_E_INIT)));
+    let (init, m1) = Initiator::start(
         &init_key,
         &rs,
         &mut MemoryTimestampStore::default(),
         wall(0),
         now,
-        Some(&GOLDEN_E_INIT),
     )
     .unwrap();
-    let inc = responder
-        .read_initiation_inner(&m1, addr(), now, &store, Some(&GOLDEN_E_RESP))
-        .unwrap();
-    let (m2, _r) = inc.accept(&mut store, now).unwrap();
+    FIXED_E.with(|c| c.set(Some(GOLDEN_E_RESP)));
+    let inc = responder.read_initiation(&m1, addr(), now, rw(), &store);
+    FIXED_E.with(|c| c.set(None));
+    let (m2, _r) = inc.unwrap().accept(&mut store, now, |_| true).unwrap();
     init.finish(&m2, now).unwrap();
     (m1.to_vec(), m2.to_vec())
 }
@@ -675,12 +929,13 @@ fn golden_handshake_v1() {
     // The stored bytes still decode with the same keys.
     let mut lines = stored.lines();
     let m1 = unhex(lines.next().unwrap().strip_prefix("msg1 ").unwrap()).unwrap();
-    let mut responder = Responder::new(key(2));
+    let responder = Responder::new(key(2));
     let inc = responder
         .read_initiation(
             &m1,
             addr(),
             Instant::now(),
+            rw(),
             &MemoryTimestampStore::default(),
         )
         .unwrap();

@@ -13,6 +13,6 @@
 pub mod handshake;
 
 pub use handshake::{
-    HandshakeError, Incoming, Initiator, MemoryTimestampStore, RateLimiter, Responder, Session,
-    StaticKey, Tai64N, TimestampStore,
+    Admission, HandshakeError, Incoming, Initiator, MemoryTimestampStore, RateLimiter, Responder,
+    Session, StaticKey, Tai64N, TimestampStore,
 };

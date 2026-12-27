@@ -62,19 +62,22 @@
 //!   of the initiator (responder) or from message 1 to message 2
 //!   (initiator).
 //! - [`RateLimiter`]: handshakes per source address, checked before
-//!   anything else.
+//!   anything else, and a global budget for the work after `mac1`.
+//! - [`MAX_FUTURE_SKEW`]: how far a timestamp may be ahead of the
+//!   responder clock.
 
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::net::IpAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use blake2::digest::consts::U16;
 use blake2::digest::{Digest, KeyInit, Mac};
 use blake2::{Blake2s256, Blake2sMac};
+use curve25519_dalek::montgomery::MontgomeryPoint;
 use snow::params::{CipherChoice, DHChoice, HashChoice, NoiseParams};
 use snow::resolvers::{CryptoResolver, DefaultResolver};
 use snow::types::{Cipher, Dh, Hash as NoiseHash, Random};
@@ -142,6 +145,29 @@ pub const RATE_MAX_SOURCES: usize = 65_536;
 /// Shortest time between two sweeps of a full rate limiter table.
 pub const RATE_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Most source addresses that completed a confirmed session and so skip
+/// the general table and the global budget. When full, the oldest entry
+/// goes.
+pub const RATE_MAX_CONFIRMED: usize = 16_384;
+
+/// How long a source address stays in the confirmed table after its last
+/// confirmed session.
+pub const RATE_CONFIRMED_TTL: Duration = Duration::from_secs(24 * 3600);
+
+/// Message 1 that may reach the curve operations at once, over all source
+/// addresses that are not in the confirmed table. Each costs about five
+/// curve operations (three to read message 1, two to write message 2).
+pub const GLOBAL_WORK_BURST: u64 = 256;
+
+/// Message 1 per second that may reach the curve operations after the
+/// global burst is used up (sources not in the confirmed table).
+pub const GLOBAL_WORK_PER_SECOND: u64 = 128;
+
+/// Largest amount by which the timestamp of a message 1 may be ahead of
+/// the responder clock. A larger one is refused and not stored, so an
+/// initiator with a wrong clock cannot push its stored value far ahead.
+pub const MAX_FUTURE_SKEW: Duration = Duration::from_secs(3600);
+
 const _: () = assert!(MSG1_LEN == 128);
 const _: () = assert!(MSG2_LEN == 52);
 const _: () = assert!(MSG1_LEN <= sockowl_proto::limits::MAX_NOISE_MESSAGE);
@@ -168,6 +194,9 @@ impl Versioned for ResponseV1 {
 pub enum HandshakeError {
     /// The source address started too many handshakes.
     RateLimited,
+    /// Too many handshakes over all source addresses reached the curve
+    /// operations.
+    Busy,
     /// Wrong length, type, version or reserved bytes.
     Malformed,
     /// `mac1` does not match. No curve operation was done.
@@ -178,6 +207,13 @@ pub enum HandshakeError {
     BadTimestamp,
     /// The timestamp is not greater than the last one of this initiator.
     Replay,
+    /// The timestamp is more than [`MAX_FUTURE_SKEW`] ahead of the
+    /// responder clock. The clock of one side is wrong.
+    ClockAhead,
+    /// The initiator static key is zero or of low order.
+    WeakKey,
+    /// The membership check refused the initiator key.
+    NotMember,
     /// The handshake took longer than [`HANDSHAKE_TIMEOUT`].
     Timeout,
     /// A message 2 with a payload.
@@ -197,11 +233,15 @@ impl fmt::Display for HandshakeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             HandshakeError::RateLimited => f.write_str("too many handshakes from this address"),
+            HandshakeError::Busy => f.write_str("too many handshakes in total"),
             HandshakeError::Malformed => f.write_str("malformed handshake message"),
             HandshakeError::BadMac1 => f.write_str("wrong mac1"),
             HandshakeError::Decrypt => f.write_str("handshake message did not decrypt"),
             HandshakeError::BadTimestamp => f.write_str("invalid TAI64N timestamp"),
             HandshakeError::Replay => f.write_str("timestamp not newer than the last one"),
+            HandshakeError::ClockAhead => f.write_str("timestamp too far ahead of this clock"),
+            HandshakeError::WeakKey => f.write_str("weak initiator static key"),
+            HandshakeError::NotMember => f.write_str("initiator key is not a member"),
             HandshakeError::Timeout => f.write_str("handshake timed out"),
             HandshakeError::UnexpectedPayload => f.write_str("payload in message 2"),
             HandshakeError::NotConfirmed => f.write_str("session not confirmed yet"),
@@ -262,6 +302,14 @@ impl Tai64N {
             }
         } else {
             self
+        }
+    }
+
+    /// This label plus `d` (whole seconds), saturating.
+    fn plus_secs(self, d: Duration) -> Tai64N {
+        Tai64N {
+            secs: self.secs.saturating_add(d.as_secs()).min(TAI64_MAX_SECS),
+            nanos: self.nanos,
         }
     }
 
@@ -334,14 +382,7 @@ pub struct StaticKey {
 impl StaticKey {
     /// The key pair of an X25519 secret (for example from a key file).
     pub fn new(secret: Secret) -> Result<StaticKey, HandshakeError> {
-        let mut dh = DefaultResolver
-            .resolve_dh(&DHChoice::Curve25519)
-            .ok_or(HandshakeError::Internal)?;
-        dh.set(secret.expose());
-        let public: [u8; 32] = dh
-            .pubkey()
-            .try_into()
-            .map_err(|_| HandshakeError::Internal)?;
+        let public = MontgomeryPoint::mul_base_clamped(*secret.expose()).to_bytes();
         Ok(StaticKey { secret, public })
     }
 
@@ -426,10 +467,8 @@ impl<'a> Initiation<'a> {
     }
 }
 
-/// Wraps the default resolver and counts curve operations: every DH, every
-/// key generation and every set of a private key (which computes the
-/// public key). Tests use the count to show that a message 1 with a wrong
-/// `mac1` costs no curve operation.
+/// The resolver of all Noise state: the default hash, cipher and random
+/// source, and our own X25519 ([`CountingDh`]).
 struct CountingResolver {
     ops: Arc<AtomicU64>,
 }
@@ -440,11 +479,14 @@ impl CryptoResolver for CountingResolver {
     }
 
     fn resolve_dh(&self, choice: &DHChoice) -> Option<Box<dyn Dh>> {
-        let inner = DefaultResolver.resolve_dh(choice)?;
-        Some(Box::new(CountingDh {
-            inner,
-            ops: Arc::clone(&self.ops),
-        }))
+        match choice {
+            DHChoice::Curve25519 => Some(Box::new(CountingDh {
+                privkey: Zeroizing::new([0u8; 32]),
+                pubkey: [0u8; 32],
+                ops: Arc::clone(&self.ops),
+            })),
+            _ => None,
+        }
     }
 
     fn resolve_hash(&self, choice: &HashChoice) -> Option<Box<dyn NoiseHash>> {
@@ -456,8 +498,17 @@ impl CryptoResolver for CountingResolver {
     }
 }
 
+/// X25519 for snow, in place of snow's own one:
+///
+/// - The private key is in [`Zeroizing`], so it is cleared on drop. (The
+///   one in snow is a plain array and stays in freed memory.)
+/// - A DH result of all zeros (a peer key of low order) is an error.
+/// - It counts curve operations: every DH, every key generation and every
+///   set of a private key (which computes the public key). Tests use the
+///   count to show that a message 1 with a wrong `mac1` costs none.
 struct CountingDh {
-    inner: Box<dyn Dh>,
+    privkey: Zeroizing<[u8; 32]>,
+    pubkey: [u8; 32],
     ops: Arc<AtomicU64>,
 }
 
@@ -465,62 +516,127 @@ impl CountingDh {
     fn count(&self) {
         self.ops.fetch_add(1, Ordering::Relaxed);
     }
+
+    fn derive_pubkey(&mut self) {
+        self.pubkey = MontgomeryPoint::mul_base_clamped(*self.privkey).to_bytes();
+    }
 }
 
 impl Dh for CountingDh {
     fn name(&self) -> &'static str {
-        self.inner.name()
+        "25519"
     }
 
     fn pub_len(&self) -> usize {
-        self.inner.pub_len()
+        32
     }
 
     fn priv_len(&self) -> usize {
-        self.inner.priv_len()
+        32
     }
 
     fn set(&mut self, privkey: &[u8]) {
         self.count();
-        self.inner.set(privkey);
+        let n = privkey.len().min(32);
+        self.privkey.fill(0);
+        self.privkey[..n].copy_from_slice(&privkey[..n]);
+        self.derive_pubkey();
     }
 
     fn generate(&mut self, rng: &mut dyn Random) -> Result<(), snow::Error> {
         self.count();
-        self.inner.generate(rng)
+        rng.try_fill_bytes(&mut self.privkey[..])?;
+        self.derive_pubkey();
+        Ok(())
     }
 
     fn pubkey(&self) -> &[u8] {
-        self.inner.pubkey()
+        &self.pubkey
     }
 
     fn privkey(&self) -> &[u8] {
-        self.inner.privkey()
+        &self.privkey[..]
     }
 
     fn dh(&self, pubkey: &[u8], out: &mut [u8]) -> Result<(), snow::Error> {
         self.count();
-        self.inner.dh(pubkey, out)
+        let peer: [u8; 32] = pubkey
+            .get(..32)
+            .and_then(|p| p.try_into().ok())
+            .ok_or(snow::Error::Dh)?;
+        let shared = Zeroizing::new(MontgomeryPoint(peer).mul_clamped(*self.privkey).to_bytes());
+        // Not an early exit: every byte is read.
+        if shared.iter().fold(0u8, |acc, b| acc | b) == 0 {
+            return Err(snow::Error::Dh);
+        }
+        out.get_mut(..32)
+            .ok_or(snow::Error::Dh)?
+            .copy_from_slice(&shared[..]);
+        Ok(())
     }
+}
 
-    fn dh_len(&self) -> usize {
-        self.inner.dh_len()
-    }
+/// The Curve25519 points of low order, as in libsodium: 0, 1, the two
+/// points of order 8, p - 1, p and p + 1 (little endian). Bit 255 is
+/// ignored when comparing, as X25519 ignores it.
+const LOW_ORDER: [[u8; 32]; 7] = [
+    [0; 32],
+    [
+        1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0,
+    ],
+    [
+        0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f, 0xc4,
+        0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16, 0x5f, 0x49,
+        0xb8, 0x00,
+    ],
+    [
+        0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24, 0xb1, 0xd0, 0xb1, 0x55, 0x9c, 0x83, 0xef,
+        0x5b, 0x04, 0x44, 0x5c, 0xc4, 0x58, 0x1c, 0x8e, 0x86, 0xd8, 0x22, 0x4e, 0xdd, 0xd0, 0x9f,
+        0x11, 0x57,
+    ],
+    low_order_near_p(0xec),
+    low_order_near_p(0xed),
+    low_order_near_p(0xee),
+];
+
+/// `p - 1`, `p` or `p + 1` for a first byte of 0xec, 0xed or 0xee.
+const fn low_order_near_p(first: u8) -> [u8; 32] {
+    let mut b = [0xff; 32];
+    b[0] = first;
+    b[31] = 0x7f;
+    b
+}
+
+/// True if `key` is zero or another point of low order, also in a
+/// non-canonical encoding (bit 255 set, or `p` and `p + 1`).
+fn is_low_order(key: &[u8; 32]) -> bool {
+    let mut k = *key;
+    k[31] &= 0x7f;
+    LOW_ORDER.contains(&k)
 }
 
 fn params() -> Result<NoiseParams, HandshakeError> {
     NOISE_PARAMS.parse().map_err(|_| HandshakeError::Internal)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The ephemeral key of the next Noise state built on this thread. Only
+    /// the golden test sets it.
+    static FIXED_E: std::cell::Cell<Option<[u8; 32]>> = const { std::cell::Cell::new(None) };
+}
+
 /// A Noise builder with the prologue, the counting resolver and the local
-/// static key. `fixed_e` is only set by the golden test.
+/// static key.
 fn build(
     initiator: bool,
     local: &StaticKey,
     remote: Option<&[u8; 32]>,
     ops: &Arc<AtomicU64>,
-    fixed_e: Option<&[u8; 32]>,
 ) -> Result<HandshakeState, HandshakeError> {
+    #[cfg(test)]
+    let fixed_e = FIXED_E.with(|c| c.get());
     let resolver = Box::new(CountingResolver {
         ops: Arc::clone(ops),
     });
@@ -533,7 +649,8 @@ fn build(
             .remote_public_key(rs)
             .map_err(|_| HandshakeError::Internal)?;
     }
-    if let Some(e) = fixed_e {
+    #[cfg(test)]
+    if let Some(e) = fixed_e.as_ref() {
         b = b.fixed_ephemeral_key_for_testing_only(e);
     }
     let r = if initiator {
@@ -570,23 +687,12 @@ impl Initiator {
         wall: Tai64N,
         now: Instant,
     ) -> Result<(Initiator, [u8; MSG1_LEN]), HandshakeError> {
-        Initiator::start_inner(local, responder, store, wall, now, None)
-    }
-
-    fn start_inner(
-        local: &StaticKey,
-        responder: &[u8; 32],
-        store: &mut dyn TimestampStore,
-        wall: Tai64N,
-        now: Instant,
-        fixed_e: Option<&[u8; 32]>,
-    ) -> Result<(Initiator, [u8; MSG1_LEN]), HandshakeError> {
         let ts = match store.last(responder) {
             Some(last) => wall.max(last.succ()),
             None => wall,
         };
         let ops = Arc::new(AtomicU64::new(0));
-        let mut hs = build(true, local, Some(responder), &ops, fixed_e)?;
+        let mut hs = build(true, local, Some(responder), &ops)?;
         let mut msg = [0u8; MSG1_LEN];
         msg[..HEADER_LEN].copy_from_slice(&header(TYPE_INITIATION));
         let n = hs
@@ -644,11 +750,12 @@ impl fmt::Debug for Initiator {
 }
 
 /// The responder (the hub side): its static key, the rate limiter and the
-/// curve operation counter.
+/// curve operation counter. All methods take `&self`; the rate limiter has
+/// its own short lock, so handshakes can run on several threads.
 pub struct Responder {
     local: StaticKey,
     mac1_key: [u8; 32],
-    limiter: RateLimiter,
+    limiter: Mutex<RateLimiter>,
     ops: Arc<AtomicU64>,
 }
 
@@ -658,7 +765,7 @@ impl Responder {
         Responder {
             local,
             mac1_key,
-            limiter: RateLimiter::default(),
+            limiter: Mutex::new(RateLimiter::default()),
             ops: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -672,46 +779,52 @@ impl Responder {
         self.ops.load(Ordering::Relaxed)
     }
 
-    /// Reads message 1 from `src`.
-    ///
-    /// Order: rate limit, length and header, `mac1` (constant time), then
-    /// the Noise message (curve operations), then the timestamp against
-    /// `store`. Nothing is stored here: the caller checks the initiator
-    /// key (for example against the manifest) and then calls
-    /// [`Incoming::accept`].
-    pub fn read_initiation(
-        &mut self,
-        msg: &[u8],
-        src: IpAddr,
-        now: Instant,
-        store: &dyn TimestampStore,
-    ) -> Result<Incoming, HandshakeError> {
-        self.read_initiation_inner(msg, src, now, store, None)
+    fn limiter(&self) -> MutexGuard<'_, RateLimiter> {
+        // The limiter has no invariant that a panic could break.
+        self.limiter.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn read_initiation_inner(
-        &mut self,
+    /// Reads message 1 from `src`.
+    ///
+    /// Order: rate limit per source, length and header, `mac1` (constant
+    /// time), the global budget (not for a source in the confirmed table),
+    /// then the Noise message (curve operations), then the timestamp
+    /// against `wall` (the responder clock) and `store`, and the initiator
+    /// key. Nothing is stored here: [`Incoming::accept`] checks
+    /// membership and stores.
+    pub fn read_initiation(
+        &self,
         msg: &[u8],
         src: IpAddr,
         now: Instant,
+        wall: Tai64N,
         store: &dyn TimestampStore,
-        fixed_e: Option<&[u8; 32]>,
     ) -> Result<Incoming, HandshakeError> {
-        if !self.limiter.allow(src, now) {
-            return Err(HandshakeError::RateLimited);
-        }
+        let admission = self
+            .limiter()
+            .admit(src, now)
+            .ok_or(HandshakeError::RateLimited)?;
         let init = Initiation::parse(msg)?;
         verify_mac1(&self.mac1_key, init.covered, init.mac1)?;
-        let mut hs = build(false, &self.local, None, &self.ops, fixed_e)?;
+        if admission == Admission::General && !self.limiter().take_work(now) {
+            return Err(HandshakeError::Busy);
+        }
+        let mut hs = build(false, &self.local, None, &self.ops)?;
         let mut payload = Zeroizing::new([0u8; NOISE_MSG1_LEN]);
         let n = hs
             .read_message(init.noise, &mut payload[..])
             .map_err(|_| HandshakeError::Decrypt)?;
         let ts = Tai64N::from_bytes(payload.get(..n).ok_or(HandshakeError::Internal)?)?;
+        if ts > wall.plus_secs(MAX_FUTURE_SKEW) {
+            return Err(HandshakeError::ClockAhead);
+        }
         let peer: [u8; 32] = hs
             .get_remote_static()
             .and_then(|s| s.try_into().ok())
             .ok_or(HandshakeError::Internal)?;
+        if is_low_order(&peer) {
+            return Err(HandshakeError::WeakKey);
+        }
         check_newer(store, &peer, ts)?;
         Ok(Incoming {
             hs,
@@ -721,9 +834,23 @@ impl Responder {
         })
     }
 
-    /// The rate limiter, for its counters.
-    pub fn limiter(&self) -> &RateLimiter {
-        &self.limiter
+    /// Tells the rate limiter that `src` completed a confirmed session
+    /// (call it when [`Session::is_confirmed`] becomes true). For
+    /// [`RATE_CONFIRMED_TTL`], this source then skips the general table and
+    /// the global budget, so an attack from other addresses does not lock
+    /// it out.
+    pub fn confirmed(&self, src: IpAddr, now: Instant) {
+        self.limiter().confirmed(src, now);
+    }
+
+    /// Message 1 refused by the rate limit per source so far.
+    pub fn rate_refused(&self) -> u64 {
+        self.limiter().refused()
+    }
+
+    /// Message 1 refused by the global budget so far.
+    pub fn busy_refused(&self) -> u64 {
+        self.limiter().busy()
     }
 }
 
@@ -765,17 +892,26 @@ impl Incoming {
         self.ts
     }
 
-    /// Stores the timestamp and returns message 2 and the session, which
-    /// is not confirmed yet. Checks the timestamp again, because another
+    /// Checks membership, stores the timestamp and returns message 2 and
+    /// the session, which is not confirmed yet.
+    ///
+    /// `is_member` gets the initiator key (for example a manifest lookup);
+    /// on `false` nothing is stored and the error is
+    /// [`HandshakeError::NotMember`], so a key that is not a member cannot
+    /// fill the store. The timestamp is checked again, because another
     /// handshake of the same key may have been accepted since
     /// [`Responder::read_initiation`].
     pub fn accept(
         mut self,
         store: &mut dyn TimestampStore,
         now: Instant,
+        is_member: impl FnOnce(&[u8; 32]) -> bool,
     ) -> Result<([u8; MSG2_LEN], Session), HandshakeError> {
         if now.saturating_duration_since(self.started) > HANDSHAKE_TIMEOUT {
             return Err(HandshakeError::Timeout);
+        }
+        if !is_member(&self.peer) {
+            return Err(HandshakeError::NotMember);
         }
         check_newer(store, &self.peer, self.ts)?;
         store
@@ -920,15 +1056,43 @@ impl fmt::Debug for Session {
     }
 }
 
-/// A token bucket per source address: [`RATE_BURST`] handshakes at once,
-/// then [`RATE_PER_SECOND`]. IPv6 addresses count per `/64`, because one
-/// host usually has a whole `/64`; an IPv4-mapped IPv6 address counts as
-/// its IPv4 address. Every message 1 counts, also one with a wrong `mac1`.
+/// The handshake limits.
+///
+/// - Per source address, a token bucket: [`RATE_BURST`] handshakes at
+///   once, then [`RATE_PER_SECOND`]. IPv6 addresses count per `/64`,
+///   because one host usually has a whole `/64`; an IPv4-mapped IPv6
+///   address counts as its IPv4 address. Every message 1 counts, also one
+///   with a wrong `mac1`.
+/// - At most [`RATE_MAX_SOURCES`] addresses have their own bucket. When
+///   the table is full and a sweep frees nothing, new addresses share one
+///   overflow bucket with the same limits. They are slowed down, not
+///   locked out.
+/// - Addresses that completed a confirmed session ([`Self::confirmed`])
+///   are in a separate table of at most [`RATE_MAX_CONFIRMED`] entries for
+///   [`RATE_CONFIRMED_TTL`]. They are checked first, have their own bucket
+///   and skip the global budget.
+/// - A global budget for the work after `mac1` (the curve operations):
+///   [`GLOBAL_WORK_BURST`], then [`GLOBAL_WORK_PER_SECOND`]. A valid
+///   message 1 replayed from many addresses cannot use more CPU than that.
 #[derive(Debug, Default)]
 pub struct RateLimiter {
     buckets: HashMap<SourceKey, Bucket>,
+    overflow: Option<Bucket>,
+    confirmed: HashMap<SourceKey, Confirmed>,
+    global: Option<Bucket>,
     last_sweep: Option<Instant>,
     refused: u64,
+    busy: u64,
+}
+
+/// Which table let a message 1 through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Admission {
+    /// The source completed a confirmed session recently.
+    Exempt,
+    /// Any other source; the work after `mac1` takes from the global
+    /// budget.
+    General,
 }
 
 /// An IPv4 address or the `/64` prefix of an IPv6 address.
@@ -940,13 +1104,52 @@ enum SourceKey {
 
 #[derive(Debug, Clone, Copy)]
 struct Bucket {
-    /// Credit in nanoseconds; one handshake costs [`TOKEN_NANOS`].
+    /// Credit in nanoseconds.
     credit: u64,
     last: Instant,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Confirmed {
+    at: Instant,
+    bucket: Bucket,
+}
+
+/// The cost of one handshake from one source, and the most credit of a
+/// source bucket.
 const TOKEN_NANOS: u64 = 1_000_000_000 / RATE_PER_SECOND;
 const MAX_CREDIT: u64 = TOKEN_NANOS * RATE_BURST;
+
+/// The same for the global budget.
+const GLOBAL_TOKEN_NANOS: u64 = 1_000_000_000 / GLOBAL_WORK_PER_SECOND;
+const GLOBAL_MAX_CREDIT: u64 = GLOBAL_TOKEN_NANOS * GLOBAL_WORK_BURST;
+
+impl Bucket {
+    fn full(now: Instant, max: u64) -> Bucket {
+        Bucket {
+            credit: max,
+            last: now,
+        }
+    }
+
+    fn refill(&mut self, now: Instant, max: u64) {
+        let gained = now.saturating_duration_since(self.last).as_nanos();
+        let gained = u64::try_from(gained).unwrap_or(u64::MAX);
+        self.credit = self.credit.saturating_add(gained).min(max);
+        self.last = self.last.max(now);
+    }
+
+    /// Refills, then takes one token of `cost` if there is one.
+    fn take(&mut self, now: Instant, cost: u64, max: u64) -> bool {
+        self.refill(now, max);
+        if self.credit >= cost {
+            self.credit -= cost;
+            true
+        } else {
+            false
+        }
+    }
+}
 
 impl RateLimiter {
     fn key(src: IpAddr) -> SourceKey {
@@ -959,35 +1162,84 @@ impl RateLimiter {
         }
     }
 
-    fn refill(b: &mut Bucket, now: Instant) {
-        let gained = now.saturating_duration_since(b.last).as_nanos();
-        let gained = u64::try_from(gained).unwrap_or(u64::MAX);
-        b.credit = b.credit.saturating_add(gained).min(MAX_CREDIT);
-        b.last = b.last.max(now);
+    /// Takes one token for `src`; `None` if it has none left.
+    pub fn admit(&mut self, src: IpAddr, now: Instant) -> Option<Admission> {
+        let key = RateLimiter::key(src);
+        if let Some(c) = self.confirmed.get_mut(&key) {
+            if now.saturating_duration_since(c.at) <= RATE_CONFIRMED_TTL {
+                if c.bucket.take(now, TOKEN_NANOS, MAX_CREDIT) {
+                    return Some(Admission::Exempt);
+                }
+                self.refused += 1;
+                return None;
+            }
+            self.confirmed.remove(&key);
+        }
+        if !self.buckets.contains_key(&key) && self.buckets.len() >= RATE_MAX_SOURCES {
+            self.sweep(now);
+        }
+        let bucket = if self.buckets.contains_key(&key) || self.buckets.len() < RATE_MAX_SOURCES {
+            self.buckets
+                .entry(key)
+                .or_insert_with(|| Bucket::full(now, MAX_CREDIT))
+        } else {
+            self.overflow
+                .get_or_insert_with(|| Bucket::full(now, MAX_CREDIT))
+        };
+        if bucket.take(now, TOKEN_NANOS, MAX_CREDIT) {
+            Some(Admission::General)
+        } else {
+            self.refused += 1;
+            None
+        }
     }
 
     /// True if `src` may start a handshake now; takes one token.
     pub fn allow(&mut self, src: IpAddr, now: Instant) -> bool {
-        let key = RateLimiter::key(src);
-        if !self.buckets.contains_key(&key) && self.buckets.len() >= RATE_MAX_SOURCES {
-            self.sweep(now);
-            if self.buckets.len() >= RATE_MAX_SOURCES {
-                self.refused += 1;
-                return false;
-            }
-        }
-        let b = self.buckets.entry(key).or_insert(Bucket {
-            credit: MAX_CREDIT,
-            last: now,
-        });
-        RateLimiter::refill(b, now);
-        if b.credit >= TOKEN_NANOS {
-            b.credit -= TOKEN_NANOS;
+        self.admit(src, now).is_some()
+    }
+
+    /// Takes one token of the global budget for the work after `mac1`.
+    pub fn take_work(&mut self, now: Instant) -> bool {
+        let g = self
+            .global
+            .get_or_insert_with(|| Bucket::full(now, GLOBAL_MAX_CREDIT));
+        if g.take(now, GLOBAL_TOKEN_NANOS, GLOBAL_MAX_CREDIT) {
             true
         } else {
-            self.refused += 1;
+            self.busy += 1;
             false
         }
+    }
+
+    /// Records that `src` completed a confirmed session. When the table is
+    /// full, expired entries go first, then the oldest one.
+    pub fn confirmed(&mut self, src: IpAddr, now: Instant) {
+        let key = RateLimiter::key(src);
+        if let Some(c) = self.confirmed.get_mut(&key) {
+            c.at = c.at.max(now);
+            return;
+        }
+        if self.confirmed.len() >= RATE_MAX_CONFIRMED {
+            self.confirmed
+                .retain(|_, c| now.saturating_duration_since(c.at) <= RATE_CONFIRMED_TTL);
+        }
+        if self.confirmed.len() >= RATE_MAX_CONFIRMED
+            && let Some(oldest) = self
+                .confirmed
+                .iter()
+                .min_by_key(|(_, c)| c.at)
+                .map(|(k, _)| *k)
+        {
+            self.confirmed.remove(&oldest);
+        }
+        // Keep the credit the source has in the general table, so a
+        // confirmation does not refill it.
+        let bucket = self
+            .buckets
+            .remove(&key)
+            .unwrap_or_else(|| Bucket::full(now, MAX_CREDIT));
+        self.confirmed.insert(key, Confirmed { at: now, bucket });
     }
 
     /// Removes the full (idle) buckets, at most once per
@@ -1000,19 +1252,29 @@ impl RateLimiter {
         }
         self.last_sweep = Some(now);
         self.buckets.retain(|_, b| {
-            RateLimiter::refill(b, now);
+            b.refill(now, MAX_CREDIT);
             b.credit < MAX_CREDIT
         });
     }
 
-    /// Handshakes refused so far.
+    /// Message 1 refused by the limit per source so far.
     pub fn refused(&self) -> u64 {
         self.refused
     }
 
-    /// Source addresses tracked now.
+    /// Message 1 refused by the global budget so far.
+    pub fn busy(&self) -> u64 {
+        self.busy
+    }
+
+    /// Source addresses with their own bucket in the general table now.
     pub fn tracked(&self) -> usize {
         self.buckets.len()
+    }
+
+    /// Source addresses in the confirmed table now.
+    pub fn tracked_confirmed(&self) -> usize {
+        self.confirmed.len()
     }
 }
 

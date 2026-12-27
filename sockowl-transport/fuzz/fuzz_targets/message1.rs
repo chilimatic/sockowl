@@ -4,7 +4,7 @@
 use libfuzzer_sys::fuzz_target;
 use sockowl_fleet::Secret;
 use sockowl_transport::handshake::Initiation;
-use sockowl_transport::{MemoryTimestampStore, Responder, StaticKey};
+use sockowl_transport::{MemoryTimestampStore, Responder, StaticKey, Tai64N};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Mutex;
 use std::time::Instant;
@@ -22,5 +22,6 @@ fuzz_target!(|data: &[u8]| {
     // parser.
     *n = n.wrapping_add(1);
     let src = IpAddr::V4(Ipv4Addr::from(*n));
-    let _ = responder.read_initiation(data, src, Instant::now(), &MemoryTimestampStore::default());
+    let store = MemoryTimestampStore::default();
+    let _ = responder.read_initiation(data, src, Instant::now(), Tai64N::now(), &store);
 });
