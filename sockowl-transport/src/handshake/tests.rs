@@ -270,24 +270,22 @@ fn clock_step_back_on_the_initiator_still_connects() {
     let now = Instant::now();
     p.connect(wall(0), now).unwrap();
     let first = p.resp_store.last(p.initiator_key.public()).unwrap();
-    // The clock of the initiator steps back 30 minutes.
-    let (mut i, mut r) = p.connect(wall(-1800), now).unwrap();
-    let second = p.resp_store.last(p.initiator_key.public()).unwrap();
-    assert_eq!(second, first.succ());
-    assert_eq!(send(&mut i, &mut r, b"x", now), b"x");
-    // And once more, up to MAX_FUTURE_SKEW back, still one step further.
-    p.connect(wall(-3599), now).unwrap();
-    assert_eq!(
-        p.resp_store.last(p.initiator_key.public()).unwrap(),
-        second.succ()
-    );
-    // A step back of more than MAX_FUTURE_SKEW is a clear local error;
-    // nothing is sent.
-    let rs = *p.responder.public();
-    assert!(matches!(
-        Initiator::start(&p.initiator_key, &rs, &mut p.init_store, wall(-7200), now),
-        Err(HandshakeError::StoreAhead)
-    ));
+    // The clock of the initiator steps back 30 minutes, 2 hours, 30 days.
+    let mut prev = first;
+    for back in [-1800, -7200, -30 * 24 * 3600] {
+        let (init, m1) = p.msg1(wall(back), now);
+        assert_eq!(init.clock_warning(), back < -3600);
+        let inc = p
+            .responder
+            .read_initiation(&m1, addr(), now, rw(), &p.resp_store)
+            .unwrap();
+        let (m2, mut r) = inc.accept(&mut p.resp_store, now, |_| true).unwrap();
+        let mut i = init.finish(&m2, now).unwrap();
+        assert_eq!(send(&mut i, &mut r, b"x", now), b"x");
+        let last = p.resp_store.last(p.initiator_key.public()).unwrap();
+        assert_eq!(last, prev.succ());
+        prev = last;
+    }
 }
 
 #[test]
@@ -678,24 +676,36 @@ fn initiator_clock_five_days_fast_then_fixed() {
     let mut p = Pair::new();
     let now = Instant::now();
     let five_days = 5 * 24 * 3600;
-    // The initiator clock is 5 days fast: the responder refuses and
-    // stores nothing.
-    let (_i, m1) = p.msg1(wall(five_days), now);
+    // The initiator clock is 5 days fast: the responder (correct clock)
+    // refuses and stores nothing. The initiator has stored its value.
+    let (init, m1) = p.msg1(wall(five_days), now);
+    assert!(!init.clock_warning());
     assert!(matches!(
         p.responder
             .read_initiation(&m1, addr(), now, rw(), &p.resp_store),
         Err(HandshakeError::ClockAhead)
     ));
     assert_eq!(p.resp_store.last(p.initiator_key.public()), None);
-    // NTP fixes the clock: a clear local error, nothing sent or stored.
+    // NTP fixes the clock. The initiator still sends last + 1, warns, and
+    // the responder still refuses while that is more than 1 h ahead.
+    let (init, m1) = p.msg1(wall(0), now);
+    assert!(init.clock_warning());
+    assert!(matches!(
+        p.responder
+            .read_initiation(&m1, addr(), now, rw(), &p.resp_store),
+        Err(HandshakeError::ClockAhead)
+    ));
+    // A reset of the initiator's stored value fixes it at once.
     let rs = *p.responder.public();
-    let stored = p.init_store.last(&rs);
-    let r = Initiator::start(&p.initiator_key, &rs, &mut p.init_store, wall(0), now);
-    assert!(matches!(r, Err(HandshakeError::StoreAhead)));
-    assert_eq!(p.init_store.last(&rs), stored);
-    // After a reset of the stored value it connects.
     p.init_store.reset(&rs).unwrap();
-    let (mut i, mut r) = p.connect(wall(0), now).unwrap();
+    let (init, m1) = p.msg1(wall(0), now);
+    assert!(!init.clock_warning());
+    let inc = p
+        .responder
+        .read_initiation(&m1, addr(), now, rw(), &p.resp_store)
+        .unwrap();
+    let (m2, mut r) = inc.accept(&mut p.resp_store, now, |_| true).unwrap();
+    let mut i = init.finish(&m2, now).unwrap();
     assert_eq!(send(&mut i, &mut r, b"ok", now), b"ok");
 }
 
@@ -1128,13 +1138,15 @@ fn bench_x25519_and_responder_handshake() {
     let msgs: Vec<_> = (0..n).map(|i| p.msg1(wall(i64::from(i)), now).1).collect();
     let t = Instant::now();
     for (i, m1) in msgs.iter().enumerate() {
-        let src = IpAddr::V4(Ipv4Addr::from(i as u32));
-        p.responder.confirmed(src, p.initiator_key.public(), now);
+        // A /24 of its own and a clock that moves 2 ms per handshake, so
+        // the budgets never refuse and only the curve work is measured.
+        let src = own_prefix(i as u32);
+        let at = now + Duration::from_millis(2 * i as u64);
         let inc = p
             .responder
-            .read_initiation(m1, src, now, wall(0), &p.resp_store)
+            .read_initiation(m1, src, at, wall(0), &p.resp_store)
             .unwrap();
-        inc.accept(&mut p.resp_store, now, |_| true).unwrap();
+        inc.accept(&mut p.resp_store, at, |_| true).unwrap();
     }
     let dt = t.elapsed();
     println!(

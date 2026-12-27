@@ -745,9 +745,9 @@ network code. They ship together as release 2.
   the global budget (512 per second, 1024 at once; error `Busy`). The
   global rate comes from a measurement on an AMD Ryzen 7 5800X (release
   build, test `bench_x25519_and_responder_handshake`, `#[ignore]`):
-  X25519 about 24 900 per second, a full responder handshake about
-  4 500 per second on one core; half a core, divided by 4 for slower hub
-  hardware, is about 560, rounded down to 512. This is the protection
+  X25519 about 23 000 to 25 000 per second, a full responder handshake
+  about 4 400 to 4 500 per second on one core; half a core, divided by
+  4 for slower hub hardware, is about 550, rounded down to 512. This is the protection
   until the cookie with `mac2` ("Later" in the design). Remaining risk:
   an attacker with valid `mac1` bytes (the hub public key is enough)
   from 16 or more prefixes, each with enough addresses, can use the
@@ -775,11 +775,16 @@ network code. They ship together as release 2.
   cipher states of `snow`, its DH output buffer and copies on the stack
   are not cleared; the hub unit sets `LimitCORE=0` (S18). `mac1` is not
   on message 2: the initiator already knows the responder key (open
-  question). The initiator refuses to send when its stored last value
-  is more than 1 hour ahead of its clock (error `StoreAhead`, nothing
-  sent or stored): this is a clock that was ahead and is now fixed, or
-  that stepped back more than 1 hour. `TimestampStore::reset` clears
-  the value; a step back of at most 1 hour still connects. The golden
+  question). The initiator never refuses because of its
+  clock, as the design says: it always sends `max(now, last + 1)`, so a
+  clock that stepped back (also by hours) still connects. When that
+  value is more than 1 hour ahead of its own clock,
+  `Initiator::clock_warning()` is true and the relay shows a clock note;
+  the hub decides with its own clock (`ClockAhead`). After a clock that
+  was far ahead and is fixed now, the hub keeps refusing until its
+  clock passes the stored value; `TimestampStore::reset` on the
+  initiator ends that at once. Use it only then (an admin step), never
+  routinely. The golden
   test sets its fixed ephemeral key through a guard that clears it on
   drop, also on a panic. Left for
   S13: the length prefix on the TCP stream, frames and padding of the
@@ -983,8 +988,8 @@ network code. They ship together as release 2.
     restart does not put every member behind the general budgets.
   - The hub needs a synchronized clock (NTP). When the hub refuses many
     members with `ClockAhead`, it shows the red problem "hub clock
-    behind". The relay shows `StoreAhead` as a clock note with the
-    reset command.
+    behind". The relay shows `clock_warning()` as a clock note and, when the
+    hub refuses it, offers the reset of its stored timestamp.
   - The hub unit sets `LimitCORE=0`, so a core dump never holds the hub
     Noise key.
   - Fleet metrics of the design; `sockowl fleet status` prints them.

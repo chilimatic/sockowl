@@ -165,12 +165,12 @@ pub const RATE_CONFIRMED_TTL: Duration = Duration::from_secs(24 * 3600);
 /// sources that are not confirmed.
 ///
 /// Measured (`bench_x25519_and_responder_handshake`, release build, AMD
-/// Ryzen 7 5800X, one core): X25519 about 24 900 operations per second, a
-/// full responder handshake (read message 1 and write message 2, about
-/// five curve operations) about 4 500 per second. Formula: half of one
-/// core (2 250), divided by 4 for slower hub hardware (ARM boards), is
-/// about 560; rounded down to 512. At this rate the work after `mac1`
-/// uses about 11 % of one such core.
+/// Ryzen 7 5800X, one core, two runs): X25519 about 23 000 to 25 000
+/// operations per second, a full responder handshake (read message 1 and
+/// write message 2, about five curve operations) about 4 400 to 4 500
+/// per second. Formula: half of one core (about 2 200), divided by 4 for
+/// slower hub hardware (ARM boards), is about 550; rounded down to 512.
+/// At this rate the work after `mac1` uses about 12 % of one such core.
 pub const GLOBAL_WORK_PER_SECOND: u64 = 512;
 
 /// Message 1 that may reach the curve operations at once (2 seconds of
@@ -245,11 +245,6 @@ pub enum HandshakeError {
     /// The timestamp is more than [`MAX_FUTURE_SKEW`] ahead of the
     /// responder clock. The clock of one side is wrong.
     ClockAhead,
-    /// The initiator's own stored last timestamp is more than
-    /// [`MAX_FUTURE_SKEW`] ahead of its clock (the clock was ahead and is
-    /// now corrected). Nothing was sent. The responder would refuse the
-    /// next value too; [`TimestampStore::reset`] clears it.
-    StoreAhead,
     /// The initiator static key is zero or of low order.
     WeakKey,
     /// The membership check refused the initiator key.
@@ -280,9 +275,6 @@ impl fmt::Display for HandshakeError {
             HandshakeError::BadTimestamp => f.write_str("invalid TAI64N timestamp"),
             HandshakeError::Replay => f.write_str("timestamp not newer than the last one"),
             HandshakeError::ClockAhead => f.write_str("timestamp too far ahead of this clock"),
-            HandshakeError::StoreAhead => {
-                f.write_str("stored last timestamp too far ahead of this clock")
-            }
             HandshakeError::WeakKey => f.write_str("weak initiator static key"),
             HandshakeError::NotMember => f.write_str("initiator key is not a member"),
             HandshakeError::Timeout => f.write_str("handshake timed out"),
@@ -397,8 +389,13 @@ pub trait TimestampStore {
     /// when this returns `Ok`.
     fn store(&mut self, peer: &[u8; 32], ts: Tai64N) -> io::Result<()>;
 
-    /// Forgets the last timestamp of `peer` (an admin action, for a clock
-    /// that was far ahead). It must be durable when this returns `Ok`.
+    /// Forgets the last timestamp of `peer`. An admin action after a clock
+    /// that was far ahead: on the initiator when the responder keeps
+    /// refusing with `ClockAhead` and [`Initiator::clock_warning`] is
+    /// true; on the responder (S18) for one member whose stored value is
+    /// far ahead. Never as a routine step: on the responder it allows a
+    /// replay of older message 1. It must be durable when this returns
+    /// `Ok`.
     fn reset(&mut self, peer: &[u8; 32]) -> io::Result<()>;
 }
 
@@ -743,6 +740,7 @@ pub struct Initiator {
     hs: HandshakeState,
     started: Instant,
     ops: Arc<AtomicU64>,
+    clock_warning: bool,
 }
 
 impl Initiator {
@@ -750,9 +748,12 @@ impl Initiator {
     ///
     /// The timestamp is `max(now, last sent + 1)` from `store`, keyed by
     /// the responder key. It is stored before message 1 is returned, so a
-    /// store error sends nothing. If the last sent value is more than
-    /// [`MAX_FUTURE_SKEW`] ahead of `wall`, the error is
-    /// [`HandshakeError::StoreAhead`] and nothing is sent or stored.
+    /// store error sends nothing. The initiator never refuses because of
+    /// its clock: a clock that stepped back is not locked out, and the
+    /// responder decides with its own clock ([`HandshakeError::ClockAhead`]).
+    /// If the sent value is more than [`MAX_FUTURE_SKEW`] ahead of `wall`,
+    /// [`Initiator::clock_warning`] is true, so the caller can show a
+    /// clock note.
     pub fn start(
         local: &StaticKey,
         responder: &[u8; 32],
@@ -764,10 +765,7 @@ impl Initiator {
             Some(last) => wall.max(last.succ()),
             None => wall,
         };
-        // A value the responder would refuse is not sent and not stored.
-        if ts > wall.plus_secs(MAX_FUTURE_SKEW) {
-            return Err(HandshakeError::StoreAhead);
-        }
+        let clock_warning = ts > wall.plus_secs(MAX_FUTURE_SKEW);
         let ops = Arc::new(AtomicU64::new(0));
         let mut hs = build(true, local, Some(responder), &ops)?;
         let mut msg = [0u8; MSG1_LEN];
@@ -789,6 +787,7 @@ impl Initiator {
                 hs,
                 started: now,
                 ops,
+                clock_warning,
             },
             msg,
         ))
@@ -812,6 +811,16 @@ impl Initiator {
             return Err(HandshakeError::UnexpectedPayload);
         }
         Session::new(self.hs, true, self.started)
+    }
+
+    /// True if the sent timestamp (the stored last value plus one) is more
+    /// than [`MAX_FUTURE_SKEW`] ahead of this clock. Either this clock is
+    /// slow (the responder accepts), or it was fast before and is now
+    /// fixed: then the responder refuses with
+    /// [`HandshakeError::ClockAhead`] until its clock passes the stored
+    /// value, and [`TimestampStore::reset`] on this side ends it at once.
+    pub fn clock_warning(&self) -> bool {
+        self.clock_warning
     }
 
     /// Curve operations this handshake did so far.
