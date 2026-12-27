@@ -1520,7 +1520,7 @@ fn fleet_guard_entries_have_a_direction() {
     assert!(passes_deny_all(&m, "192.0.2.7:7466", 40000, DIR_OUT), "out to the hub passes");
     assert!(passes_deny_all(&m, "198.51.100.9:50000", 7466, DIR_IN), "in to the fleet port passes");
     assert!(!passes_deny_all(&m, "192.0.2.7:7466", 8080, DIR_IN), "a SYN from the hub port to 8080 is denied");
-    assert!(!passes_deny_all(&m, "198.51.100.9:443", 7466, DIR_OUT), "out from local port 7466 is denied");
+    assert!(!passes_deny_all(&m, "198.51.100.9:443", 7466, DIR_OUT), "a SYN out from local port 7466 is denied");
 }
 
 #[test]
@@ -1594,17 +1594,19 @@ fn a_full_guard_map_leaves_no_untracked_keys() {
     assert_eq!(m.probe.guard, HashSet::from([sockowl_common::GuardKey::local_tcp(22)]));
 }
 
-/// Known limit (S10): a TCP packet this host sends in an open hub session
-/// that has lost its connection state (CONNS is LRU) is checked as
-/// inbound, so the DIR_OUT hub entry does not match and a deny-all rule
-/// drops it. The session breaks; the client's next SYN is outbound and
-/// passes, so a reconnect works (S16).
+/// Known limit (S10): when an open hub session has lost its connection
+/// state (CONNS is LRU), a packet this host sends keeps DIR_OUT, passes
+/// the DIR_OUT hub entry and records the state again. A packet the hub
+/// sends first is checked as DIR_IN, matches no entry, and a deny-all
+/// rule drops it (denied inbound packets are not recorded). So the
+/// session stalls until the client sends: S16 needs a client keepalive.
 #[test]
 fn a_hub_session_without_state_needs_a_reconnect() {
     use sockowl_common::{DIR_IN, DIR_OUT};
     let (mut m, _) = monitor();
     let hub = std::net::SocketAddr::from(([192, 0, 2, 7], 7466));
     m.set_fleet_guard(&[(hub, IPPROTO_TCP, DIR_OUT)], &[]).unwrap();
-    assert!(!passes_deny_all(&m, "192.0.2.7:7466", 40000, DIR_IN), "mid-stream packet without state");
-    assert!(passes_deny_all(&m, "192.0.2.7:7466", 40001, DIR_OUT), "the reconnect");
+    assert!(!passes_deny_all(&m, "192.0.2.7:7466", 40000, DIR_IN), "a hub packet without state");
+    assert!(passes_deny_all(&m, "192.0.2.7:7466", 40000, DIR_OUT), "a client packet without state");
+    assert!(passes_deny_all(&m, "192.0.2.7:7466", 40001, DIR_OUT), "a reconnect");
 }

@@ -570,14 +570,19 @@ network code. They ship together as release 2.
     `guard_set` is what the map holds in every case, so a failed update
     never leaves a key that nothing tracks. The fake kernel of the tests
     is full at 64 keys too.
-  - Known limit: the hub entry is `DIR_OUT` only. A TCP packet this host
-    sends in an open hub session that has lost its `CONNS` entry (LRU)
-    and is not a SYN is checked as inbound, so the entry does not match
-    and a deny-all rule drops it; the session breaks. The client's next
-    SYN is outbound and passes, so a reconnect works. Making the key
-    direction 0 would let packets from `hub:7466` reach any local port,
-    so it stays `DIR_OUT`. A test documents this; S16 makes the client
-    reconnect.
+  - Known limit: the hub entry is `DIR_OUT` only. When an open hub
+    session has lost its `CONNS` entry (LRU), a packet this host sends
+    keeps `DIR_OUT`, passes and records the state again. A packet the
+    hub sends first is checked as `DIR_IN`, matches no entry, and a
+    deny-all rule drops it; denied inbound packets are not recorded. The
+    session stalls until the client sends. Making the key direction 0
+    would let packets from `hub:7466` reach any local port, so it stays
+    `DIR_OUT`. A test documents this; S16 adds a client keepalive.
+  - Not modelled by `guard_passes`: the egress shortcut in
+    `packet_denied` (sockowl-ebpf main.rs, the `guarded_local_tcp` branch
+    for non-SYN egress TCP without state). It passes such packets from a
+    guarded local port, now also 7466, as it does for port 22. A new
+    connection from local port 7466 starts with a SYN and is denied.
   - Versions: `sockowl/local/snapshot` v4 and `sockowl/local/to-client`
     v4 (it carries the snapshot), `proto::VERSION` 19. S08 and S09 had
     already used snapshot v2 and v3. The new field is
@@ -761,13 +766,14 @@ network code. They ship together as release 2.
   - Store under `/var/lib/sockowl/fleet/` (root, 0700). Root never reads
     a file the relay owns.
   - Build the S10 fleet guard entries from the verified head.
-  - The fleet client reconnects after a reset, and losing the hub
-    session's connection state (CONNS is LRU) is not a lockout: the
-    outbound fleet entry is `DIR_OUT` only, so a packet of the session
-    without state is checked as inbound and denied (see S10 "As
-    built"). Test it in the netns harness (S11): deny-all rule, drop the
-    CONNS entry of the hub session, the client is back within its
-    reconnect time.
+  - Losing the hub session's connection state (CONNS is LRU) is not a
+    lockout: the outbound fleet entry is `DIR_OUT` only, so a packet the
+    hub sends first is checked as inbound and denied until the client
+    sends (see S10 "As built"). The client sends a keepalive well inside
+    the hub's idle timeout, which records the state again, and
+    reconnects after a reset. Test it in the netns harness (S11):
+    deny-all rule, drop the CONNS entry of the hub session, the hub's
+    next push arrives within one keepalive interval.
   - Set `IPAddressAllow` of `sockowl-relay.service` as a runtime
     property over the systemd D-Bus API (`SetUnitProperties` with
     runtime true), at start and when the addresses change. No file in
