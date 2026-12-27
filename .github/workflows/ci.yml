@@ -35,6 +35,27 @@ jobs:
       - run: cargo clippy --locked --all-targets --features sockowl/demo -- -D warnings
       - run: cargo test --locked
 
+  # Multi-node harness: real binaries in network namespaces, with netem
+  # faults. Needs root for ip netns; the build runs as the runner user.
+  harness:
+    runs-on: ubuntu-24.04
+    env:
+      AYA_BUILD_SKIP: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # Not a default member: the clippy run of the test job skips it.
+      - run: cargo clippy --locked -p sockowl-harness --all-targets -- -D warnings
+      - name: Load sch_netem
+        run: sudo modprobe sch_netem
+      - run: sockowl-harness/run.sh
+
   # Full build with the eBPF programs, then a live smoke test as root on
   # the runner's kernel: the verifier must accept every program, and the
   # monitor must see traffic.

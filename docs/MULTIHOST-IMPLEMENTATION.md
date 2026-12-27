@@ -636,6 +636,34 @@ network code. They ship together as release 2.
 - Proto and versions: none.
 - Risks: CI runners need root for `ip netns`. Keep a local script
   `sockowl-harness/run.sh` that does the same.
+- As built: every node runs `sockowl-demo` now, because the hub, relay,
+  aggregator and controller binaries do not exist yet and the fake
+  `Kernel` is test code. A `NodeSpec` names the binary, its arguments
+  (`{dir}` and `{addr}` are filled in), the socket file and the hello
+  line per node, so a later step changes the binary per role. Each node
+  is a namespace `so<pid>-<run>-<role>` with `eth0` on a bridge in a
+  switch namespace `so<pid>-<run>-sw`. The node at index `i` has the
+  address `10.77.0.(i + 1)/24`, in the order hub, `h1` to `h3`, `agg`,
+  `c1` to `cN`. A cut link sets the switch port down; netem acts on the
+  outgoing packets of the node's `eth0`. `Drop` kills the processes and
+  deletes the namespaces, also on panic; on panic the temporary
+  directory with the logs (`<node>/out.log`) stays. The binaries come
+  from `SOCKOWL_HARNESS_BIN_DIR`, else `target/debug`. The fault test
+  uses a small UDP echo (`udp-echo`) of the harness crate, so it needs
+  no `ping`. Run it with `sockowl-harness/run.sh`: it builds as the
+  user and runs only the test binaries with `sudo`. Without sudo,
+  `SOCKOWL_HARNESS_USERNS=1 sockowl-harness/run.sh` runs them in a new
+  user namespace; this needs `sch_netem` loaded and unprivileged user
+  namespaces allowed. The cargo feature `test-clock` of `sockowl-fleet`
+  makes `clock::now()` add the offset in milliseconds from
+  `SOCKOWL_TEST_CLOCK_OFFSET_MS` (read once); a value that is not a
+  whole number stops the process with a panic, because a skew test
+  that runs without skew proves nothing. Set it per node with
+  `NodeSpec::clock_offset_ms`. No code uses `clock::now()` yet, and
+  `sockowl-demo` ignores the offset. Limits: the CI job needs
+  `sch_netem` on the runner kernel; the daemons are not yet connected
+  to each other, so the tests only reach each local socket and send
+  UDP between namespaces.
 
 ### S12 – Transport: Noise IK, `mac1`, TAI64N
 

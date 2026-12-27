@@ -2222,6 +2222,11 @@ A binary built with `AYA_BUILD_SKIP=1` has no eBPF object and refuses to
 run. Tests of the monitor use a fake kernel (`Fake` in
 `sockowl/src/monitor/tests.rs`).
 
+The multi-node harness (`sockowl-harness`) runs real binaries in network
+namespaces and needs root. Its tests are `#[ignore]` in `cargo test`.
+Run them with `sockowl-harness/run.sh`, which builds as you and runs
+only the test binaries with `sudo`. CI runs them in the `harness` job.
+
 For a change to the kernel programs, run `cargo build --release` and read
 the object with `llvm-objdump`. Make sure that:
 

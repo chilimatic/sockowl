@@ -2054,6 +2054,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sockowl-harness"
+version = "0.2.1"
+dependencies = [
+ "anyhow",
+ "serde_json",
+]
+
+[[package]]
 name = "sockowl-proto"
 version = "0.2.1"
 dependencies = [
