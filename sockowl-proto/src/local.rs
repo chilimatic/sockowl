@@ -1,8 +1,8 @@
 //! Lines between a UI and `sockowld` on the local socket.
 //!
 //! Each line is one JSON object. A UI sends first a [`ToDaemonV3::Hello`],
-//! then [`ToDaemonV3::Request`]s. The daemon sends snapshots ([`SnapshotV3`])
-//! and the other messages to the UI ([`ToClientV3`]). These structs are only the wire
+//! then [`ToDaemonV3::Request`]s. The daemon sends snapshots ([`SnapshotV4`])
+//! and the other messages to the UI ([`ToClientV4`]). These structs are only the wire
 //! format; each side converts them to its own types after it reads a line.
 //!
 //! Every string in these structs is a [`RawStr`]: it can come from a
@@ -628,7 +628,58 @@ impl Upcast for ToClientV2 {
         })
     }
 }
-crate::versions!(ToClientV1 => ToClientV2 => ToClientV3);
+
+/// One line from the daemon to a UI. Version 4: the snapshot is a
+/// [`SnapshotV4`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ToClientV4 {
+    /// First line after the client's hello.
+    Hello(DaemonHello),
+    /// The connection ends: wrong version or not allowed.
+    Error(RawStr),
+    Snapshot(Box<SnapshotV4>),
+    Packets(Vec<RawPacket>),
+    /// Result of this client's request.
+    Reply(Reply),
+    /// A problem while running, for every client.
+    Status(RawStr),
+    /// A program bound a port that other hosts can reach.
+    Listener(NewListener),
+    /// A rate, new-country or new-device alert.
+    Alert(RawStr),
+    /// New DNS log entries, oldest first.
+    Dns(Vec<DnsEntry>),
+    /// New connection log events, oldest first.
+    Log(Vec<LogEventV1>),
+    /// Traffic per program and destination for some days.
+    Usage(UsageV1),
+}
+
+impl Versioned for ToClientV4 {
+    const TYPE: &'static str = "sockowl/local/to-client";
+    const VERSION: u16 = 4;
+}
+
+impl Upcast for ToClientV3 {
+    type Next = ToClientV4;
+    fn upcast(self) -> Result<ToClientV4, Refused> {
+        use ToClientV4 as N;
+        Ok(match self {
+            ToClientV3::Hello(h) => N::Hello(h),
+            ToClientV3::Error(e) => N::Error(e),
+            ToClientV3::Snapshot(s) => N::Snapshot(Box::new(s.upcast()?)),
+            ToClientV3::Packets(p) => N::Packets(p),
+            ToClientV3::Reply(r) => N::Reply(r),
+            ToClientV3::Status(s) => N::Status(s),
+            ToClientV3::Listener(l) => N::Listener(l),
+            ToClientV3::Alert(a) => N::Alert(a),
+            ToClientV3::Dns(d) => N::Dns(d),
+            ToClientV3::Log(l) => N::Log(l),
+            ToClientV3::Usage(u) => N::Usage(u),
+        })
+    }
+}
+crate::versions!(ToClientV1 => ToClientV2 => ToClientV3 => ToClientV4);
 
 /// The daemon's first line.
 ///
@@ -982,7 +1033,55 @@ impl Upcast for SnapshotV2 {
         })
     }
 }
-crate::versions!(SnapshotV1 => SnapshotV2 => SnapshotV3);
+
+/// Everything a UI shows, taken after each change. Version 4: the fleet
+/// entries of the lockout guard.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotV4 {
+    pub collector: Collector,
+    pub names: Names,
+    pub rules: Rules,
+    /// Open questions, oldest first.
+    pub questions: Vec<Prompt>,
+    pub capture: Option<CaptureInfo>,
+    /// Devices on the LANs, by interface and address.
+    pub devices: Vec<Device>,
+    /// Fleet entries of the lockout guard. They are not rules.
+    pub fleet_guard: Vec<FleetGuard>,
+}
+
+impl Versioned for SnapshotV4 {
+    const TYPE: &'static str = "sockowl/local/snapshot";
+    const VERSION: u16 = 4;
+}
+
+/// A snapshot of version 3 comes from a daemon without fleet entries.
+impl Upcast for SnapshotV3 {
+    type Next = SnapshotV4;
+    fn upcast(self) -> Result<SnapshotV4, Refused> {
+        Ok(SnapshotV4 {
+            collector: self.collector,
+            names: self.names,
+            rules: self.rules,
+            questions: self.questions,
+            capture: self.capture,
+            devices: self.devices,
+            fleet_guard: Vec::new(),
+        })
+    }
+}
+crate::versions!(SnapshotV1 => SnapshotV2 => SnapshotV3 => SnapshotV4);
+
+/// A fleet entry of the lockout guard: TCP, with an explicit direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FleetGuard {
+    /// Outbound connections to this hub or aggregator address. Never both
+    /// directions: a spoofed packet from it must not pass inbound rules.
+    Out(SocketAddr),
+    /// Inbound connections to this local port.
+    In(u16),
+}
 
 /// The traffic: flows and interfaces with their rates.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2060,53 +2159,85 @@ mod tests {
         }
     }
 
-    /// The samples of the current version: those of version 2, with a
-    /// boot nonce in the question id.
-    fn snapshots() -> Vec<SnapshotV3> {
+    /// The samples of version 3: those of version 2, with a boot nonce in
+    /// the question id.
+    fn snapshots_v3() -> Vec<SnapshotV3> {
         snapshots_v2()
             .into_iter()
             .map(|s| with_boot(s, u64::MAX))
             .collect()
     }
 
+    /// A snapshot of version 3 or older as version 4: no fleet entries.
+    fn without_fleet(s: SnapshotV3) -> SnapshotV4 {
+        SnapshotV4 {
+            collector: s.collector,
+            names: s.names,
+            rules: s.rules,
+            questions: s.questions,
+            capture: s.capture,
+            devices: s.devices,
+            fleet_guard: Vec::new(),
+        }
+    }
+
+    /// The samples of the current version: those of version 3, the first
+    /// with one fleet entry of each kind, IPv4 and IPv6. The match has no
+    /// wildcard arm: a new kind does not compile until it has a sample.
+    fn snapshots() -> Vec<SnapshotV4> {
+        let mut all: Vec<SnapshotV4> = snapshots_v3().into_iter().map(without_fleet).collect();
+        let entries = [
+            FleetGuard::Out("192.0.2.7:7466".parse().unwrap()),
+            FleetGuard::Out("[2001:db8::7]:7466".parse().unwrap()),
+            FleetGuard::In(7466),
+        ];
+        for e in &entries {
+            match e {
+                FleetGuard::Out(_) | FleetGuard::In(_) => {}
+            }
+        }
+        all[0].fleet_guard = entries.to_vec();
+        all
+    }
+
     /// One line of each kind, in the order of the golden file. The match
     /// has no wildcard arm: a new kind does not compile until it has a
     /// sample here.
-    fn to_clients() -> Vec<ToClientV3> {
+    fn to_clients() -> Vec<ToClientV4> {
         to_clients_with(snapshots().remove(0))
     }
 
     /// The lines of [`to_clients`] with this snapshot.
-    fn to_clients_with(snapshot: SnapshotV3) -> Vec<ToClientV3> {
+    fn to_clients_with(snapshot: SnapshotV4) -> Vec<ToClientV4> {
         let all = vec![
-            ToClientV3::Hello(DaemonHello {
+            ToClientV4::Hello(DaemonHello {
                 version: u32::MAX,
                 interval_ms: u64::MAX,
                 warnings: vec!["rules file: line 3".into()],
             }),
-            ToClientV3::Error("protocol 14 not supported".into()),
-            ToClientV3::Snapshot(Box::new(snapshot)),
-            ToClientV3::Packets(vec![RawPacket {
+            ToClientV4::Error("protocol 14 not supported".into()),
+            ToClientV4::Snapshot(Box::new(snapshot)),
+            ToClientV4::Packets(vec![RawPacket {
                 time: SystemTime::UNIX_EPOCH + std::time::Duration::new(1_700_000_000, 999_999_999),
                 ifindex: u32::MAX,
                 egress: true,
                 orig_len: u32::MAX,
                 data: Bytes(vec![0, 1, 2, 0xfe, 0xff]),
             }]),
-            ToClientV3::Reply(Reply {
+            ToClientV4::Reply(Reply {
                 req: requests().pop().unwrap(),
                 msg: "added 2 rules".into(),
             }),
-            ToClientV3::Status("capture stopped".into()),
-            ToClientV3::Listener(NewListener {
+            ToClientV4::Status("capture stopped".into()),
+            ToClientV4::Listener(NewListener {
                 proto: 6,
                 addr: "[2001:db8::1]:65535".parse().unwrap(),
                 pid: u32::MAX,
                 comm: "python3".into(),
                 exe: "/usr/bin/python3.14".into(),
             }),
-            ToClientV3::Alert("curl sends 12.5 MB/s".into()),
-            ToClientV3::Dns(vec![DnsEntry {
+            ToClientV4::Alert("curl sends 12.5 MB/s".into()),
+            ToClientV4::Dns(vec![DnsEntry {
                 time: u64::MAX,
                 program: "firefox".into(),
                 pid: Some(u32::MAX),
@@ -2117,22 +2248,22 @@ mod tests {
                 answers: vec!["2001:db8::1".into(), "cdn.example.net".into()],
                 blocked: true,
             }]),
-            ToClientV3::Log(vec![log_events().remove(0)]),
-            ToClientV3::Usage(usages().remove(0)),
+            ToClientV4::Log(vec![log_events().remove(0)]),
+            ToClientV4::Usage(usages().remove(0)),
         ];
         for m in &all {
             match m {
-                ToClientV3::Hello(_)
-                | ToClientV3::Error(_)
-                | ToClientV3::Snapshot(_)
-                | ToClientV3::Packets(_)
-                | ToClientV3::Reply(_)
-                | ToClientV3::Status(_)
-                | ToClientV3::Listener(_)
-                | ToClientV3::Alert(_)
-                | ToClientV3::Dns(_)
-                | ToClientV3::Log(_)
-                | ToClientV3::Usage(_) => {}
+                ToClientV4::Hello(_)
+                | ToClientV4::Error(_)
+                | ToClientV4::Snapshot(_)
+                | ToClientV4::Packets(_)
+                | ToClientV4::Reply(_)
+                | ToClientV4::Status(_)
+                | ToClientV4::Listener(_)
+                | ToClientV4::Alert(_)
+                | ToClientV4::Dns(_)
+                | ToClientV4::Log(_)
+                | ToClientV4::Usage(_) => {}
             }
         }
         all
@@ -2234,8 +2365,8 @@ mod tests {
     fn every_local_version_has_a_file() {
         every_version_has_a_file::<Json>(HelloV1::TYPE, HelloV1::VERSION).unwrap();
         every_version_has_a_file::<Json>(RequestV3::TYPE, RequestV3::VERSION).unwrap();
-        every_version_has_a_file::<Json>(SnapshotV3::TYPE, SnapshotV3::VERSION).unwrap();
-        every_version_has_a_file::<Json>(ToClientV3::TYPE, ToClientV3::VERSION).unwrap();
+        every_version_has_a_file::<Json>(SnapshotV4::TYPE, SnapshotV4::VERSION).unwrap();
+        every_version_has_a_file::<Json>(ToClientV4::TYPE, ToClientV4::VERSION).unwrap();
         every_version_has_a_file::<Json>(LogEventV1::TYPE, LogEventV1::VERSION).unwrap();
         every_version_has_a_file::<Json>(UsageV1::TYPE, UsageV1::VERSION).unwrap();
     }
@@ -2246,15 +2377,28 @@ mod tests {
         decodes_or_refused::<Json, RequestV1, _>(&upcast_requests(requests_v1())).unwrap();
         decodes_or_refused::<Json, RequestV2, _>(&upcast_requests(requests_v2())).unwrap();
         decodes::<Json, RequestV3, _>(&requests()).unwrap();
-        let old = |s: Vec<SnapshotV2>| s.into_iter().map(|s| with_boot(s, 0)).collect::<Vec<_>>();
+        let old = |s: Vec<SnapshotV2>| {
+            s.into_iter()
+                .map(|s| without_fleet(with_boot(s, 0)))
+                .collect::<Vec<_>>()
+        };
         decodes::<Json, SnapshotV1, _>(&old(snapshots_v1())).unwrap();
         decodes::<Json, SnapshotV2, _>(&old(snapshots_v2())).unwrap();
-        decodes::<Json, SnapshotV3, _>(&snapshots()).unwrap();
-        decodes::<Json, ToClientV1, _>(&to_clients_with(with_boot(snapshots_v1().remove(0), 0)))
-            .unwrap();
-        decodes::<Json, ToClientV2, _>(&to_clients_with(with_boot(snapshots_v2().remove(0), 0)))
-            .unwrap();
-        decodes::<Json, ToClientV3, _>(&to_clients()).unwrap();
+        let v3: Vec<SnapshotV4> = snapshots_v3().into_iter().map(without_fleet).collect();
+        decodes::<Json, SnapshotV3, _>(&v3).unwrap();
+        decodes::<Json, SnapshotV4, _>(&snapshots()).unwrap();
+        decodes::<Json, ToClientV1, _>(&to_clients_with(without_fleet(with_boot(
+            snapshots_v1().remove(0),
+            0,
+        ))))
+        .unwrap();
+        decodes::<Json, ToClientV2, _>(&to_clients_with(without_fleet(with_boot(
+            snapshots_v2().remove(0),
+            0,
+        ))))
+        .unwrap();
+        decodes::<Json, ToClientV3, _>(&to_clients_with(v3[0].clone())).unwrap();
+        decodes::<Json, ToClientV4, _>(&to_clients()).unwrap();
         decodes::<Json, LogEventV1, _>(&log_events()).unwrap();
         decodes::<Json, UsageV1, _>(&usages()).unwrap();
     }

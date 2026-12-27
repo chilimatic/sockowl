@@ -20,7 +20,7 @@ use crate::{
 /// lines a UI sends and the snapshots it gets are the wire structs of
 /// `sockowl_proto::local`; their golden files fail when one changes
 /// without a new version.
-pub const VERSION: u32 = 18;
+pub const VERSION: u32 = 19;
 
 pub use crate::rules::{Place, RuleSource, RuleTime};
 
@@ -61,7 +61,7 @@ pub enum ToDaemon {
 }
 
 /// One line from the monitor to a UI. On the socket it is a
-/// `wire::ToClientV3`.
+/// `wire::ToClientV4`.
 #[derive(Clone)]
 pub enum ToClient {
     /// First line after the client's hello.
@@ -181,7 +181,7 @@ pub struct DestId {
 }
 
 /// Everything a UI shows, taken after each change. On the wire it is a
-/// `wire::SnapshotV3`.
+/// `wire::SnapshotV4`.
 #[derive(Clone)]
 pub struct Snapshot {
     pub collector: Collector,
@@ -428,9 +428,9 @@ pub(crate) fn kept(r: sockowl_proto::RawStr) -> String {
     String::from_utf8(r.into_bytes()).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
-impl From<&ToClient> for wire::ToClientV3 {
+impl From<&ToClient> for wire::ToClientV4 {
     fn from(m: &ToClient) -> Self {
-        use wire::ToClientV3 as W;
+        use wire::ToClientV4 as W;
         match m {
             ToClient::Hello { version, interval_ms, warnings } => W::Hello(wire::DaemonHello {
                 version: *version,
@@ -455,9 +455,9 @@ impl From<&ToClient> for wire::ToClientV3 {
     }
 }
 
-impl From<wire::ToClientV3> for ToClient {
-    fn from(w: wire::ToClientV3) -> Self {
-        use wire::ToClientV3 as W;
+impl From<wire::ToClientV4> for ToClient {
+    fn from(w: wire::ToClientV4) -> Self {
+        use wire::ToClientV4 as W;
         match w {
             W::Hello(h) => ToClient::Hello { version: h.version, interval_ms: h.interval_ms, warnings: h.warnings.into_iter().map(kept).collect() },
             W::Error(e) => ToClient::Error(kept(e)),
@@ -479,35 +479,38 @@ impl From<wire::ToClientV3> for ToClient {
 /// Written from a reference, like the snapshot inside it.
 impl serde::Serialize for ToClient {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        wire::ToClientV3::from(self).serialize(s)
+        wire::ToClientV4::from(self).serialize(s)
     }
 }
 
 impl<'de> serde::Deserialize<'de> for ToClient {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        wire::ToClientV3::deserialize(d).map(Into::into)
+        wire::ToClientV4::deserialize(d).map(Into::into)
     }
 }
 
-impl From<&Snapshot> for wire::SnapshotV3 {
+impl From<&Snapshot> for wire::SnapshotV4 {
     fn from(s: &Snapshot) -> Self {
-        wire::SnapshotV3 {
+        wire::SnapshotV4 {
             collector: (&s.collector).into(),
             names: (&s.names).into(),
             rules: (&s.rules).into(),
             questions: s.questions.iter().map(Into::into).collect(),
             capture: s.capture.as_ref().map(|c| wire::CaptureInfo { id: c.id, target: c.target.clone().into(), running: c.running, dropped: c.dropped }),
             devices: s.devices.iter().map(Into::into).collect(),
+            fleet_guard: s.rules.fleet_guard.clone(),
         }
     }
 }
 
-impl From<wire::SnapshotV3> for Snapshot {
-    fn from(w: wire::SnapshotV3) -> Self {
+impl From<wire::SnapshotV4> for Snapshot {
+    fn from(w: wire::SnapshotV4) -> Self {
+        let mut rules: Rules = w.rules.into();
+        rules.fleet_guard = w.fleet_guard;
         Snapshot {
             collector: w.collector.into(),
             names: w.names.into(),
-            rules: w.rules.into(),
+            rules,
             questions: w.questions.into_iter().map(Into::into).collect(),
             capture: w.capture.map(|c| CaptureInfo { id: c.id, target: c.target.into(), running: c.running, dropped: c.dropped }),
             devices: w.devices.into_iter().map(Into::into).collect(),
@@ -515,17 +518,17 @@ impl From<wire::SnapshotV3> for Snapshot {
     }
 }
 
-/// On the wire a snapshot is a `wire::SnapshotV3`. Written from a
+/// On the wire a snapshot is a `wire::SnapshotV4`. Written from a
 /// reference: a snapshot is large and goes out after each change.
 impl serde::Serialize for Snapshot {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        wire::SnapshotV3::from(self).serialize(s)
+        wire::SnapshotV4::from(self).serialize(s)
     }
 }
 
 impl<'de> serde::Deserialize<'de> for Snapshot {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        wire::SnapshotV3::deserialize(d).map(Into::into)
+        wire::SnapshotV4::deserialize(d).map(Into::into)
     }
 }
 
@@ -752,7 +755,7 @@ mod tests {
         let log_event = <<wire::LogEventV1 as ToCurrent>::Current as Versioned>::VERSION;
         let usage = <<wire::UsageV1 as ToCurrent>::Current as Versioned>::VERSION;
         let now = (VERSION, request, hello, snapshot, to_client, log_event, usage);
-        assert_eq!(now, (18, 3, 1, 3, 3, 1, 1), "a wire type version changed: raise proto::VERSION, then update this table");
+        assert_eq!(now, (19, 3, 1, 4, 4, 1, 1), "a wire type version changed: raise proto::VERSION, then update this table");
     }
 
     #[test]
@@ -772,14 +775,14 @@ mod tests {
     /// `Instant` on this side) may change.
     #[test]
     fn golden_snapshots_convert_both_ways() {
-        let norm = |mut w: wire::SnapshotV3| {
+        let norm = |mut w: wire::SnapshotV4| {
             w.collector.counted.sort_unstable();
             w.questions.iter_mut().for_each(|q| q.since = 0);
             w
         };
-        for l in golden("snapshot", 3) {
-            let w: wire::SnapshotV3 = serde_json::from_str(&l).unwrap();
-            let back = wire::SnapshotV3::from(&Snapshot::from(w.clone()));
+        for l in golden("snapshot", 4) {
+            let w: wire::SnapshotV4 = serde_json::from_str(&l).unwrap();
+            let back = wire::SnapshotV4::from(&Snapshot::from(w.clone()));
             assert_eq!(norm(back), norm(w), "{l}");
         }
     }
@@ -790,23 +793,23 @@ mod tests {
     /// its time as text (`connlog::Entry`), which ends in the year 9999.
     #[test]
     fn golden_to_client_lines_convert_both_ways() {
-        let norm = |w: wire::ToClientV3| match w {
-            wire::ToClientV3::Snapshot(mut s) => {
+        let norm = |w: wire::ToClientV4| match w {
+            wire::ToClientV4::Snapshot(mut s) => {
                 s.collector.counted.sort_unstable();
                 s.questions.iter_mut().for_each(|q| q.since = 0);
-                wire::ToClientV3::Snapshot(s)
+                wire::ToClientV4::Snapshot(s)
             }
-            wire::ToClientV3::Log(mut l) => {
+            wire::ToClientV4::Log(mut l) => {
                 l.iter_mut().filter(|e| e.time > 253_402_300_799).for_each(|e| e.time = 0);
-                wire::ToClientV3::Log(l)
+                wire::ToClientV4::Log(l)
             }
             other => other,
         };
-        let file = golden("to-client", 3);
+        let file = golden("to-client", 4);
         assert_eq!(file.len(), 11, "one line of each kind");
         for l in file {
-            let w: wire::ToClientV3 = serde_json::from_str(&l).unwrap();
-            let back = wire::ToClientV3::from(&ToClient::from(w.clone()));
+            let w: wire::ToClientV4 = serde_json::from_str(&l).unwrap();
+            let back = wire::ToClientV4::from(&ToClient::from(w.clone()));
             assert_eq!(norm(back), norm(w), "{l}");
         }
     }

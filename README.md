@@ -511,6 +511,11 @@ showed it (the UI then shows why; select the rule again and repeat). UI,
 `sockowl-notify` and `sockowld` must all be of this version: an older UI or
 notifier cannot connect, so it cannot answer questions or remove rules.
 
+Changed in protocol version 19: snapshots carry the fleet entries of the
+lockout guard, which the Rules tab shows as `guard (fleet)` rows. They
+are not rules. No release sets them yet. UI, `sockowl-notify` and
+`sockowld` must all be of this version.
+
 Options of the daemon: `--socket PATH`,
 `--group NAME` (the group that can connect, default `sockowl`), `--log PATH`
 (the connection log, default `/var/log/sockowl/connections.log`),

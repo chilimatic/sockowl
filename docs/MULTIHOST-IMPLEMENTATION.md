@@ -534,6 +534,80 @@ network code. They ship together as release 2.
   packet's direction after direction 0, so no kernel change is needed.
   Test: an outbound connection from local port 7466 to another address
   is denied by a deny-all rule.
+- As built: the inbound entry is not a new `GuardKey::local_tcp_in`. It
+  is the existing `GuardKey::local_tcp(7466)` with direction 0, as in
+  MULTIHOST.md ("Fleet guard entries"), and no eBPF code changed.
+  - eBPF finding: the claim above holds for remote keys only. `decide()`
+    in `sockowl-ebpf/src/main.rs` looks up the remote end with direction
+    0, then with the packet's direction. For a local port it looks up
+    only `GuardKey::local_tcp(port)` (direction 0), and only for inbound
+    TCP. On egress the key is used only for a TCP packet that does not
+    open a connection and has no connection state; such a packet counts
+    as inbound. A key with `DIR_IN` would never be looked up. The
+    direction-0 local key is inbound-only at its lookup site: a program
+    that binds port 7466 and connects out sends a SYN, and the rules
+    decide it. This is the same as for sshd on port 22 today.
+  - `sockowl_common::guard_passes(held, conn, dir)` is the guard part of
+    `decide()` as a pure function, in the same order (local TCP port
+    inbound, remote with direction 0, remote with the packet's
+    direction). It must stay in sync with `decide()`. The eBPF program
+    does not use it yet.
+  - `Guard` (`monitor/ruleset.rs`) has `fleet_out: Vec<GuardEndpoint>`
+    and `fleet_ports: Vec<u16>`. `Monitor::set_fleet_guard(out, ports)`
+    refuses an outbound entry that is not TCP with `DIR_OUT` (direction
+    0 or `DIR_IN`), port 0, and more than 4 entries (`MAX_FLEET_GUARD`).
+    Nothing calls it in production; S16 will. `probe::guard_keys` builds
+    the GUARD keys for the real kernel and for the fake one of the tests.
+  - At most `MAX_GUARD` (64) keys: `Guard::entries` gives the SSH
+    session, `--guard-port` and the fleet entries first, then as many
+    whole resolvers as fit, in resolv.conf order. One message names how
+    many resolvers are not guarded (at start, on a resolv.conf change,
+    and from the setter). If the others alone do not fit, the change is
+    refused. The resolv.conf refresh uses the same path.
+  - `Probe::set_guard` (`probe::replace_guard`) removes stale keys
+    first, then inserts the new ones. If an insert fails (a full map),
+    it removes the keys it inserted and puts the removed ones back.
+    `guard_set` is what the map holds in every case, so a failed update
+    never leaves a key that nothing tracks. The fake kernel of the tests
+    is full at 64 keys too.
+  - Known limit: the hub entry is `DIR_OUT` only. When an open hub
+    session has lost its `CONNS` entry (LRU), a packet this host sends
+    keeps `DIR_OUT`, passes and records the state again. A packet the
+    hub sends first is checked as `DIR_IN`, matches no entry, and a
+    deny-all rule drops it; denied inbound packets are not recorded. The
+    session stalls until the client sends. Making the key direction 0
+    would let packets from `hub:7466` reach any local port, so it stays
+    `DIR_OUT`. A test documents this; S16 adds a client keepalive.
+  - Not modelled by `guard_passes`: the egress shortcut in
+    `packet_denied` (sockowl-ebpf main.rs, the `guarded_local_tcp` branch
+    for non-SYN egress TCP without state). It passes such packets from a
+    guarded local port, now also 7466, as it does for port 22. A new
+    connection from local port 7466 starts with a SYN and is denied.
+  - Versions: `sockowl/local/snapshot` v4 and `sockowl/local/to-client`
+    v4 (it carries the snapshot), `proto::VERSION` 19. S08 and S09 had
+    already used snapshot v2 and v3. The new field is
+    `fleet_guard: Vec<FleetGuard>`, with `FleetGuard::Out(SocketAddr)`
+    and `FleetGuard::In(u16)`. Snapshot v3 and to-client v3 upcast with
+    no fleet entries. New golden files `snapshot/v4.jsonl` and
+    `to-client/v4.jsonl`; the old files are unchanged.
+  - The Rules tab shows the entries as `guard (fleet)` rows ("out tcp
+    192.0.2.7:7466", "in tcp port 7466") in their own table above the
+    rules, so they stay in view with many rules. The selection, `d` and
+    `t` act on the rules only, and `RULES n` does not count them.
+  - Manual root check (the user, later). There is no CLI for fleet
+    entries yet, so write the keys with `bpftool` on a test machine:
+    1. Start `sockowld` with a deny-all rule and ask mode on.
+    2. Run a fake hub on another host: `nc -lk 7466`.
+    3. Find the GUARD map with `bpftool map show name GUARD`. Add the
+       outbound key in the layout of `GuardKey` (24 bytes: address,
+       port, family 4, proto 6, dir 1 = `DIR_OUT`, padding). `nc HUB 7466` must connect, with no question.
+    4. Check that `nc -p 7466 OTHER 443` is denied.
+    5. Run `nc -l 8080` on this host. On the hub, `nc -p 7466 HOST 8080`
+       must be denied (the spoofed-source case).
+    6. Add `GuardKey::local_tcp(7466)` (family 0, dir 0). `nc -l 7466`
+       on this host must accept a connection from another host, and
+       `nc -p 7466 OTHER 443` must still be denied.
+    7. Remove the keys again.
 
 ## Phase 1 – Keys, transport, relay and a minimal hub
 
@@ -692,6 +766,14 @@ network code. They ship together as release 2.
   - Store under `/var/lib/sockowl/fleet/` (root, 0700). Root never reads
     a file the relay owns.
   - Build the S10 fleet guard entries from the verified head.
+  - Losing the hub session's connection state (CONNS is LRU) is not a
+    lockout: the outbound fleet entry is `DIR_OUT` only, so a packet the
+    hub sends first is checked as inbound and denied until the client
+    sends (see S10 "As built"). The client sends a keepalive well inside
+    the hub's idle timeout, which records the state again, and
+    reconnects after a reset. Test it in the netns harness (S11):
+    deny-all rule, drop the CONNS entry of the hub session, the hub's
+    next push arrives within one keepalive interval.
   - Set `IPAddressAllow` of `sockowl-relay.service` as a runtime
     property over the systemd D-Bus API (`SetUnitProperties` with
     runtime true), at start and when the addresses change. No file in

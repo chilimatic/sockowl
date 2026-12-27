@@ -607,11 +607,36 @@ pub struct GuardKey {
 }
 
 impl GuardKey {
-    /// The key for a guarded local TCP port (both directions).
+    /// The key for a guarded local TCP port (sshd, the fleet port 7466).
+    /// Its direction is 0, but it guards inbound connections only: the
+    /// kernel looks it up only for an inbound TCP packet, and on egress
+    /// only for a packet that does not open a connection and has no
+    /// connection state (it then counts as inbound). A program that binds
+    /// the port and connects out sends a SYN, which the rules decide.
+    /// Remote keys have a family of 4 or 6, so they never match this one.
     #[inline(always)]
     pub fn local_tcp(port: u16) -> Self {
         GuardKey { addr: [0; 16], port, family: 0, proto: IPPROTO_TCP, dir: 0, _pad: [0; 3] }
     }
+}
+
+/// Does the guard let connection `c` in direction `dir` (DIR_*) pass?
+/// `held` tells if the GUARD map holds a key. The order is that of
+/// `decide()` in sockowl-ebpf/src/main.rs: the guarded local TCP port
+/// (inbound only), then the remote end with direction 0, then the remote
+/// end with direction `dir`. Keep both in sync. Loopback, DHCP and
+/// fragments pass before the guard and are not part of this.
+#[inline(always)]
+pub fn guard_passes(held: impl Fn(&GuardKey) -> bool, c: &ConnKey, dir: u8) -> bool {
+    if dir == DIR_IN && c.proto == IPPROTO_TCP && held(&GuardKey::local_tcp(c.local_port)) {
+        return true;
+    }
+    let mut k = GuardKey { addr: c.remote_addr, port: c.remote_port, family: c.family, proto: c.proto, dir: 0, _pad: [0; 3] };
+    if held(&k) {
+        return true;
+    }
+    k.dir = dir;
+    held(&k)
 }
 
 /// A blocked remote address (host blocks). IPv4 in the first 4 bytes.

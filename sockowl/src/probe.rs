@@ -618,8 +618,8 @@ pub trait Kernel {
     fn rule_hits(&self, slot: usize) -> u64;
     /// Remote endpoints that are never blocked.
     /// Remote endpoints and local TCP ports that are never blocked.
-    /// Replaces the guard: new entries first, then the old ones go, so
-    /// an entry in both sets is never missing.
+    /// Replaces the guard. An entry in both sets stays in place. On an
+    /// error the guard is as before, or a part of it: never more.
     fn set_guard(&mut self, endpoints: &[GuardEndpoint], local_tcp_ports: &[u16]) -> anyhow::Result<()>;
     /// Marks running processes with the exe id of their exe. Returns how
     /// many did not fit into the map.
@@ -646,6 +646,89 @@ pub trait Kernel {
     /// Connections denied per blocked address.
     fn blocked_hits(&self) -> std::collections::HashMap<IpAddr, u64> {
         std::collections::HashMap::new()
+    }
+}
+
+/// The GUARD keys for remote endpoints and local TCP ports (port 0:
+/// none). A local port gets `GuardKey::local_tcp`, which the kernel uses
+/// for inbound connections only.
+pub(crate) fn guard_keys(endpoints: &[GuardEndpoint], local_tcp_ports: &[u16]) -> HashSet<GuardKey> {
+    let mut want = HashSet::new();
+    for (ep, proto, dir) in endpoints {
+        let (family, addr) = addr_bytes(ep.ip());
+        want.insert(GuardKey { addr, port: ep.port(), family, proto: *proto, dir: *dir, _pad: [0; 3] });
+    }
+    want.extend(local_tcp_ports.iter().filter(|p| **p != 0).map(|p| GuardKey::local_tcp(*p)));
+    want
+}
+
+/// The GUARD map, as `replace_guard` writes it.
+pub(crate) trait GuardMap {
+    fn insert_key(&mut self, k: &GuardKey) -> anyhow::Result<()>;
+    fn remove_key(&mut self, k: &GuardKey) -> anyhow::Result<()>;
+}
+
+impl GuardMap for HashMap<MapData, GuardKey, u8> {
+    fn insert_key(&mut self, k: &GuardKey) -> anyhow::Result<()> {
+        Ok(self.insert(k, 1, 0)?)
+    }
+    fn remove_key(&mut self, k: &GuardKey) -> anyhow::Result<()> {
+        Ok(self.remove(k)?)
+    }
+}
+
+/// Makes `map` hold `want`. `have` is what the map holds, and stays so in
+/// every case. Stale keys go first, so new keys find room. If an insert
+/// fails (a full map), the keys this call inserted go again and the
+/// removed ones come back: the map never holds a key that nothing tracks,
+/// which would be an allow hole nobody removes.
+pub(crate) fn replace_guard(map: &mut impl GuardMap, have: &mut HashSet<GuardKey>, want: HashSet<GuardKey>) -> anyhow::Result<()> {
+    let stale: Vec<GuardKey> = have.difference(&want).copied().collect();
+    let mut removed = Vec::new();
+    for k in stale {
+        // A key that does not go stays tracked.
+        if map.remove_key(&k).is_ok() {
+            have.remove(&k);
+            removed.push(k);
+        }
+    }
+    let new: Vec<GuardKey> = want.difference(have).copied().collect();
+    let mut inserted = Vec::new();
+    for k in new {
+        if let Err(e) = map.insert_key(&k) {
+            for k in inserted {
+                if map.remove_key(&k).is_ok() {
+                    have.remove(&k);
+                }
+            }
+            for k in removed {
+                if map.insert_key(&k).is_ok() {
+                    have.insert(k);
+                }
+            }
+            return Err(e.context("guard update failed"));
+        }
+        have.insert(k);
+        inserted.push(k);
+    }
+    Ok(())
+}
+
+/// A GUARD map for tests: full at MAX_GUARD keys, like the kernel's.
+#[cfg(test)]
+impl GuardMap for HashSet<GuardKey> {
+    fn insert_key(&mut self, k: &GuardKey) -> anyhow::Result<()> {
+        if !self.contains(k) && self.len() >= sockowl_common::MAX_GUARD as usize {
+            bail!("map full");
+        }
+        self.insert(*k);
+        Ok(())
+    }
+    fn remove_key(&mut self, k: &GuardKey) -> anyhow::Result<()> {
+        if !self.remove(k) {
+            bail!("no such key");
+        }
+        Ok(())
     }
 }
 
@@ -915,20 +998,7 @@ impl Kernel for Probe {
     }
 
     fn set_guard(&mut self, endpoints: &[GuardEndpoint], local_tcp_ports: &[u16]) -> anyhow::Result<()> {
-        let mut want = HashSet::new();
-        for (ep, proto, dir) in endpoints {
-            let (family, addr) = addr_bytes(ep.ip());
-            want.insert(GuardKey { addr, port: ep.port(), family, proto: *proto, dir: *dir, _pad: [0; 3] });
-        }
-        want.extend(local_tcp_ports.iter().filter(|p| **p != 0).map(|p| GuardKey::local_tcp(*p)));
-        for k in want.difference(&self.guard_set) {
-            self.guard.insert(k, 1, 0)?;
-        }
-        for k in self.guard_set.difference(&want) {
-            let _ = self.guard.remove(k);
-        }
-        self.guard_set = want;
-        Ok(())
+        replace_guard(&mut self.guard, &mut self.guard_set, guard_keys(endpoints, local_tcp_ports))
     }
 
     fn mark_pids(&mut self, exe_id: u32, pids: &[u32]) -> usize {
@@ -1095,5 +1165,52 @@ mod tests {
         assert!(k[13..].iter().all(|b| *b == 0));
         assert!(exe_key(&"a".repeat(MAX_EXE_PATH)).is_err());
     }
-}
 
+    fn port_keys(ports: std::ops::Range<u16>) -> HashSet<GuardKey> {
+        ports.map(GuardKey::local_tcp).collect()
+    }
+
+    /// A set that does not fit leaves the map as it was, and the map
+    /// holds exactly what is tracked.
+    #[test]
+    fn a_failed_guard_update_leaves_no_untracked_keys() {
+        let (mut map, mut have) = (HashSet::new(), HashSet::new());
+        replace_guard(&mut map, &mut have, port_keys(1..11)).unwrap();
+        assert_eq!(map, port_keys(1..11));
+        // 5 stay, 5 go, 70 are new: 75 do not fit in 64.
+        assert!(replace_guard(&mut map, &mut have, port_keys(6..81)).is_err());
+        assert_eq!(map, port_keys(1..11), "the old guard is back");
+        assert_eq!(have, map);
+        // Stale keys go first: 5 stay, 5 go, 59 are new, 64 in all.
+        replace_guard(&mut map, &mut have, port_keys(6..70)).unwrap();
+        assert_eq!(map, port_keys(6..70));
+        assert_eq!(have, map);
+    }
+
+    /// A map that refuses to put a removed key back: the map then holds
+    /// a part of the old guard, never a key nobody tracks.
+    #[test]
+    fn a_failed_rollback_still_tracks_every_key() {
+        struct NoReturn(HashSet<GuardKey>, HashSet<GuardKey>);
+        impl GuardMap for NoReturn {
+            fn insert_key(&mut self, k: &GuardKey) -> anyhow::Result<()> {
+                if self.1.contains(k) || k.port == 99 {
+                    bail!("refused");
+                }
+                self.0.insert(*k);
+                Ok(())
+            }
+            fn remove_key(&mut self, k: &GuardKey) -> anyhow::Result<()> {
+                self.0.remove(k);
+                self.1.insert(*k);
+                Ok(())
+            }
+        }
+        let mut map = NoReturn(HashSet::new(), HashSet::new());
+        let mut have = HashSet::new();
+        replace_guard(&mut map, &mut have, port_keys(1..4)).unwrap();
+        assert!(replace_guard(&mut map, &mut have, port_keys(3..100)).is_err());
+        assert!(map.0.is_subset(&port_keys(1..4)), "{:?}", map.0);
+        assert_eq!(have, map.0);
+    }
+}

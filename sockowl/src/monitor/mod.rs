@@ -235,11 +235,14 @@ impl Monitor {
         let mut probe = Probe::load(pin_dir)?;
         let hook_errors = probe.hook_errors.clone();
         let exec_tracking = probe.exec_tracking;
-        let guard = Guard { ssh: ssh_connection(), ports: args.guard_ports.clone(), resolv: read_resolv() };
-        if let Err(e) = probe.set_guard(&guard.endpoints(), &guard.ports) {
-            probe.unpin();
-            return Err(e);
-        }
+        let guard = Guard { ssh: ssh_connection(), ports: args.guard_ports.clone(), resolv: read_resolv(), ..Guard::default() };
+        let dropped = match guard.entries().and_then(|(endpoints, ports, dropped)| probe.set_guard(&endpoints, &ports).map(|()| dropped)) {
+            Ok(n) => n,
+            Err(e) => {
+                probe.unpin();
+                return Err(e);
+            }
+        };
         let (mut mon, mut errors) = match Monitor::with_kernel(probe, args) {
             Ok(m) => m,
             Err((mut probe, e)) => {
@@ -248,6 +251,9 @@ impl Monitor {
             }
         };
         errors.extend(hook_errors);
+        if dropped > 0 {
+            errors.push(ruleset::not_guarded(dropped));
+        }
         mon.guard = guard;
         mon.owners.min_gap = FD_SCAN_GAP;
         // The tracepoints mark new processes; the full scan only catches
@@ -326,10 +332,12 @@ impl<K: Kernel> Monitor<K> {
 
     /// Everything a UI shows.
     pub(crate) fn snapshot(&self) -> Snapshot {
+        let mut rules = self.rules.clone();
+        rules.fleet_guard = self.guard.fleet();
         Snapshot {
             collector: self.collector.clone(),
             names: self.names.clone(),
-            rules: self.rules.clone(),
+            rules,
             questions: self.asks.pending.iter().cloned().collect(),
             capture: self.capture.as_ref().map(|c| c.info.clone()),
             devices: self.devices.clone(),
@@ -549,14 +557,7 @@ impl<K: Kernel> Monitor<K> {
         }
         self.prof.add("process details", t);
         if self.ticks.is_multiple_of(GUARD_REFRESH) {
-            let resolv = read_resolv();
-            if resolv != self.guard.resolv {
-                let old = std::mem::replace(&mut self.guard.resolv, resolv);
-                if let Err(e) = self.probe.set_guard(&self.guard.endpoints(), &self.guard.ports) {
-                    self.guard.resolv = old;
-                    errors.push(format!("guard update failed: {e:#}"));
-                }
-            }
+            self.update_resolv(read_resolv(), &mut errors);
         }
         if self.ticks.is_multiple_of(self.exe_scan_every) {
             let t = Instant::now();
