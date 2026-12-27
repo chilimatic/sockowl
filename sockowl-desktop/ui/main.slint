@@ -2,7 +2,7 @@
 // text, no links. Every daemon string arrives already through
 // `RawStr::display()`.
 
-import { AboutSlint, Button, CheckBox, LineEdit, ListView, Palette, VerticalBox, HorizontalBox } from "std-widgets.slint";
+import { AboutSlint, Button, CheckBox, LineEdit, ListView, Palette, TabWidget, VerticalBox, HorizontalBox } from "std-widgets.slint";
 
 // One row of the Connections table; every text through `display()`.
 export struct ConnRow {
@@ -17,6 +17,17 @@ export struct ConnRow {
     down: string,
     total: string,
     blocked: bool,
+}
+
+// One rule of the Rules tab; every text through `display()`.
+export struct RuleRow {
+    number: string,
+    action: string,
+    what: string,
+    comment: string,
+    origin: string,
+    hits: string,
+    deny: bool,
 }
 
 // A button for requests: a pointer click only. It has no focus, so no
@@ -109,6 +120,28 @@ export component MainWindow inherits Window {
     callback options-changed();
     callback block-addr();
     callback block-port();
+    callback block-host();
+
+    // The Rules tab.
+    in property <[RuleRow]> rules;
+    // Fleet guard entries: not rules, never selected.
+    in property <[string]> fleet;
+    in property <int> rule-selected: -1;
+    in property <string> rule-detail;
+    callback select-rule(int);
+    callback remove-rule();
+    callback rule-timer();
+    callback save-rules();
+
+    // The rule menu of the selected connection.
+    in property <string> menu-title;
+    in property <[string]> menu-scopes;
+    in-out property <int> menu-selected;
+    in property <string> menu-time;
+    // Builds the menu; false: nothing to show (the reply says why).
+    callback open-menu() -> bool;
+    callback menu-time-next();
+    callback menu-add(bool);
 
     about := PopupWindow {
         x: (root.width - self.width) / 2;
@@ -154,6 +187,81 @@ export component MainWindow inherits Window {
         }
     }
 
+    menu := PopupWindow {
+        x: (root.width - self.width) / 2;
+        y: 60px;
+        width: min(root.width - 40px, 720px);
+        close-policy: close-on-click-outside;
+
+        Rectangle {
+            background: Palette.background;
+            border-color: Palette.border;
+            border-width: 1px;
+            border-radius: 6px;
+
+            VerticalBox {
+                Text {
+                    text: "Rule for " + root.menu-title;
+                    font-weight: 700;
+                    overflow: elide;
+                }
+
+                for scope[i] in root.menu-scopes: Rectangle {
+                    min-height: 24px;
+                    background: i == root.menu-selected ? Palette.selection-background : transparent;
+                    Text {
+                        x: 6px;
+                        width: parent.width - 12px;
+                        text: scope;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+
+                    TouchArea {
+                        clicked => {
+                            root.menu-selected = i;
+                        }
+                    }
+                }
+                HorizontalBox {
+                    padding: 0;
+                    // Pointer clicks only; no key sends a request.
+                    PointerButton {
+                        text: "Time: " + root.menu-time;
+                        clicked => {
+                            root.menu-time-next();
+                        }
+                    }
+
+                    PointerButton {
+                        text: "Allow";
+                        enabled: root.connected;
+                        clicked => {
+                            root.menu-add(true);
+                            menu.close();
+                        }
+                    }
+
+                    PointerButton {
+                        text: "Deny";
+                        enabled: root.connected;
+                        clicked => {
+                            root.menu-add(false);
+                            menu.close();
+                        }
+                    }
+
+                    PointerButton {
+                        text: "Cancel";
+                        clicked => {
+                            menu.close();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     VerticalBox {
         HorizontalBox {
             Text {
@@ -178,237 +286,410 @@ export component MainWindow inherits Window {
             }
         }
 
-        HorizontalBox {
-            padding: 0;
-            LineEdit {
-                placeholder-text: "Filter (any column)";
-                text: root.filter;
-                horizontal-stretch: 1;
-                edited(t) => {
-                    root.filter = t;
-                    root.options-changed();
-                }
-            }
-
-            CheckBox {
-                text: "Names";
-                checked <=> root.show-hosts;
-                toggled => {
-                    root.options-changed();
-                }
-            }
-
-            CheckBox {
-                text: "Virtual interfaces";
-                checked <=> root.show-virtual;
-                toggled => {
-                    root.options-changed();
-                }
-            }
-        }
-
-        VerticalLayout {
+        TabWidget {
             vertical-stretch: 1;
-            opacity: root.connected ? 1.0 : 0.5;
-            HorizontalLayout {
-                spacing: 6px;
-                padding-left: 4px;
-                padding-right: 16px;
-                height: 24px;
-                Head {
-                    text: "Process";
-                    order: 2;
-                    current: root.sort;
-                    sort(o) => {
-                        root.sort = o;
-                        root.options-changed();
+            Tab {
+                title: "Connections";
+                VerticalBox {
+                    padding: 0;
+                    HorizontalBox {
+                        padding: 0;
+                        LineEdit {
+                            placeholder-text: "Filter (any column)";
+                            text: root.filter;
+                            horizontal-stretch: 1;
+                            edited(t) => {
+                                root.filter = t;
+                                root.options-changed();
+                            }
+                        }
+
+                        CheckBox {
+                            text: "Names";
+                            checked <=> root.show-hosts;
+                            toggled => {
+                                root.options-changed();
+                            }
+                        }
+
+                        CheckBox {
+                            text: "Virtual interfaces";
+                            checked <=> root.show-virtual;
+                            toggled => {
+                                root.options-changed();
+                            }
+                        }
                     }
-                    horizontal-stretch: 2;
-                    min-width: 80px;
-                }
 
-                Head {
-                    text: "PID";
-                    width: 56px;
-                }
+                    VerticalLayout {
+                        vertical-stretch: 1;
+                        opacity: root.connected ? 1.0 : 0.5;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            padding-left: 4px;
+                            padding-right: 16px;
+                            height: 24px;
+                            Head {
+                                text: "Process";
+                                order: 2;
+                                current: root.sort;
+                                sort(o) => {
+                                    root.sort = o;
+                                    root.options-changed();
+                                }
+                                horizontal-stretch: 2;
+                                min-width: 80px;
+                            }
 
-                Head {
-                    text: "Proto";
-                    width: 44px;
-                }
+                            Head {
+                                text: "PID";
+                                width: 56px;
+                            }
 
-                Head {
-                    text: "Local";
-                    horizontal-stretch: 2;
-                    min-width: 80px;
-                }
+                            Head {
+                                text: "Proto";
+                                width: 44px;
+                            }
 
-                Head {
-                    text: "Remote";
-                    horizontal-stretch: 3;
-                    min-width: 80px;
-                }
+                            Head {
+                                text: "Local";
+                                horizontal-stretch: 2;
+                                min-width: 80px;
+                            }
 
-                Head {
-                    text: "Iface";
-                    width: 80px;
-                }
+                            Head {
+                                text: "Remote";
+                                horizontal-stretch: 3;
+                                min-width: 80px;
+                            }
 
-                Head {
-                    text: "State";
-                    width: 90px;
-                }
+                            Head {
+                                text: "Iface";
+                                width: 80px;
+                            }
 
-                Head {
-                    text: "↑";
-                    order: 0;
-                    current: root.sort;
-                    sort(o) => {
-                        root.sort = o;
-                        root.options-changed();
+                            Head {
+                                text: "State";
+                                width: 90px;
+                            }
+
+                            Head {
+                                text: "↑";
+                                order: 0;
+                                current: root.sort;
+                                sort(o) => {
+                                    root.sort = o;
+                                    root.options-changed();
+                                }
+                                width: 72px;
+                                horizontal-alignment: right;
+                            }
+
+                            Head {
+                                text: "↓";
+                                order: 0;
+                                current: root.sort;
+                                sort(o) => {
+                                    root.sort = o;
+                                    root.options-changed();
+                                }
+                                width: 72px;
+                                horizontal-alignment: right;
+                            }
+
+                            Head {
+                                text: "Total";
+                                order: 1;
+                                current: root.sort;
+                                sort(o) => {
+                                    root.sort = o;
+                                    root.options-changed();
+                                }
+                                width: 64px;
+                                horizontal-alignment: right;
+                            }
+                        }
+
+                        ListView {
+                            vertical-stretch: 1;
+                            for row[i] in root.conns: Rectangle {
+                                height: 22px;
+                                background: i == root.selected ? Palette.selection-background : transparent;
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    padding-left: 4px;
+                                    Cell {
+                                        text: row.process;
+                                        horizontal-stretch: 2;
+                                        min-width: 80px;
+                                    }
+
+                                    Cell {
+                                        text: row.pid;
+                                        width: 56px;
+                                    }
+
+                                    Cell {
+                                        text: row.proto;
+                                        width: 44px;
+                                    }
+
+                                    Cell {
+                                        text: row.local;
+                                        horizontal-stretch: 2;
+                                        min-width: 80px;
+                                    }
+
+                                    Cell {
+                                        text: row.remote;
+                                        horizontal-stretch: 3;
+                                        min-width: 80px;
+                                        // Denied by the kernel.
+                                        color: row.blocked ? #d03030 : Palette.foreground;
+                                    }
+
+                                    Cell {
+                                        text: row.iface;
+                                        width: 80px;
+                                    }
+
+                                    Cell {
+                                        text: row.state;
+                                        width: 90px;
+                                    }
+
+                                    Cell {
+                                        text: row.up;
+                                        width: 72px;
+                                        horizontal-alignment: right;
+                                    }
+
+                                    Cell {
+                                        text: row.down;
+                                        width: 72px;
+                                        horizontal-alignment: right;
+                                    }
+
+                                    Cell {
+                                        text: row.total;
+                                        width: 64px;
+                                        horizontal-alignment: right;
+                                    }
+                                }
+
+                                TouchArea {
+                                    clicked => {
+                                        root.select(i);
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.cut != "": Text {
+                            text: root.cut;
+                        }
                     }
-                    width: 72px;
-                    horizontal-alignment: right;
-                }
 
-                Head {
-                    text: "↓";
-                    order: 0;
-                    current: root.sort;
-                    sort(o) => {
-                        root.sort = o;
-                        root.options-changed();
-                    }
-                    width: 72px;
-                    horizontal-alignment: right;
-                }
+                    HorizontalBox {
+                        padding: 0;
+                        // Pointer clicks only; no key sends a request.
+                        PointerButton {
+                            text: "Block or unblock address";
+                            enabled: root.selected >= 0 && root.connected;
+                            clicked => {
+                                root.block-addr();
+                            }
+                        }
 
-                Head {
-                    text: "Total";
-                    order: 1;
-                    current: root.sort;
-                    sort(o) => {
-                        root.sort = o;
-                        root.options-changed();
+                        PointerButton {
+                            text: "Block or unblock port";
+                            enabled: root.selected >= 0 && root.connected;
+                            clicked => {
+                                root.block-port();
+                            }
+                        }
+
+
+                        PointerButton {
+                            text: "Block hostname";
+                            enabled: root.selected >= 0 && root.connected;
+                            clicked => {
+                                root.block-host();
+                            }
+                        }
+
+                        PointerButton {
+                            text: "Rule…";
+                            enabled: root.selected >= 0 && root.connected;
+                            clicked => {
+                                if (root.open-menu()) {
+                                    menu.show();
+                                }
+                            }
+                        }
                     }
-                    width: 64px;
-                    horizontal-alignment: right;
+
+                    // What the cells elide, in full.
+                    Text {
+                        text: root.detail;
+                        wrap: word-wrap;
+                        min-height: 60px;
+                    }
                 }
             }
 
-            ListView {
-                vertical-stretch: 1;
-                for row[i] in root.conns: Rectangle {
-                    height: 22px;
-                    background: i == root.selected ? Palette.selection-background : transparent;
-                    HorizontalLayout {
-                        spacing: 6px;
-                        padding-left: 4px;
-                        Cell {
-                            text: row.process;
-                            horizontal-stretch: 2;
-                            min-width: 80px;
+                Tab {
+                    title: "Rules";
+                    VerticalBox {
+                        if root.rules.length == 0 && root.fleet.length == 0: Text {
+                            text: "No rules. In Connections, the block buttons and Rule… add rules. Blocks end when sockowld stops, unless saved. Loopback, the SSH session and DNS to the system resolvers are never blocked.";
+                            wrap: word-wrap;
+                        }
+                        // Fleet guard entries are not rules: no selection,
+                        // no request.
+                        for g in root.fleet: Text {
+                            text: g;
+                            overflow: elide;
+                            color: #b040b0;
+                        }
+                        VerticalLayout {
+                            vertical-stretch: 1;
+                            opacity: root.connected ? 1.0 : 0.5;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                padding-left: 4px;
+                                padding-right: 16px;
+                                height: 24px;
+                                Head {
+                                    text: "#";
+                                    width: 40px;
+                                }
+
+                                Head {
+                                    text: "Action";
+                                    width: 110px;
+                                }
+
+                                Head {
+                                    text: "Match";
+                                    horizontal-stretch: 2;
+                                    min-width: 120px;
+                                }
+
+                                Head {
+                                    text: "Comment";
+                                    horizontal-stretch: 1;
+                                    min-width: 80px;
+                                }
+
+                                Head {
+                                    text: "Origin";
+                                    width: 130px;
+                                }
+
+                                Head {
+                                    text: "Hits";
+                                    width: 80px;
+                                    horizontal-alignment: right;
+                                }
+                            }
+
+                            ListView {
+                                vertical-stretch: 1;
+                                for rule[i] in root.rules: Rectangle {
+                                    height: 22px;
+                                    background: i == root.rule-selected ? Palette.selection-background : transparent;
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        padding-left: 4px;
+                                        Cell {
+                                            text: rule.number;
+                                            width: 40px;
+                                        }
+
+                                        Cell {
+                                            text: rule.action;
+                                            width: 110px;
+                                            color: rule.deny ? #d03030 : #30a030;
+                                        }
+
+                                        Cell {
+                                            text: rule.what;
+                                            horizontal-stretch: 2;
+                                            min-width: 120px;
+                                        }
+
+                                        Cell {
+                                            text: rule.comment;
+                                            horizontal-stretch: 1;
+                                            min-width: 80px;
+                                        }
+
+                                        Cell {
+                                            text: rule.origin;
+                                            width: 130px;
+                                        }
+
+                                        Cell {
+                                            text: rule.hits;
+                                            width: 80px;
+                                            horizontal-alignment: right;
+                                        }
+                                    }
+
+                                    TouchArea {
+                                        clicked => {
+                                            root.select-rule(i);
+                                        }
+                                    }
+                                }
+                            }
                         }
 
-                        Cell {
-                            text: row.pid;
-                            width: 56px;
+                        HorizontalBox {
+                            padding: 0;
+                            // Pointer clicks only; no key sends a request.
+                            PointerButton {
+                                text: "Remove rule";
+                                enabled: root.rule-selected >= 0 && root.connected;
+                                clicked => {
+                                    root.remove-rule();
+                                }
+                            }
+
+                            PointerButton {
+                                text: "End time: 1 hour, 1 day, never";
+                                enabled: root.rule-selected >= 0 && root.connected;
+                                clicked => {
+                                    root.rule-timer();
+                                }
+                            }
+
+                            PointerButton {
+                                text: "Save rules";
+                                enabled: root.connected;
+                                clicked => {
+                                    root.save-rules();
+                                }
+                            }
                         }
 
-                        Cell {
-                            text: row.proto;
-                            width: 44px;
-                        }
-
-                        Cell {
-                            text: row.local;
-                            horizontal-stretch: 2;
-                            min-width: 80px;
-                        }
-
-                        Cell {
-                            text: row.remote;
-                            horizontal-stretch: 3;
-                            min-width: 80px;
-                            // Denied by the kernel.
-                            color: row.blocked ? #d03030 : Palette.foreground;
-                        }
-
-                        Cell {
-                            text: row.iface;
-                            width: 80px;
-                        }
-
-                        Cell {
-                            text: row.state;
-                            width: 90px;
-                        }
-
-                        Cell {
-                            text: row.up;
-                            width: 72px;
-                            horizontal-alignment: right;
-                        }
-
-                        Cell {
-                            text: row.down;
-                            width: 72px;
-                            horizontal-alignment: right;
-                        }
-
-                        Cell {
-                            text: row.total;
-                            width: 64px;
-                            horizontal-alignment: right;
-                        }
-                    }
-
-                    TouchArea {
-                        clicked => {
-                            root.select(i);
+                        // What the cells elide, in full.
+                        Text {
+                            text: root.rule-detail;
+                            wrap: word-wrap;
+                            min-height: 48px;
                         }
                     }
                 }
-            }
-
-            if root.cut != "": Text {
-                text: root.cut;
-            }
         }
 
-        HorizontalBox {
-            padding: 0;
-            // Pointer clicks only; no key sends a request.
-            PointerButton {
-                text: "Block or unblock address";
-                enabled: root.selected >= 0 && root.connected;
-                clicked => {
-                    root.block-addr();
-                }
-            }
-
-            PointerButton {
-                text: "Block or unblock port";
-                enabled: root.selected >= 0 && root.connected;
-                clicked => {
-                    root.block-port();
-                }
-            }
-
-            Text {
-                text: root.reply;
-                vertical-alignment: center;
-                horizontal-stretch: 1;
-                overflow: elide;
-            }
-        }
-
-        // What the cells elide, in full.
+        // The daemon's answer to the newest request.
         Text {
-            text: root.detail;
-            wrap: word-wrap;
-            min-height: 60px;
+            text: root.reply;
+            overflow: elide;
         }
+
 
         if root.warnings != "": Text {
             text: "Warning: " + root.warnings;

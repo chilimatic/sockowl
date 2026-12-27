@@ -590,6 +590,44 @@ against `sockowl-demo --ask`.
 - Tests: requests carry the rule hash of the shown snapshot; a refused
   request shows the `Reply` text.
 - Out of scope: profiles, learning, host blocks list.
+- As built:
+  - The window has two tabs, Connections and Rules (`TabWidget`). The
+    newest reply shows under the tabs, so a refusal is seen on both.
+  - `src/rules.rs` (no Slint): one row per rule with the columns of the
+    terminal UI (#, action with `tmp` and the time left, match, comment,
+    origin, hits; deny red, the rest green). Match and origin follow the
+    `Display` of `Match` and `Origin` in `sockowl/src/rules.rs`, with the
+    `shown()` form of the exe and the user; cells and the detail pane use
+    `display()`. The fleet guard entries are a separate list above the
+    rules (`guard (fleet)  out tcp ADDR`, `guard (fleet)  in tcp port N`):
+    not rules, never selected, so no request names them.
+  - `src/diff.rs`: the diff of U1b, now generic over the row type; the
+    Connections table and the Rules table use it, the rules keyed by
+    rule `id`. The selection rule of U1b holds: a rule that goes away
+    leaves no selection, and Remove and the end time are disabled.
+  - Each row keeps the wire `Rule` of the snapshot the table shows.
+    `RemoveRule` and `SetRuleTimer` carry its id and
+    `local::rule_hash` of it, so a rule that changed since is refused by
+    the daemon ("changed since the UI showed it"), and the reply shows.
+    The end time steps none, 1 hour, 1 day, none (`next_timer`).
+    `SaveRules` has its own button. None of the three asks for a
+    confirmation: the terminal UI asks none, and this note sets none.
+  - `src/rulemenu.rs` (no Slint): the rule menu of a connection,
+    `sockowl/src/rulemenu.rs` on wire types: the same lines, the
+    addresses from trusted names only, at most 16, the selected address
+    first; no port line for an inbound connection. Allow and Deny send
+    `AddRules` (`Top`, `Local`) with the chosen time; Deny always on
+    "all programs to" a name sends `BlockHost`. The menu is built once
+    when it opens, as in the terminal UI; the label says "Deny always"
+    where the terminal UI says "d always". Exe paths, comments and host
+    patterns are built from the `shown()` strings.
+  - `BlockHost` of a connection (terminal UI `H`): the `shown()` form of
+    its hostname, no comment.
+  - Every new button is a `PointerButton`; no key sends a request.
+  - Not in U2: red rows for flows without a kernel verdict. The terminal
+    UI guesses from the rules (`Rules::denies`, the kernel's match logic
+    with exe ids); the desktop still colours only flows the kernel
+    denied. The guess belongs with the shared view model of U7.
 
 ### U3 – Ask mode (M)
 
