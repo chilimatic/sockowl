@@ -819,6 +819,106 @@ network code. They ship together as release 2.
 - Proto and versions: frame format v1, golden bytes.
 - Risks: the size classes are open questions in the design; keep them as
   settings.
+- As built: three new modules in `sockowl-transport`, with no I/O, no
+  threads and no `unsafe`; the caller gives the bytes and the time
+  (`Instant`), as in S12. `frame.rs` has the frame format v1 and the
+  stream reader, `pad.rs` the size classes, `session.rs` the `Channel`
+  (one session) and `MemberSessions`.
+  - TCP stream: every message (message 1, message 2 and every transport
+    message) has a 2-byte big-endian length before it. A Noise message
+    is at most 65535 bytes, so 2 bytes are enough. `StreamReader` reads
+    one message at a time and never takes a byte of the next one, so the
+    caller can change the bounds between handshake and transport. It
+    refuses a length of zero or out of bounds as soon as the 2 bytes
+    are in: message 1 must be exactly 128, message 2 exactly 52, a
+    transport message 32 to 32 784 bytes. So the buffer never holds
+    more than one allowed message.
+  - Slow senders: `StreamReader::initiation(accepted)` refuses with
+    `Timeout` when message 1 is not complete 3 s (`ACCEPT_TIMEOUT`) after
+    the TCP accept; `check(now)` gives the same error when no byte
+    comes. `StreamReader::response(sent)` waits at most the 5 s of the
+    handshake for message 2. After the handshake the keepalive time
+    counts from the last complete message, so a peer that drips bytes is
+    closed too.
+  - Frame v1 (the plaintext of one transport message): version (1),
+    kind (1 heartbeat, 2 data), flags (bit 0 "more frames follow"), a
+    zero byte, the sequence number (`u64`), the body length (`u32`),
+    the body, then zeros up to the size class. The header is 16 bytes;
+    `sockowl-proto` `limits::FRAME_LEN_PREFIX` (4) is now
+    `FRAME_HEADER` (16), and `MAX_FRAME_PAYLOAD` follows it. The decoder
+    checks every field, refuses a non-zero padding byte, a heartbeat with
+    a body or a flag, and a data frame without a body. Golden bytes in
+    `sockowl-transport/testdata/sockowl/transport/frame/v1.hex` use the
+    classes 64 and 128 so the file stays small; a test checks the exact
+    sizes with the default classes. Type `sockowl/transport/frame` v1.
+  - Padding: the classes are a setting (`SizeClasses`): 1 to 8 classes,
+    strictly increasing, each 64 bytes to 32 KiB; default 1, 4, 16 and
+    32 KiB. The sender pads to the smallest class that holds the frame.
+    The receiver does not check that a frame has one of its own classes
+    (the two sides may differ, and padding only protects the sender); it
+    checks only the 32 KiB limit and the zero padding.
+  - Split and join: an update (1 byte to 4 MiB, `MAX_UPDATE`) goes as
+    frames of the largest class with "more" and one padded rest. A
+    heartbeat between them is refused. The joined update is checked
+    against 4 MiB before each part is added.
+  - Steady rate: `Channel::poll_send(now)` sends only at a tick (default
+    1 s). With an empty queue it sends one heartbeat of the smallest
+    class (an idle host sends 1 042 bytes per second on the wire). With
+    queued updates it sends their frames, at most `bytes_per_second`
+    times the tick per tick and at least one frame, so a sender never
+    goes over the limit of the receiver. A missed tick is not made up.
+    The initiator sends at once (this confirms the responder session); a
+    responder channel sends nothing before confirmation. There is no
+    "send now" for requests yet: they wait for the next tick, which the
+    design allows.
+  - Sequence numbers: 0 for the first frame in each direction, then plus
+    1; a gap is `Sequence`. The Noise nonce already refuses a replayed or
+    reordered message; the number is a second check at this layer.
+  - Limits per session (all in `Settings`, checked by `Settings::check`):
+    bytes per second from the peer (default 1 MiB/s, burst 9 MiB, so a
+    full snapshot after a connect passes), counted on the stream bytes
+    before the decryption; keepalive (default 10 s without a complete
+    message); queue (default 8 MiB; `QueueFull` refuses only that update
+    and keeps the channel open). Every other error closes the channel and
+    drops its buffers.
+  - Lifetime and rekey: `Channel::needs_rekey` is true on the initiator
+    after 1 hour or 2^40 messages in one direction. The initiator then
+    opens a new TCP connection with a new handshake and closes the old
+    channel when the new one is confirmed. Both sides close a channel
+    after 1 hour 5 minutes (`Expired`) or 2^48 messages. The responder
+    never starts a handshake (in IK only the initiator can).
+  - Sessions per member: `MemberSessions`, default 2 (the old and the
+    new one during a rekey). The responder adds a session after key
+    confirmation, so only the holder of the member key can add one. When
+    a member is at its limit, its own oldest session is removed and
+    returned for the caller to close; this way a member that reconnects
+    while the old TCP connection is still half open is never locked out.
+    A session of another member is never removed.
+  - Tests: round trip of updates around every class border up to 4 MiB
+    with the exact wire sizes, heartbeat per tick, pacing, oversize
+    message and update, crafted frames (sequence gap, heartbeat inside an
+    update, non-zero padding, short frame), deterministic random,
+    truncated and bit-flipped frames and messages without a panic,
+    byte rate, keepalive, handshake timeout, rekey and lifetime, slow
+    sender of message 1 with injected time, sessions per member, the
+    settings rules, golden bytes. The cargo-fuzz target `frame` (in
+    `sockowl-transport/fuzz`) feeds the decoder and the stream reader;
+    it is not run in CI.
+  - Deviations: no state table of S06 for the channel; like the S12
+    `Session` it has one sticky `closed` state, and every error goes
+    through one function that sets it. Plaintext buffers are not
+    cleared on drop (no keys are in them; the keys stay in the S12
+    `Session`).
+  - Left for later steps: S14 puts the CBOR envelopes into the update
+    and decides when a full snapshot goes out (a 4 MiB snapshot takes
+    about 4 s at the default rate). S16 and S18 run the I/O: they make a
+    `StreamReader::initiation` per accepted connection, close the
+    connection on every error, call `Channel::check` at
+    `Channel::next_wakeup`, keep a `MemberSessions` on the hub, and do the
+    rekey on the relay. S18 also limits the number of connections that
+    are not past the handshake (this step limits only their time). The
+    default rate and burst are first values; measure them on a busy host
+    with the harness (S11), as the design says.
 
 ### S14 – Network message types, hello negotiation, deltas
 
@@ -853,6 +953,10 @@ network code. They ship together as release 2.
     CBOR envelopes (4-byte big-endian length, then the deterministic
     CBOR envelope). No JSON on the network. The local unix socket keeps
     JSON lines; the relay converts.
+- From the S13 review (optional): a deadline for completing one split
+  update. A heartbeat inside a split update is refused, but a peer can
+  keep one open for hours with data frames of 1 byte each (4 MiB limit,
+  about 1 000 padded frames per second at the default byte rate).
 - Risks: the length prefix is checked against the frame limit before any
   byte is decoded.
 
@@ -999,6 +1103,12 @@ network code. They ship together as release 2.
     Noise key.
   - Fleet metrics of the design; `sockowl fleet status` prints them.
   - Runs as user `sockowl-hub`, no root.
+- Limits from the S13 review: a cap on open connections that are not
+  past the handshake, per source address and in total; a test fills
+  both caps and shows that a new source still gets in after the
+  accept timeout. Count it as a problem and a metric when one member
+  key often evicts its own sessions in `MemberSessions`: the key is
+  probably used on two machines.
 - Tests and acceptance: proposals, heads and timestamps survive a hub
   restart; a key not in the manifest is refused; a value with a changed
   byte fails its tag and is a red problem; a stored key with a wrong
