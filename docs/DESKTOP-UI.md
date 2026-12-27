@@ -853,6 +853,74 @@ against `sockowl-demo --ask`.
   `SharedPixelBuffer`; choose in this step.
 - Tests: node positions stay put between snapshots; block from a node.
 - Out of scope: the fleet graph (phase 2).
+- As built:
+  - Drawing: Slint `Path` with a `commands` string (SVG path syntax), not
+    a `SharedPixelBuffer`. The software renderer draws paths with `zeno`,
+    which the `std` feature already pulls in: no new crate, no new
+    feature. A path string holds only numbers built here, never daemon
+    text. The edges are six paths (one per colour: spokes, idle, no rule
+    state, allowed, asking, denied) in a fixed view box 0..1000 with
+    `fit: fill`; the nodes are elements at fractions of the canvas, so a
+    resize needs no new layout.
+  - A fourth tab, Graph, between Rules and Log (the terminal UI's order).
+    It goes through `changed current-index` like every tab, so a switch
+    to or from it makes Allow wait again.
+  - `src/graph.rs` (no Slint): `sockowl/src/graph.rs` on wire types. The
+    same groups (process label as `owner_cols`, remote end by hostname
+    with "Names", else by address; veth and bridge flows only with the
+    Connections tab's check box), the same layout (the busiest 12
+    processes in name order on the inner ring, 4 remote ends each plus
+    "+n more", the open process up to 64), the same levels (process,
+    container, domain: the button "By …", the terminal UI's `z`), the same
+    block targets (`Exe` of one exe per label, `BlockHost` of the
+    hostname or `*.domain` with no comment, `Net` /32 or /128 of the
+    address). At most `MAX_NODES` (133) nodes for any snapshot. Rates
+    from the wire that are not finite or below 0 count as 0.
+  - Diffing: node rows are keyed by (process label, kind, label), "+n
+    more" without its count. A row holds the label and the position, not
+    the rates, so a snapshot that changes only rates rewrites no row; the
+    edge paths and the detail follow the rates. The selection is kept by
+    node id and never moves: a node that goes leaves no selection (the
+    terminal UI falls back to the same index). "Show all remote ends"
+    (the terminal UI's `e`) opens the selected node's process; it leaves
+    the selection where it is, so a selected "+n more" that goes away
+    leaves none.
+  - Cost: the graph is built at most once per snapshot (or after new
+    options), and only while the Graph tab is open and the window shown;
+    it catches up when the tab opens. The chart is built at most once
+    per snapshot from the newest 120 samples (a longer list from the wire
+    is cut), and not at all while the "Chart" check box is off.
+  - A click on a node only selects it and fills the detail pane. The
+    only request is Block, a `PointerButton`, off while no node with a
+    target is selected; its text holds no daemon text. The detail pane
+    puts what the program cannot choose first: "process   ↑ 1.0K/s  ↓
+    0B/s   2 connections, allowed:  curl", then "Block acts on: program
+    /usr/bin/curl". Labels are `display()` cut to 24 characters with `…`
+    and elided by width; the detail has the whole `display()` label.
+  - The throughput chart sits above the tabs, as in the terminal UI:
+    mirrored bars, download above the line, upload below, each half
+    with its own scale; the newest sample on the right; now and peak as
+    text. The "Chart" check box (the terminal UI's `g`) hides it.
+  - Not in U4b: the moving dots on the edges (the terminal UI animates
+    them between snapshots; the window redraws only per snapshot);
+    Enter on a node to filter the Connections tab; keyboard selection of
+    nodes; the per-day bar chart under the Usage table (U4a left it for
+    "the drawing chosen in U4b"; U4b's content does not list it, so it
+    stays open, and the `Path` approach fits it).
+  - Tests: the layout of the terminal UI (ring positions, no overlap,
+    grouping, open process), positions kept when rates change (no row
+    op) and when another process's sector grows, a 40,000-flow snapshot
+    gives a bounded, deterministic layout, the worst verdict colours the
+    edge, labels and detail through `display()` and cut, every block
+    target and its request, one label with two exes blocks nothing,
+    levels and veth flows, the chart's bars, cut and non-finite rates;
+    a window test under the testing backend (no graph work while the tab
+    is closed, catch-up when it opens, the chart off does no work, a
+    node click sends nothing, a pointer click on Block sends the node's
+    block, a node that goes leaves no selection, the level button), and
+    the Graph tab in the accessibility and tab-switch checks of U3.
+  - Not verified: how the paths look on a real screen (the testing
+    backend does not render).
 
 ### U5 – Packaging (M)
 
