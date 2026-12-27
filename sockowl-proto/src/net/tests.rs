@@ -3,6 +3,7 @@ use crate::golden::{Cbor, decodes, encodes, every_version_has_a_file};
 use crate::hello::ManifestHead;
 use crate::local::{UsageCount, UsageDay};
 use crate::{Hash, cbor};
+use std::time::{Duration, Instant};
 
 fn id(s: &str) -> ActorId {
     ActorId::new(s).unwrap()
@@ -556,17 +557,19 @@ fn log_events_go_as_ages() {
 /// second one is a protocol error.
 #[test]
 fn one_snapshot_update_per_transport_update() {
+    let now = Instant::now();
+    let mut b = UpdateBudget::new(now);
     let up = HostToHubV1::Update(update()).to_envelope(1).unwrap();
     let log = HostToHubV1::Log(vec![log_event()]).to_envelope(1).unwrap();
     let ok = [up.clone(), log.clone()];
-    assert_eq!(super::host_to_hub(&ok, 1).unwrap().len(), 2);
+    assert_eq!(super::host_to_hub(&ok, 1, &mut b, now).unwrap().len(), 2);
     assert_eq!(
-        super::host_to_hub(&[up.clone(), log, up], 1),
+        super::host_to_hub(&[up.clone(), log, up], 1, &mut b, now),
         Err(NetError::TooManyUpdates)
     );
     let other = HubToHostV1::NeedSnapshot.to_envelope(1).unwrap();
     assert!(matches!(
-        super::host_to_hub(&[other], 1),
+        super::host_to_hub(&[other], 1, &mut b, now),
         Err(NetError::WrongType(_))
     ));
 
@@ -579,13 +582,77 @@ fn one_snapshot_update_per_transport_update() {
         .unwrap()
     };
     assert_eq!(
-        super::hub_to_ui(&[host("a"), host("b")], 1).unwrap().len(),
+        super::hub_to_ui(&[host("a"), host("b")], 1, &mut b, now)
+            .unwrap()
+            .len(),
         2
     );
     assert_eq!(
-        super::hub_to_ui(&[host("a"), host("b"), host("a")], 1),
+        super::hub_to_ui(&[host("a"), host("b"), host("a")], 1, &mut b, now),
         Err(NetError::TooManyUpdates)
     );
+}
+
+/// Many small transport updates with a snapshot update each: the budget
+/// refuses them once the burst is used. A sender at one per tick (also at
+/// the shortest tick) never goes over it, and messages without an update
+/// take nothing.
+#[test]
+fn the_update_budget_bounds_updates_per_second() {
+    let start = Instant::now();
+    let up = [HostToHubV1::Update(update()).to_envelope(1).unwrap()];
+    let log = [HostToHubV1::Log(vec![log_event()]).to_envelope(1).unwrap()];
+    let host = [HubToUiV1::Host {
+        host: id("a"),
+        update: update(),
+    }
+    .to_envelope(1)
+    .unwrap()];
+
+    // A burst in one instant.
+    let mut b = UpdateBudget::new(start);
+    for _ in 0..UPDATES_BURST {
+        super::host_to_hub(&up, 1, &mut b, start).unwrap();
+    }
+    assert_eq!(
+        super::host_to_hub(&up, 1, &mut b, start),
+        Err(NetError::UpdateRate)
+    );
+    for _ in 0..100 {
+        super::host_to_hub(&log, 1, &mut b, start).unwrap();
+    }
+    // Twice the rate for a long time: refused after the burst.
+    let mut b = UpdateBudget::new(start);
+    let step = Duration::from_millis(50);
+    let refused = (1..=200u32)
+        .filter(|&i| super::host_to_hub(&up, 1, &mut b, start + step * i).is_err())
+        .count();
+    assert!((80..=100).contains(&refused), "{refused}");
+    let mut b = UpdateBudget::new(start);
+    for _ in 0..UPDATES_BURST {
+        super::hub_to_ui(&host, 1, &mut b, start).unwrap();
+    }
+    assert_eq!(
+        super::hub_to_ui(&host, 1, &mut b, start),
+        Err(NetError::UpdateRate)
+    );
+
+    // One per tick at 1 s and at 100 ms, for a long time.
+    for tick in [Duration::from_secs(1), Duration::from_millis(100)] {
+        let mut b = UpdateBudget::new(start);
+        let mut ui = UpdateBudget::new(start);
+        for i in 1..=1000u32 {
+            super::host_to_hub(&up, 1, &mut b, start + tick * i).unwrap();
+            super::hub_to_ui(&host, 1, &mut ui, start + tick * i).unwrap();
+        }
+    }
+    // A full budget again after an idle time.
+    let mut b = UpdateBudget::new(start);
+    while super::host_to_hub(&up, 1, &mut b, start).is_ok() {}
+    let later = start + Duration::from_secs(10);
+    for _ in 0..UPDATES_BURST {
+        super::host_to_hub(&up, 1, &mut b, later).unwrap();
+    }
 }
 
 /// A host cannot name another subject or raise a severity, and reports

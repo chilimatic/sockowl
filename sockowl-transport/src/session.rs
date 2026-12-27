@@ -59,6 +59,11 @@ pub const DEFAULT_TICK: Duration = Duration::from_secs(1);
 /// Shortest allowed tick.
 pub const MIN_TICK: Duration = Duration::from_millis(100);
 
+// The update budget of the receiver allows one snapshot update per
+// shortest tick.
+const _: () =
+    assert!(sockowl_proto::net::UPDATES_PER_SECOND as u128 * MIN_TICK.as_millis() == 1000);
+
 /// Longest allowed tick.
 pub const MAX_TICK: Duration = Duration::from_secs(60);
 

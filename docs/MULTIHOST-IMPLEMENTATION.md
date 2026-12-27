@@ -1021,10 +1021,22 @@ network code. They ship together as release 2.
     full update starts a new tree and a new string table.
   - One snapshot update per transport update: `net::host_to_hub` and
     `net::hub_to_ui` (at most one per host) decode all envelopes of a
-    transport update and refuse a second one (`TooManyUpdates`). A
-    `keep` delta of one byte still makes the receiver copy the whole
-    tree and decode a `SnapshotV4`, so this bounds the work to one tree
-    per transport update.
+    transport update and refuse a second one (`TooManyUpdates`). This
+    alone does not bound the work: a `keep` delta of one byte still
+    makes the receiver copy the whole tree and decode a `SnapshotV4`,
+    and a peer can send many small transport updates in one tick.
+  - A time budget of snapshot updates per session: both functions take
+    a `net::UpdateBudget` and the time (`Instant` from the caller, like
+    the limiters of the transport), so a caller cannot skip it. Each
+    transport update with a snapshot update (for `hub_to_ui`: with any
+    `Host`) takes one token. The budget is 10 per second
+    (`UPDATES_PER_SECOND`, one per shortest tick of 100 ms; a const
+    assert in `sockowl-transport` keeps the two equal) with a burst of
+    20 (`UPDATES_BURST`, two seconds at the shortest tick, for updates
+    that the network holds back and gives at once). Over the budget is a
+    protocol error (`UpdateRate`), not a drop: a correct sender sends at
+    most one per tick and never goes over it. Tests: a burst over the
+    budget is refused; senders at one per tick of 1 s and of 100 ms pass.
   - When a full snapshot goes out: on the first update of an encoder
     (connect), after `Encoder::force_full` (the receiver sent
     `NeedSnapshot` after a gap, or the relay dropped an update because of
@@ -1056,11 +1068,20 @@ network code. They ship together as release 2.
     strings and number part do not fit in one transport update
     (`UpdateV1::wire_len_bound`, `TooLarge`). The string table may grow
     to 8 MiB over many updates; one update carries at most 4 MiB.
-  - Limits, all in `limits.rs`: strings at most 4 KiB (the sender cuts a
-    longer one), table 65 536 entries and 8 MiB, tree at most 2 Mi nodes
+  - Limits, all in `limits.rs`: strings at most 4 KiB, table 65 536 entries and 8 MiB, tree at most 2 Mi nodes
     and 16 MiB of string bytes (copies made by `keep` count), depth 32,
     lists 65 536, varints in their shortest form. The tree must then
     decode as `SnapshotV4` (unknown fields refused).
+  - Long strings: the sender cuts a text or byte string over 4096 bytes
+    to 4063 bytes (text back to a char boundary) and adds `~` and 32 hex
+    digits of the BLAKE3 hash of the full string. Without the hash, two
+    map keys that share their first 4096 bytes (for example two long
+    paths in `exe_ids`) become the same key, and the receiver refuses
+    the update (`Repeated`) again after every reconnect. With it, a
+    snapshot that the encoder accepts never fails on the receiver for
+    this reason. The receiver sees the cut form, not the full string.
+    Test: two keys of 5000 bytes with the same first 4096 bytes, as text
+    and as bytes, round trip as two keys in a full update and a delta.
   - Times: `to_ages` turns `until` of rules into seconds left and
     `first_seen` and `last_seen` of devices into seconds ago;
     `from_ages` gives times of the receiver's clock. An update carries
@@ -1286,7 +1307,9 @@ network code. They ship together as release 2.
   - The hello is the first envelope, exactly once; a second hello closes
     the session.
   - Decode a host's transport update only with `net::host_to_hub` (one
-    snapshot update per transport update). Apply at most a fixed number
+    snapshot update per transport update), with one `UpdateBudget` per
+    host session; close the session on `UpdateRate`. Use `hub_to_ui`
+    with one budget per UI session in the same way. Apply at most a fixed number
     of updates per host and tick, and decode the latest tree into a
     snapshot once per tick.
   - Turn a host's problem into a `ProblemV1` only with

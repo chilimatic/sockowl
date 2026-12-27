@@ -43,6 +43,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::net::IpAddr;
+use std::time::Instant;
 use zeroize::Zeroizing;
 
 use crate::cbor::{self, Bytes, CborError};
@@ -102,9 +103,10 @@ pub enum NetError {
     /// A version this build cannot read or write.
     UnknownVersion(u16),
     /// More than one snapshot update in one transport update (per host,
-    /// for `HubToUi`). Each update can make the receiver copy and decode
-    /// a whole tree, so one per transport update bounds that work.
+    /// for `HubToUi`).
     TooManyUpdates,
+    /// Snapshot updates faster than the [`UpdateBudget`] allows.
+    UpdateRate,
     /// Bytes that are not deterministic CBOR or not the message type.
     Cbor(CborError),
 }
@@ -122,6 +124,7 @@ impl fmt::Display for NetError {
             }
             NetError::UnknownVersion(v) => write!(f, "unknown version {v}"),
             NetError::TooManyUpdates => f.write_str("more than one snapshot update"),
+            NetError::UpdateRate => f.write_str("snapshot updates too often"),
             NetError::Cbor(e) => write!(f, "message: {e}"),
         }
     }
@@ -251,13 +254,71 @@ envelope_fns!(UiToHubV1);
 envelope_fns!(HubToUiV1);
 envelope_fns!(HelloV1);
 
+/// Most transport updates with a snapshot update per second, on average:
+/// one per tick at the shortest tick of the transport (100 ms). A sender
+/// sends at most one snapshot update per tick.
+pub const UPDATES_PER_SECOND: u64 = 10;
+
+/// Most transport updates with a snapshot update at once, after an idle
+/// time: two seconds at the shortest tick. Updates that the network
+/// holds back and then gives at once use it.
+pub const UPDATES_BURST: u64 = 20;
+
+/// The time budget of snapshot updates of one session: a token bucket of
+/// [`UPDATES_PER_SECOND`] and [`UPDATES_BURST`], with the time from the
+/// caller. [`host_to_hub`] and [`hub_to_ui`] take one token for each
+/// transport update that has a snapshot update in it.
+///
+/// Each snapshot update can make the receiver copy and decode a whole
+/// tree. One per transport update does not bound that work, because a
+/// peer can send many small transport updates in one tick; this budget
+/// does. A correct sender never goes over it.
+#[derive(Debug, Clone)]
+pub struct UpdateBudget {
+    /// Nanoseconds of credit, at most `UPDATES_BURST` tokens.
+    credit: u64,
+    last: Instant,
+}
+
+/// Nanoseconds of credit one token costs.
+const UPDATE_COST: u64 = 1_000_000_000 / UPDATES_PER_SECOND;
+
+impl UpdateBudget {
+    /// A full budget, for a new session.
+    pub fn new(now: Instant) -> UpdateBudget {
+        UpdateBudget {
+            credit: UPDATE_COST * UPDATES_BURST,
+            last: now,
+        }
+    }
+
+    /// Refills, then takes one token, or gives [`NetError::UpdateRate`].
+    fn take(&mut self, now: Instant) -> Result<(), NetError> {
+        let gained = now.saturating_duration_since(self.last).as_nanos();
+        let gained = u64::try_from(gained).unwrap_or(u64::MAX);
+        self.credit = self
+            .credit
+            .saturating_add(gained)
+            .min(UPDATE_COST * UPDATES_BURST);
+        self.last = self.last.max(now);
+        if self.credit < UPDATE_COST {
+            return Err(NetError::UpdateRate);
+        }
+        self.credit -= UPDATE_COST;
+        Ok(())
+    }
+}
+
 /// The messages of one transport update from a host's relay, in order.
 /// Every envelope must be a `HostToHub` of the negotiated `version` (the
 /// caller takes the hello out of the first update before), and at most
-/// one is an [`HostToHubV1::Update`].
+/// one is an [`HostToHubV1::Update`]. An update takes a token of the
+/// session's `budget` at `now`; with none left it is a protocol error.
 pub fn host_to_hub(
     envelopes: &[NetEnvelopeV1],
     version: u16,
+    budget: &mut UpdateBudget,
+    now: Instant,
 ) -> Result<Vec<HostToHubV1>, NetError> {
     let mut out = Vec::with_capacity(envelopes.len());
     let mut updates = 0usize;
@@ -271,13 +332,24 @@ pub fn host_to_hub(
         }
         out.push(m);
     }
+    if updates > 0 {
+        budget.take(now)?;
+    }
     Ok(out)
 }
 
 /// The messages of one transport update from the hub to a UI, in order:
 /// every envelope a `HubToUi` of the negotiated `version`, and at most one
-/// [`HubToUiV1::Host`] per host.
-pub fn hub_to_ui(envelopes: &[NetEnvelopeV1], version: u16) -> Result<Vec<HubToUiV1>, NetError> {
+/// [`HubToUiV1::Host`] per host. A transport update with any `Host` takes
+/// one token of the session's `budget` at `now` (the hub sends the
+/// updates of all hosts of one tick together); with none left it is a
+/// protocol error.
+pub fn hub_to_ui(
+    envelopes: &[NetEnvelopeV1],
+    version: u16,
+    budget: &mut UpdateBudget,
+    now: Instant,
+) -> Result<Vec<HubToUiV1>, NetError> {
     let mut out = Vec::with_capacity(envelopes.len());
     let mut hosts = std::collections::HashSet::new();
     for e in envelopes {
@@ -288,6 +360,9 @@ pub fn hub_to_ui(envelopes: &[NetEnvelopeV1], version: u16) -> Result<Vec<HubToU
             return Err(NetError::TooManyUpdates);
         }
         out.push(m);
+    }
+    if !hosts.is_empty() {
+        budget.take(now)?;
     }
     Ok(out)
 }

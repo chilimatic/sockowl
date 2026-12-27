@@ -1,9 +1,11 @@
 use super::*;
+use crate::RawStr;
 use crate::cbor::hex;
 use crate::golden::fixed_file;
 use crate::local::{AskId, Prompt, Scope};
 use crate::net::HostToHubV1;
 use crate::version::Versioned;
+use std::collections::BTreeMap;
 
 /// The golden samples of `sockowl/local/snapshot` v4: one sets every
 /// field, one is empty.
@@ -472,6 +474,42 @@ fn equal_items_round_trip() {
     assert_eq!(d.apply(&e.encode(&s, 0, now).unwrap()).unwrap(), s);
     s.collector.total_history.drain(..4);
     assert_eq!(d.apply(&e.encode(&s, 0, now).unwrap()).unwrap(), s);
+}
+
+/// Two keys of 5000 bytes with the same first 4096 bytes stay two keys,
+/// in a full update and in a delta, as text and as bytes.
+#[test]
+fn long_keys_with_the_same_start_stay_different() {
+    let now = Instant::now();
+    let start = "é".repeat(2100); // 4200 bytes; a cut in a char must step back.
+    let key = |tail: &str| -> RawStr { format!("{start}{tail:a<800}").into() };
+    let raw = |tail: u8| RawStr::from_bytes([&[0xFF; 4200][..], &[tail; 800]].concat());
+    for (a, b, c) in [(key("x"), key("y"), key("z")), (raw(1), raw(2), raw(3))] {
+        assert_eq!(a.as_bytes()[..4096], b.as_bytes()[..4096]);
+        let mut s = samples().remove(0);
+        s.rules.exe_ids = BTreeMap::from([(a.clone(), 1), (b.clone(), 2)]);
+        let mut e = Encoder::new(every_time()).unwrap();
+        let mut d = Decoder::new();
+        let got = d.apply(&e.encode(&s, 0, now).unwrap()).unwrap();
+        assert_eq!(got.rules.exe_ids.len(), 2);
+        assert_eq!(got.rules.exe_ids.values().sum::<u32>(), 3);
+        for k in got.rules.exe_ids.keys() {
+            assert!(k.as_bytes().len() <= MAX_STRING);
+            assert!(k.as_bytes().starts_with(&a.as_bytes()[..4000]));
+        }
+        // The same cut each time: a delta adds a third key, keeps the others.
+        s.rules.exe_ids.insert(c, 3);
+        let got = d.apply(&e.encode(&s, 0, now).unwrap()).unwrap();
+        assert_eq!(got.rules.exe_ids.len(), 3);
+        assert_eq!(got.rules.exe_ids.values().sum::<u32>(), 6);
+    }
+    // The cut text is valid UTF-8 and has the suffix.
+    let k = key("x");
+    let c = cut(k.as_bytes(), true);
+    let text = std::str::from_utf8(&c).unwrap();
+    assert!(text.len() <= MAX_STRING && text.len() > MAX_STRING - CUT_SUFFIX - 4);
+    assert_eq!(text.as_bytes()[text.len() - CUT_SUFFIX], b'~');
+    assert_eq!(cut(b"short", true).as_ref(), b"short");
 }
 
 #[test]

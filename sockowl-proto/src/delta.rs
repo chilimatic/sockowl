@@ -63,6 +63,12 @@
 //! twice. A float must be finite; the sender writes a NaN or an infinity
 //! as 0.
 //!
+//! The sender cuts a text or byte string over [`MAX_STRING`] bytes to
+//! `MAX_STRING - 33` bytes (text back to a char boundary) and adds `~`
+//! and 32 hex digits of the BLAKE3 hash of the full string. The hash
+//! keeps two long map keys with the same start apart, so a snapshot the
+//! sender can send never fails on the receiver with a repeated key.
+//!
 //! # Limits
 //!
 //! The decoder refuses every break of the format and of the limits in
@@ -383,14 +389,8 @@ impl Writer<'_> {
                 self.out.push(FLOAT);
                 self.out.extend_from_slice(&f.to_bits().to_be_bytes());
             }
-            Value::Text(s) => {
-                let mut end = s.len().min(MAX_STRING);
-                while !s.is_char_boundary(end) {
-                    end -= 1;
-                }
-                self.string(TEXT, &s.as_bytes()[..end])?;
-            }
-            Value::Bytes(b) => self.string(BYTES, &b[..b.len().min(MAX_STRING)])?,
+            Value::Text(s) => self.string(TEXT, &cut(s.as_bytes(), true))?,
+            Value::Bytes(b) => self.string(BYTES, &cut(b, false))?,
             Value::Array(items) => {
                 self.count(LIST, items.len())?;
                 for x in items {
@@ -1015,12 +1015,42 @@ impl Reader<'_> {
     }
 }
 
-/// [`size`] of a tree the encoder will send: strings as the sender cuts
-/// them to [`MAX_STRING`] bytes.
+/// Bytes of the hash in the suffix of a cut string.
+const CUT_HASH: usize = 16;
+
+/// Bytes the suffix of a cut string takes: `~` and the hash in hex.
+const CUT_SUFFIX: usize = 1 + 2 * CUT_HASH;
+
+/// A string as the sender writes it. A string of at most [`MAX_STRING`]
+/// bytes stays as it is. A longer one is cut to `MAX_STRING - 33` bytes
+/// (for text, back to a char boundary) and gets `~` and 32 hex digits of
+/// the BLAKE3 hash of the full string. So two long strings that share
+/// their first 4096 bytes stay different, and a map with two such keys
+/// does not get the same key twice on the receiver.
+fn cut(b: &[u8], text: bool) -> std::borrow::Cow<'_, [u8]> {
+    if b.len() <= MAX_STRING {
+        return std::borrow::Cow::Borrowed(b);
+    }
+    let mut end = MAX_STRING - CUT_SUFFIX;
+    // A `&str` given as bytes: step back to the start of a char.
+    while text && end > 0 && (b[end] & 0xC0) == 0x80 {
+        end -= 1;
+    }
+    let mut out = Vec::with_capacity(end + CUT_SUFFIX);
+    out.extend_from_slice(&b[..end]);
+    out.push(b'~');
+    for x in &blake3::hash(b).as_bytes()[..CUT_HASH] {
+        out.extend_from_slice(format!("{x:02x}").as_bytes());
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// [`size`] of a tree the encoder will send: strings as [`cut`] writes
+/// them.
 fn sent_size(v: &Value) -> (usize, usize) {
     match v {
-        Value::Text(s) => (1, s.len().min(MAX_STRING)),
-        Value::Bytes(b) => (1, b.len().min(MAX_STRING)),
+        Value::Text(s) => (1, cut(s.as_bytes(), true).len()),
+        Value::Bytes(b) => (1, cut(b, false).len()),
         Value::Array(items) => items.iter().fold((1, 0), |(n, b), x| {
             let (xn, xb) = sent_size(x);
             (n.saturating_add(xn), b.saturating_add(xb))
