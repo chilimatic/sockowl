@@ -30,6 +30,44 @@ export struct RuleRow {
     deny: bool,
 }
 
+// One line of the connection log; every text through `display()`.
+export struct LogLine {
+    time: string,
+    event: string,
+    dir: string,
+    proto: string,
+    remote: string,
+    host: string,
+    pid: string,
+    bytes: string,
+    program: string,
+    denied: bool,
+    closed: bool,
+}
+
+// One line of the DNS log; every text through `display()`.
+export struct DnsLine {
+    time: string,
+    program: string,
+    name: string,
+    qtype: string,
+    result: string,
+    server: string,
+    blocked: bool,
+    failed: bool,
+}
+
+// One program or destination of the Usage tab; every text through
+// `display()`.
+export struct UsageLine {
+    name: string,
+    today-down: string,
+    today-up: string,
+    yesterday: string,
+    week: string,
+    month: string,
+}
+
 // One open question; every text through `display()`.
 export struct AskRow {
     // The full exe path: the main label.
@@ -178,6 +216,39 @@ export component MainWindow inherits Window {
     callback answer(bool, bool);
     // What lies under the pointer changed (tab, popup): Allow waits again.
     callback layout-changed();
+
+    // The Log tab: the connection log or the DNS log, newest first.
+    in property <[LogLine]> log-lines;
+    in property <[DnsLine]> dns-lines;
+    in-out property <bool> show-dns;
+    in-out property <string> log-filter;
+    in property <int> log-selected: -1;
+    in property <int> dns-selected: -1;
+    // The selected line in full (`display()` form).
+    in property <string> log-detail;
+    // "N older lines dropped" of the shown log.
+    in property <string> log-dropped;
+    callback select-log(int);
+    callback select-dns(int);
+    callback log-options-changed();
+    // The DNS log was turned on or off: no line stays selected.
+    callback log-view-changed();
+    // log-block(part): 0 address, 1 port, 2 hostname, 3 program.
+    callback log-block(int);
+    callback block-dns-name();
+
+    // The Usage tab.
+    in property <[UsageLine]> usage-lines;
+    // Column titles, the sort column marked.
+    in property <[string]> usage-titles: ["Program", "Today ↓ ▼", "Today ↑", "Yesterday", "7 days", "30 days"];
+    in property <int> usage-sort-column: 1;
+    in-out property <bool> usage-dests;
+    in-out property <string> usage-filter;
+    in property <int> usage-selected: -1;
+    in property <string> usage-detail;
+    callback select-usage(int);
+    callback usage-sort(int);
+    callback usage-options-changed();
 
     about := PopupWindow {
         x: (root.width - self.width) / 2;
@@ -733,6 +804,419 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
+                Tab {
+                    title: "Log";
+                    VerticalBox {
+                        HorizontalBox {
+                            padding: 0;
+                            LineEdit {
+                                placeholder-text: "Filter (any column)";
+                                text: root.log-filter;
+                                horizontal-stretch: 1;
+                                edited(t) => {
+                                    root.log-filter = t;
+                                    root.log-options-changed();
+                                }
+                            }
+
+                            CheckBox {
+                                text: "DNS log";
+                                checked <=> root.show-dns;
+                                toggled => {
+                                    root.log-view-changed();
+                                    root.layout-changed();
+                                }
+                            }
+                        }
+
+                        if !root.show-dns && root.log-lines.length == 0 && root.log-filter == "": Text {
+                            text: "The log is empty. sockowld sends one line per new connection of a program to a destination, per closed connection and per denied outbound connection.";
+                            wrap: word-wrap;
+                        }
+                        if root.show-dns && root.dns-lines.length == 0 && root.log-filter == "": Text {
+                            text: "No DNS answers yet. sockowld logs every DNS answer the host receives, with the program that asked. Encrypted DNS (DNS over HTTPS or TLS) is not visible.";
+                            wrap: word-wrap;
+                        }
+                        if !root.show-dns: VerticalLayout {
+                            vertical-stretch: 1;
+                            opacity: root.connected ? 1.0 : 0.5;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                padding-left: 4px;
+                                padding-right: 16px;
+                                height: 24px;
+                                Head {
+                                    text: "Time (UTC)";
+                                    width: 140px;
+                                }
+
+                                Head {
+                                    text: "Event";
+                                    width: 56px;
+                                }
+
+                                Head {
+                                    text: "Dir";
+                                    width: 32px;
+                                }
+
+                                Head {
+                                    text: "Proto";
+                                    width: 40px;
+                                }
+
+                                Head {
+                                    text: "Remote";
+                                    horizontal-stretch: 2;
+                                    min-width: 100px;
+                                }
+
+                                Head {
+                                    text: "Host";
+                                    horizontal-stretch: 2;
+                                    min-width: 80px;
+                                }
+
+                                Head {
+                                    text: "PID";
+                                    width: 56px;
+                                }
+
+                                Head {
+                                    text: "Bytes";
+                                    width: 110px;
+                                    horizontal-alignment: right;
+                                }
+
+                                Head {
+                                    text: "Program";
+                                    horizontal-stretch: 3;
+                                    min-width: 100px;
+                                }
+                            }
+
+                            ListView {
+                                vertical-stretch: 1;
+                                for l[i] in root.log-lines: Rectangle {
+                                    height: 22px;
+                                    background: i == root.log-selected ? Palette.selection-background : transparent;
+                                    // Denied red (Event), closed grey, as
+                                    // the terminal UI.
+                                    opacity: l.closed ? 0.6 : 1.0;
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        padding-left: 4px;
+                                        Cell {
+                                            text: l.time;
+                                            width: 140px;
+                                        }
+
+                                        Cell {
+                                            text: l.event;
+                                            width: 56px;
+                                            color: l.denied ? #d03030 : Palette.foreground;
+                                        }
+
+                                        Cell {
+                                            text: l.dir;
+                                            width: 32px;
+                                        }
+
+                                        Cell {
+                                            text: l.proto;
+                                            width: 40px;
+                                        }
+
+                                        Cell {
+                                            text: l.remote;
+                                            horizontal-stretch: 2;
+                                            min-width: 100px;
+                                        }
+
+                                        Cell {
+                                            text: l.host;
+                                            horizontal-stretch: 2;
+                                            min-width: 80px;
+                                        }
+
+                                        Cell {
+                                            text: l.pid;
+                                            width: 56px;
+                                        }
+
+                                        Cell {
+                                            text: l.bytes;
+                                            width: 110px;
+                                            horizontal-alignment: right;
+                                        }
+
+                                        Cell {
+                                            text: l.program;
+                                            horizontal-stretch: 3;
+                                            min-width: 100px;
+                                        }
+                                    }
+
+                                    TouchArea {
+                                        clicked => {
+                                            root.select-log(i);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if root.show-dns: VerticalLayout {
+                            vertical-stretch: 1;
+                            opacity: root.connected ? 1.0 : 0.5;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                padding-left: 4px;
+                                padding-right: 16px;
+                                height: 24px;
+                                Head {
+                                    text: "Time (UTC)";
+                                    width: 140px;
+                                }
+
+                                Head {
+                                    text: "Program";
+                                    horizontal-stretch: 1;
+                                    min-width: 100px;
+                                }
+
+                                Head {
+                                    text: "Name";
+                                    horizontal-stretch: 2;
+                                    min-width: 100px;
+                                }
+
+                                Head {
+                                    text: "Type";
+                                    width: 50px;
+                                }
+
+                                Head {
+                                    text: "Result";
+                                    horizontal-stretch: 3;
+                                    min-width: 100px;
+                                }
+
+                                Head {
+                                    text: "Server";
+                                    width: 120px;
+                                }
+                            }
+
+                            ListView {
+                                vertical-stretch: 1;
+                                for e[i] in root.dns-lines: Rectangle {
+                                    height: 22px;
+                                    background: i == root.dns-selected ? Palette.selection-background : transparent;
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        padding-left: 4px;
+                                        Cell {
+                                            text: e.time;
+                                            width: 140px;
+                                        }
+
+                                        Cell {
+                                            text: e.program;
+                                            horizontal-stretch: 1;
+                                            min-width: 100px;
+                                        }
+
+                                        Cell {
+                                            text: e.name;
+                                            horizontal-stretch: 2;
+                                            min-width: 100px;
+                                        }
+
+                                        Cell {
+                                            text: e.qtype;
+                                            width: 50px;
+                                        }
+
+                                        Cell {
+                                            text: e.result;
+                                            horizontal-stretch: 3;
+                                            min-width: 100px;
+                                            // Blocked red, failed yellow,
+                                            // as the terminal UI.
+                                            color: e.blocked ? #d03030 : e.failed ? #b08000 : Palette.foreground;
+                                        }
+
+                                        Cell {
+                                            text: e.server;
+                                            width: 120px;
+                                        }
+                                    }
+
+                                    TouchArea {
+                                        clicked => {
+                                            root.select-dns(i);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if root.log-dropped != "": Text {
+                            text: root.log-dropped;
+                        }
+                        // Pointer clicks only; no key sends a request.
+                        if !root.show-dns: HorizontalBox {
+                            padding: 0;
+                            PointerButton {
+                                text: "Block or unblock address";
+                                enabled: root.log-selected >= 0 && root.connected;
+                                clicked => {
+                                    root.log-block(0);
+                                }
+                            }
+
+                            PointerButton {
+                                text: "Block or unblock port";
+                                enabled: root.log-selected >= 0 && root.connected;
+                                clicked => {
+                                    root.log-block(1);
+                                }
+                            }
+
+                            PointerButton {
+                                text: "Block hostname";
+                                enabled: root.log-selected >= 0 && root.connected;
+                                clicked => {
+                                    root.log-block(2);
+                                }
+                            }
+
+                            PointerButton {
+                                text: "Block or unblock program";
+                                enabled: root.log-selected >= 0 && root.connected;
+                                clicked => {
+                                    root.log-block(3);
+                                }
+                            }
+                        }
+                        if root.show-dns: HorizontalBox {
+                            padding: 0;
+                            PointerButton {
+                                text: "Block name";
+                                enabled: root.dns-selected >= 0 && root.connected;
+                                clicked => {
+                                    root.block-dns-name();
+                                }
+                            }
+                        }
+                        // What the cells elide, in full.
+                        Text {
+                            text: root.log-detail;
+                            wrap: word-wrap;
+                            min-height: 80px;
+                        }
+                    }
+                }
+
+                Tab {
+                    title: "Usage";
+                    VerticalBox {
+                        HorizontalBox {
+                            padding: 0;
+                            LineEdit {
+                                placeholder-text: "Filter (name)";
+                                text: root.usage-filter;
+                                horizontal-stretch: 1;
+                                edited(t) => {
+                                    root.usage-filter = t;
+                                    root.usage-options-changed();
+                                }
+                            }
+
+                            CheckBox {
+                                text: "Destinations";
+                                checked <=> root.usage-dests;
+                                toggled => {
+                                    root.usage-options-changed();
+                                }
+                            }
+                        }
+
+                        if root.usage-lines.length == 0 && root.usage-filter == "": Text {
+                            text: "No traffic counted yet. sockowld adds up the traffic of each program and destination per day and writes it every 60 s.";
+                            wrap: word-wrap;
+                        }
+                        VerticalLayout {
+                            vertical-stretch: 1;
+                            opacity: root.connected ? 1.0 : 0.5;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                padding-left: 4px;
+                                padding-right: 16px;
+                                height: 24px;
+                                // A click sorts by the column, a second
+                                // one flips the order.
+                                Head {
+                                    text: root.usage-titles[0];
+                                    order: 0;
+                                    current: root.usage-sort-column;
+                                    sort(o) => {
+                                        root.usage-sort(o);
+                                    }
+                                    horizontal-stretch: 1;
+                                    min-width: 120px;
+                                }
+
+                                for c in [1, 2, 3, 4, 5]: Head {
+                                    text: root.usage-titles[c];
+                                    order: c;
+                                    current: root.usage-sort-column;
+                                    sort(o) => {
+                                        root.usage-sort(o);
+                                    }
+                                    width: 90px;
+                                    horizontal-alignment: right;
+                                }
+                            }
+
+                            ListView {
+                                vertical-stretch: 1;
+                                for u[i] in root.usage-lines: Rectangle {
+                                    height: 22px;
+                                    background: i == root.usage-selected ? Palette.selection-background : transparent;
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        padding-left: 4px;
+                                        Cell {
+                                            text: u.name;
+                                            horizontal-stretch: 1;
+                                            min-width: 120px;
+                                        }
+
+                                        for v in [u.today-down, u.today-up, u.yesterday, u.week, u.month]: Cell {
+                                            text: v;
+                                            width: 90px;
+                                            horizontal-alignment: right;
+                                        }
+                                    }
+
+                                    TouchArea {
+                                        clicked => {
+                                            root.select-usage(i);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // What the cells elide, in full.
+                        Text {
+                            text: root.usage-detail;
+                            wrap: word-wrap;
+                            min-height: 48px;
+                        }
+                    }
+                }
+
                 // Last tab: its title grows with the count and moves no
                 // other tab.
                 Tab {

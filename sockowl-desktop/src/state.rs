@@ -104,6 +104,9 @@ pub struct Ring<T> {
     pub items: VecDeque<T>,
     cap: usize,
     pub dropped: u64,
+    /// Entries ever added, also before a [`Ring::clear`]: the numbers of
+    /// [`Ring::numbered`] never repeat.
+    pub pushed: u64,
 }
 
 impl<T> Ring<T> {
@@ -112,6 +115,7 @@ impl<T> Ring<T> {
             items: VecDeque::new(),
             cap,
             dropped: 0,
+            pushed: 0,
         }
     }
 
@@ -122,12 +126,24 @@ impl<T> Ring<T> {
                 self.dropped += 1;
             }
             self.items.push_back(x);
+            self.pushed += 1;
         }
     }
 
     pub fn clear(&mut self) {
         self.items.clear();
         self.dropped = 0;
+    }
+
+    /// The entries, oldest first, each with its number: the count of
+    /// entries added before it. The number is the identity of an entry in
+    /// a table; two equal entries get two numbers.
+    pub fn numbered(&self) -> impl DoubleEndedIterator<Item = (u64, &T)> {
+        let first = self.pushed - self.items.len() as u64;
+        self.items
+            .iter()
+            .enumerate()
+            .map(move |(i, x)| (first + i as u64, x))
     }
 }
 
@@ -153,6 +169,8 @@ pub struct State {
     pub usage_today: Option<RawStr>,
     /// Usage by day; a day in a newer `Usage` replaces the same day.
     pub usage: BTreeMap<RawStr, UsageDay>,
+    /// Counts the changes of `usage`, so the UI can tell a new one.
+    pub usage_updates: u64,
     pub packets: Ring<RawPacket>,
     pub log: Ring<LogEvent>,
     pub dns: Ring<DnsEntry>,
@@ -171,6 +189,7 @@ impl Default for State {
             replies: Vec::new(),
             usage_today: None,
             usage: BTreeMap::new(),
+            usage_updates: 0,
             packets: Ring::new(PACKETS),
             log: Ring::new(LOG_ENTRIES),
             dns: Ring::new(LOG_ENTRIES),
@@ -190,6 +209,7 @@ impl State {
         self.notes.clear();
         self.usage_today = None;
         self.usage.clear();
+        self.usage_updates += 1;
         self.packets.clear();
         self.log.clear();
         self.dns.clear();
@@ -241,6 +261,7 @@ impl State {
             self.usage.pop_first();
         }
         self.usage_today = Some(u.today);
+        self.usage_updates += 1;
     }
 }
 

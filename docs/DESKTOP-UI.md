@@ -767,6 +767,62 @@ against `sockowl-demo --ask`.
 - Tests: rings stay bounded; usage merges by day; the backlog after a
   reconnect makes no duplicates.
 - Out of scope: learning (U12).
+- As built:
+  - Two more tabs between Rules and Questions: Log and Usage (the
+    terminal UI's order; Questions stays last). Both go through
+    `changed current-index`, so a switch to or from them makes Allow wait
+    again like any tab switch.
+  - `src/logs.rs` (no Slint): the connection log and the DNS log on wire
+    types, newest first, with the terminal UI's columns (`draw_log`,
+    `draw_dns`), filter fields and requests. A "DNS log" check box
+    switches the view (the terminal UI's `d`); the switch leaves no line
+    selected in either view. One filter field serves both views.
+  - Identity: a log entry has no id, and two entries can be equal. Each
+    `Ring` now counts every entry it ever took (`pushed`, not reset by
+    `clear`), and a line is keyed by its number in the ring
+    (`Ring::numbered`). A new connection clears the rings before the
+    daemon's backlog comes again, so the backlog gets new numbers: the
+    lines of the old connection go, none shows twice, and no selection
+    carries over. New lines go on top, so each new batch rewrites the
+    shown slots in place (`diff.rs`, `Set`); more than 64 lines dropped
+    at once replace the rows in one go, and the scroll position may reset
+    then.
+  - The drop count of the shown ring is under the table ("N older lines
+    dropped (the window keeps 5000)").
+  - Blocking from a line, with the fields of `log_block` and
+    `BlockDnsName` in `sockowl/src/client.rs`: address (`ToggleBlock`
+    `Net`, /32 or /128, IPv4-mapped as IPv4), port (`Port`, TCP and UDP
+    only), hostname (`BlockHost`, comment "from the connection log"),
+    program (`ToggleBlock` `Exe`); in the DNS log the name (`BlockHost`,
+    comment "from the DNS log"). Host, exe and name carry the `shown()`
+    form of the whole value. Every button is a `PointerButton` and is off
+    while no line is selected; a line that leaves the ring leaves no
+    selection.
+  - Cells put what the program cannot choose first: the Program cell of
+    the connection log reads "exe (comm) < parent" (the terminal UI:
+    "comm (exe) < parent"), the DNS Program cell "pid 7: firefox" (the
+    terminal UI: "firefox (7)"). Column titles are the terminal UI's.
+    Denied lines have a red Event cell, closed lines are dimmed; DNS
+    results are red when blocked and yellow when not "ok".
+  - `src/usage.rs` (no Slint): `rows_of` and `App::usage_rows` on wire
+    types: the windows today, yesterday, 7 and 30 days counted back from
+    the daemon's date (`today` of the newest `Usage`), programs or
+    destinations ("Destinations" check box, the terminal UI's `d`), the
+    same sort keys and ties. A click on a column title sorts by it (`s`);
+    a second click flips the order (`S`); the title carries ▼ or ▲. Rows
+    are keyed by name; the switch to destinations leaves no selection.
+    The tab sends no request. `State::usage_updates` counts the changes,
+    so the table diffs only after a new `Usage` or a reconnect.
+  - Not in U4a: the per-day bar chart under the Usage table (the chart
+    drawing is chosen in U4b); a pause of the log.
+  - Tests: labels, sort and filter against sample entries as the terminal
+    UI shows them; `display()` for every cell and detail; selection kept
+    across new lines, cleared when its line or name goes; no duplicates
+    after a reconnect (module and fake daemon); the DNS ring bounded; each
+    block request with the terminal UI's fields, a `BlockHost` round trip
+    against the fake daemon; a window test under the testing backend (no
+    selection sends nothing, a pointer click sends, an accessibility
+    action does not, the Log and Usage tabs re-arm Allow).
 
 ### U4b – Graph and throughput chart (M)
 

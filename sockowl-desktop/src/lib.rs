@@ -5,6 +5,8 @@ pub mod asks;
 pub mod conn;
 pub mod conns;
 pub mod diff;
+pub mod logs;
 pub mod rulemenu;
 pub mod rules;
 pub mod state;
+pub mod usage;
