@@ -126,6 +126,13 @@ fn run_init(members: &Path, dir: Option<PathBuf>, recovery_file: Option<PathBuf>
     // Check the file before any passphrase is asked.
     let parsed = init::parse_members(&init::read_members(members)?)?;
     let dir = user_dir(dir)?;
+    // The recovery key is shown on the terminal only, never on stdout,
+    // which may be a pipe or a file. Without a terminal, refuse before
+    // any key is made.
+    let tty = match &recovery_file {
+        Some(_) => None,
+        None => Some(init::open_tty().context("the recovery key is shown on the terminal only; use --recovery-file")?),
+    };
     let pass = init::new_passphrase("controller key and data key")?;
     let rec_pass = match &recovery_file {
         Some(_) => Some(init::new_passphrase("recovery key file")?),
@@ -146,14 +153,26 @@ fn run_init(members: &Path, dir: Option<PathBuf>, recovery_file: Option<PathBuf>
     println!("Fingerprint: {}", out.genesis.fingerprint());
     println!("Genesis manifest: {}", out.genesis_path.display());
     println!("Keys: {}", dir.display());
-    match (&out.recovery, &recovery_file) {
-        (Some(secret), _) => {
-            println!();
-            println!("Recovery key (shown only now; write it down and keep it offline):");
-            println!("  {}", &*init::recovery_text(secret));
+    match (&out.recovery, tty, &recovery_file) {
+        (Some(secret), Some(mut tty), _) => {
+            use std::io::Write as _;
+            let text = init::recovery_text(secret);
+            let shown = (|| {
+                tty.write_all(b"\nRecovery key (shown only now on this terminal; write it down and keep it offline):\n  ")?;
+                tty.write_all(text.as_bytes())?;
+                tty.write_all(b"\n\n")?;
+                tty.flush()
+            })();
+            if let Err(e) = shown {
+                bail!(
+                    "the recovery key could not be shown ({e}): the fleet has no usable recovery key; \
+                     remove the files in {} and run init again",
+                    dir.display()
+                );
+            }
         }
-        (None, Some(path)) => println!("Recovery key file: {} (keep it offline)", path.display()),
-        (None, None) => {}
+        (None, _, Some(path)) => println!("Recovery key file: {} (keep it offline)", path.display()),
+        _ => {}
     }
     println!("Recovery public key: {}", out.recovery_public.hex());
     Ok(())

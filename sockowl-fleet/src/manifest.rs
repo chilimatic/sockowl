@@ -1,15 +1,22 @@
 //! The fleet manifest: member entries and the static genesis.
 //!
 //! The genesis is the first version of the manifest. It is one
-//! deterministic CBOR map ([`GenesisV1`]), signed with the context
-//! `sockowl/manifest/v1` by the controller key of the only controller it
-//! names. It has no fleet yet, so its `fleet` is [`Hash::ZERO`]. The
+//! deterministic CBOR map ([`GenesisV1`]), signed with its own context
+//! `sockowl/genesis/v1` by the controller key of the only controller it
+//! names. It has no fleet yet, so its `fleet` is [`Hash::ZERO`] (no other
+//! context accepts a zero fleet). The
 //! BLAKE3 hash of its map bytes is the fleet fingerprint; every other
 //! signed structure of the fleet carries that fingerprint.
 //!
 //! A [`Genesis`] cannot change: it is made only by [`Genesis::sign`] or
-//! by a check of signed bytes ([`Genesis::verify`]), keeps the bytes as
+//! from signed bytes through [`UnpinnedGenesis::pin`], keeps the bytes as
 //! they were signed, and gives its content out only by shared reference.
+//!
+//! A genesis read from bytes is an [`UnpinnedGenesis`] first: its
+//! signature checks, but anyone can sign a genesis that names their own
+//! key. Trust comes only from the fingerprint pinned out of band, so the
+//! only way from bytes to a [`Genesis`] is [`UnpinnedGenesis::pin`] with
+//! that fingerprint.
 //!
 //! ```compile_fail
 //! fn change(g: &sockowl_fleet::manifest::Genesis) {
@@ -226,7 +233,7 @@ impl Versioned for MemberV1 {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GenesisV1 {
-    /// Always `sockowl/manifest/v1`.
+    /// Always `sockowl/genesis/v1`.
     pub ctx: Context,
     /// Always [`Hash::ZERO`]: the fleet is the hash of this map.
     pub fleet: Hash,
@@ -406,7 +413,7 @@ fn check_member(m: &MemberV1) -> Result<(), ManifestError> {
 
 /// Checks every rule of a genesis except the signature.
 pub fn check_genesis(g: &GenesisV1) -> Result<(), ManifestError> {
-    if g.ctx != Context::Manifest {
+    if g.ctx != Context::Genesis {
         return Err(SignError::WrongContext.into());
     }
     if g.fleet != Hash::ZERO {
@@ -500,7 +507,7 @@ impl Genesis {
     ) -> Result<Genesis, ManifestError> {
         members.sort_by(|a, b| a.name.cmp(&b.name));
         let g = GenesisV1 {
-            ctx: Context::Manifest,
+            ctx: Context::Genesis,
             fleet: Hash::ZERO,
             issued_at,
             recovery,
@@ -520,36 +527,19 @@ impl Genesis {
     }
 
     /// Checks a genesis as received: the rules of [`check_genesis`] and
-    /// the signature of the controller it names. Trust comes only from a
-    /// fingerprint that was pinned out of band; see
-    /// [`Genesis::verify_pinned`].
-    pub fn verify(raw: Vec<u8>, sig: &[u8]) -> Result<Genesis, ManifestError> {
+    /// the signature of the controller it names. Not pinned.
+    fn check_signed(raw: Vec<u8>, sig: &[u8]) -> Result<Genesis, ManifestError> {
         let g: GenesisV1 = cbor::from_slice(&raw)?;
         check_genesis(&g)?;
         let key = controller(&g)?;
         let sig: [u8; 64] = sig.try_into().map_err(|_| SignError::BadSignature)?;
-        let body = sign::verify::<GenesisV1>(&key, Context::Manifest, &Hash::ZERO, raw, &sig)?;
+        let body = sign::verify::<GenesisV1>(&key, Context::Genesis, &Hash::ZERO, raw, &sig)?;
         let fingerprint = Hash::of(body.raw());
         Ok(Genesis {
             body,
             sig,
             fingerprint,
         })
-    }
-
-    /// [`Genesis::verify`] and a check that its fingerprint is `fleet`.
-    pub fn verify_pinned(raw: Vec<u8>, sig: &[u8], fleet: &Hash) -> Result<Genesis, ManifestError> {
-        if Hash::of(&raw) != *fleet {
-            return Err(ManifestError::WrongFleet);
-        }
-        Genesis::verify(raw, sig)
-    }
-
-    /// Reads a genesis file ([`GenesisFileV1`]) and checks it.
-    pub fn from_file(bytes: &[u8]) -> Result<Genesis, ManifestError> {
-        let f: Signed<GenesisFileV1> = Signed::decode(bytes.to_vec())?;
-        let (_, f) = f.into_parts();
-        Genesis::verify(f.manifest.0, &f.sig.0)
     }
 
     /// The bytes of the genesis file.
@@ -576,6 +566,41 @@ impl Genesis {
 
     pub fn manifest(&self) -> &GenesisV1 {
         self.body.value()
+    }
+}
+
+/// A genesis read from bytes whose rules and signature check, but whose
+/// fingerprint is not compared with the pinned fleet yet. It gives out
+/// only its fingerprint (to show to a person who compares it) and
+/// [`UnpinnedGenesis::pin`].
+#[derive(Debug)]
+pub struct UnpinnedGenesis(Genesis);
+
+impl UnpinnedGenesis {
+    /// Checks the rules of [`check_genesis`] and the signature of the
+    /// controller the genesis names.
+    pub fn verify(raw: Vec<u8>, sig: &[u8]) -> Result<UnpinnedGenesis, ManifestError> {
+        Genesis::check_signed(raw, sig).map(UnpinnedGenesis)
+    }
+
+    /// Reads a genesis file ([`GenesisFileV1`]) and checks it.
+    pub fn from_file(bytes: &[u8]) -> Result<UnpinnedGenesis, ManifestError> {
+        let f: Signed<GenesisFileV1> = Signed::decode(bytes.to_vec())?;
+        let (_, f) = f.into_parts();
+        UnpinnedGenesis::verify(f.manifest.0, &f.sig.0)
+    }
+
+    /// The fingerprint, to show. Never a reason to trust the genesis.
+    pub fn fingerprint(&self) -> Hash {
+        self.0.fingerprint
+    }
+
+    /// The genesis, if its fingerprint is the pinned `fleet`.
+    pub fn pin(self, fleet: &Hash) -> Result<Genesis, ManifestError> {
+        if self.0.fingerprint != *fleet {
+            return Err(ManifestError::WrongFleet);
+        }
+        Ok(self.0)
     }
 }
 
@@ -722,11 +747,11 @@ pub(crate) mod tests {
     #[test]
     fn signature_round_trips() {
         let g = genesis();
-        let back = Genesis::verify(g.raw().to_vec(), g.sig()).unwrap();
-        assert_eq!(back, g);
-        let pinned = Genesis::verify_pinned(g.raw().to_vec(), g.sig(), &g.fingerprint()).unwrap();
-        assert_eq!(pinned.fingerprint(), g.fingerprint());
-        assert_eq!(Genesis::from_file(&g.to_file().unwrap()).unwrap(), g);
+        let back = UnpinnedGenesis::verify(g.raw().to_vec(), g.sig()).unwrap();
+        assert_eq!(back.fingerprint(), g.fingerprint());
+        assert_eq!(back.pin(&g.fingerprint()).unwrap(), g);
+        let file = UnpinnedGenesis::from_file(&g.to_file().unwrap()).unwrap();
+        assert_eq!(file.pin(&g.fingerprint()).unwrap(), g);
     }
 
     #[test]
@@ -736,15 +761,15 @@ pub(crate) mod tests {
         for at in [0, g.raw().len() / 2, g.raw().len() - 1] {
             let mut raw = g.raw().to_vec();
             raw[at] ^= 1;
-            assert!(Genesis::verify(raw, g.sig()).is_err(), "byte {at}");
+            assert!(UnpinnedGenesis::verify(raw, g.sig()).is_err(), "byte {at}");
         }
         let mut sig = *g.sig();
         sig[10] ^= 1;
         assert_eq!(
-            Genesis::verify(g.raw().to_vec(), &sig).unwrap_err(),
+            UnpinnedGenesis::verify(g.raw().to_vec(), &sig).unwrap_err(),
             ManifestError::Sign(SignError::BadSignature)
         );
-        assert!(Genesis::verify(g.raw().to_vec(), &sig[..63]).is_err());
+        assert!(UnpinnedGenesis::verify(g.raw().to_vec(), &sig[..63]).is_err());
         // Another valid genesis is not the pinned fleet.
         let other = Genesis::sign(
             ISSUED + 1,
@@ -753,9 +778,14 @@ pub(crate) mod tests {
             &ed(KeyKind::Controller, 0x03),
         )
         .unwrap();
+        let unpinned = UnpinnedGenesis::verify(other.raw().to_vec(), other.sig()).unwrap();
         assert_eq!(
-            Genesis::verify_pinned(other.raw().to_vec(), other.sig(), &g.fingerprint())
-                .unwrap_err(),
+            unpinned.pin(&g.fingerprint()).unwrap_err(),
+            ManifestError::WrongFleet
+        );
+        let file = UnpinnedGenesis::from_file(&other.to_file().unwrap()).unwrap();
+        assert_eq!(
+            file.pin(&g.fingerprint()).unwrap_err(),
             ManifestError::WrongFleet
         );
         // A genesis re-signed by another key with the same content keeps
@@ -764,7 +794,7 @@ pub(crate) mod tests {
         v.issued_at += 1;
         let forged = sign::sign(&ed(KeyKind::Controller, 0x42), v).unwrap();
         assert_eq!(
-            Genesis::verify(forged.raw().to_vec(), forged.sig()).unwrap_err(),
+            UnpinnedGenesis::verify(forged.raw().to_vec(), forged.sig()).unwrap_err(),
             ManifestError::Sign(SignError::BadSignature)
         );
     }
@@ -778,7 +808,7 @@ pub(crate) mod tests {
             &ed(KeyKind::Controller, 0x42),
         );
         assert!(matches!(wrong, Err(ManifestError::Invalid(_))));
-        // The recovery key may sign `sockowl/manifest/v1`, but not the
+        // The recovery key may sign manifest changes, but not the
         // genesis.
         let rec = Genesis::sign(
             ISSUED,

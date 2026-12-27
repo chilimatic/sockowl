@@ -349,8 +349,12 @@ pub(crate) fn init_with(
         cost,
     )?;
     let mut written: Vec<PathBuf> = targets[..4].to_vec();
-    let fail = |written: &[PathBuf], path: &Path, err| {
+    let fail = |written: &[PathBuf], path: &Path, err: KeyFileError| {
         keys::remove_all(written);
+        // The file is in place, only the directory sync failed.
+        if matches!(err, KeyFileError::ReplacedNotSynced(_)) {
+            keys::remove_all(&[path.to_owned()]);
+        }
         InitError::File {
             path: path.to_owned(),
             err,
@@ -440,42 +444,92 @@ impl Drop for EchoOff<'_> {
     }
 }
 
-/// Reads one passphrase from the terminal (`/dev/tty`) without echo. The
-/// bytes are zeroed on drop. Never from a pipe or an argument, so a
-/// passphrase is not in the shell history or the process list.
-pub fn read_passphrase(prompt: &str) -> io::Result<Zeroizing<Vec<u8>>> {
-    let mut tty = OpenOptions::new()
+/// What one byte typed at the passphrase prompt does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Typed {
+    More,
+    Done,
+    Cancel,
+    TooLong,
+}
+
+/// Handles one byte typed at the passphrase prompt. The terminal is in
+/// raw mode (no line editing, no signals), so this does the editing:
+/// Enter ends, Ctrl-C and Ctrl-D cancel, Backspace and Ctrl-U erase.
+fn type_byte(out: &mut Zeroizing<Vec<u8>>, b: u8) -> Typed {
+    match b {
+        b'\n' | b'\r' => Typed::Done,
+        0x03 | 0x04 => Typed::Cancel,
+        0x7f | 0x08 => {
+            if let Some(last) = out.last_mut() {
+                *last = 0;
+            }
+            out.pop();
+            Typed::More
+        }
+        0x15 => {
+            out.iter_mut().for_each(|x| *x = 0);
+            out.clear();
+            Typed::More
+        }
+        _ if out.len() >= MAX_PASSPHRASE => Typed::TooLong,
+        _ => {
+            out.push(b);
+            Typed::More
+        }
+    }
+}
+
+/// Opens the terminal of this process for reading and writing.
+pub fn open_tty() -> io::Result<File> {
+    OpenOptions::new()
         .read(true)
         .write(true)
         .open("/dev/tty")
-        .map_err(|e| io::Error::new(e.kind(), format!("a passphrase needs a terminal: {e}")))?;
-    let saved = rustix::termios::tcgetattr(&tty)?;
+        .map_err(|e| io::Error::new(e.kind(), format!("needs a terminal (/dev/tty): {e}")))
+}
+
+/// Reads one passphrase from the terminal (`/dev/tty`) without echo. The
+/// bytes are zeroed on drop. Never from a pipe or an argument, so a
+/// passphrase is not in the shell history or the process list.
+///
+/// The terminal is in raw mode while it reads, so Ctrl-C is a byte that
+/// cancels and restores the terminal, and never a signal that would end
+/// the process with echo off.
+pub fn read_passphrase(prompt: &str) -> io::Result<Zeroizing<Vec<u8>>> {
+    use rustix::termios::{self, LocalModes, OptionalActions, SpecialCodeIndex};
+    let tty = open_tty()?;
+    let saved = termios::tcgetattr(&tty)?;
     let mut quiet = saved.clone();
-    quiet.local_modes.remove(rustix::termios::LocalModes::ECHO);
-    rustix::termios::tcsetattr(&tty, rustix::termios::OptionalActions::Now, &quiet)?;
+    quiet
+        .local_modes
+        .remove(LocalModes::ECHO | LocalModes::ICANON | LocalModes::ISIG);
+    quiet.special_codes[SpecialCodeIndex::VMIN] = 1;
+    quiet.special_codes[SpecialCodeIndex::VTIME] = 0;
+    termios::tcsetattr(&tty, OptionalActions::Now, &quiet)?;
     let guard = EchoOff { tty: &tty, saved };
+    let mut io: &File = guard.tty;
+    io.write_all(prompt.as_bytes())?;
+    io.flush()?;
     let mut out = Zeroizing::new(Vec::with_capacity(MAX_PASSPHRASE));
-    {
-        let mut w: &File = guard.tty;
-        w.write_all(prompt.as_bytes())?;
-        w.flush()?;
-    }
-    let mut r: &File = guard.tty;
-    let mut b = [0u8; 1];
-    loop {
-        if r.read(&mut b)? == 0 || b[0] == b'\n' {
-            break;
+    let mut b = Zeroizing::new([0u8; 1]);
+    let end = loop {
+        if io.read(&mut b[..])? == 0 {
+            break Typed::Cancel;
         }
-        if out.len() == MAX_PASSPHRASE {
-            drop(guard);
-            return Err(io::Error::other("passphrase too long"));
+        match type_byte(&mut out, b[0]) {
+            Typed::More => {}
+            other => break other,
         }
-        out.push(b[0]);
-    }
-    b[0] = 0;
+    };
     drop(guard);
-    tty.write_all(b"\n")?;
-    Ok(out)
+    let mut io: &File = &tty;
+    io.write_all(b"\n")?;
+    match end {
+        Typed::Done => Ok(out),
+        Typed::TooLong => Err(io::Error::other("passphrase too long")),
+        _ => Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled")),
+    }
 }
 
 /// Asks for a new passphrase twice. Refuses a short one or a mismatch.
@@ -500,6 +554,7 @@ mod tests {
     use crate::keyfile::{MIN_COST, read_locked, read_plain};
     use crate::keys::tests::{TempDir, mode};
     use crate::keys::x25519_public;
+    use crate::manifest::UnpinnedGenesis;
     use crate::sign::SecretKey;
     use std::fs;
 
@@ -558,7 +613,10 @@ host_key = "{}"
         }
         // The genesis file reads back and names the keys on disk.
         let bytes = fs::read(&out.genesis_path).unwrap();
-        let g = Genesis::from_file(&bytes).unwrap();
+        let g = UnpinnedGenesis::from_file(&bytes)
+            .unwrap()
+            .pin(&out.genesis.fingerprint())
+            .unwrap();
         assert_eq!(g, out.genesis);
         let ctl = g
             .manifest()
@@ -653,6 +711,58 @@ host_key = "{}"
         );
         assert!(matches!(got, Err(InitError::Passphrase(_))));
         assert_eq!(fs::read_dir(&same.0).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_failed_dir_sync_removes_every_file_of_the_run() {
+        // Syncs: 4 key files, the recovery file, the genesis file.
+        for n in [5, 6] {
+            let d = TempDir::new("initsync");
+            let rec = d.0.join("recovery.key");
+            keyfile::FAIL_DIR_SYNC.with(|f| f.set(n));
+            let got = run(
+                &d.0.join("keys"),
+                RecoveryOut::File {
+                    path: rec.clone(),
+                    passphrase: b"recovery passphrase",
+                },
+            );
+            keyfile::FAIL_DIR_SYNC.with(|f| f.set(0));
+            assert!(
+                matches!(
+                    got,
+                    Err(InitError::File {
+                        err: KeyFileError::ReplacedNotSynced(_),
+                        ..
+                    })
+                ),
+                "{n}: {got:?}"
+            );
+            assert_eq!(fs::read_dir(d.0.join("keys")).unwrap().count(), 0, "{n}");
+            assert!(!rec.exists(), "{n}");
+        }
+    }
+
+    #[test]
+    fn typed_bytes_edit_the_passphrase() {
+        let mut out = Zeroizing::new(Vec::new());
+        for &b in b"abX" {
+            assert_eq!(type_byte(&mut out, b), Typed::More);
+        }
+        assert_eq!(type_byte(&mut out, 0x7f), Typed::More);
+        assert_eq!(&out[..], b"ab");
+        assert_eq!(type_byte(&mut out, 0x15), Typed::More);
+        assert!(out.is_empty());
+        assert_eq!(type_byte(&mut out, 0x08), Typed::More);
+        assert_eq!(type_byte(&mut out, b'z'), Typed::More);
+        assert_eq!(type_byte(&mut out, b'\r'), Typed::Done);
+        assert_eq!(type_byte(&mut out, b'\n'), Typed::Done);
+        assert_eq!(&out[..], b"z");
+        assert_eq!(type_byte(&mut out, 0x03), Typed::Cancel);
+        assert_eq!(type_byte(&mut out, 0x04), Typed::Cancel);
+        let mut full = Zeroizing::new(vec![b'a'; MAX_PASSPHRASE]);
+        assert_eq!(type_byte(&mut full, b'a'), Typed::TooLong);
+        assert_eq!(type_byte(&mut full, b'\n'), Typed::Done);
     }
 
     #[test]

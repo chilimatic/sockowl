@@ -60,11 +60,15 @@ pub enum Context {
     Expected,
     /// Acceptance of a new model or reference model.
     Model,
+    /// The genesis manifest: the first version, signed by the first
+    /// controller. Its `fleet` is [`Hash::ZERO`], because the fleet is its
+    /// hash; every other context needs a fleet that is not zero.
+    Genesis,
 }
 
 impl Context {
     /// Every context, in the order of the design table.
-    pub const ALL: [Context; 14] = [
+    pub const ALL: [Context; 15] = [
         Context::Manifest,
         Context::Remove,
         Context::Alive,
@@ -79,6 +83,7 @@ impl Context {
         Context::Ack,
         Context::Expected,
         Context::Model,
+        Context::Genesis,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -97,6 +102,7 @@ impl Context {
             Context::Ack => "sockowl/ack/v1",
             Context::Expected => "sockowl/expected/v1",
             Context::Model => "sockowl/model/v1",
+            Context::Genesis => "sockowl/genesis/v1",
         }
     }
 
@@ -149,7 +155,7 @@ impl KeyKind {
         match self {
             KeyKind::Host => &[Approval, Join, Ledger, Conflict, Baseline, State, Ack],
             KeyKind::Request => &[Join, Write, Beacon],
-            KeyKind::Controller => &[Manifest, Remove, Alive, Write, Expected, Model],
+            KeyKind::Controller => &[Manifest, Remove, Alive, Write, Expected, Model, Genesis],
             KeyKind::Recovery => &[Manifest],
             KeyKind::Data | KeyKind::Noise | KeyKind::Disk => &[],
         }
@@ -320,10 +326,15 @@ struct Header {
     fleet: Hash,
 }
 
-/// Reads `ctx` and `fleet` of a signed structure.
+/// Reads `ctx` and `fleet` of a signed structure. The fleet is zero for
+/// the genesis and only for the genesis, so no other structure can pass
+/// as a genesis and a genesis never passes as anything else.
 fn header(raw: &[u8]) -> Result<(Context, Hash), SignError> {
     let h: Header = cbor::from_slice(raw)?;
     let ctx = Context::parse(&h.ctx).ok_or(SignError::WrongContext)?;
+    if (ctx == Context::Genesis) != (h.fleet == Hash::ZERO) {
+        return Err(SignError::WrongFleet);
+    }
     Ok((ctx, h.fleet))
 }
 
@@ -479,10 +490,19 @@ pub(crate) mod tests {
         key(SIGNERS.into_iter().find(|k| k.may_sign(ctx)).unwrap())
     }
 
+    /// The fleet of a context: zero for the genesis only.
+    fn fleet_of(ctx: Context) -> Hash {
+        if ctx == Context::Genesis {
+            Hash::ZERO
+        } else {
+            fleet()
+        }
+    }
+
     fn sample(ctx: Context) -> Sample {
         Sample {
             ctx,
-            fleet: fleet(),
+            fleet: fleet_of(ctx),
             id: u64::MAX,
             note: "/usr/bin/curl".into(),
         }
@@ -540,6 +560,7 @@ pub(crate) mod tests {
                 "sockowl/ack/v1",
                 "sockowl/expected/v1",
                 "sockowl/model/v1",
+                "sockowl/genesis/v1",
             ]
         );
         for c in Context::ALL {
@@ -583,13 +604,46 @@ pub(crate) mod tests {
             let back: Signed<Sample> = verify(
                 &key.public(),
                 ctx,
-                &fleet(),
+                &fleet_of(ctx),
                 signed.raw().to_vec(),
                 signed.sig(),
             )
             .unwrap();
             assert_eq!(back.value(), &sample(ctx));
         }
+    }
+
+    #[test]
+    fn zero_fleet_is_for_the_genesis_only() {
+        let key = key(KeyKind::Controller);
+        // A manifest change with a zero fleet is never signed or accepted.
+        let mut change = sample(Context::Manifest);
+        change.fleet = Hash::ZERO;
+        assert_eq!(
+            sign(&key, change.clone()).unwrap_err(),
+            SignError::WrongFleet
+        );
+        let s = sign(&key, sample(Context::Genesis)).unwrap();
+        let raw = cbor::to_vec(&change).unwrap();
+        assert_eq!(
+            verify::<Sample>(&key.public(), Context::Manifest, &Hash::ZERO, raw, s.sig())
+                .unwrap_err(),
+            SignError::WrongFleet
+        );
+        // A genesis with a fleet is refused as well.
+        let mut g = sample(Context::Genesis);
+        g.fleet = fleet();
+        assert_eq!(sign(&key, g).unwrap_err(), SignError::WrongFleet);
+        // Only a controller signs a genesis; the recovery key does not.
+        assert!(!KeyKind::Recovery.may_sign(Context::Genesis));
+        verify::<Sample>(
+            &key.public(),
+            Context::Genesis,
+            &Hash::ZERO,
+            s.raw().to_vec(),
+            s.sig(),
+        )
+        .unwrap();
     }
 
     #[test]

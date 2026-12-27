@@ -733,6 +733,7 @@ Not chosen:
 
 | Context | Signed by | Content |
 |---|---|---|
+| `sockowl/genesis/v1` | the first controller (controller key) | the genesis manifest (first version); its `fleet` is all zeros, and no other context accepts a zero fleet |
 | `sockowl/manifest/v1` | controllers (or recovery key) | a manifest change: diff, suspension, objection, veto, resolution |
 | `sockowl/remove/v1` | controllers | a removal in the frozen minimal format (see "Version skew") |
 | `sockowl/alive/v1` | controller key | liveness attestation: member id, manifest head, time, counter |

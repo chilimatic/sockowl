@@ -100,9 +100,12 @@ pub fn x25519_low_order(key: &[u8; 32]) -> bool {
 pub enum KeysError {
     /// A file of the set exists already. Nothing was written.
     Exists(PathBuf),
-    /// The key directory is not a directory, or the group or others may
-    /// write it.
+    /// The key directory (or, for root, one of its parents) is not a
+    /// directory, or the group or others may write it.
     BadDir { path: PathBuf, mode: u32 },
+    /// The key directory is not owned by this user, or (for root) one of
+    /// its parents is not owned by root.
+    DirNotOwned { path: PathBuf, uid: u32 },
     /// A key file could not be written. Files of the set written before
     /// were removed again.
     File { path: PathBuf, err: KeyFileError },
@@ -121,6 +124,11 @@ impl fmt::Display for KeysError {
             KeysError::BadDir { path, mode } => write!(
                 f,
                 "{}: not a directory only its owner may write (mode {mode:04o})",
+                path.display()
+            ),
+            KeysError::DirNotOwned { path, uid } => write!(
+                f,
+                "{}: owned by uid {uid}, not by this user (or root for a parent)",
                 path.display()
             ),
             KeysError::File { path, err } => write!(f, "{}: {err}", path.display()),
@@ -142,7 +150,11 @@ pub struct NewKey<'a> {
 }
 
 /// Makes `dir` with mode 0700 if it is missing, and refuses a directory
-/// that the group or others may write.
+/// that is a symlink, that the group or others may write, or that another
+/// user owns. For root, every parent of `dir` (after symlinks are
+/// resolved) must also be owned by root and not writable by the group or
+/// others, as `sshd` checks with `StrictModes`: otherwise another user
+/// could swap the directory.
 pub fn make_dir(dir: &Path) -> Result<(), KeysError> {
     let io_err = |err| KeysError::Io {
         path: dir.to_owned(),
@@ -153,13 +165,59 @@ pub fn make_dir(dir: &Path) -> Result<(), KeysError> {
         .mode(0o700)
         .create(dir)
         .map_err(io_err)?;
-    let meta = fs::metadata(dir).map_err(io_err)?;
+    let meta = fs::symlink_metadata(dir).map_err(io_err)?;
+    let me = rustix::process::geteuid().as_raw();
+    check_dir(dir, &meta, me)?;
+    if me == 0 {
+        check_parents(dir, 0)?;
+    }
+    Ok(())
+}
+
+/// A key directory: a real directory (not a symlink), owned by `uid`,
+/// not writable by the group or others.
+fn check_dir(path: &Path, meta: &fs::Metadata, uid: u32) -> Result<(), KeysError> {
     let mode = meta.permissions().mode() & 0o7777;
-    if !meta.is_dir() || mode & 0o022 != 0 {
+    if !meta.file_type().is_dir() || mode & 0o022 != 0 {
         return Err(KeysError::BadDir {
-            path: dir.to_owned(),
+            path: path.to_owned(),
             mode,
         });
+    }
+    if meta.uid() != uid {
+        return Err(KeysError::DirNotOwned {
+            path: path.to_owned(),
+            uid: meta.uid(),
+        });
+    }
+    Ok(())
+}
+
+/// Every parent of `dir` (resolved) is owned by `owner` and not writable
+/// by the group or others.
+fn check_parents(dir: &Path, owner: u32) -> Result<(), KeysError> {
+    let real = fs::canonicalize(dir).map_err(|err| KeysError::Io {
+        path: dir.to_owned(),
+        err,
+    })?;
+    for p in real.ancestors().skip(1) {
+        let meta = fs::metadata(p).map_err(|err| KeysError::Io {
+            path: p.to_owned(),
+            err,
+        })?;
+        let mode = meta.permissions().mode() & 0o7777;
+        if mode & 0o022 != 0 {
+            return Err(KeysError::BadDir {
+                path: p.to_owned(),
+                mode,
+            });
+        }
+        if meta.uid() != owner {
+            return Err(KeysError::DirNotOwned {
+                path: p.to_owned(),
+                uid: meta.uid(),
+            });
+        }
     }
     Ok(())
 }
@@ -188,6 +246,10 @@ pub(crate) fn write_new_keys_with(
             }
         };
         if let Err(err) = got {
+            // The file is in place, only the directory sync failed.
+            if matches!(err, KeyFileError::ReplacedNotSynced(_)) {
+                written.push(path.clone());
+            }
             // Only files this run made; never a file that was there.
             remove_all(&written);
             return Err(match err {
@@ -490,6 +552,56 @@ pub(crate) mod tests {
         let req = SecretKey::new(KeyKind::Request, &req).unwrap();
         assert_eq!(p.request_key, Some(req.public().to_bytes()));
         assert_eq!(mode(&u.0.join(USER_NOISE_KEY)), 0o600);
+    }
+
+    #[test]
+    fn a_failed_dir_sync_removes_the_set() {
+        let d = TempDir::new("syncfail");
+        // The second file of the set.
+        keyfile::FAIL_DIR_SYNC.with(|f| f.set(2));
+        let got = host_keys(&d.0);
+        keyfile::FAIL_DIR_SYNC.with(|f| f.set(0));
+        assert!(matches!(
+            got,
+            Err(KeysError::File {
+                err: KeyFileError::ReplacedNotSynced(_),
+                ..
+            })
+        ));
+        assert_eq!(fs::read_dir(&d.0).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_symlinked_or_foreign_dir_is_refused() {
+        let d = TempDir::new("linkdir");
+        let real = d.0.join("real");
+        fs::create_dir(&real).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o700)).unwrap();
+        let link = d.0.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(matches!(host_keys(&link), Err(KeysError::BadDir { .. })));
+        assert_eq!(fs::read_dir(&real).unwrap().count(), 0);
+        // Owned by another user.
+        let me = rustix::process::geteuid().as_raw();
+        let meta = fs::symlink_metadata(&real).unwrap();
+        check_dir(&real, &meta, me).unwrap();
+        assert!(matches!(
+            check_dir(&real, &meta, me + 1),
+            Err(KeysError::DirNotOwned { uid, .. }) if uid == me
+        ));
+        // For root, a parent not owned by root is refused.
+        if me != 0 {
+            assert!(matches!(
+                check_parents(&real, 0),
+                Err(KeysError::DirNotOwned { path, .. }) if path == d.0
+            ));
+        }
+        // A parent that others may write is refused.
+        fs::set_permissions(&d.0, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(matches!(
+            check_parents(&real, me),
+            Err(KeysError::BadDir { mode: 0o777, .. })
+        ));
     }
 
     #[test]

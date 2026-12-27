@@ -472,7 +472,24 @@ pub(crate) fn write_file(
     mode: u32,
     replace: Replace,
 ) -> Result<(), KeyFileError> {
-    write_atomic_with(path, data, mode, replace, |dir| File::open(dir)?.sync_all())
+    write_atomic_with(path, data, mode, replace, |dir| {
+        #[cfg(test)]
+        if FAIL_DIR_SYNC.with(|f| {
+            let n = f.get();
+            f.set(n.saturating_sub(1));
+            n == 1
+        }) {
+            return Err(io::Error::other("injected directory sync failure"));
+        }
+        File::open(dir)?.sync_all()
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests only: when set to n > 0, the n-th directory fsync of
+    /// [`write_file`] on this thread from now fails.
+    pub(crate) static FAIL_DIR_SYNC: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// [`write_file`] with the directory fsync as a parameter, so a test
