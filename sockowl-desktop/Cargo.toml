@@ -7,6 +7,8 @@ rust-version.workspace = true
 description = "Desktop window of sockowl (Slint), a client of sockowld like the terminal UI"
 
 [dependencies]
+# Punycode form of non-ASCII hostnames (already in the lock file).
+idna = "1.1.0"
 rustix = { version = "1.1.7", default-features = false, features = ["process", "std"] }
 serde_json = "1.0.154"
 # 1.16 is the newest Slint whose rust-version (1.88) fits the workspace

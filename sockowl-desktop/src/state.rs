@@ -7,6 +7,7 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
+    io::Write,
     os::unix::net::UnixStream,
     path::PathBuf,
     sync::{
@@ -23,7 +24,7 @@ use sockowl_proto::{
     limits::MAX_LIST,
     local::{
         DnsEntry, NewListener, RawPacket, Reply, UsageDay,
-        current::{LogEvent, Snapshot, ToClient, Usage},
+        current::{LogEvent, Request, Snapshot, ToClient, ToDaemon, Usage},
     },
 };
 
@@ -37,6 +38,8 @@ pub const PACKETS: usize = 20_000;
 /// Status, alert and listener messages the window keeps.
 pub const NOTES: usize = 200;
 
+/// Longest wait for a request line to go out.
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Longest wait for the daemon's hello and first snapshot.
 pub const HANDSHAKE: Duration = Duration::from_secs(5);
 /// First wait before a reconnect; it doubles up to [`BACKOFF_MAX`].
@@ -143,7 +146,8 @@ pub struct State {
     /// Rows of the newest snapshot beyond `MAX_LIST` per list, not kept.
     pub cut_rows: usize,
     /// Answers to this client's requests, never dropped; the UI takes
-    /// them.
+    /// them. A request that could not be sent gets a reply from the
+    /// writer that says so.
     pub replies: Vec<Reply>,
     /// The daemon's date (`today` of the newest `Usage`).
     pub usage_today: Option<RawStr>,
@@ -332,11 +336,14 @@ enum Ctl {
     Retry,
 }
 
-/// The reader thread. Dropping it stops the thread.
+/// The reader and the writer thread. Dropping it stops both.
 pub struct Client {
     ctl: Option<Sender<Ctl>>,
+    requests: Option<Sender<Request>>,
+    /// The socket of the current connection; None while there is none.
     stream: Arc<Mutex<Option<UnixStream>>>,
     thread: Option<JoinHandle<()>>,
+    writer: Option<JoinHandle<()>>,
 }
 
 impl Client {
@@ -345,13 +352,31 @@ impl Client {
     /// `slint::invoke_from_event_loop` into it.
     pub fn start(cfg: Config, shared: Arc<Shared>, wake: impl Fn() + Send + 'static) -> Self {
         let (tx, rx) = mpsc::channel();
+        let (req_tx, req_rx) = mpsc::channel();
         let stream = Arc::new(Mutex::new(None));
+        // Both threads post wake-ups; `wake` need not be `Sync`.
+        let wake = Arc::new(Mutex::new(wake));
+        let w = wake.clone();
+        let wake_r = move || (w.lock().unwrap_or_else(|e| e.into_inner()))();
+        let wake_w = move || (wake.lock().unwrap_or_else(|e| e.into_inner()))();
+        let (s, sh) = (stream.clone(), shared.clone());
+        let writer = std::thread::spawn(move || write(&req_rx, &sh, &wake_w, &s));
         let s = stream.clone();
-        let thread = std::thread::spawn(move || run(&cfg, &shared, &wake, &rx, &s));
+        let thread = std::thread::spawn(move || run(&cfg, &shared, &wake_r, &rx, &s));
         Client {
             ctl: Some(tx),
+            requests: Some(req_tx),
             stream,
             thread: Some(thread),
+            writer: Some(writer),
+        }
+    }
+
+    /// Queues a request for the writer thread; never blocks. Its answer
+    /// arrives in [`State::replies`].
+    pub fn send(&self, r: Request) {
+        if let Some(tx) = &self.requests {
+            let _ = tx.send(r);
         }
     }
 
@@ -366,10 +391,14 @@ impl Client {
 impl Drop for Client {
     fn drop(&mut self) {
         self.ctl = None;
+        self.requests = None;
         if let Some(s) = self.stream.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = s.shutdown(std::net::Shutdown::Both);
         }
-        if let Some(t) = self.thread.take() {
+        for t in [self.thread.take(), self.writer.take()]
+            .into_iter()
+            .flatten()
+        {
             let _ = t.join();
         }
     }
@@ -403,7 +432,11 @@ fn run(
                 shared.update(wake, |s| {
                     s.connected(hello.interval_ms, hello.warnings, snapshot)
                 });
-                read(c, shared, wake)
+                let f = read(c, shared, wake);
+                // Requests from now on fail at once instead of on a dead
+                // socket.
+                *current.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                f
             }
             Err(f) => f,
         };
@@ -445,6 +478,61 @@ fn run(
             backoff = (backoff * 2).min(cfg.backoff_max);
         }
     }
+}
+
+/// The writer thread: sends each request as one line on the current
+/// connection. The UI thread never waits on the socket. A request that
+/// cannot be sent gets a reply that says why; it is not kept for later.
+fn write(
+    rx: &Receiver<Request>,
+    shared: &Shared,
+    wake: &(dyn Fn() + Send),
+    current: &Mutex<Option<UnixStream>>,
+) {
+    for req in rx {
+        let err = serde_json::to_vec(&ToDaemon::Request(req.clone()))
+            .map_err(|e| format!("not sent: {e}"))
+            .and_then(|mut line| {
+                line.push(b'\n');
+                send_line(current, &line, WRITE_TIMEOUT)
+            })
+            .err();
+        if let Some(msg) = err {
+            shared.update(wake, |s| {
+                s.replies.push(Reply {
+                    req,
+                    msg: msg.into(),
+                })
+            });
+        }
+    }
+}
+
+/// Writes one line on the current connection. A failed write may have
+/// sent part of the line, and the daemon would read the next request
+/// glued to it: the connection is shut down, so the reader reconnects.
+fn send_line(
+    current: &Mutex<Option<UnixStream>>,
+    line: &[u8],
+    timeout: Duration,
+) -> Result<(), String> {
+    let mut guard = current.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut s) = guard.as_ref().and_then(|s| s.try_clone().ok()) else {
+        return Err("not sent: not connected to sockowld".into());
+    };
+    drop(guard);
+    let res = s
+        .set_write_timeout(Some(timeout))
+        .and_then(|()| s.write_all(line));
+    if let Err(e) = res {
+        guard = current.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(old) = guard.take() {
+            let _ = old.shutdown(std::net::Shutdown::Both);
+        }
+        let _ = s.shutdown(std::net::Shutdown::Both);
+        return Err(format!("not sent: {e}; reconnecting"));
+    }
+    Ok(())
 }
 
 /// Reads until the connection ends; returns why.

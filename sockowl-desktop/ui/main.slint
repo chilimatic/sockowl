@@ -2,7 +2,74 @@
 // text, no links. Every daemon string arrives already through
 // `RawStr::display()`.
 
-import { AboutSlint, Button, Palette, VerticalBox, HorizontalBox } from "std-widgets.slint";
+import { AboutSlint, Button, CheckBox, LineEdit, ListView, Palette, VerticalBox, HorizontalBox } from "std-widgets.slint";
+
+// One row of the Connections table; every text through `display()`.
+export struct ConnRow {
+    process: string,
+    pid: string,
+    proto: string,
+    local: string,
+    remote: string,
+    iface: string,
+    state: string,
+    up: string,
+    down: string,
+    total: string,
+    blocked: bool,
+}
+
+// A button for requests: a pointer click only. It has no focus, so no
+// key presses it (std `Button` reacts to Space and Enter).
+component PointerButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    min-width: label.preferred-width + 20px;
+    min-height: 28px;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: Palette.border;
+    background: touch.pressed ? Palette.alternate-background : Palette.control-background;
+    opacity: root.enabled ? 1.0 : 0.5;
+
+    label := Text {
+        text: root.text;
+        color: Palette.control-foreground;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// A table cell: plain text, elided by width.
+component Cell inherits Text {
+    overflow: elide;
+    vertical-alignment: center;
+}
+
+// A column title; a click sorts by it when it has a sort order.
+component Head inherits Text {
+    in property <int> order: -1;
+    in property <int> current;
+    callback sort(int);
+
+    font-weight: root.order >= 0 && root.order == root.current ? 700 : 400;
+    overflow: elide;
+    TouchArea {
+        enabled: root.order >= 0;
+        clicked => {
+            root.sort(root.order);
+        }
+    }
+}
 
 export component MainWindow inherits Window {
     title: "sockowl";
@@ -21,7 +88,27 @@ export component MainWindow inherits Window {
     // Problems the daemon found at start, from its hello.
     in property <string> warnings;
 
+    // The Connections table.
+    in property <[ConnRow]> conns;
+    // Index of the selected row, -1 for none.
+    in property <int> selected: -1;
+    // The selected row in full (`display()` form), for what cells elide.
+    in property <string> detail;
+    // The daemon's answer to the newest request.
+    in property <string> reply;
+    // Rows over the list limit, not shown.
+    in property <string> cut;
+    in-out property <string> filter;
+    // 0 rate, 1 total, 2 process.
+    in-out property <int> sort: 0;
+    in-out property <bool> show-hosts: true;
+    in-out property <bool> show-virtual: false;
+
     callback retry();
+    callback select(int);
+    callback options-changed();
+    callback block-addr();
+    callback block-port();
 
     about := PopupWindow {
         x: (root.width - self.width) / 2;
@@ -91,9 +178,236 @@ export component MainWindow inherits Window {
             }
         }
 
-        // The tables come in later steps (U1b and on).
-        Rectangle {
+        HorizontalBox {
+            padding: 0;
+            LineEdit {
+                placeholder-text: "Filter (any column)";
+                text: root.filter;
+                horizontal-stretch: 1;
+                edited(t) => {
+                    root.filter = t;
+                    root.options-changed();
+                }
+            }
+
+            CheckBox {
+                text: "Names";
+                checked <=> root.show-hosts;
+                toggled => {
+                    root.options-changed();
+                }
+            }
+
+            CheckBox {
+                text: "Virtual interfaces";
+                checked <=> root.show-virtual;
+                toggled => {
+                    root.options-changed();
+                }
+            }
+        }
+
+        VerticalLayout {
             vertical-stretch: 1;
+            opacity: root.connected ? 1.0 : 0.5;
+            HorizontalLayout {
+                spacing: 6px;
+                padding-left: 4px;
+                padding-right: 16px;
+                height: 24px;
+                Head {
+                    text: "Process";
+                    order: 2;
+                    current: root.sort;
+                    sort(o) => {
+                        root.sort = o;
+                        root.options-changed();
+                    }
+                    horizontal-stretch: 2;
+                    min-width: 80px;
+                }
+
+                Head {
+                    text: "PID";
+                    width: 56px;
+                }
+
+                Head {
+                    text: "Proto";
+                    width: 44px;
+                }
+
+                Head {
+                    text: "Local";
+                    horizontal-stretch: 2;
+                    min-width: 80px;
+                }
+
+                Head {
+                    text: "Remote";
+                    horizontal-stretch: 3;
+                    min-width: 80px;
+                }
+
+                Head {
+                    text: "Iface";
+                    width: 80px;
+                }
+
+                Head {
+                    text: "State";
+                    width: 90px;
+                }
+
+                Head {
+                    text: "↑";
+                    order: 0;
+                    current: root.sort;
+                    sort(o) => {
+                        root.sort = o;
+                        root.options-changed();
+                    }
+                    width: 72px;
+                    horizontal-alignment: right;
+                }
+
+                Head {
+                    text: "↓";
+                    order: 0;
+                    current: root.sort;
+                    sort(o) => {
+                        root.sort = o;
+                        root.options-changed();
+                    }
+                    width: 72px;
+                    horizontal-alignment: right;
+                }
+
+                Head {
+                    text: "Total";
+                    order: 1;
+                    current: root.sort;
+                    sort(o) => {
+                        root.sort = o;
+                        root.options-changed();
+                    }
+                    width: 64px;
+                    horizontal-alignment: right;
+                }
+            }
+
+            ListView {
+                vertical-stretch: 1;
+                for row[i] in root.conns: Rectangle {
+                    height: 22px;
+                    background: i == root.selected ? Palette.selection-background : transparent;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        padding-left: 4px;
+                        Cell {
+                            text: row.process;
+                            horizontal-stretch: 2;
+                            min-width: 80px;
+                        }
+
+                        Cell {
+                            text: row.pid;
+                            width: 56px;
+                        }
+
+                        Cell {
+                            text: row.proto;
+                            width: 44px;
+                        }
+
+                        Cell {
+                            text: row.local;
+                            horizontal-stretch: 2;
+                            min-width: 80px;
+                        }
+
+                        Cell {
+                            text: row.remote;
+                            horizontal-stretch: 3;
+                            min-width: 80px;
+                            // Denied by the kernel.
+                            color: row.blocked ? #d03030 : Palette.foreground;
+                        }
+
+                        Cell {
+                            text: row.iface;
+                            width: 80px;
+                        }
+
+                        Cell {
+                            text: row.state;
+                            width: 90px;
+                        }
+
+                        Cell {
+                            text: row.up;
+                            width: 72px;
+                            horizontal-alignment: right;
+                        }
+
+                        Cell {
+                            text: row.down;
+                            width: 72px;
+                            horizontal-alignment: right;
+                        }
+
+                        Cell {
+                            text: row.total;
+                            width: 64px;
+                            horizontal-alignment: right;
+                        }
+                    }
+
+                    TouchArea {
+                        clicked => {
+                            root.select(i);
+                        }
+                    }
+                }
+            }
+
+            if root.cut != "": Text {
+                text: root.cut;
+            }
+        }
+
+        HorizontalBox {
+            padding: 0;
+            // Pointer clicks only; no key sends a request.
+            PointerButton {
+                text: "Block or unblock address";
+                enabled: root.selected >= 0 && root.connected;
+                clicked => {
+                    root.block-addr();
+                }
+            }
+
+            PointerButton {
+                text: "Block or unblock port";
+                enabled: root.selected >= 0 && root.connected;
+                clicked => {
+                    root.block-port();
+                }
+            }
+
+            Text {
+                text: root.reply;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+        }
+
+        // What the cells elide, in full.
+        Text {
+            text: root.detail;
+            wrap: word-wrap;
+            min-height: 60px;
         }
 
         if root.warnings != "": Text {
