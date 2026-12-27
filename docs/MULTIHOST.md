@@ -2178,8 +2178,8 @@ can be attacked with text alone:
   clipboard (OSC 52), fake lines or, in some terminals, run commands.
   The hub stores raw bytes, so the evidence is kept. Every remote string
   must go through `text::display` when it is shown. Today
-  `sockowl-notify` does; the terminal UI still uses `text::sanitize`
-  and switches to `display` in its own change, before phase 2 shows
+  `sockowl-notify` and the status line of the terminal UI do; the rest
+  of the terminal UI still uses `text::sanitize` and switches to `display` in its own change, before phase 2 shows
   remote strings. `display` first calls
   `text::sanitize`, which replaces control characters, bidi and zero-width
   characters with `?`. Then `display` replaces U+2028 and U+2029 with `?`,

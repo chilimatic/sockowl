@@ -30,9 +30,11 @@ pub const MAX_LOCAL_LINE: usize = 64 * 1024;
 /// This is a fixed memory guard, not a value derived from the worst case:
 /// a worst-case snapshot has no useful bound (several lists of up to
 /// [`MAX_LIST`] rows, with strings of up to [`MAX_LOCAL_LINE`] bytes). The
-/// daemon does not bound its snapshot. A client that reads a longer line
-/// stops with an error and does not reconnect by itself, because the
-/// daemon would send the same snapshot again.
+/// daemon does not bound its snapshot. A client that enforces it stops
+/// with an error on a longer line and does not reconnect by itself,
+/// because the daemon would send the same snapshot again. Not enforced
+/// yet: `sockowl-desktop` enforces it from step U1a; the terminal UI
+/// (`sockowl/src/remote.rs`) still reads without a limit.
 pub const MAX_REPLY_LINE: usize = 64 * 1024 * 1024;
 
 /// Longest string in any message, in bytes.

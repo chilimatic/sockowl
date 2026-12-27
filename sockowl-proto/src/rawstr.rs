@@ -205,8 +205,10 @@ pub fn display(s: &str) -> String {
 /// that "zalgo" text usually takes from other scripts: Cyrillic
 /// U+0483-0489 (with the enclosing marks U+0488-0489), Hebrew
 /// U+0591-05C7, Arabic U+0610-061A, U+064B-065F, U+0670, U+06D6-06ED,
-/// Thai U+0E31, U+0E34-0E3A, U+0E47-0E4E, variation selectors
-/// U+FE00-FE0F and the kana voicing marks U+3099-309A. This is an
+/// Thai U+0E31, U+0E34-0E3A, U+0E47-0E4E, Devanagari U+0900-0903,
+/// U+093A-094F, U+0951-0957, U+0962-0963, Lao U+0EB1, U+0EB4-0EBC,
+/// U+0EC8-0ECE, Tibetan U+0F71-0F84, variation selectors U+FE00-FE0F
+/// and U+E0100-E01EF and the kana voicing marks U+3099-309A. This is an
 /// approximation of the general categories Mn and Me: marks of other
 /// scripts are not found, and some code points in these ranges are not
 /// marks (Hebrew punctuation U+05BE, U+05C0, U+05C3, U+05C6, Arabic
@@ -231,6 +233,15 @@ pub fn is_combining(c: char) -> bool {
             | '\u{0E47}'..='\u{0E4E}'
             | '\u{FE00}'..='\u{FE0F}'
             | '\u{3099}'..='\u{309A}'
+            | '\u{0900}'..='\u{0903}'
+            | '\u{093A}'..='\u{094F}'
+            | '\u{0951}'..='\u{0957}'
+            | '\u{0962}'..='\u{0963}'
+            | '\u{0EB1}'
+            | '\u{0EB4}'..='\u{0EBC}'
+            | '\u{0EC8}'..='\u{0ECE}'
+            | '\u{0F71}'..='\u{0F84}'
+            | '\u{E0100}'..='\u{E01EF}'
     )
 }
 
@@ -338,7 +349,15 @@ mod tests {
 
     #[test]
     fn display_cuts_zalgo_marks_of_other_scripts() {
-        for mark in ['\u{0489}', '\u{0591}', '\u{064B}', '\u{0E48}'] {
+        for mark in [
+            '\u{0489}',
+            '\u{0591}',
+            '\u{064B}',
+            '\u{0E48}',
+            '\u{0F7A}',
+            '\u{094D}',
+            '\u{E0100}',
+        ] {
             let zalgo = format!("a{}b", mark.to_string().repeat(500));
             let want = format!("a{}b", mark.to_string().repeat(MAX_COMBINING));
             assert_eq!(display(&zalgo), want, "U+{:04X}", mark as u32);
