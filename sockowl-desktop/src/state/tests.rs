@@ -60,10 +60,14 @@ fn line(m: &ToClient) -> Vec<u8> {
 }
 
 fn hello(version: u32) -> Vec<u8> {
+    hello_warning(version, "w")
+}
+
+fn hello_warning(version: u32, warning: &str) -> Vec<u8> {
     line(&ToClient::Hello(DaemonHello {
         version,
         interval_ms: 500,
-        warnings: vec!["w".into()],
+        warnings: vec![warning.into()],
     }))
 }
 
@@ -554,7 +558,11 @@ fn reconnects_after_the_daemon_closes_and_rebuilds_state() {
                 vec![hello(VERSION), snap(empty()), log(1), status("before")],
                 End::Close,
             ),
-            (true, vec![hello(VERSION), snap(second), log(2)], End::Hold),
+            (
+                true,
+                vec![hello_warning(VERSION, "new"), snap(second), log(2)],
+                End::Hold,
+            ),
         ],
     );
     let (_c, shared, _) = start(fast(&f.path));
@@ -571,8 +579,9 @@ fn reconnects_after_the_daemon_closes_and_rebuilds_state() {
     assert_eq!(s.phase, Phase::Connected);
     // The log was cleared before the backlog came again: no duplicates.
     assert_eq!(s.log.items[0].port, 2);
-    // The status line keeps its last message.
-    assert_eq!(s.notes.items.back().unwrap().text(), "before");
+    // Messages of the old connection are gone; the new warning is there.
+    assert!(s.notes.items.is_empty());
+    assert_eq!(s.warnings, vec![RawStr::from("new")]);
     assert_eq!(f.accepts.load(Ordering::SeqCst), 2);
 }
 
@@ -638,4 +647,32 @@ fn bad_json_is_fatal() {
         &shared,
         |s| matches!(&s.phase, Phase::Fatal(w) if w.starts_with("bad line from sockowld"))
     ));
+}
+
+#[test]
+fn stale_retry_clicks_do_not_reconnect() {
+    let refuse = || {
+        (
+            false,
+            vec![line(&ToClient::Error("not allowed".into()))],
+            End::Close,
+        )
+    };
+    let f = fake("staleretry", vec![refuse(), refuse(), refuse(), refuse()]);
+    let (c, shared, _) = start(fast(&f.path));
+    assert!(wait_for(&shared, |s| matches!(s.phase, Phase::Fatal(_))));
+    // Three quick clicks: the first tries again, the other two are stale
+    // when the second error comes.
+    c.retry();
+    c.retry();
+    c.retry();
+    assert!(wait_for(&shared, |_| f.accepts.load(Ordering::SeqCst) == 2));
+    assert!(wait_for(&shared, |s| matches!(s.phase, Phase::Fatal(_))));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        f.accepts.load(Ordering::SeqCst),
+        2,
+        "exactly one try per click on a shown button"
+    );
+    assert!(matches!(phase(&shared), Phase::Fatal(_)));
 }

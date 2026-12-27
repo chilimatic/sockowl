@@ -18,6 +18,8 @@ export component MainWindow inherits Window {
     in property <bool> fatal;
     // The newest status, alert or listener message.
     in property <string> status;
+    // Problems the daemon found at start, from its hello.
+    in property <string> warnings;
 
     callback retry();
 
@@ -94,6 +96,11 @@ export component MainWindow inherits Window {
             vertical-stretch: 1;
         }
 
+        if root.warnings != "": Text {
+            text: "Warning: " + root.warnings;
+            overflow: elide;
+            opacity: root.connected ? 1.0 : 0.5;
+        }
         Text {
             text: root.status;
             overflow: elide;

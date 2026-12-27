@@ -177,11 +177,13 @@ impl Default for State {
 
 impl State {
     /// A new connection: the daemon sends its backlog of log, DNS and
-    /// usage again, and a running capture ended.
+    /// usage again, and a running capture ended. The messages of the old
+    /// connection are stale; the hello's warnings are the current ones.
     fn connected(&mut self, interval_ms: u64, warnings: Vec<RawStr>, snapshot: Box<Snapshot>) {
         self.phase = Phase::Connected;
         self.interval_ms = interval_ms;
         self.warnings = warnings;
+        self.notes.clear();
         self.usage_today = None;
         self.usage.clear();
         self.packets.clear();
@@ -417,12 +419,24 @@ fn run(
             )),
         };
         let fatal = matches!(phase, Phase::Fatal(_));
+        if fatal {
+            // Retry clicks from before this error are stale: only a click
+            // on the button of this error tries again.
+            loop {
+                match rx.try_recv() {
+                    Ok(Ctl::Retry) => {}
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => return,
+                }
+            }
+        }
         shared.update(wake, |s| s.phase = phase);
         if fatal {
-            // Only the user tries again.
             if rx.recv().is_err() {
                 return;
             }
+            // Hides the Retry button while the new try runs.
+            shared.update(wake, |s| s.phase = Phase::Connecting);
             backoff = cfg.backoff_start;
         } else {
             if !wait(rx, backoff) {

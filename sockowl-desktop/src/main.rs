@@ -144,18 +144,13 @@ fn refresh(ui: &MainWindow, shared: &Arc<Shared>) {
     ui.set_connection(rawstr::display(&text).into());
     ui.set_connected(connected);
     ui.set_fatal(fatal);
-    let mut status = match s.notes.items.back() {
-        Some(n) => n.text(),
-        None => s
-            .warnings
-            .iter()
-            .map(|w| w.display())
-            .collect::<Vec<_>>()
-            .join("; "),
-    };
+    let mut status = s.notes.items.back().map(|n| n.text()).unwrap_or_default();
     if s.notes.dropped > 0 {
         status = format!("{status} ({} older messages dropped)", s.notes.dropped);
     }
+    // The hello's warnings always show, on their own line.
+    let warnings: Vec<String> = s.warnings.iter().map(|w| w.display()).collect();
+    ui.set_warnings(warnings.join("; ").into());
     ui.set_status(status.into());
 }
 
@@ -178,6 +173,11 @@ mod tests {
         assert_eq!(ui.get_connection(), "sockowld: not allowed?");
         assert!(ui.get_fatal() && !ui.get_connected());
         assert_eq!(ui.get_status(), "ALERT: rate");
+        // Warnings show next to a message, not only without one.
+        shared.take().warnings = vec!["exe rules match the started path only".into()];
+        refresh(&ui, &shared);
+        assert_eq!(ui.get_status(), "ALERT: rate");
+        assert_eq!(ui.get_warnings(), "exe rules match the started path only");
         shared.take().phase = Phase::Connected;
         refresh(&ui, &shared);
         assert!(ui.get_connected() && !ui.get_fatal());
