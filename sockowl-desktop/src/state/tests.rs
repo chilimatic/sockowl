@@ -1009,7 +1009,7 @@ fn a_block_from_a_log_line_round_trips_with_the_terminal_ui_fields() {
     // zero-width space becomes "?"), its comment.
     assert_eq!(
         got,
-        RequestV3::BlockHost {
+        Request::BlockHost {
             pattern: RawStr::from(host.as_str()).shown().as_str().into(),
             comment: "from the connection log".into(),
         }
