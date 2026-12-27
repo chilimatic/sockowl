@@ -90,10 +90,36 @@ ratatui) that both UIs use. That move is its own pull request.
 | U3 | Ask mode: open questions in the window with scope and answer; `sockowl-notify` stays the notification path | M |
 | U4 | Log and usage views; the graph | M |
 | U5 | Packaging: desktop file, icon, install next to `sockowl-notify` and released with `sockowld` (same version); screenshots from `sockowl-demo` | S |
+| U6 | Optional tray icon (see "Tray icon") | S |
 
 Each step is one `feature/<slug>` branch and one pull request, with the
 same review flow as the multi-host steps. Screenshots come only from
 `sockowl-demo`, never from a real machine.
+
+## Tray icon
+
+Optional, step U6. The desktop UI must work the same without it.
+
+- Linux desktops show tray icons through StatusNotifierItem (SNI) over
+  D-Bus. Use the `ksni` crate: pure Rust, no GTK or Qt, so it fits the
+  Slint build. Not `tray-icon`: on Linux it needs libappindicator and a
+  GTK event loop next to Slint's.
+- `ksni` runs on its own thread. A menu click goes to the window with
+  `slint::invoke_from_event_loop`; the socket reader updates the icon
+  through the tray handle.
+- With the tray on, closing the window hides it (`window.hide()`) and
+  the program keeps running; the event loop runs with
+  `slint::run_event_loop_until_quit()`. Quit is in the tray menu.
+  Without the tray, closing the window ends the program.
+- Icon states: normal; a question is open (with the count); daemon not
+  running.
+- Menu: "Open sockowl"; "N open questions" (opens the window at the
+  first question); "Quit".
+- The tray never shows notifications; that stays in `sockowl-notify`.
+- KDE, XFCE, Cinnamon and most other desktops show SNI icons. Plain
+  GNOME needs the "AppIndicator and KStatusNotifierItem Support"
+  extension (Ubuntu ships it). If no tray host is on the bus, the
+  desktop UI runs as a normal window.
 
 ## Multi-host
 
@@ -111,7 +137,3 @@ planned for the desktop UI too.
   or on the start screen, if the design has a good place for it. Confirm
   the exact license terms before the first release that ships
   `sockowl-desktop`.
-- Tray icon: optional, not in U1-U5. Slint has none built in. If it is
-  added, use the `ksni` crate (StatusNotifierItem over D-Bus, pure Rust,
-  no GTK). Plain GNOME shows it only with the AppIndicator extension, so
-  the desktop UI must work without a tray.
