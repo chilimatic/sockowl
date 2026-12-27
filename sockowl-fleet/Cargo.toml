@@ -17,5 +17,9 @@ serde = { version = "1.0.229", features = ["derive"] }
 sockowl-proto = { path = "../sockowl-proto" }
 zeroize = "1.9.2"
 
+[features]
+# clock::now() adds the offset from SOCKOWL_TEST_CLOCK_OFFSET_MS. Tests only.
+test-clock = []
+
 [lib]
 path = "src/lib.rs"

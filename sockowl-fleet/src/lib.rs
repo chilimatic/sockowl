@@ -5,10 +5,13 @@
 //!   the signature of an event envelope.
 //! - [`keyfile`]: secret key files, plain (with a mode check) or
 //!   encrypted with a passphrase (Argon2id).
+//! - [`clock`]: the wall clock, with a test offset under the feature
+//!   `test-clock`.
 //! - [`show_path`]: how a path is shown in every signing prompt.
 
 #![forbid(unsafe_code)]
 
+pub mod clock;
 pub mod keyfile;
 pub mod sign;
 
