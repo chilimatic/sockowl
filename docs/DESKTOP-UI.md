@@ -1,0 +1,565 @@
+# Desktop UI (design note)
+
+Status: proposal, not started. Toolkit decided: [Slint](https://slint.dev).
+Reviewed in `docs/REVIEW-DESKTOP-UI.md`; this version resolves its
+findings.
+
+## Goal
+
+An optional desktop window for sockowl. The user chooses the terminal UI
+or the desktop UI. Nothing needs the desktop UI, and the terminal UI
+stays complete.
+
+The goal is full parity with the terminal UI, in stages: every tab and
+every request gets a step (see "Parity"). The core comes first
+(connections, rules, ask mode, log, usage, graph), the rest after.
+
+Why a desktop UI: it scales cleanly on HiDPI screens (Slint follows the
+screen's scale factor), and tables and the graph use the full pixel
+resolution instead of character cells.
+
+## Trust boundary
+
+The desktop UI adds no protection. It is a client like the terminal UI:
+
+- `sockowld` lets root and members of group `sockowl` connect
+  (`allowed()` in `sockowl/src/daemon.rs`). Any process of such a user
+  can send any request itself, `AddRules` with `Allow` included. Every
+  member sees every user's flows and questions.
+- The daemon records the user of each client from SO_PEERCRED, so the
+  `origin` of a rule (`local:<user>`, `ask:<user>`) works as it does for
+  the terminal UI.
+
+`sockowl-desktop` refuses to start with euid 0. It has no setuid bit,
+no file capabilities, no polkit action. It never loads eBPF programs,
+never reads or writes the rules file, and has no `--rules` option. Its
+only option that names a resource is `--socket PATH` (default
+`/run/sockowl/sockowl.sock`).
+
+Rule: nothing that cannot open the socket may cause a request. Other
+processes can reach a GUI without the socket:
+
+- X11 clients can read the window and inject input (XTEST). On X11 the
+  ask answers are not safe; the README and the About dialog say so and
+  recommend Wayland.
+- AT-SPI (accessibility, AccessKit in Slint) can press buttons, on
+  Wayland too. Answers and rule changes need a real pointer press and
+  release, if Slint can tell it from an accessibility action. Check in
+  U3. If Slint cannot, this note says so and the risk stays open.
+- No URL scheme, no MIME type, no `%u` or `%f` in the `.desktop` file.
+  No command-line option sends a request.
+- Single-instance IPC (U6) may only raise the window.
+- The tray menu (U6) never gets an item that changes state.
+
+## Notifications
+
+Notifications stay outside both UIs, in `sockowl-notify`, as today:
+
+- Ask-mode questions show as desktop notifications whether the terminal
+  UI, the desktop UI or no UI is open.
+- The desktop UI also shows open questions inside its window (U3), like
+  the terminal UI does.
+- A question answered in one place goes away everywhere: the daemon
+  sends the new state to every client, and `sockowl-notify` replaces the
+  notification of a question that was answered or timed out
+  (`close()` in `sockowl/src/notify.rs`).
+- The desktop UI never sends its own desktop notifications.
+
+## How it fits
+
+`sockowld` serves every UI over a Unix socket (`/run/sockowl/sockowl.sock`,
+`root:sockowl` 0660), one JSON object per line. The terminal UI and
+`sockowl-notify` are clients of that socket. The desktop UI is one more
+client (not a light one: it needs the flows):
+
+```
+sockowld (root) ──unix socket── sockowl        (terminal UI)
+                             ├─ sockowl-notify (notifications)
+                             └─ sockowl-desktop (new, Slint)
+```
+
+- No change to the daemon, the eBPF programs or the rules.
+- The desktop depends on `sockowl-proto` only, never on `sockowl` (which
+  pulls in `aya` and `ratatui`). It uses only the current-version
+  aliases of U0 (`local::current::ToClient` and so on), never a `V<n>`
+  name. It never keeps its own copy of the version number.
+- One release: `sockowl-desktop` is built from the same workspace and
+  released with `sockowld`, with the same version.
+
+Connect and handshake. `sockowl/src/remote.rs` (`Remote::connect_as`) is
+the reference; the desktop handles the same cases:
+
+| Case | What the user sees |
+|------|--------------------|
+| `connect` fails: permission denied | "add your user to group sockowl, then log in again" |
+| `connect` fails: connection refused | "sockowld does not run (socket left from an earlier run)" and how to start it |
+| `connect` fails: socket missing | "sockowld does not run" and how to start it |
+| First line is `Error` | The text as it is (shown through `RawStr::shown`). The daemon sends `Error` before any hello for "not allowed: root or group sockowl only" and "too many clients" (`MAX_CLIENTS` = 16), and after the client's hello for "protocol N not supported, sockowld speaks M" |
+| First line is `Hello` with another version | Same as a version error |
+| No hello or no snapshot within 5 s | "sockowld does not answer" |
+
+Version error wording. On the first connect of this process, a version
+error means the packages differ: "install matching versions of sockowl
+and sockowl-desktop". After a reconnect, it means the daemon was
+upgraded and this process is old: "restart sockowl-desktop".
+
+`client_socket()` (the fallback to the socket path of 0.2.1) stays in
+`sockowl`. The desktop does not use it: it is never released with
+0.2.1.
+
+Reconnect lifecycle. The daemon drops a client that falls behind
+(`CLIENT_QUEUE`, `CLIENT_BYTES`, `WRITE_TIMEOUT` in `daemon.rs`) and
+restarts on a package upgrade (`systemctl try-restart` in the
+`postinst` of `packaging/deb/build.sh` and in `sockowl.install`). So:
+
+- The reader detects the end of the stream or a read error.
+- The window shows "reconnecting" and keeps the last data greyed out.
+- It reconnects with backoff (1 s, doubling, at most 30 s).
+- It rebuilds all state from the new Hello and Snapshot. The log, DNS
+  and usage rings are cleared first: the daemon sends its backlog again
+  on join (`catch_up()` in `sockowl/src/monitor/logging.rs`). A running
+  capture view ends; packets are not sent again.
+
+## Crate
+
+- New crate `sockowl-desktop/`, binary `sockowl-desktop`.
+- In `[workspace] members`, never in `default-members`, so `cargo test`
+  and the release build of the other binaries never need Slint. This
+  exception to the rule in `docs/MULTIHOST-IMPLEMENTATION.md` ("How to
+  work") is recorded there.
+- `.slint` files in `sockowl-desktop/ui/`, compiled by `slint-build` in
+  `build.rs`.
+- Slint features are decided in U1a: `default-features = false`, the
+  winit backend, the software renderer. The default features include
+  the Qt backend, so they are not used. femtovg only if libEGL/libGL go
+  into the package dependencies. Exact feature names, the testing
+  backend and the MSRV against `rust-version = "1.90"`: check in U1a
+  against the pinned version.
+- CI: a new job `desktop` in `.github/workflows/ci.yml`. It installs the
+  apt build libraries (the list is fixed in U1a), then runs
+  `cargo clippy -p sockowl-desktop --all-targets`,
+  `cargo test -p sockowl-desktop` and
+  `cargo deny check advisories bans sources` (new `deny.toml`). The
+  owner makes the job a required check, so every pull request, the
+  multi-host steps included, compiles the desktop.
+- Cost: the Slint tree is large. U1a states the added crate count and
+  the measured CI time, and uses `Swatinem/rust-cache` like the other
+  jobs. Each later step states the crates it adds.
+
+## Reader and state
+
+All socket and state code lives in a module without `slint` (for
+example `sockowl-desktop/src/state/`). The Slint part only reads it.
+This keeps the logic testable without a display.
+
+- One background thread reads the socket and decodes lines. Requests go
+  over a channel to a writer thread. The UI thread never blocks on the
+  socket.
+- Lines are capped at `MAX_REPLY_LINE` (U0), a fixed 64 MiB. It is a
+  memory guard with a set value, not a worst case: the daemon does not
+  bound its snapshot, and a true worst case (several lists of up to
+  `limits::MAX_LIST` rows, strings up to `MAX_LOCAL_LINE`) would be
+  gigabytes, which guards nothing. A longer line is a fatal error, not a reason to reconnect: the daemon
+  would send the same snapshot again and the client would loop. The
+  window shows the error with the line size and a "Retry" button; there
+  is no automatic reconnect after it.
+- The daemon does not bound its snapshot lists, so a busy host can send
+  more than `limits::MAX_LIST` (65,536) rows. A longer list is neither
+  refused nor fatal: the reader keeps the first `MAX_LIST` rows, counts
+  the rest, and the table shows "N more rows not shown". The connection
+  stays up.
+- The reader does not queue one closure per message: the queue of
+  `slint::invoke_from_event_loop` has no limit, and a slow UI thread
+  would let it grow without end. The reader writes into a shared state,
+  with one rule per message of `ToClient`:
+
+  | Message | Rule |
+  |---------|------|
+  | `Hello` | Read once by the reader before anything else; checks the version |
+  | `Error` | Never dropped; the connection ends after it |
+  | `Snapshot` | The newest replaces the old one. Open questions come from here (`questions`); there is no separate question message |
+  | `Reply` | Never dropped. It answers one of this client's own requests, so there are at most as many as the user sent |
+  | `Usage` | Merged by day: each day in it replaces the same day, as the terminal UI does |
+  | `Packets`, `Log`, `Dns` | Bounded rings (5,000 for `Log` and `Dns`, as `connlog::MAX_ENTRIES` and `dnslog::MAX_ENTRIES`); the oldest are dropped and counted, and the window shows the count |
+  | `Status`, `Alert`, `Listener` | A bounded list; the oldest are dropped and counted |
+
+  The reader posts one wake-up to the event loop only when none is
+  pending. The UI thread takes everything new in one go.
+- Snapshot to Slint model: the UI thread does not replace a model per
+  snapshot (that loses selection and scroll). Rows are keyed by
+  identity: `FlowKey` for flows, rule `id` for rules, `AskId` for
+  questions, MAC for devices, host id for host blocks. The UI thread
+  diffs old and new rows and updates, inserts or removes single rows
+  (check the `VecModel` API in U1b). No diff runs while the window is
+  hidden; the newest snapshot waits.
+
+## Text
+
+Every string from the daemon is a `RawStr` (`Error` too). Rules:
+
+- Text is shown only through `RawStr::display()` (new in U0): the
+  `shown()` form plus the display rules (U+2028/U+2029 replaced, long
+  runs of combining characters cut, a length cut). `display()` is for
+  the screen only.
+- One rule for requests: text fields (`exe`, host patterns) carry the
+  `shown()` form, never the `display()` form; ids and hashes (rule `id`,
+  `local::rule_hash`, `AskId`) are sent as received. In the wire
+  `Request` most text fields are `RawStr` (`BlockHost.pattern`,
+  `comment`, `Answer.exe`, `SetLimit.exe`, `LoadProfile`, the `AddRules`
+  comments), so raw bytes could be sent. The desktop never copies a
+  received `RawStr` into a request: it builds each request `RawStr` from
+  the `shown()` string, as the terminal UI does. The daemon accepts an `Answer` whose `exe` equals either
+  the raw path or its `shown()` form (`monitor/asks.rs`), so the
+  `shown()` form always matches. A cut or changed value would make a
+  rule that matches nothing.
+- Plain `Text` elements only: no styled or rich text, no links. Check in
+  U1b which Slint elements parse markup, and use none of them.
+- Long text is elided by width, with the full sanitized text in a
+  tooltip or a detail pane (check what the pinned Slint version has).
+- A host name with non-ASCII characters also shows its punycode form
+  next to it. A name that is already ASCII (`xn--...`) is shown as it
+  is. The crate for this is checked with `cargo deny` in U1b.
+
+## Ask mode rules
+
+A program can time its question to land under the pointer or the
+focus. So in U3:
+
+- A new question never raises the window, never takes focus and never
+  moves rows under the pointer. New rows go at the end.
+- Allow is disabled for about 1 s after a question appears or its
+  layout changes.
+- Enter and the default button are never Allow.
+- The full exe path is the main label; `comm` is secondary.
+- The scope is in the button text ("Allow this destination always", not
+  "Allow").
+- An answer that loses a race (answered in the terminal UI or in a
+  notification, or timed out) gets a `Reply` with "question already
+  answered or timed out" (`monitor/asks.rs`). The window shows "already
+  answered".
+
+## Tray icon
+
+Optional, step U6. The desktop UI must work the same without it.
+
+- Linux desktops show tray icons through StatusNotifierItem (SNI) over
+  D-Bus. Use the `ksni` crate: pure Rust, no GTK or Qt, so it fits the
+  Slint build. Not `tray-icon`: on Linux it needs libappindicator and a
+  GTK event loop next to Slint's.
+- Threading: `ksni` ran on its own thread; newer versions may be async.
+  Pin and check in U6. A menu click goes to the window with
+  `slint::invoke_from_event_loop`; the reader updates the icon through
+  the tray handle.
+- With the tray on, closing the window hides it (`window.hide()`) and
+  the program keeps running; the event loop runs with
+  `slint::run_event_loop_until_quit()`. Quit is in the tray menu.
+  Without the tray, closing the window ends the program.
+- Icon states: normal; a question is open (with the count); daemon not
+  running.
+- Menu: "Open sockowl"; "N open questions" (opens the window at the
+  first question); "Quit". The menu never gets an item that changes
+  state (no allow, no block).
+- The tooltip and the menu show counts only, no program names or
+  addresses: other processes of the session can read the session bus.
+- Residual risk, stated in the README: a process on the session bus can
+  show a fake icon. It can only open a window without socket access.
+- The tray host can go away while the window is hidden (plasmashell
+  restarts, the GNOME extension is turned off). `ksni` reports this
+  (`watcher_offline` in the versions we know; check it in U6); then the
+  window is shown again, so the user is never left with a running
+  program that has no window and no icon. When the tray host comes
+  back, the icon comes back too.
+- The tray never shows notifications; that stays in `sockowl-notify`.
+- KDE, XFCE and Cinnamon show SNI icons. Plain GNOME needs the
+  "AppIndicator and KStatusNotifierItem Support" extension (Ubuntu ships
+  it). Without a tray host the desktop UI runs as a normal window.
+- Single instance: a lock file in `$XDG_RUNTIME_DIR` (mode 0600). A
+  second launch tells the first one to raise its window, then exits. The
+  only message is "raise". On Wayland, raising may need xdg-activation;
+  check in U6.
+
+## Packaging
+
+From U5 on:
+
+- Own package `sockowl-desktop` with the same version as `sockowl` and
+  an exact dependency on it. Its run-time libraries (fontconfig,
+  libxkbcommon, Wayland and X11 client libraries; the final list follows
+  the features of U1a) are dependencies of that package only. A headless
+  server that installs `sockowl` gets no GUI libraries.
+- Arch: `packaging/arch/PKGBUILD` builds `sockowl-git`. It becomes a
+  split package: `pkgname=(sockowl-git sockowl-desktop-git)`, with
+  `package_sockowl-git()` and `package_sockowl-desktop-git()`. The
+  globals `provides=('sockowl')`, `conflicts=('sockowl' 'netmon-git')`,
+  `replaces=('netmon-git')` and `install=sockowl.install` move into
+  `package_sockowl-git()`: as globals they would apply to the desktop
+  package too, which would then conflict with `sockowl-git` and, on
+  removal, run `pre_remove` (`systemctl disable --now sockowld`).
+  `package_sockowl-desktop-git()` gets its own `pkgdesc`, the GUI
+  libraries as `depends`, `depends+=("sockowl-git=$pkgver-$pkgrel")`,
+  `provides=('sockowl-desktop')`, `conflicts=('sockowl-desktop')` and no
+  install script. The GUI build libraries go into `makedepends`.
+  `prepare()` runs `cargo fetch --locked`, which downloads the Slint
+  tree too (it fetches the whole lock file); `build()` runs with
+  `--locked --frozen`, so the fetch must stay. `build()` gets the second
+  command `cargo build --release --locked --frozen -p sockowl-desktop`;
+  `check()` adds `cargo test --locked --frozen -p sockowl-desktop`.
+- Debian: `packaging/deb/build.sh` builds a second `.deb` with
+  `Depends: sockowl (= $version), ...`. Without `--no-build` it runs the
+  second build command too.
+- The release builds (`ci.yml`, `release.yml`, the PKGBUILD,
+  `build.sh`) build only the default members. U5 adds
+  `cargo build --release --locked -p sockowl-desktop` next to the
+  existing command, never `-p` on it: `-p` replaces the default members,
+  and `sockowld`, `sockowl` and `sockowl-notify` would not be built.
+- `packaging/install-tree.sh` stays as it is. A new
+  `packaging/install-desktop.sh` installs the binary, the `.desktop`
+  file and the icon (both new in `dist/`). Only the desktop package uses
+  it.
+- `release.yml` builds on `ubuntu-22.04` and `ubuntu-22.04-arm`. Both
+  need the apt build libraries. The "Collect files" step asserts exactly
+  4 files today; with the two desktop `.deb` files it asserts 6.
+- The tarball does not include the desktop: it has no dependency list
+  that could name the GUI libraries.
+
+## Shared client logic
+
+The logic of the terminal UI works on internal types (`Snapshot`,
+`Collector`, `Rules`, `Prompt`) built by the conversions in
+`sockowl/src/proto.rs`. `client.rs`, `app.rs`, `graph.rs`, `learn.rs`
+and `rulemenu.rs` use them. The desktop sees only wire types. So the
+desktop does not copy that code; it re-implements what it needs on wire
+types, in its module without `slint`. `local::rule_hash` already works
+on wire types.
+
+`sockowl-client` (no aya, no ratatui, no slint) is extracted at a fixed
+point, step U7: before S38 starts (S38 rewrites `client.rs` and
+`app.rs` for many hosts) and before U11 (Capture). It holds the view
+model over wire types (filters, sorting, row ids, rule suggestions) and
+the packet code that is already pure: `decode.rs`, `pfilter.rs`,
+`stream.rs`. Both UIs use it from then on. The desktop never copies the
+packet decoder.
+
+## Multi-host
+
+The desktop stays single-host until a phase 2 desktop plan. Phase 2 of
+`docs/MULTIHOST.md` (S38-S42) rewrites the terminal UI for many hosts
+and adds `sockowl-transport` with the user's Noise key. When the
+desktop follows, its dependency rule grows to `sockowl-proto` and
+`sockowl-transport`.
+
+Order with the multi-host track:
+
+- U0 merges before S16. Both touch the local protocol and `VERSION`.
+  After U0, `VERSION` lives in `sockowl-proto`; `sockowl::proto::VERSION`
+  re-exports it, so the text `proto::VERSION` in the multi-host plan
+  stays correct.
+- Every S-step that changes a local wire type (S16, S21, S24) lists
+  `sockowl-desktop` under "Touches". S21 adds the revision to every
+  snapshot; S16 and S24 add requests (`AcceptBaseline`,
+  `ReplaceRules` and the fleet requests). The required CI job fails if the
+  desktop no longer compiles against the new aliases.
+
+Preconditions for a phase 2 desktop:
+
+- The controller key is never in a file the GUI can read.
+- Every signed write shows a confirmation with the decoded content.
+- The "Trust boundary" rules hold, on X11 and Wayland.
+
+## Parity
+
+Every tab of the terminal UI (`Tab` in `sockowl/src/app.rs`), every
+variant of `enum Request` (`sockowl/src/proto.rs`, 16 variants) and the
+other views. There is no `SuggestRules` request: learning is a UI
+action that ends in `AddRules`.
+
+| Item | In the terminal UI | Step |
+|------|-------------------|------|
+| Fleet requests and fields of S16, S21, S24 (revision, `AcceptBaseline`, `ReplaceRules`, fleet requests) | added by those steps | not in U0-U12: the desktop shows the revision read-only once S21 lands; the requests wait for a phase 2 desktop plan |
+| Connections tab | table, filter, sort | U1b |
+| Processes tab | table, block exe, QUIC off, limit | U8 |
+| Interfaces tab | table | U8 |
+| Capture tab | packets, filter, TCP stream, `.pcap` save | U11 |
+| Rules tab | list with origin, fleet guard entries | U2 |
+| Graph tab | connection graph | U4b |
+| Hosts tab | host blocks and block lists | U9 |
+| Log tab, connection log | `Log` events, block from a line | U4a |
+| Log tab, DNS log | `Dns` entries, block a name | U4a |
+| Usage tab | per program and destination, sort | U4a |
+| Devices tab | devices on the LANs | U10 |
+| Throughput chart | `total_history` above the tabs | U4b |
+| Rule menu | `a` on a row | U2 |
+| Profiles | `P`: lists the profiles directory | U12 |
+| Learn suggestions | `G`: `learn.rs` over the connection log | U12 |
+| Status, alerts, listeners | footer and status line | U1a |
+| `ToggleBlock` | Connections `b`/`B` (U1b); Processes `b`/`Q` (U8); Log (U4a); Graph (U4b) | U1b |
+| `RemoveRule` | Rules `d` | U2 |
+| `SetRuleTimer` | Rules `t` | U2 |
+| `SaveRules` | Rules and Hosts `s` | U2 |
+| `AddRules` (`Local`, `Top`) | rule menu | U2 |
+| `Answer` | ask window | U3 |
+| `BlockHost` | Connections `H` (U2); Log, DNS log (U4a); Graph (U4b); Hosts `a` (U9) | U2 |
+| `RemoveHost` | Hosts `d` | U9 |
+| `ReloadBlocklists` | Hosts `r` | U9 |
+| `SetLimit` | Processes `L` | U8 |
+| `ScanDevices` | Devices `r` | U10 |
+| `WakeDevice` | Devices `w` | U10 |
+| `CheckPorts` | Devices `o` | U10 |
+| `StartCapture` | Enter on a row | U11 |
+| `StopCapture` | Capture `x` | U11 |
+| `LoadProfile` | profile picker | U12 |
+| `AddRules` (`Learn`, `Bottom`) | suggestions | U12 |
+
+A request in more than one tab gets its step where it first appears;
+each later step adds it to its own tab.
+
+## Steps
+
+Each step is one `feature/<slug>` branch and one pull request, with the
+same review flow as the multi-host steps. Screenshots come only from
+`sockowl-demo`, never from a real machine.
+
+Users get nothing before U5: U1-U4 are not packaged. U0 has no Slint
+and can merge now.
+
+Tests in every step: the module without `slint` is unit-tested against
+a fake daemon socket, as the tests in `sockowl/src/remote.rs` do. Models
+and bindings use Slint's testing backend (check the API in U1a). From
+U1a on, CI runs a headless smoke test with the software renderer
+against `sockowl-demo --ask`.
+
+### U0 – Shared constants and sanitize (S)
+
+- Content:
+  - Move `VERSION`, `DEFAULT_SOCKET` and `MAX_REQUEST_LINE` into
+    `sockowl-proto` (`local.rs`); `sockowl::proto` re-exports them.
+    `limits::MAX_LOCAL_LINE` already has the value of
+    `MAX_REQUEST_LINE` (64 KiB): keep one constant, not two.
+  - Add `limits::MAX_REPLY_LINE` = 64 MiB, a fixed memory guard (see
+    "Reader and state"). `remote.rs` reads without a limit today
+    and stays so in U0.
+  - Add `local::current` with aliases `ToDaemon`, `Request`, `ToClient`,
+    `Snapshot`, `Hello`, `LogEvent`, `Usage`, and a test that each alias
+    is the `Current` of its chain.
+  - Move the test `version_follows_the_wire_types` from
+    `sockowl/src/proto.rs` to `sockowl-proto`.
+  - `rawstr::sanitize` and `RawStr::shown()` do not change: their
+    output is what requests carry and what the daemon matches against.
+    Changing them would change requests without a `VERSION` bump.
+  - Add `RawStr::display()` (and `text::display`) for the screen only:
+    the `shown()` form, then U+2028 and U+2029 become `?`, runs of
+    combining characters (general categories Mn and Me) are cut, and
+    the text is cut to a maximum length with `…`. The limits go in the
+    doc comment.
+  - The terminal UI and `sockowl-notify` use `display()` where they draw
+    text, and keep `shown()` where they build requests. Correct
+    `MULTIHOST.md` ("`text::sanitize`") so it names `display()` for the
+    display rules.
+  - `OLD_SOCKET` and `client_socket()` stay in `sockowl`: file-system
+    access does not belong in `sockowl-proto`.
+- Tests: the moved version test; `display()` cases for each rule;
+  `shown()` output is unchanged for the existing cases; a request built
+  from a long exe path carries the full `shown()` path; existing tests
+  pass unchanged.
+- Out of scope: any Slint code; any wire change (`VERSION` stays 19).
+
+### U1a – Skeleton, reader, CI (M)
+
+- Content: the crate with its pinned Slint features; `--socket`; refuse
+  euid 0; the reader and state module; the handshake cases; reconnect;
+  status line with `Status`, `Alert`, `Listener`; the About dialog with
+  the Slint credit; the `desktop` CI job with `cargo deny` and the smoke
+  test.
+- Tests: each handshake case and each message rule against a fake
+  daemon; a line over `MAX_REPLY_LINE` stops with an error and does not
+  reconnect; reconnect after the fake daemon closes; smoke test in
+  CI.
+- Out of scope: tables, requests.
+
+### U1b – Connections table (M)
+
+- Content: the connections table with filter and sort; model diffing by
+  `FlowKey`; the text rules; `ToggleBlock` of address and port.
+- Tests: diffing keeps the selection across snapshots; elided text has
+  a tooltip in the `display()` form; a request carries the `shown()`
+  form of a long value, not the cut one.
+- Out of scope: the rule menu, host blocks.
+
+### U2 – Rules (M)
+
+- Content: the Rules tab with origin and fleet guard entries;
+  `RemoveRule`, `SetRuleTimer`, `SaveRules`; the rule menu
+  (`AddRules` `Local`/`Top`); `BlockHost` from a connection.
+- Tests: requests carry the rule hash of the shown snapshot; a refused
+  request shows the `Reply` text.
+- Out of scope: profiles, learning, host blocks list.
+
+### U3 – Ask mode (M)
+
+- Content: open questions in the window with the "Ask mode rules";
+  `Answer`; "already answered".
+- Tests: Allow stays disabled for the delay; a new question does not
+  move the selected row; Enter never sends Allow; a lost race shows
+  "already answered". Check pointer press against an accessibility
+  action and write the result into this note.
+- Out of scope: notifications (stay in `sockowl-notify`).
+
+### U4a – Log and usage (M)
+
+- Content: the Log tab (connection log and DNS log, with the drop
+  counts) and blocking from a line; the Usage tab with sort.
+- Tests: rings stay bounded; usage merges by day; the backlog after a
+  reconnect makes no duplicates.
+- Out of scope: learning (U12).
+
+### U4b – Graph and throughput chart (M)
+
+- Content: the connection graph, rewritten on wire types (`graph.rs` is
+  built on `Collector` and cannot be reused); the throughput chart from
+  `total_history`. Slint has no chart widget: draw with `Path` or into a
+  `SharedPixelBuffer`; choose in this step.
+- Tests: node positions stay put between snapshots; block from a node.
+- Out of scope: the fleet graph (phase 2).
+
+### U5 – Packaging (M)
+
+- Content: everything in "Packaging"; screenshots from `sockowl-demo`.
+  Confirm the Slint license terms before the release.
+- Tests: CI builds both packages; the headless package has no GUI
+  dependency; the release asserts 6 files.
+- Out of scope: the tarball.
+
+### U6 – Tray icon and single instance (S)
+
+- Content: "Tray icon" with `ksni`; the single-instance lock.
+- Tests: menu items change no state; a second launch raises the first
+  window and exits; the window comes back when the tray host goes away.
+- Out of scope: notifications from the tray.
+
+### U7-U12 – The rest
+
+| Step | Content | Size | Tests | Out of scope |
+|------|---------|------|-------|--------------|
+| U7 `sockowl-client` | See "Shared client logic"; before S38 and before U11 | M | terminal UI tests pass unchanged; moved code keeps its tests | many hosts |
+| U8 Processes, Interfaces | both tabs; `ToggleBlock` of exe and QUIC; `SetLimit` | M | limit steps match `next_limit` | many hosts |
+| U9 Hosts | `BlockHost`, `RemoveHost`, `ReloadBlocklists` | S | a pattern from untrusted text carries the `shown()` form, not the `display()` form or raw bytes | editing block list files |
+| U10 Devices | `ScanDevices`, `WakeDevice`, `CheckPorts` | S | requests carry the MAC of the selected row | many hosts |
+| U11 Capture | on `sockowl-client`; `StartCapture`, `StopCapture`, filter, TCP stream, `.pcap` save; two pull requests if too large | L | packet ring bounded; decoded text sanitized | capture on other hosts |
+| U12 Profiles, learning | profile picker (`profiles_dir` of the snapshot), `LoadProfile`; suggestions from the connection log, `AddRules` `Learn`/`Bottom` | M | suggestions equal the terminal UI's for the same log | editing profile files |
+
+## Open questions
+
+- Slint feature names, the testing backend API, the MSRV against
+  `rust-version = "1.90"`: check against the pinned version in U1a.
+- Slint license. sockowl is MIT OR Apache-2.0. Slint is offered under
+  GPLv3, a royalty-free license for desktop apps (with an attribution
+  requirement), or a paid license. Decided: the royalty-free license.
+  The About dialog shows the Slint credit (the `AboutSlint` widget). The
+  owner is open to a more visible credit, for example in the status bar
+  or on the start screen. Check before U5 whether a "Made with Slint"
+  badge on the download page is an accepted alternative.
+- `ksni` threading model and the `watcher_offline` name: check in U6.
+- Whether Slint can tell a pointer click from an AT-SPI action: check in
+  U3.
+- Should `sockowld` bound its snapshot size, so `MAX_REPLY_LINE` can be
+  smaller than the worst case? A daemon change, outside this plan.
