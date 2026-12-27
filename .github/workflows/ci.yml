@@ -35,6 +35,37 @@ jobs:
       - run: cargo clippy --locked --all-targets --features sockowl/demo -- -D warnings
       - run: cargo test --locked
 
+  # The desktop UI (Slint). Not a default member: the test job does not
+  # build it. Headless: the smoke test uses --check, which opens no window.
+  desktop:
+    runs-on: ubuntu-24.04
+    env:
+      AYA_BUILD_SKIP: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: cargo-deny
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # Only fontconfig is linked at build time. The X11, Wayland and
+      # xkbcommon libraries are loaded at run time (dlopen): they are
+      # package dependencies (U5), not build libraries.
+      - name: Install build libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libfontconfig-dev
+      - run: cargo clippy --locked -p sockowl-desktop --all-targets -- -D warnings
+      - run: cargo test --locked -p sockowl-desktop
+      - run: cargo deny --locked check advisories bans sources
+      - name: Smoke test (sockowl-desktop --check against sockowl-demo --ask)
+        run: sockowl-desktop/smoke.sh
+
   # Multi-node harness: real binaries in network namespaces, with netem
   # faults. Needs root for ip netns; the build runs as the runner user.
   harness:

@@ -1,0 +1,30 @@
+[package]
+name = "sockowl-desktop"
+version = "0.2.1"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Desktop window of sockowl (Slint), a client of sockowld like the terminal UI"
+
+[dependencies]
+rustix = { version = "1.1.7", default-features = false, features = ["process", "std"] }
+serde_json = "1.0.154"
+# 1.16 is the newest Slint whose rust-version (1.88) fits the workspace
+# (1.90); 1.17 needs 1.92. slint and slint-build must have the same version.
+# No default features: they bring the Qt backend, femtovg and AccessKit.
+slint = { version = "=1.16.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software"] }
+sockowl-proto = { path = "../sockowl-proto" }
+
+[dev-dependencies]
+# Slint's headless backend, for the test that the window builds.
+i-slint-backend-testing = { version = "=1.16.1", default-features = false }
+
+[build-dependencies]
+slint-build = "=1.16.1"
+
+[[bin]]
+name = "sockowl-desktop"
+path = "src/main.rs"
+
+[lib]
+path = "src/lib.rs"

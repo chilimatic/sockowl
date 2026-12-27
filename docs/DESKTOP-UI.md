@@ -475,6 +475,53 @@ against `sockowl-demo --ask`.
   reconnect; reconnect after the fake daemon closes; smoke test in
   CI.
 - Out of scope: tables, requests.
+- As built:
+  - Slint `=1.16.1` (and `slint-build` `=1.16.1`), features `std`,
+    `compat-1-2`, `backend-winit` (X11 and Wayland), `renderer-software`;
+    no default features, so no Qt, no femtovg, no AccessKit. 1.16 is the
+    newest Slint whose `rust-version` (1.88) fits the workspace's 1.90:
+    1.17 and 1.18 need 1.92, 1.19 needs 1.95. A newer Slint means raising
+    `rust-version` first.
+  - Without the `accessibility` feature the window has no AT-SPI
+    interface: no screen reader, and no other process can press its
+    buttons that way. U3 decides whether to turn it on (see "Trust
+    boundary").
+  - Testing backend: `i-slint-backend-testing` `=1.16.1` as a
+    dev-dependency (`init_no_event_loop()`); one test builds the window
+    and checks its properties.
+  - Build libraries: only `libfontconfig-dev` (apt). The X11, Wayland and
+    xkbcommon client libraries are loaded at run time (dlopen); the
+    binary links only `libfontconfig.so.1`. U5 puts them into the package
+    dependencies.
+  - Crates: `cargo tree -p sockowl-desktop --prefix none | sort -u | wc -l`
+    prints 497 lines (385 distinct packages, build and dev dependencies
+    included); the lock file gains 453 packages and changes none.
+  - Code: `src/conn.rs` (connect, hello, lines capped at
+    `MAX_REPLY_LINE`) and `src/state.rs` (rules per message, reconnect,
+    one pending wake-up) form the library target without Slint;
+    `src/main.rs` and `ui/main.slint` are the window.
+  - `--check`: connects, reads the hello and the first snapshot, prints
+    one summary line and exits. It opens no window and sends no request.
+    `sockowl-desktop/smoke.sh` runs it against `sockowl-demo --ask`; the
+    `desktop` CI job runs the script.
+  - Errors that only the user's Retry repeats: permission denied, an
+    `Error` line during the handshake (`not allowed`, `too many clients`,
+    a version error), a line over the limit, a line that does not decode.
+    Retried with backoff: no socket, connection refused, no answer within
+    5 s, a lost connection, an `Error` line after the handshake.
+  - `deny.toml`: vulnerabilities fail; unmaintained crates fail only as
+    direct dependencies of a workspace crate; several versions of one
+    crate are a warning (the Slint tree has many); crates.io only.
+    Workspace path dependencies count as wildcards for cargo-deny (the
+    crates have no `publish = false`), so `wildcards = "allow"`.
+    Ignored: RUSTSEC-2026-0724 (zbus 5 stops reading a connection at an
+    unknown header field; fixed only in zbus 6). Slint 1.16's winit
+    backend needs zbus 5 to read the color scheme from the desktop portal
+    on the session bus; a peer on that bus can at most stop the window
+    from following a dark/light switch. Remove the entry when Slint moves
+    to zbus 6.
+  - CI time of the `desktop` job: not measured yet (first run on the pull
+    request).
 
 ### U1b – Connections table (M)
 

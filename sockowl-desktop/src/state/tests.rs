@@ -1,0 +1,678 @@
+//! The reader against a fake daemon on a Unix socket in a temp dir.
+
+use super::*;
+use sockowl_proto::{
+    limits::MAX_REPLY_LINE,
+    local::{
+        Action, AlertConfig, Collector, DaemonHello, FleetGuard, LogKind, Names, RequestV3, Rules,
+        UsageCount, VERSION, current::ToDaemon,
+    },
+};
+use std::{
+    io::{BufRead, BufReader, Write},
+    net::{IpAddr, Ipv4Addr},
+    os::unix::{fs::PermissionsExt, net::UnixListener},
+    path::Path,
+    sync::atomic::AtomicUsize,
+    time::Instant,
+};
+
+fn empty() -> Snapshot {
+    Snapshot {
+        collector: Collector {
+            flows: Vec::new(),
+            ifaces: BTreeMap::new(),
+            total_history: Vec::new(),
+            counted: Vec::new(),
+            expire_ticks: 10,
+        },
+        names: Names(BTreeMap::new()),
+        rules: Rules {
+            rules: Vec::new(),
+            exe_ids: BTreeMap::new(),
+            next_exe_id: 1,
+            next_id: 1,
+            default: Action::Allow,
+            hosts: Vec::new(),
+            blocklists: Vec::new(),
+            profile: "default".into(),
+            alerts: AlertConfig {
+                rate_mb: None,
+                rate_seconds: 10,
+                new_country: false,
+                new_device: false,
+                device_changes: false,
+            },
+            limits: Vec::new(),
+            profiles_dir: "".into(),
+        },
+        questions: Vec::new(),
+        capture: None,
+        devices: Vec::new(),
+        fleet_guard: Vec::new(),
+    }
+}
+
+fn line(m: &ToClient) -> Vec<u8> {
+    let mut v = serde_json::to_vec(m).unwrap();
+    v.push(b'\n');
+    v
+}
+
+fn hello(version: u32) -> Vec<u8> {
+    hello_warning(version, "w")
+}
+
+fn hello_warning(version: u32, warning: &str) -> Vec<u8> {
+    line(&ToClient::Hello(DaemonHello {
+        version,
+        interval_ms: 500,
+        warnings: vec![warning.into()],
+    }))
+}
+
+fn snap(s: Snapshot) -> Vec<u8> {
+    line(&ToClient::Snapshot(Box::new(s)))
+}
+
+fn status(s: &str) -> Vec<u8> {
+    line(&ToClient::Status(s.into()))
+}
+
+fn log_event(port: u16) -> LogEvent {
+    LogEvent {
+        time: 1,
+        kind: LogKind::Opened,
+        dir: None,
+        proto: 6,
+        remote: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        port,
+        host: "".into(),
+        pid: 0,
+        comm: "c".into(),
+        exe: "".into(),
+        ppid: 0,
+        parent: "".into(),
+        up: 0,
+        down: 0,
+    }
+}
+
+fn day(day: &str, up: u64) -> UsageDay {
+    UsageDay {
+        day: day.into(),
+        programs: vec![UsageCount {
+            name: "p".into(),
+            up,
+            down: 0,
+        }],
+        dests: Vec::new(),
+    }
+}
+
+/// What the fake daemon does with one connection after it wrote its
+/// lines.
+enum End {
+    Close,
+    /// Keeps the connection open until the test ends.
+    Hold,
+}
+
+/// A daemon that, for the n-th connection, reads one line (the hello)
+/// if `scripts[n]` says so, writes the lines, then closes or holds the
+/// connection. Connections beyond the scripts are closed at once.
+struct Fake {
+    path: PathBuf,
+    dir: PathBuf,
+    hellos: Receiver<String>,
+    accepts: Arc<AtomicUsize>,
+    _release: Sender<()>,
+}
+
+impl Drop for Fake {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("sockowl-desktop-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn fake(name: &str, scripts: Vec<(bool, Vec<Vec<u8>>, End)>) -> Fake {
+    let dir = dir(name);
+    let path = dir.join("s.sock");
+    let l = UnixListener::bind(&path).unwrap();
+    let (htx, hellos) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let a = accepts.clone();
+    std::thread::spawn(move || {
+        let mut scripts = scripts.into_iter();
+        for s in l.incoming() {
+            let Ok(s) = s else { return };
+            a.fetch_add(1, Ordering::SeqCst);
+            let Some((read_hello, lines, end)) = scripts.next() else {
+                continue;
+            };
+            let htx = htx.clone();
+            let rel = release_rx.clone();
+            std::thread::spawn(move || {
+                if read_hello {
+                    let mut r = BufReader::new(s.try_clone().unwrap());
+                    let mut buf = String::new();
+                    let _ = r.read_line(&mut buf);
+                    let _ = htx.send(buf);
+                }
+                let mut w = &s;
+                for l in &lines {
+                    if w.write_all(l).is_err() {
+                        return;
+                    }
+                }
+                if let End::Hold = end {
+                    let _ = rel.lock().unwrap().recv();
+                }
+            });
+        }
+    });
+    Fake {
+        path,
+        dir,
+        hellos,
+        accepts,
+        _release: release,
+    }
+}
+
+fn fast(path: &Path) -> Config {
+    Config {
+        socket: path.to_path_buf(),
+        handshake: Duration::from_millis(500),
+        backoff_start: Duration::from_millis(20),
+        backoff_max: Duration::from_millis(100),
+    }
+}
+
+fn start(cfg: Config) -> (Client, Arc<Shared>, Arc<AtomicUsize>) {
+    let shared = Shared::new();
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let w = wakes.clone();
+    let c = Client::start(cfg, shared.clone(), move || {
+        w.fetch_add(1, Ordering::SeqCst);
+    });
+    (c, shared, wakes)
+}
+
+/// Waits up to 5 s for `f` to hold.
+fn wait_for(shared: &Shared, f: impl Fn(&State) -> bool) -> bool {
+    let end = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < end {
+        if f(&shared.take()) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
+fn phase(shared: &Shared) -> Phase {
+    shared.take().phase.clone()
+}
+
+#[test]
+fn connects_with_a_full_hello_and_keeps_status() {
+    let f = fake(
+        "ok",
+        vec![(
+            true,
+            vec![hello(VERSION), snap(empty()), status("s\x1b[31m")],
+            End::Hold,
+        )],
+    );
+    let (_c, shared, _) = start(fast(&f.path));
+    assert!(
+        wait_for(&shared, |s| s.notes.items.len() == 1),
+        "{:?}",
+        phase(&shared)
+    );
+    let sent = f.hellos.recv().unwrap();
+    let sent: ToDaemon = serde_json::from_str(&sent).unwrap();
+    assert_eq!(
+        sent,
+        ToDaemon::Hello(sockowl_proto::local::current::Hello {
+            version: VERSION,
+            light: false
+        })
+    );
+    let s = shared.take();
+    assert_eq!(s.phase, Phase::Connected);
+    assert_eq!(
+        (s.interval_ms, s.warnings.clone()),
+        (500, vec![RawStr::from("w")])
+    );
+    assert_eq!(s.snapshots, 1);
+    // The escape is shown as `?`, never sent to the screen.
+    assert_eq!(s.notes.items[0].text(), "s?[31m");
+}
+
+#[test]
+fn missing_socket_is_not_running_and_retried() {
+    let d = dir("missing");
+    let path = d.join("s.sock");
+    let (_c, shared, _) = start(fast(&path));
+    assert!(wait_for(
+        &shared,
+        |s| matches!(&s.phase, Phase::NotRunning(w) if w.contains("does not run (no socket"))
+    ));
+    // It keeps trying: once the daemon is there, it connects.
+    let l = UnixListener::bind(&path).unwrap();
+    std::thread::spawn(move || {
+        let (s, _) = l.accept().unwrap();
+        let mut w = &s;
+        w.write_all(&hello(VERSION)).unwrap();
+        w.write_all(&snap(empty())).unwrap();
+        std::thread::sleep(Duration::from_secs(10));
+    });
+    assert!(
+        wait_for(&shared, |s| s.phase == Phase::Connected),
+        "{:?}",
+        phase(&shared)
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn refused_connection_is_not_running() {
+    let d = dir("refused");
+    let path = d.join("s.sock");
+    drop(UnixListener::bind(&path).unwrap());
+    let (_c, shared, _) = start(fast(&path));
+    assert!(wait_for(
+        &shared,
+        |s| matches!(&s.phase, Phase::NotRunning(w) if w.contains("left from an earlier run"))
+    ));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn permission_denied_names_the_group() {
+    if rustix::process::geteuid().is_root() {
+        return; // root passes every permission check
+    }
+    let f = fake("perm", vec![]);
+    std::fs::set_permissions(&f.path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let (_c, shared, _) = start(fast(&f.path));
+    assert!(wait_for(
+        &shared,
+        |s| matches!(&s.phase, Phase::Fatal(w) if w.contains("add your user to group sockowl"))
+    ));
+    assert_eq!(f.accepts.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn first_line_error_is_shown_through_display() {
+    // The daemon refuses before it reads the hello.
+    let f = fake(
+        "err",
+        vec![(
+            false,
+            vec![line(&ToClient::Error("too many\x07 clients".into()))],
+            End::Close,
+        )],
+    );
+    let (_c, shared, _) = start(fast(&f.path));
+    assert!(wait_for(&shared, |s| matches!(s.phase, Phase::Fatal(_))));
+    assert_eq!(
+        phase(&shared),
+        Phase::Fatal("sockowld: too many? clients".into())
+    );
+    // Fatal: no try without the user.
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(f.accepts.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn version_errors_on_first_connect_ask_for_matching_packages() {
+    let why = format!(
+        "protocol {VERSION} not supported, sockowld speaks {}",
+        VERSION + 1
+    );
+    let f = fake(
+        "verr",
+        vec![(
+            true,
+            vec![line(&ToClient::Error(why.as_str().into()))],
+            End::Close,
+        )],
+    );
+    let (_c, shared, _) = start(fast(&f.path));
+    assert!(wait_for(
+        &shared,
+        |s| matches!(&s.phase, Phase::Fatal(w) if w.contains("install matching versions of sockowl and sockowl-desktop") && w.contains(&why))
+    ));
+
+    let f = fake("vhello", vec![(true, vec![hello(VERSION + 1)], End::Hold)]);
+    let (_c, shared, _) = start(fast(&f.path));
+    assert!(wait_for(
+        &shared,
+        |s| matches!(&s.phase, Phase::Fatal(w) if w.contains("install matching versions"))
+    ));
+}
+
+#[test]
+fn version_error_after_a_reconnect_asks_for_a_restart() {
+    let f = fake(
+        "vrestart",
+        vec![
+            (true, vec![hello(VERSION), snap(empty())], End::Close),
+            (true, vec![hello(VERSION + 1)], End::Hold),
+        ],
+    );
+    let (_c, shared, _) = start(fast(&f.path));
+    assert!(
+        wait_for(
+            &shared,
+            |s| matches!(&s.phase, Phase::Fatal(w) if w.contains("restart sockowl-desktop"))
+        ),
+        "{:?}",
+        phase(&shared)
+    );
+}
+
+#[test]
+fn no_hello_in_time_is_retried() {
+    let f = fake("silent", vec![(true, vec![], End::Hold)]);
+    let (_c, shared, _) = start(fast(&f.path));
+    assert!(wait_for(
+        &shared,
+        |s| matches!(&s.phase, Phase::Reconnecting(w) if w == "sockowld does not answer")
+    ));
+    let f2 = fake("nosnap", vec![(true, vec![hello(VERSION)], End::Hold)]);
+    let (_c2, shared2, _) = start(fast(&f2.path));
+    assert!(wait_for(
+        &shared2,
+        |s| matches!(&s.phase, Phase::Reconnecting(w) if w == "sockowld does not answer")
+    ));
+    assert!(
+        wait_for(&shared, |_| f.accepts.load(Ordering::SeqCst) >= 2),
+        "tries again"
+    );
+}
+
+#[test]
+fn message_rules() {
+    let mut big = empty();
+    big.fleet_guard = (0..MAX_LIST + 3)
+        .map(|i| FleetGuard::In(i as u16))
+        .collect();
+    let mut second = empty();
+    second.rules.next_id = 42;
+    let reply = |m: &str| {
+        line(&ToClient::Reply(Reply {
+            req: RequestV3::SaveRules,
+            msg: m.into(),
+        }))
+    };
+    let usage = |days| {
+        line(&ToClient::Usage(Usage {
+            today: "2026-12-27".into(),
+            days,
+        }))
+    };
+    let mut lines = vec![
+        hello(VERSION),
+        snap(big),
+        snap(second),
+        reply("r1"),
+        reply("r2"),
+    ];
+    lines.push(usage(vec![day("2026-12-26", 1), day("2026-12-27", 2)]));
+    lines.push(usage(vec![day("2026-12-27", 5)]));
+    lines.push(line(&ToClient::Log(
+        (0..LOG_ENTRIES as u16 + 7).map(log_event).collect(),
+    )));
+    for i in 0..NOTES + 4 {
+        lines.push(status(&format!("n{i}")));
+    }
+    lines.push(line(&ToClient::Alert("a".into())));
+    let f = fake("rules", vec![(true, lines, End::Hold)]);
+    let (_c, shared, _) = start(fast(&f.path));
+    assert!(
+        wait_for(&shared, |s| matches!(
+            s.notes.items.back(),
+            Some(Note::Alert(_))
+        )),
+        "{:?}",
+        phase(&shared)
+    );
+    let s = shared.take();
+    // Snapshot: the newest wins; the cut count is of the newest.
+    assert_eq!(s.snapshots, 2);
+    assert_eq!(s.snapshot.as_ref().unwrap().rules.next_id, 42);
+    assert_eq!(s.cut_rows, 0);
+    // Reply: never dropped.
+    assert_eq!(
+        s.replies
+            .iter()
+            .map(|r| r.msg.display())
+            .collect::<Vec<_>>(),
+        ["r1", "r2"]
+    );
+    // Usage: merged by day.
+    assert_eq!(s.usage.len(), 2);
+    assert_eq!(s.usage[&RawStr::from("2026-12-27")].programs[0].up, 5);
+    assert_eq!(s.usage[&RawStr::from("2026-12-26")].programs[0].up, 1);
+    // Log: a bounded ring, the oldest dropped and counted.
+    assert_eq!((s.log.items.len(), s.log.dropped), (LOG_ENTRIES, 7));
+    assert_eq!(s.log.items.front().unwrap().port, 7);
+    // Status, Alert, Listener: a bounded list.
+    assert_eq!((s.notes.items.len(), s.notes.dropped), (NOTES, 5));
+    assert_eq!(s.notes.items.back().unwrap().text(), "ALERT: a");
+}
+
+#[test]
+fn lists_over_max_list_are_cut_and_counted() {
+    let mut big = empty();
+    big.fleet_guard = (0..MAX_LIST + 3)
+        .map(|i| FleetGuard::In(i as u16))
+        .collect();
+    big.collector.counted = (0..MAX_LIST as u32 + 2).collect();
+    let f = fake(
+        "cut",
+        vec![(true, vec![hello(VERSION), snap(big)], End::Hold)],
+    );
+    let (_c, shared, _) = start(fast(&f.path));
+    assert!(wait_for(&shared, |s| s.phase == Phase::Connected));
+    let s = shared.take();
+    assert_eq!(s.cut_rows, 5);
+    let snap = s.snapshot.as_ref().unwrap();
+    assert_eq!(
+        (snap.fleet_guard.len(), snap.collector.counted.len()),
+        (MAX_LIST, MAX_LIST)
+    );
+}
+
+#[test]
+fn a_line_over_max_reply_line_stops_without_reconnect() {
+    let mut long = vec![b' '; MAX_REPLY_LINE + 1];
+    long.push(b'\n');
+    let f = fake(
+        "long",
+        vec![(true, vec![hello(VERSION), snap(empty()), long], End::Hold)],
+    );
+    let (c, shared, _) = start(fast(&f.path));
+    assert!(
+        wait_for(
+            &shared,
+            |s| matches!(&s.phase, Phase::Fatal(w) if w.contains("more than 67108864 bytes"))
+        ),
+        "{:?}",
+        phase(&shared)
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        f.accepts.load(Ordering::SeqCst),
+        1,
+        "no automatic reconnect"
+    );
+    // Retry connects again.
+    c.retry();
+    assert!(wait_for(&shared, |_| f.accepts.load(Ordering::SeqCst) == 2));
+}
+
+#[test]
+fn a_line_of_max_reply_line_is_read() {
+    // The longest allowed line: a status padded with spaces to the limit.
+    let mut l = status("ok");
+    l.pop();
+    l.resize(MAX_REPLY_LINE, b' ');
+    l.push(b'\n');
+    let f = fake(
+        "maxline",
+        vec![(true, vec![hello(VERSION), snap(empty()), l], End::Hold)],
+    );
+    let (_c, shared, _) = start(fast(&f.path));
+    assert!(
+        wait_for(&shared, |s| s.notes.items.len() == 1),
+        "{:?}",
+        phase(&shared)
+    );
+    assert_eq!(phase(&shared), Phase::Connected);
+}
+
+#[test]
+fn reconnects_after_the_daemon_closes_and_rebuilds_state() {
+    let log = |p| line(&ToClient::Log(vec![log_event(p)]));
+    let mut second = empty();
+    second.rules.next_id = 7;
+    let f = fake(
+        "reconnect",
+        vec![
+            (
+                true,
+                vec![hello(VERSION), snap(empty()), log(1), status("before")],
+                End::Close,
+            ),
+            (
+                true,
+                vec![hello_warning(VERSION, "new"), snap(second), log(2)],
+                End::Hold,
+            ),
+        ],
+    );
+    let (_c, shared, _) = start(fast(&f.path));
+    assert!(
+        wait_for(&shared, |s| s
+            .snapshot
+            .as_ref()
+            .is_some_and(|x| x.rules.next_id == 7)
+            && s.log.items.len() == 1),
+        "{:?}",
+        phase(&shared)
+    );
+    let s = shared.take();
+    assert_eq!(s.phase, Phase::Connected);
+    // The log was cleared before the backlog came again: no duplicates.
+    assert_eq!(s.log.items[0].port, 2);
+    // Messages of the old connection are gone; the new warning is there.
+    assert!(s.notes.items.is_empty());
+    assert_eq!(s.warnings, vec![RawStr::from("new")]);
+    assert_eq!(f.accepts.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn error_after_the_handshake_ends_the_connection_and_is_shown() {
+    let f = fake(
+        "miderr",
+        vec![(
+            true,
+            vec![
+                hello(VERSION),
+                snap(empty()),
+                line(&ToClient::Error("bye".into())),
+            ],
+            End::Hold,
+        )],
+    );
+    let (_c, shared, _) = start(fast(&f.path));
+    assert!(wait_for(
+        &shared,
+        |s| matches!(&s.phase, Phase::Reconnecting(w) if w == "sockowld: bye")
+    ));
+}
+
+#[test]
+fn one_pending_wake_up() {
+    let mut lines = vec![hello(VERSION), snap(empty())];
+    for i in 0..50 {
+        lines.push(status(&format!("{i}")));
+    }
+    let f = fake("wake", vec![(true, lines, End::Hold)]);
+    let (_c, shared, wakes) = start(fast(&f.path));
+    // Nobody takes: one wake-up for many messages.
+    let end = Instant::now() + Duration::from_secs(5);
+    while shared.lock().notes.items.len() < 50 && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    // After a take, the next change wakes again.
+    drop(shared.take());
+    let again = AtomicUsize::new(0);
+    shared.update(
+        &|| {
+            again.fetch_add(1, Ordering::SeqCst);
+        },
+        |_| {},
+    );
+    assert_eq!(again.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn bad_json_is_fatal() {
+    let f = fake(
+        "badjson",
+        vec![(
+            true,
+            vec![hello(VERSION), snap(empty()), b"{nope\n".to_vec()],
+            End::Hold,
+        )],
+    );
+    let (_c, shared, _) = start(fast(&f.path));
+    assert!(wait_for(
+        &shared,
+        |s| matches!(&s.phase, Phase::Fatal(w) if w.starts_with("bad line from sockowld"))
+    ));
+}
+
+#[test]
+fn stale_retry_clicks_do_not_reconnect() {
+    let refuse = || {
+        (
+            false,
+            vec![line(&ToClient::Error("not allowed".into()))],
+            End::Close,
+        )
+    };
+    let f = fake("staleretry", vec![refuse(), refuse(), refuse(), refuse()]);
+    let (c, shared, _) = start(fast(&f.path));
+    assert!(wait_for(&shared, |s| matches!(s.phase, Phase::Fatal(_))));
+    // Three quick clicks: the first tries again, the other two are stale
+    // when the second error comes.
+    c.retry();
+    c.retry();
+    c.retry();
+    assert!(wait_for(&shared, |_| f.accepts.load(Ordering::SeqCst) == 2));
+    assert!(wait_for(&shared, |s| matches!(s.phase, Phase::Fatal(_))));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        f.accepts.load(Ordering::SeqCst),
+        2,
+        "exactly one try per click on a shown button"
+    );
+    assert!(matches!(phase(&shared), Phase::Fatal(_)));
+}
