@@ -12,12 +12,14 @@ pub const MAX_NOISE_MESSAGE: usize = 65_535;
 /// several frames.
 pub const MAX_FRAME: usize = 32 * 1024;
 
-/// Bytes of the length prefix at the start of each frame (`u32`, big
-/// endian). The prefix sits inside the padded frame.
-pub const FRAME_LEN_PREFIX: usize = 4;
+/// Bytes of the frame header at the start of each frame: version, kind,
+/// flags, a reserved byte, the sequence number (`u64`) and the body length
+/// (`u32`), both big endian. The header sits inside the padded frame, so
+/// the length field is encrypted (`sockowl-transport`, `frame.rs`).
+pub const FRAME_HEADER: usize = 16;
 
-/// Largest payload in one frame: the frame without its length prefix.
-pub const MAX_FRAME_PAYLOAD: usize = MAX_FRAME - FRAME_LEN_PREFIX;
+/// Largest payload in one frame: the frame without its header.
+pub const MAX_FRAME_PAYLOAD: usize = MAX_FRAME - FRAME_HEADER;
 
 /// Largest update made of several frames.
 pub const MAX_UPDATE: usize = 4 * 1024 * 1024;

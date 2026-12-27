@@ -4,7 +4,7 @@ version = "0.2.1"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Fleet transport of sockowl: Noise IK handshake with mac1 and TAI64N"
+description = "Fleet transport of sockowl: Noise IK handshake with mac1 and TAI64N, padded frames at a steady rate"
 
 [dependencies]
 blake2 = { version = "0.11.0", default-features = false }
