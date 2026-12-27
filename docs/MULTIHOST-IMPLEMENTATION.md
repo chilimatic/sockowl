@@ -959,6 +959,189 @@ network code. They ship together as release 2.
   about 1 000 padded frames per second at the default byte rate).
 - Risks: the length prefix is checked against the frame limit before any
   byte is decoded.
+- As built: three new modules in `sockowl-proto` (`net.rs`, `hello.rs`,
+  `delta.rs`), no I/O, no threads, no `unsafe`. New dependencies of
+  `sockowl-proto`: `zstd` 0.14 without default features (no legacy
+  formats) and `zeroize`.
+  - Framing (`net.rs`): an update of the transport holds one or more
+    envelopes, each a 4-byte big-endian length and a `NetEnvelopeV1`
+    (`type`, `version`, `body`) in deterministic CBOR. `read_update`
+    checks each length against the rest of the update before it decodes
+    a byte, refuses a length of 0, more than 65 536 envelopes, an update
+    over 4 MiB, unknown fields and a body that is not deterministic CBOR.
+    `write_update` returns a buffer that is cleared on drop.
+  - The four types: `HostToHubV1` (update, log events, usage, alert,
+    listener, problem, ack, state statement), `HubToHostV1` (request,
+    manifest, beacon, `NeedSnapshot`), `UiToHubV1` (subscribe,
+    unsubscribe, `NeedSnapshot`, write, proposal, signature, beacon,
+    attestation), `HubToUiV1` (update per host, state statement,
+    problem, proposal, ack, conflict). Signed structures are opaque
+    `Bytes` here; the steps that make them (S20 to S31) decode them. Each
+    type has `from_envelope(env, version)`, which refuses an envelope of
+    another type (`WrongType`) or of another version than the negotiated
+    one. There is no "decode any message" function, so the hub can only
+    decode `HostToHub` on a host session.
+  - `ProblemV1` (kind, severity red, yellow or grey, subject, age,
+    detail) with one `ProblemKind` per line of the design table, plus
+    `BadMessage`, `UnknownVersion`, `StoreRolledBack` and
+    `HubClockBehind` (from S12 and S18). `ProblemKind::default_severity`
+    gives the color of the design. A host reports a problem as a
+    `HostProblem` (kind, age, detail): it has no subject and no severity.
+    `HostProblem::into_problem(host)` sets the subject to the sending
+    host and the default severity, and gives None for a kind outside
+    `HOST_REPORTABLE` (clock skew, drift, manifest undecodable, protocol
+    too old, unknown version, bad message, no head beacon, ledger rolled
+    back).
+  - Hello (`hello.rs`, `sockowl/net/hello` v1): the Noise handshake hash,
+    per type the highest version (at most 64 types, names checked by
+    `TypeName`), the manifest head and the sender's clock in ms.
+    `negotiate` checks the hash (all 32 bytes compared, no early exit),
+    then gives `min(own, peer)` per type. A type the session needs
+    (`HOST_SESSION`, `UI_SESSION`) that the peer does not know or knows
+    only below the lowest version of this build fails the session; other
+    such types are left out and listed (`too_old`). `skew_ms` and
+    `MAX_CLOCK_SKEW_MS` (60 s) are for the clock skew problem. The
+    decoder stops reading the versions map at the 65th type. Before the
+    version of a type is raised for a security fix, raise its `lowest`,
+    or a peer can still negotiate the old version.
+  - Deltas (`delta.rs`): the snapshot (`SnapshotV4`, unchanged) becomes
+    a CBOR value tree with `ciborium`. The number part is a list of
+    tokens (format v1, table in the module documentation): numbers,
+    floats as their bits, the shape, and string indexes. Every string
+    (values, map keys and field names) goes once into a string table of
+    the session and only the additions are sent, uncompressed. Only the
+    number part is compressed with zstd (level 3; the decoder sets a
+    window limit of 2^22 and decompresses into a buffer of the stated
+    length, at most 4 MiB). A delta is one op against the last tree:
+    `keep`, a list or map patch whose items name an index of the base
+    (`at i`) or carry a new value. The receiver needs no search, so its
+    work is linear in what it builds. One patch names each base index
+    at most once, and no map has a key twice (`Repeated`); floats must be
+    finite (`BadFloat`; the sender writes a NaN or an infinity as 0). A
+    full update starts a new tree and a new string table.
+  - One snapshot update per transport update: `net::host_to_hub` and
+    `net::hub_to_ui` (at most one per host) decode all envelopes of a
+    transport update and refuse a second one (`TooManyUpdates`). This
+    alone does not bound the work: a `keep` delta of one byte still
+    makes the receiver copy the whole tree and decode a `SnapshotV4`,
+    and a peer can send many small transport updates in one tick.
+  - A time budget of snapshot updates per session: both functions take
+    a `net::UpdateBudget` and the time (`Instant` from the caller, like
+    the limiters of the transport), so a caller cannot skip it. Each
+    transport update with a snapshot update (for `hub_to_ui`: with any
+    `Host`) takes one token. The budget is 10 per second
+    (`UPDATES_PER_SECOND`, one per shortest tick of 100 ms; a const
+    assert in `sockowl-transport` keeps the two equal) with a burst of
+    20 (`UPDATES_BURST`, two seconds at the shortest tick, for updates
+    that the network holds back and gives at once). Over the budget is a
+    protocol error (`UpdateRate`), not a drop: a correct sender sends at
+    most one per tick and never goes over it. Tests: a burst over the
+    budget is refused; senders at one per tick of 1 s and of 100 ms pass.
+  - When a full snapshot goes out: on the first update of an encoder
+    (connect), after `Encoder::force_full` (the receiver sent
+    `NeedSnapshot` after a gap, or the relay dropped an update because of
+    `QueueFull`), when the string table is full (65 536 entries or
+    8 MiB), and after any encode error (nothing of the failed update is
+    committed). Not on a timer. A 4 MiB full
+    update takes about 4 s at 1 MiB/s; the deltas queue behind it and
+    stay correct, because each is against the update before it. Advice
+    for S17: make at most one update per tick, and skip a tick while
+    `Channel::queued()` is not zero; the next delta then covers both.
+  - The traffic part (`collector`: flows, interfaces, rates) goes out
+    every 5 s (`Settings::traffic_every`, at most 60 s); between those
+    updates the encoder uses the last sent traffic part, so it is a
+    `keep`. Rules, questions, devices and the rest go every update. The
+    design names "flows"; the interface rates change on every tick too,
+    so the whole `collector` follows the slow rate.
+  - Gaps: an update has `seq` (plus 1 each). A delta must be exactly one
+    more than the last update; else `Gap`, the decoder drops its tree and
+    later deltas get `NeedFull` until a full update comes. Both are not
+    protocol errors (`is_protocol_error`); every other error is, and an
+    update is applied in full or not at all. A full update is always
+    taken, whatever its `seq` (not 0): a decoder that outlives its
+    encoder (a host reconnects, a UI subscribes again) starts over with
+    the new encoder's `seq` 1. Noise already refuses replayed messages.
+    Use one `Decoder` per session and host anyway.
+  - The encoder refuses, before it commits anything, what the receiver
+    would refuse: a tree over the node or byte limit (`TreeTooLarge`, the
+    same count as the decoder, copies included) and an update whose
+    strings and number part do not fit in one transport update
+    (`UpdateV1::wire_len_bound`, `TooLarge`). The string table may grow
+    to 8 MiB over many updates; one update carries at most 4 MiB.
+  - Limits, all in `limits.rs`: strings at most 4 KiB, table 65 536 entries and 8 MiB, tree at most 2 Mi nodes
+    and 16 MiB of string bytes (copies made by `keep` count), depth 32,
+    lists 65 536, varints in their shortest form. The tree must then
+    decode as `SnapshotV4` (unknown fields refused).
+  - Long strings: the sender cuts a text or byte string over 4096 bytes
+    to 4063 bytes (text back to a char boundary) and adds `~` and 32 hex
+    digits of the BLAKE3 hash of the full string. Without the hash, two
+    map keys that share their first 4096 bytes (for example two long
+    paths in `exe_ids`) become the same key, and the receiver refuses
+    the update (`Repeated`) again after every reconnect. With it, a
+    snapshot that the encoder accepts never fails on the receiver for
+    this reason. The receiver sees the cut form, not the full string.
+    Test: two keys of 5000 bytes with the same first 4096 bytes, as text
+    and as bytes, round trip as two keys in a full update and a delta.
+  - Times: `to_ages` turns `until` of rules into seconds left and
+    `first_seen` and `last_seen` of devices into seconds ago;
+    `from_ages` gives times of the receiver's clock. An update carries
+    `age_ms`. Log events, alerts, listeners and problems carry ages
+    (`NetLogEvent::from_local`, `into_local`).
+  - Split update timeout (optional item of the S13 review, done in
+    `sockowl-transport`): `Settings::update_timeout` (default 10 s, at
+    least 2 ticks, at most the lifetime) is a stall timeout: the longest
+    time between two frames of one split update, error `UpdateTimeout`,
+    part of `next_wakeup`. A deadline for the whole update would never
+    let a slow link (for example 64 KB/s) finish a 4 MiB update; the
+    lifetime bounds how long one update can take. With the defaults it
+    equals the keepalive time; set it lower to close a stall sooner.
+  - Tests: delta chains equal the full snapshot; every kind of change;
+    traffic cadence; gap and recovery; a chosen DNS name next to a
+    command line gives the same number part whether it matches or not,
+    and the number part holds no string bytes; crafted number parts
+    (bad tags, ops without a base, indexes, varints, depth, counts,
+    copies over the tree limit, table limits, repeated indexes and keys,
+    non-finite floats); one update per transport update; a new encoder
+    after a reconnect; the encoder's own limit checks; the wire length
+    bound; host problems get subject and color from the hub; a hello
+    over 64 types; deterministic random,
+    truncated and bit-flipped number parts, zstd data and updates
+    without a panic; a forced downgrade fails the hash check; golden
+    files for `sockowl/net/envelope`, `hello`, `host-to-hub`,
+    `hub-to-host`, `ui-to-hub`, `hub-to-ui` (all v1) and the token
+    format (`host-to-hub/v1.numbers.hex`); a test that every string field
+    is a `RawStr`, an `ActorId` or a `TypeName`. The golden samples of
+    updates hold fixed bytes, not zstd output, so a new zstd version does
+    not change them. cargo-fuzz targets `snapshot` and `delta` in
+    `sockowl-proto/fuzz` (own workspace, not run in CI).
+  - Deviations: one more type, `sockowl/net/envelope` v1. `ActorId` (the
+    host id) now has serde (text, checked). The local `proto::VERSION`
+    stays 19: no type of the local socket changed. The update format is
+    part of `host-to-hub` v1 and `hub-to-ui` v1, not its own type.
+  - Not cleared on drop: the value trees, the string tables and the
+    decoded snapshots (as on the local socket). The token buffers and
+    the bytes of `write_update` are `Zeroizing`.
+  - Left for later steps and open questions: zstd is C code that reads
+    data from hosts on the hub; it is widely fuzzed, but `ruzstd` (pure
+    Rust) is an option if the review wants no C parser. Residual
+    oracles, accepted (padding and the steady rate hide most of them): a
+    chosen string that equals one in the table adds nothing, so an exact
+    guess shows in the size; and the number part is not free of secrets:
+    it compresses the addresses, ports and counters of all flows
+    together, and an attacker can add flows with chosen addresses and
+    ports, so the size can show that one equals that of another flow (a
+    small CRIME-like oracle). Memory: a decoder near the tree limits
+    holds about 120 to 150 MiB, with a peak of 300 to 400 MiB in `apply`
+    (S19 measures and lowers the limits). A `keep` copies its subtree;
+    sharing unchanged subtrees (`Arc`) would make it O(1) and is a
+    follow-up if S19 shows the CPU cost. The
+    hub keeps one decoder per host and one encoder per UI and host
+    (S18): measure the memory with the tree limits. S17 sends the hello
+    first and calls `negotiate`; S18 does the same and shows `ClockSkew`
+    from `skew_ms`. S38 keeps one `Decoder` per host in the UI. The
+    review items for S16 to S19 are in those steps.
+  - Changed in review: the golden file of `host-to-hub` v1 (not
+    released yet) because of `HostProblem`.
 
 ### S15 – Keys and the static genesis manifest (`fleet init`)
 
@@ -1027,6 +1210,9 @@ network code. They ship together as release 2.
     relay unit (`dist/sockowl-relay.service`) has `IPAddressDeny=any`
     and `After=sockowld.service`. Test: the property is set again after
     a `sockowld` restart; a hub move changes it without a relay restart.
+- From the S14 review: when `sockowld` or the relay receives updates,
+  apply at most a fixed number of snapshot updates per tick and turn
+  only the latest tree into a snapshot once per tick.
 - Tests and acceptance: the relay uid cannot send `AddRules`; a manifest
   with a bad signature is not stored and makes no guard entry; a test
   checks that `sockowld` has no listening TCP or UDP socket; a machine
@@ -1053,6 +1239,14 @@ network code. They ship together as release 2.
   - Unit: own user `sockowl-relay`, `ProtectSystem=strict`, no
     capabilities, Noise key via `LoadCredential=`. Off until the host
     has a fleet config.
+- From the S14 review:
+  - The hello is the first envelope of the first update, exactly once;
+    a second hello closes the session.
+  - Decode each transport update from the hub with its type's function;
+    make at most one snapshot update per tick.
+  - When `Encoder::encode` returns `TreeTooLarge` or `TooLarge`, send
+    the snapshot without the traffic part (or with fewer flows) and show
+    a yellow problem; do not reconnect in a loop.
 - Tests and acceptance: in the harness, a relay connects to a stub
   responder; restart of `sockowld` reconnects; no write passes yet.
 - Proto and versions: uses S14 types.
@@ -1109,6 +1303,20 @@ network code. They ship together as release 2.
   accept timeout. Count it as a problem and a metric when one member
   key often evicts its own sessions in `MemberSessions`: the key is
   probably used on two machines.
+- From the S14 review:
+  - The hello is the first envelope, exactly once; a second hello closes
+    the session.
+  - Decode a host's transport update only with `net::host_to_hub` (one
+    snapshot update per transport update), with one `UpdateBudget` per
+    host session; close the session on `UpdateRate`. Use `hub_to_ui`
+    with one budget per UI session in the same way. Apply at most a fixed number
+    of updates per host and tick, and decode the latest tree into a
+    snapshot once per tick.
+  - Turn a host's problem into a `ProblemV1` only with
+    `HostProblem::into_problem(sending host)`: the hub sets the subject
+    and the severity, and drops kinds outside `HOST_REPORTABLE`.
+  - One `Decoder` per host session; a reconnect starts with a full
+    update.
 - Tests and acceptance: proposals, heads and timestamps survive a hub
   restart; a key not in the manifest is refused; a value with a changed
   byte fails its tag and is a red problem; a stored key with a wrong
@@ -1141,6 +1349,11 @@ network code. They ship together as release 2.
   - Packaging: new system users, units, `/etc/sockowl/fleet/`,
     `/var/lib/sockowl/fleet`, in a separate package or optional part.
   - README: phase 0 (SSH) as the supported way until phase 2.
+- From the S14 review: measure the memory of a decoder at the tree
+  limits (about 120 to 150 MiB, peak 300 to 400 MiB in `apply`) and of
+  real busy hosts, then lower `MAX_TREE_NODES` and `MAX_TREE_BYTES` with
+  headroom. Set a hub-wide memory budget and `MemoryMax=` in the hub
+  unit.
 - Tests and acceptance: as above.
 - Proto and versions: none new.
 - Risks: live root check of the guard entries with deny-all and ask

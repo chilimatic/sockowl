@@ -11,10 +11,13 @@
 #![forbid(unsafe_code)]
 
 pub mod cbor;
+pub mod delta;
 pub mod event;
 pub mod fsm;
+pub mod hello;
 pub mod limits;
 pub mod local;
+pub mod net;
 pub mod rawstr;
 pub mod stream;
 pub mod version;

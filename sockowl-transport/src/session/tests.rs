@@ -128,6 +128,14 @@ fn defaults_are_valid_and_bad_settings_are_refused() {
             max_queued: MAX_MAX_QUEUED + 1,
             ..d.clone()
         },
+        Settings {
+            update_timeout: d.lifetime + S,
+            ..d.clone()
+        },
+        Settings {
+            update_timeout: S,
+            ..d.clone()
+        },
     ];
     for (n, s) in bad.into_iter().enumerate() {
         assert!(s.check().is_err(), "case {n}");
@@ -229,6 +237,51 @@ fn large_update_is_paced_to_the_byte_rate() {
     assert_eq!(ticks, 3);
     assert_eq!(got, vec![update]);
     assert_eq!(i.queued(), 0);
+}
+
+/// From the S13 review: a split update must make progress. The timeout
+/// counts from the last frame of the update, so a slow sender gets
+/// through and a stalled one is closed.
+#[test]
+fn a_split_update_must_make_progress() {
+    let t0 = Instant::now();
+    let s = Settings {
+        update_timeout: 3 * S,
+        ..Settings::default()
+    };
+    let (mut i, mut r) = confirmed(&s, t0);
+    // Data frames with "more" every 2 s for a minute: slow, but moving.
+    let mut now = t0;
+    for seq in 1..30 {
+        now += 2 * S;
+        let plain = frame::encode(Kind::Data, true, seq, b"x", &s.classes).unwrap();
+        let msg = raw(&mut i.session, &plain);
+        assert!(r.receive(&msg, now).unwrap().is_none());
+    }
+    assert_eq!(
+        r.next_wakeup(),
+        [
+            now + s.update_timeout + Duration::from_nanos(1),
+            r.next_tick
+        ]
+        .into_iter()
+        .min()
+        .unwrap()
+    );
+    assert!(r.check(now + s.update_timeout).is_ok());
+    assert!(matches!(
+        r.check(now + s.update_timeout + Duration::from_millis(1)),
+        Err(FrameError::UpdateTimeout)
+    ));
+    assert!(r.is_closed());
+
+    // A complete update clears the timer.
+    let (mut i, mut r) = confirmed(&s, t0);
+    let update = vec![7u8; 3 * (MAX_FRAME - FRAME_HEADER)];
+    i.queue(&update).unwrap();
+    let (_, got) = tick(&mut i, &mut r, t0 + S);
+    assert_eq!(got, vec![update]);
+    assert!(r.partial_since.is_none());
 }
 
 #[test]

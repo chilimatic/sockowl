@@ -28,6 +28,11 @@
 //! - Keepalive: a full message from the peer at least every
 //!   [`Settings::keepalive_timeout`]. A sender that drips the bytes of a
 //!   message slower than that is closed too.
+//! - A split update must make progress: at most
+//!   [`Settings::update_timeout`] between two of its frames
+//!   ([`FrameError::UpdateTimeout`]). It is a stall timeout, not a
+//!   deadline for the whole update, so a slow link still gets a large
+//!   update through; the lifetime bounds how long one update can take.
 //! - Lifetime: the initiator makes a new session (a new TCP connection
 //!   and handshake) when [`Channel::needs_rekey`] is true, after
 //!   [`Settings::rekey_after`] or [`REKEY_AFTER_MESSAGES`]. Both sides
@@ -53,6 +58,11 @@ pub const DEFAULT_TICK: Duration = Duration::from_secs(1);
 
 /// Shortest allowed tick.
 pub const MIN_TICK: Duration = Duration::from_millis(100);
+
+// The update budget of the receiver allows one snapshot update per
+// shortest tick.
+const _: () =
+    assert!(sockowl_proto::net::UPDATES_PER_SECOND as u128 * MIN_TICK.as_millis() == 1000);
 
 /// Longest allowed tick.
 pub const MAX_TICK: Duration = Duration::from_secs(60);
@@ -97,6 +107,10 @@ pub const REKEY_AFTER_MESSAGES: u64 = 1 << 40;
 /// the Noise nonce limit of `2^64 - 1`.
 pub const REJECT_AFTER_MESSAGES: u64 = 1 << 48;
 
+/// Default longest time between two frames of one split update. The
+/// sender sends at least one frame per tick while an update is queued.
+pub const DEFAULT_UPDATE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Default most confirmed sessions of one member key at once: the old
 /// and the new one during a rekey.
 pub const DEFAULT_SESSIONS_PER_MEMBER: usize = 2;
@@ -125,6 +139,8 @@ pub struct Settings {
     pub bytes_burst: u64,
     /// Most bytes of queued updates.
     pub max_queued: usize,
+    /// Longest time between two frames of one split update.
+    pub update_timeout: Duration,
 }
 
 impl Default for Settings {
@@ -138,6 +154,7 @@ impl Default for Settings {
             bytes_per_second: DEFAULT_BYTES_PER_SECOND,
             bytes_burst: DEFAULT_BYTES_BURST,
             max_queued: DEFAULT_MAX_QUEUED,
+            update_timeout: DEFAULT_UPDATE_TIMEOUT,
         }
     }
 }
@@ -153,7 +170,9 @@ impl Settings {
     ///   [`MAX_LIFETIME`];
     /// - the bytes of one tick hold the largest frame on the stream, and
     ///   the burst holds one tick and the largest message;
-    /// - the queue holds a full update and is at most [`MAX_MAX_QUEUED`].
+    /// - the queue holds a full update and is at most [`MAX_MAX_QUEUED`];
+    /// - the update timeout is at least two ticks and at most the
+    ///   lifetime.
     pub fn check(&self) -> Result<(), FrameError> {
         let largest_wire = (self.classes.largest() + TAG_LEN + LEN_PREFIX) as u64;
         let per_tick = tick_budget(self.bytes_per_second, self.tick);
@@ -166,7 +185,9 @@ impl Settings {
             && per_tick >= largest_wire
             && self.bytes_burst >= per_tick
             && self.bytes_burst >= (MAX_TRANSPORT + LEN_PREFIX) as u64
-            && (MAX_UPDATE..=MAX_MAX_QUEUED).contains(&self.max_queued);
+            && (MAX_UPDATE..=MAX_MAX_QUEUED).contains(&self.max_queued)
+            && self.update_timeout >= self.tick.saturating_mul(2)
+            && self.update_timeout <= self.lifetime;
         if ok {
             Ok(())
         } else {
@@ -192,6 +213,8 @@ pub struct Channel {
     rx_seq: u64,
     /// The frames of an update that is not complete yet.
     partial: Zeroizing<Vec<u8>>,
+    /// When the last frame of `partial` came.
+    partial_since: Option<Instant>,
     queue: VecDeque<Zeroizing<Vec<u8>>>,
     queued: usize,
     /// Bytes of the first queued update that are sent.
@@ -216,6 +239,7 @@ impl Channel {
             tx_seq: 0,
             rx_seq: 0,
             partial: Zeroizing::new(Vec::new()),
+            partial_since: None,
             queue: VecDeque::new(),
             queued: 0,
             offset: 0,
@@ -379,8 +403,10 @@ impl Channel {
                 }
                 extend_zeroizing(&mut self.partial, f.body);
                 if f.more {
+                    self.partial_since = Some(now);
                     Ok(None)
                 } else {
+                    self.partial_since = None;
                     Ok(Some(std::mem::replace(
                         &mut self.partial,
                         Zeroizing::new(Vec::new()),
@@ -417,6 +443,11 @@ impl Channel {
             Err(FrameError::KeepaliveTimeout)
         } else if now.saturating_duration_since(self.created) > self.s.lifetime {
             Err(FrameError::Expired)
+        } else if self
+            .partial_since
+            .is_some_and(|t| now.saturating_duration_since(t) > self.s.update_timeout)
+        {
+            Err(FrameError::UpdateTimeout)
         } else {
             Ok(())
         };
@@ -427,6 +458,7 @@ impl Channel {
         if r.is_err() {
             self.closed = true;
             self.partial = Zeroizing::new(Vec::new());
+            self.partial_since = None;
             self.queue.clear();
             self.queued = 0;
             self.offset = 0;
@@ -449,15 +481,20 @@ impl Channel {
     /// The next time at which [`Channel::poll_send`] or [`Channel::check`]
     /// has something to do: the next tick (only once the session is
     /// confirmed; before that nothing is sent), and just after the
-    /// handshake deadline of an unconfirmed session, the keepalive time
-    /// and the lifetime (the checks refuse only after these times).
+    /// handshake deadline of an unconfirmed session, the keepalive time,
+    /// the lifetime and the deadline of a split update (the checks refuse
+    /// only after these times).
     pub fn next_wakeup(&self) -> Instant {
         let after = |t: Option<Instant>| t.and_then(|t| t.checked_add(Duration::from_nanos(1)));
         let tick = self.session.is_confirmed().then_some(self.next_tick);
         let keepalive = after(self.last_rx.checked_add(self.s.keepalive_timeout));
         let end = after(self.created.checked_add(self.s.lifetime));
         let handshake = after(self.session.unconfirmed_deadline());
-        [tick, keepalive, end, handshake]
+        let update = after(
+            self.partial_since
+                .and_then(|t| t.checked_add(self.s.update_timeout)),
+        );
+        [tick, keepalive, end, handshake, update]
             .into_iter()
             .flatten()
             .min()
