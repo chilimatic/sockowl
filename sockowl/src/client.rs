@@ -662,3 +662,15 @@ fn log_block_builds_the_request_for_each_part() {
     e.port = 1;
     assert!(log_block(&e, LogBlock::Port).is_err());
 }
+
+/// The desktop's limit button (`sockowl_client::procs::next_limit`) steps
+/// as `L` does here.
+#[cfg(test)]
+#[test]
+fn limit_steps_match_the_desktop() {
+    let cases = [None, Some(1.0), Some(5.0), Some(20.0), Some(3.0), Some(0.5), Some(f64::NAN)];
+    for now in cases {
+        let (a, b) = (next_limit(now), sockowl_client::procs::next_limit(now));
+        assert_eq!(a, b, "{now:?}");
+    }
+}

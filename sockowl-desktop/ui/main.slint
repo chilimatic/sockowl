@@ -80,6 +80,31 @@ export struct GraphNode {
     left: bool,
 }
 
+// One process of the Processes tab; every text through `display()`.
+export struct ProcLine {
+    pid: string,
+    user: string,
+    exe: string,
+    process: string,
+    limit: string,
+    flows: string,
+    up: string,
+    down: string,
+    total: string,
+    // A deny rule names the exe alone (red); a limit is set (yellow).
+    denied: bool,
+    limited: bool,
+}
+
+// One interface of the Interfaces tab; every text through `display()`.
+export struct IfaceLine {
+    name: string,
+    kind: string,
+    up: string,
+    down: string,
+    total: string,
+}
+
 // One open question; every text through `display()`.
 export struct AskRow {
     // The full exe path: the main label.
@@ -298,6 +323,35 @@ export component MainWindow inherits Window {
     callback graph-level-next();
     callback graph-open-toggle();
     callback graph-block();
+
+    // The Processes and Interfaces tabs. They share the filter, the sort
+    // and "Virtual interfaces" with Connections, as the terminal UI's
+    // keys do. Built only while their tab is open; the pointer over a
+    // list holds it.
+    in property <[ProcLine]> proc-lines;
+    in property <int> proc-selected: -1;
+    // The selected process in full (`display()` form) and what each
+    // button acts on.
+    in property <string> proc-detail;
+    // The exe is known: the buttons have a target.
+    in property <bool> proc-can-act;
+    // Fixed texts, never daemon text.
+    in property <string> proc-block-text: "Block program";
+    in property <string> proc-quic-text: "Block QUIC";
+    in property <string> proc-limit-text: "Limit to 1 MB/s";
+    callback select-proc(int);
+    callback proc-block();
+    callback proc-quic();
+    callback proc-limit();
+    callback procs-hover(bool);
+    in property <[IfaceLine]> iface-lines;
+    in property <int> iface-selected: -1;
+    in property <string> iface-detail;
+    // The selected interface's history: bars as SVG path commands in the
+    // view box 120 x 100, newest on the right.
+    in property <string> iface-history;
+    callback select-iface(int);
+    callback ifaces-hover(bool);
 
     // The throughput chart above the tabs: bars as SVG path commands in
     // the view box 120 x 200, download above the middle, upload below.
@@ -800,6 +854,358 @@ export component MainWindow inherits Window {
                     }
                 }
             }
+
+                Tab {
+                    title: "Processes";
+                    VerticalBox {
+                        HorizontalBox {
+                            padding: 0;
+                            LineEdit {
+                                placeholder-text: "Filter (process, pid, user, exe)";
+                                text: root.filter;
+                                horizontal-stretch: 1;
+                                edited(t) => {
+                                    root.filter = t;
+                                    root.options-changed();
+                                }
+                            }
+
+                            CheckBox {
+                                text: "Virtual interfaces";
+                                checked <=> root.show-virtual;
+                                toggled => {
+                                    root.options-changed();
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            vertical-stretch: 1;
+                            opacity: root.connected ? 1.0 : 0.5;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                padding-left: 4px;
+                                padding-right: 16px;
+                                height: 24px;
+                                Head {
+                                    text: "PID";
+                                    width: 56px;
+                                }
+                                Head {
+                                    text: "User";
+                                    width: 72px;
+                                }
+                                Head {
+                                    text: "Exe";
+                                    horizontal-stretch: 3;
+                                    min-width: 120px;
+                                }
+                                Head {
+                                    text: "Process";
+                                    order: 2;
+                                    current: root.sort;
+                                    sort(o) => {
+                                        root.sort = o;
+                                        root.options-changed();
+                                    }
+                                    horizontal-stretch: 1;
+                                    min-width: 80px;
+                                }
+                                Head {
+                                    text: "Limit";
+                                    width: 96px;
+                                }
+                                Head {
+                                    text: "Flows";
+                                    width: 48px;
+                                    horizontal-alignment: right;
+                                }
+                                Head {
+                                    text: "↑";
+                                    order: 0;
+                                    current: root.sort;
+                                    sort(o) => {
+                                        root.sort = o;
+                                        root.options-changed();
+                                    }
+                                    width: 72px;
+                                    horizontal-alignment: right;
+                                }
+                                Head {
+                                    text: "↓";
+                                    order: 0;
+                                    current: root.sort;
+                                    sort(o) => {
+                                        root.sort = o;
+                                        root.options-changed();
+                                    }
+                                    width: 72px;
+                                    horizontal-alignment: right;
+                                }
+                                Head {
+                                    text: "Total";
+                                    order: 1;
+                                    current: root.sort;
+                                    sort(o) => {
+                                        root.sort = o;
+                                        root.options-changed();
+                                    }
+                                    width: 64px;
+                                    horizontal-alignment: right;
+                                }
+                            }
+
+                            TouchArea {
+                                vertical-stretch: 1;
+                                // The pointer over the list holds it: no row
+                                // moves under the pointer.
+                                changed has-hover => {
+                                    root.procs-hover(self.has-hover);
+                                }
+                                ListView {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    for l[i] in root.proc-lines: Rectangle {
+                                        height: 22px;
+                                        background: i == root.proc-selected ? Palette.selection-background : transparent;
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            padding-left: 4px;
+                                            Cell {
+                                                text: l.pid;
+                                                width: 56px;
+                                            }
+                                            Cell {
+                                                text: l.user;
+                                                width: 72px;
+                                            }
+                                            Cell {
+                                                text: l.exe;
+                                                horizontal-stretch: 3;
+                                                min-width: 120px;
+                                                color: l.denied ? #d03030 : l.limited ? #c0a000 : Palette.foreground;
+                                            }
+                                            Cell {
+                                                text: l.process;
+                                                horizontal-stretch: 1;
+                                                min-width: 80px;
+                                            }
+                                            Cell {
+                                                text: l.limit;
+                                                width: 96px;
+                                                color: l.denied ? #d03030 : l.limited ? #c0a000 : Palette.foreground;
+                                            }
+                                            Cell {
+                                                text: l.flows;
+                                                width: 48px;
+                                                horizontal-alignment: right;
+                                            }
+                                            Cell {
+                                                text: l.up;
+                                                width: 72px;
+                                                horizontal-alignment: right;
+                                            }
+                                            Cell {
+                                                text: l.down;
+                                                width: 72px;
+                                                horizontal-alignment: right;
+                                            }
+                                            Cell {
+                                                text: l.total;
+                                                width: 64px;
+                                                horizontal-alignment: right;
+                                            }
+                                        }
+
+                                        TouchArea {
+                                            clicked => {
+                                                root.select-proc(i);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        HorizontalBox {
+                            padding: 0;
+                            // Pointer clicks only; no key sends a request.
+                            PointerButton {
+                                text: root.proc-block-text;
+                                enabled: root.proc-selected >= 0 && root.proc-can-act && root.connected;
+                                clicked => {
+                                    root.proc-block();
+                                }
+                            }
+
+                            PointerButton {
+                                text: root.proc-quic-text;
+                                enabled: root.proc-selected >= 0 && root.proc-can-act && root.connected;
+                                clicked => {
+                                    root.proc-quic();
+                                }
+                            }
+
+                            PointerButton {
+                                text: root.proc-limit-text;
+                                enabled: root.proc-selected >= 0 && root.proc-can-act && root.connected;
+                                clicked => {
+                                    root.proc-limit();
+                                }
+                            }
+                        }
+
+                        // What the cells elide, in full, and what each
+                        // button acts on.
+                        Text {
+                            text: root.proc-detail;
+                            wrap: word-wrap;
+                            min-height: 80px;
+                        }
+                    }
+                }
+
+                Tab {
+                    title: "Interfaces";
+                    VerticalBox {
+                        HorizontalBox {
+                            padding: 0;
+                            LineEdit {
+                                placeholder-text: "Filter (name)";
+                                text: root.filter;
+                                horizontal-stretch: 1;
+                                edited(t) => {
+                                    root.filter = t;
+                                    root.options-changed();
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            vertical-stretch: 1;
+                            opacity: root.connected ? 1.0 : 0.5;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                padding-left: 4px;
+                                padding-right: 16px;
+                                height: 24px;
+                                Head {
+                                    text: "Interface";
+                                    order: 2;
+                                    current: root.sort;
+                                    sort(o) => {
+                                        root.sort = o;
+                                        root.options-changed();
+                                    }
+                                    horizontal-stretch: 1;
+                                    min-width: 100px;
+                                }
+                                Head {
+                                    text: "Kind";
+                                    width: 90px;
+                                }
+                                Head {
+                                    text: "↑";
+                                    order: 0;
+                                    current: root.sort;
+                                    sort(o) => {
+                                        root.sort = o;
+                                        root.options-changed();
+                                    }
+                                    width: 72px;
+                                    horizontal-alignment: right;
+                                }
+                                Head {
+                                    text: "↓";
+                                    order: 0;
+                                    current: root.sort;
+                                    sort(o) => {
+                                        root.sort = o;
+                                        root.options-changed();
+                                    }
+                                    width: 72px;
+                                    horizontal-alignment: right;
+                                }
+                                Head {
+                                    text: "Total";
+                                    order: 1;
+                                    current: root.sort;
+                                    sort(o) => {
+                                        root.sort = o;
+                                        root.options-changed();
+                                    }
+                                    width: 64px;
+                                    horizontal-alignment: right;
+                                }
+                            }
+
+                            TouchArea {
+                                vertical-stretch: 1;
+                                // The pointer over the list holds it.
+                                changed has-hover => {
+                                    root.ifaces-hover(self.has-hover);
+                                }
+                                ListView {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    for l[i] in root.iface-lines: Rectangle {
+                                        height: 22px;
+                                        background: i == root.iface-selected ? Palette.selection-background : transparent;
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            padding-left: 4px;
+                                            Cell {
+                                                text: l.name;
+                                                horizontal-stretch: 1;
+                                                min-width: 100px;
+                                            }
+                                            Cell {
+                                                text: l.kind;
+                                                width: 90px;
+                                            }
+                                            Cell {
+                                                text: l.up;
+                                                width: 72px;
+                                                horizontal-alignment: right;
+                                            }
+                                            Cell {
+                                                text: l.down;
+                                                width: 72px;
+                                                horizontal-alignment: right;
+                                            }
+                                            Cell {
+                                                text: l.total;
+                                                width: 64px;
+                                                horizontal-alignment: right;
+                                            }
+                                        }
+
+                                        TouchArea {
+                                            clicked => {
+                                                root.select-iface(i);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: root.iface-detail;
+                            wrap: word-wrap;
+                            min-height: 48px;
+                        }
+
+                        Path {
+                            height: 80px;
+                            viewbox-width: 120;
+                            viewbox-height: 100;
+                            fit: fill;
+                            commands: root.iface-history;
+                            fill: #30a030;
+                        }
+                    }
+                }
 
                 Tab {
                     title: "Rules";
