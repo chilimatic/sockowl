@@ -598,8 +598,15 @@ fn fleet_request<K: Kernel>(fleet: &mut Fleet, req: &Request, mon: &mut Monitor<
         Request::ReadVerifiedHead => Some((Some(ToClient::Head(None)), false)),
         Request::DeliverManifest(_) => Some((Some(ToClient::Reply { req: Request::DeliverManifest(Vec::new()), msg: why.into() }), false)),
         Request::OpenLedger => Some((Some(ToClient::Reply { req: Request::OpenLedger, msg: why.into() }), false)),
+        Request::FleetWrite(_) => Some((Some(fleet_write_reply(why.into())), false)),
         _ => None,
     }
+}
+
+/// The reply to a fleet write. It names the write with an empty
+/// `FleetWrite`, not with its bytes.
+pub(crate) fn fleet_write_reply(msg: String) -> ToClient {
+    ToClient::Reply { req: Request::FleetWrite(Vec::new()), msg }
 }
 
 /// Binds the socket: root:group 0660, or root 0600 without the group. A
@@ -819,25 +826,26 @@ struct Access {
 /// a field of a line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Peer {
-    /// `sockowl-relay`: manifest data and the verified head; it reads the
-    /// snapshot and log stream (`Stream::Relay`). Signed writes come with
-    /// step S23.
+    /// `sockowl-relay`: manifest data, the verified head and signed
+    /// writes of the hub (`FleetWrite`, checked by `sockowld` itself); it
+    /// reads the snapshot and log stream (`Stream::Relay`).
     Relay,
     /// `sockowl-aggregator`: the verified head only.
     Aggregator,
     Root,
-    /// A member of the group: every request but `DeliverManifest` and the
-    /// root requests `RestartKeepRules` and `OpenLedger`.
+    /// A member of the group: every request but `DeliverManifest`,
+    /// `FleetWrite` and the root requests `RestartKeepRules` and
+    /// `OpenLedger`.
     Group,
 }
 
 impl Peer {
     fn may_send(self, req: &Request) -> bool {
         match self {
-            Peer::Relay => matches!(req, Request::DeliverManifest(_) | Request::ReadVerifiedHead),
+            Peer::Relay => matches!(req, Request::DeliverManifest(_) | Request::ReadVerifiedHead | Request::FleetWrite(_)),
             Peer::Aggregator => matches!(req, Request::ReadVerifiedHead),
             Peer::Root => true,
-            Peer::Group => !matches!(req, Request::DeliverManifest(_) | Request::RestartKeepRules | Request::OpenLedger),
+            Peer::Group => !matches!(req, Request::DeliverManifest(_) | Request::FleetWrite(_) | Request::RestartKeepRules | Request::OpenLedger),
         }
     }
 
@@ -1011,9 +1019,9 @@ fn read_request(r: &mut BufReader<UnixStream>, max: u64) -> anyhow::Result<Optio
     if buf.last() != Some(&b'\n') {
         bail!("line too long or cut off");
     }
-    let msg: sockowl_proto::local::ToDaemonV6 = serde_json::from_slice(&buf).context("malformed line")?;
+    let msg: sockowl_proto::local::ToDaemonV7 = serde_json::from_slice(&buf).context("malformed line")?;
     // Fail closed: no lossy exe path reaches the rules.
-    if let sockowl_proto::local::ToDaemonV6::Request(r) = &msg {
+    if let sockowl_proto::local::ToDaemonV7::Request(r) = &msg {
         proto::check_exact_exes(r).map_err(anyhow::Error::msg)?;
     }
     Ok(Some(msg.into()))
@@ -1273,11 +1281,11 @@ mod tests {
         let m = |exe| w::Match { net: None, proto: None, ports: None, exe: Some(exe), dir: None };
         let reqs = |e: fn() -> RawStr| {
             [
-                w::RequestV6::ToggleBlock(w::BlockTarget::Exe(e())),
-                w::RequestV6::ToggleBlock(w::BlockTarget::Quic(e())),
-                w::RequestV6::SetLimit { exe: e(), up_mb: Some(1.0), down_mb: Some(1.0) },
-                w::RequestV6::StartCapture { target: w::Target::Process { pid: 7, comm: "x".into(), exe: e() }, replace: None },
-                w::RequestV6::AddRules {
+                w::RequestV7::ToggleBlock(w::BlockTarget::Exe(e())),
+                w::RequestV7::ToggleBlock(w::BlockTarget::Quic(e())),
+                w::RequestV7::SetLimit { exe: e(), up_mb: Some(1.0), down_mb: Some(1.0) },
+                w::RequestV7::StartCapture { target: w::Target::Process { pid: 7, comm: "x".into(), exe: e() }, replace: None },
+                w::RequestV7::AddRules {
                     action: w::Action::Allow,
                     rules: vec![(m(good()), "".into()), (m(e()), "".into())],
                     time: w::RuleTime::Always,
@@ -1290,7 +1298,7 @@ mod tests {
             for req in reqs(e) {
                 let (a, b) = UnixStream::pair().unwrap();
                 let mut r = BufReader::new(b);
-                (&a).write_all(proto::line(&w::ToDaemonV6::Request(req.clone())).as_bytes()).unwrap();
+                (&a).write_all(proto::line(&w::ToDaemonV7::Request(req.clone())).as_bytes()).unwrap();
                 let got = read_request(&mut r, proto::MAX_REQUEST_LINE);
                 assert_eq!(got.is_ok(), ok, "{req:?}: {got:?}");
                 if !ok {
@@ -1353,11 +1361,11 @@ mod tests {
     }
 
     fn req_line(r: Request) -> String {
-        proto::line(&sockowl_proto::local::ToDaemonV6::from(ToDaemon::Request(r)))
+        proto::line(&sockowl_proto::local::ToDaemonV7::from(ToDaemon::Request(r)))
     }
 
     fn hello_line() -> String {
-        proto::line(&sockowl_proto::local::ToDaemonV6::from(ToDaemon::Hello { version: proto::VERSION, light: false }))
+        proto::line(&sockowl_proto::local::ToDaemonV7::from(ToDaemon::Hello { version: proto::VERSION, light: false }))
     }
 
     fn add_rules() -> Request {
@@ -1392,13 +1400,14 @@ mod tests {
         let (me, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
         let manifest = || req_line(Request::DeliverManifest(vec![1, 2, 3]));
         let head = || req_line(Request::ReadVerifiedHead);
+        let write = || req_line(Request::FleetWrite(vec![4, 5]));
         if me == 0 {
             return; // root is root, whatever its name
         }
         let relay = as_relay;
-        let (r, got) = run_session(relay, None, &[hello_line(), head(), manifest(), req_line(add_rules())]);
+        let (r, got) = run_session(relay, None, &[hello_line(), head(), manifest(), write(), req_line(add_rules())]);
         assert!(r.unwrap_err().to_string().contains("not allowed for Relay"));
-        assert_eq!(got, ["joined Relay", "ReadVerifiedHead", "DeliverManifest", "left"], "AddRules never reaches the monitor");
+        assert_eq!(got, ["joined Relay", "ReadVerifiedHead", "DeliverManifest", "FleetWrite", "left"], "AddRules never reaches the monitor");
         let (r, _) = run_session(relay, None, &[hello_line(), req_line(Request::SaveRules)]);
         assert!(r.is_err(), "no other request either");
 
@@ -1414,6 +1423,9 @@ mod tests {
         let (r, got) = run_session(as_alice, Some(gid), &[hello_line(), req_line(add_rules()), head(), manifest()]);
         assert!(r.unwrap_err().to_string().contains("not allowed for Group"), "a group member cannot deliver manifests");
         assert_eq!(got, ["joined Full", "AddRules", "ReadVerifiedHead", "left"]);
+        let (r, got) = run_session(as_alice, Some(gid), &[hello_line(), write()]);
+        assert!(r.unwrap_err().to_string().contains("not allowed for Group"), "a group member cannot pass a fleet write");
+        assert_eq!(got, ["joined Full", "left"]);
     }
 
     /// The group only, no service user.
@@ -1794,7 +1806,7 @@ mod tests {
     /// light or full group session is refused before the main loop.
     #[test]
     fn root_requests_pass_a_light_root_session_only() {
-        let light = proto::line(&sockowl_proto::local::ToDaemonV6::from(ToDaemon::Hello { version: proto::VERSION, light: true }));
+        let light = proto::line(&sockowl_proto::local::ToDaemonV7::from(ToDaemon::Hello { version: proto::VERSION, light: true }));
         let run = |peer: Peer, hello: &str| {
             let (a, b) = UnixStream::pair().unwrap();
             let (tx, rx) = mpsc::sync_channel(REQUEST_QUEUE);

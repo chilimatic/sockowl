@@ -76,6 +76,21 @@
 //! dropped and shown as `SnapshotReduced`. Each problem goes again every
 //! [`PROBLEM_REPEAT`] while it is active, so a UI can show it the same
 //! way.
+//!
+//! # Signed writes
+//!
+//! A UI's `Write` is checked with [`write::check_at_hub`] against the
+//! hub's head: the signature of the request key (and of the controller
+//! key if it is there), an active controller, the session's own member as
+//! signer, and a host of the fleet as target. The host itself checks all
+//! of it again, and the rest (times, nonce, head, class, content). A
+//! write that fails is counted as dropped. A checked write waits in a
+//! queue of its target host (at most [`MAX_QUEUED_WRITES`], each for at
+//! most [`WRITE_HOLD`], the longest life of a write) until a session of
+//! that host has room for it; it then goes as `HubToHostV1::Request`
+//! with the same bytes. A full queue drops the write, counted, and shows
+//! `WriteRateLimit` for the host. A dropped write is not answered: the
+//! UI sees the result in the host's snapshot.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
@@ -89,6 +104,7 @@ use sockowl_fleet::chain::{
     Chain, ChangeV1, Diff, MAX_FUTURE_MS, MAX_SEGMENT, MAX_SEGMENT_BYTES, SegmentV1, SigV1,
 };
 use sockowl_fleet::manifest::{Genesis, HubAddr, MemberKind};
+use sockowl_fleet::write;
 use sockowl_proto::Event;
 use sockowl_proto::Versioned;
 use sockowl_proto::cbor;
@@ -116,6 +132,13 @@ use crate::store::{Damage, HubStore};
 /// Room for the envelope and update around a manifest delivery in the
 /// send queue.
 const UPDATE_ROOM: usize = 1024;
+
+/// The checked writes that wait for one host.
+const MAX_QUEUED_WRITES: usize = 16;
+
+/// How long a checked write waits for its host: the longest life of a
+/// write. After it the host would refuse it anyway.
+const WRITE_HOLD: Duration = Duration::from_millis(write::MAX_LIFETIME_MS);
 
 /// Longest time from key confirmation to the peer's hello.
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -377,6 +400,8 @@ struct State {
     /// The clock of each member in its last hello, and when it came: the
     /// member's clock now is that plus the time since.
     member_clocks: HashMap<[u8; 32], (u64, Instant)>,
+    /// Checked writes for each host, oldest first, with when they came.
+    writes: HashMap<ActorId, VecDeque<(Instant, Vec<u8>)>>,
 }
 
 /// The hub. See the module documentation.
@@ -490,6 +515,7 @@ impl Hub {
             closed: VecDeque::new(),
             clock_ahead: VecDeque::new(),
             member_clocks: HashMap::new(),
+            writes: HashMap::new(),
         };
         flag_suspended(&mut state, &chain, now);
         let name_of = |k: &[u8; 32]| members.get(k).map(|x| x.name.clone());
@@ -1774,8 +1800,80 @@ impl Sess<'_> {
                     last_segment = Some(now);
                 }
             }
+            // Checked writes for this host, while the queue has room.
+            while version.is_some()
+                && self
+                    .hub
+                    .settings
+                    .max_queued
+                    .saturating_sub(self.channel.queued())
+                    >= write::MAX_WRITE_BYTES + UPDATE_ROOM
+                && let Some(w) = self.next_write(now)
+            {
+                let m = HubToHostV1::Request(cbor::Bytes(w))
+                    .to_envelope(HubToHostV1::VERSION)
+                    .map_err(|e| End::Bad(e.to_string()))?;
+                if !self.try_queue(&[m])? {
+                    self.count_dropped(1);
+                    break;
+                }
+            }
             self.flush(now)?;
         }
+    }
+
+    /// The oldest checked write for this session's host that is not too
+    /// old; older ones are dropped.
+    fn next_write(&self, now: Instant) -> Option<Vec<u8>> {
+        let mut st = lock(&self.hub.state);
+        let q = st.writes.get_mut(&self.member.name)?;
+        let old = q.len();
+        q.retain(|(at, _)| now.saturating_duration_since(*at) < WRITE_HOLD);
+        let expired = (old - q.len()) as u64;
+        let w = q.pop_front().map(|(_, w)| w);
+        if q.is_empty() {
+            st.writes.remove(&self.member.name);
+        }
+        st.total.dropped = st.total.dropped.saturating_add(expired);
+        w
+    }
+
+    /// A UI's write: checked, then queued for its host (see the module
+    /// documentation).
+    fn ui_write(&self, bytes: Vec<u8>) {
+        let checked = {
+            let c = lock(&self.hub.chain);
+            write::check_at_hub(c.0.state(), &self.member.name, &bytes)
+        };
+        let Ok(host) = checked else {
+            self.count_dropped(1);
+            return;
+        };
+        let now = Instant::now();
+        let mut st = lock(&self.hub.state);
+        let q = st.writes.entry(host.clone()).or_default();
+        q.retain(|(at, _)| now.saturating_duration_since(*at) < WRITE_HOLD);
+        if q.len() < MAX_QUEUED_WRITES {
+            q.push_back((now, bytes));
+            return;
+        }
+        report(
+            &mut st,
+            ProblemKind::WriteRateLimit,
+            Some(host),
+            RawStr::from(
+                format!(
+                    "write of {} dropped: the host's queue is full",
+                    self.member.name.as_str()
+                )
+                .as_str(),
+            ),
+            Some(HOST_PROBLEM_HOLD),
+            now,
+            now,
+        );
+        drop(st);
+        self.count_dropped(1);
     }
 
     /// Ends the session when a new version removed or suspended its key
@@ -2058,8 +2156,8 @@ impl Sess<'_> {
                     s.sent = 0;
                 }
             }
-            UiToHubV1::Write(_)
-            | UiToHubV1::Proposal(_)
+            UiToHubV1::Write(b) => self.ui_write(b.0),
+            UiToHubV1::Proposal(_)
             | UiToHubV1::Signature(_)
             | UiToHubV1::Beacon(_)
             | UiToHubV1::Attestation(_) => self.count_dropped(1),

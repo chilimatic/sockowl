@@ -1486,3 +1486,106 @@ fn a_hub_clock_ahead_of_most_members_stops_new_versions() {
     let s = hub.status(Instant::now());
     assert!(!s.problems.iter().any(|p| p.kind == "ClockSkew"), "{s:?}");
 }
+
+/// A write of the controller `laptop` for `host`, with nonce `n`.
+fn write_for(hub: &Hub, host: &str, n: u8) -> Vec<u8> {
+    use sockowl_fleet::write::{Nonce, WriteRequestV1, WriteV1};
+    let (fleet, head) = {
+        let c = lock(&hub.chain);
+        (c.0.state().fleet(), c.0.head())
+    };
+    let now = wall_ms();
+    let w = WriteV1 {
+        ctx: sockowl_fleet::sign::Context::Write,
+        fleet,
+        host: ActorId::new(host).unwrap(),
+        base_rev: None,
+        head,
+        issued_at: now,
+        nonce: Nonce([n; 16]),
+        expiry: now + 60_000,
+        request: WriteRequestV1::ScanDevices,
+    };
+    let rk = SecretKey::new(KeyKind::Request, &secret(0x02)).unwrap();
+    write::sign(ActorId::new("laptop").unwrap(), w, &rk, None).unwrap()
+}
+
+/// Acceptance: the hub passes a checked write of a controller to the
+/// target host's session with the same bytes; a write for a member that
+/// is no host, or with a bad signature, is dropped and counted.
+#[test]
+fn a_checked_write_goes_to_its_host_and_a_bad_one_is_dropped() {
+    let t = TempDir::new("sess-write");
+    let hub = hub_at(&t.0.join("store"), Limits::default());
+    let (addr, flag) = listen(&hub);
+    let mut host = Client::connect(addr, HOST).unwrap();
+    host.hello(Some(head()));
+    let mut ui = Client::connect(addr, USER).unwrap();
+    ui.hello(None);
+
+    let good = write_for(&hub, "web1", 1);
+    let not_a_host = write_for(&hub, "laptop", 2);
+    let mut bad_sig = write_for(&hub, "web1", 3);
+    let last = bad_sig.len() - 1;
+    bad_sig[last] ^= 1;
+    for w in [&not_a_host, &bad_sig, &good] {
+        ui.send(&[UiToHubV1::Write(cbor::Bytes(w.clone()))
+            .to_envelope(1)
+            .unwrap()]);
+    }
+    ui.pump_until_status(&hub, "two dropped", |s| {
+        member_status(s, "laptop").dropped == 2
+    });
+    let got = host.pump_until("the write", |g| {
+        hub_messages(g)
+            .iter()
+            .any(|m| matches!(m, HubToHostV1::Request(_)))
+    });
+    let writes: Vec<_> = hub_messages(&got)
+        .into_iter()
+        .filter_map(|m| match m {
+            HubToHostV1::Request(b) => Some(b.0),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(writes, [good]);
+    assert!(lock(&hub.state).writes.is_empty(), "sent once");
+    drop((host, ui));
+    stop(hub, flag);
+}
+
+/// A host's queue holds at most `MAX_QUEUED_WRITES`; more are dropped
+/// and shown as `WriteRateLimit` of the host.
+#[test]
+fn a_full_write_queue_drops_and_shows_the_rate_limit() {
+    let t = TempDir::new("sess-write-full");
+    let hub = hub_at(&t.0.join("store"), Limits::default());
+    let (addr, flag) = listen(&hub);
+    let mut ui = Client::connect(addr, USER).unwrap();
+    ui.hello(None);
+    let n = MAX_QUEUED_WRITES as u8 + 1;
+    let all: Vec<_> = (0..n)
+        .map(|i| {
+            UiToHubV1::Write(cbor::Bytes(write_for(&hub, "web2", i)))
+                .to_envelope(1)
+                .unwrap()
+        })
+        .collect();
+    ui.send(&all);
+    let s = ui.pump_until_status(&hub, "one dropped", |s| {
+        member_status(s, "laptop").dropped == 1
+    });
+    assert!(
+        s.problems
+            .iter()
+            .any(|p| p.kind == "WriteRateLimit" && p.subject.as_deref() == Some("web2")),
+        "{:?}",
+        s.problems
+    );
+    assert_eq!(
+        lock(&hub.state).writes[&ActorId::new("web2").unwrap()].len(),
+        MAX_QUEUED_WRITES
+    );
+    drop(ui);
+    stop(hub, flag);
+}

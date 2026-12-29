@@ -330,3 +330,46 @@ fn a_refused_timestamp_far_ahead_offers_the_reset() {
     assert!(reset_timestamp(std::iter::empty()).is_err());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Step S23: a signed write of the hub goes to `sockowld` as
+/// `FleetWrite` with the same bytes, at most WRITES_PER_SECOND per second
+/// and none over the size limit; beacons are still dropped.
+#[test]
+fn signed_writes_pass_to_sockowld_within_their_limits() {
+    let t0 = Instant::now();
+    let (mut relay, _events) = relay();
+    let out = LocalOut::default();
+    relay.local = Some((1, out.clone()));
+    let mut hub = HubSide::connect(&mut relay, 1, t0);
+    relay.step(t0);
+    hub.read(t0);
+    hub.hello(&mut relay, t0);
+    let env = |m: HubToHostV1| m.to_envelope(1).unwrap();
+    let write = env(HubToHostV1::Request(sockowl_proto::cbor::Bytes(vec![
+        0xa4, 1, 2,
+    ])));
+    let big = env(HubToHostV1::Request(sockowl_proto::cbor::Bytes(
+        vec![0; write::MAX_WRITE_BYTES + 1],
+    )));
+    let beacon = env(HubToHostV1::Beacon(sockowl_proto::cbor::Bytes(vec![7])));
+    hub.send(
+        &mut relay,
+        &[big, beacon, write.clone(), write.clone(), write.clone()],
+        t0 + S,
+    );
+    hub.send(
+        &mut relay,
+        &[write.clone(), write.clone(), write],
+        t0 + S * 2,
+    );
+    let lines = out.with(|q| q.lines.clone());
+    assert_eq!(lines.len(), WRITES_PER_SECOND as usize);
+    for l in &lines {
+        let req: ToDaemon = serde_json::from_slice(l).unwrap();
+        assert!(
+            matches!(&req, ToDaemon::Request(Request::FleetWrite(b)) if b.0 == [0xa4, 1, 2]),
+            "{req:?}"
+        );
+    }
+    assert_eq!(relay.dropped_writes, 2 + 6 - u64::from(WRITES_PER_SECOND));
+}

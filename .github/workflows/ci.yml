@@ -146,6 +146,7 @@ jobs:
           - { crate: sockowl-fleet, target: genesis_file }
           - { crate: sockowl-fleet, target: chain_segment }
           - { crate: sockowl-fleet, target: ledger_entry }
+          - { crate: sockowl-fleet, target: signed_write }
           - { crate: sockowl-proto, target: delta }
           - { crate: sockowl-proto, target: snapshot }
           - { crate: sockowl-transport, target: frame }

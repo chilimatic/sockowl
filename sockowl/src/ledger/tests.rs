@@ -12,14 +12,14 @@ use std::os::unix::fs::PermissionsExt;
 
 /// A fleet host in `d`: pin, genesis (it names web1 with host key seed 7),
 /// host key, a rules file, and the fake systemd-creds.
-struct Host {
-    paths: HostPaths,
-    keys: KeyPaths,
-    creds: Arc<Fake>,
-    rules: PathBuf,
+pub(crate) struct Host {
+    pub(crate) paths: HostPaths,
+    pub(crate) keys: KeyPaths,
+    pub(crate) creds: Arc<Fake>,
+    pub(crate) rules: PathBuf,
 }
 
-fn host(d: &Dir) -> Host {
+pub(crate) fn host(d: &Dir) -> Host {
     crate::rulefile::TRUST_OWN_FILES.with(|t| t.set(true));
     crate::rulefile::set_fleet_host(true);
     let g = genesis(&["192.0.2.10"]);
@@ -33,7 +33,7 @@ fn host(d: &Dir) -> Host {
     Host { paths: p, keys, creds: Arc::new(Fake { version: 255, ..Fake::default() }), rules }
 }
 
-fn no_wait(_: Duration) {}
+pub(crate) fn no_wait(_: Duration) {}
 
 impl Host {
     /// A new `sockowld`: a monitor with the rules file, and its ledger.
@@ -66,7 +66,7 @@ fn settle(m: &mut Monitor<Kern>, l: &mut LedgerHost, f: &HostFleet) {
     panic!("the key thread did not finish");
 }
 
-fn entries(l: &LedgerHost) -> Vec<sockowl_proto::ledger::Entry> {
+pub(crate) fn entries(l: &LedgerHost) -> Vec<sockowl_proto::ledger::Entry> {
     l.ledger.as_ref().unwrap().lock().unwrap().entries().unwrap()
 }
 
@@ -75,7 +75,7 @@ fn rev(m: &Monitor<Kern>) -> RevisionV1 {
 }
 
 /// Makes the key as `OpenLedger` does.
-fn enabled(h: &Host) {
+pub(crate) fn enabled(h: &Host) {
     assert_eq!(ledgerkey::make(&*h.creds, &h.keys, &h.paths.state.join(LEDGER_DIR)), Ok(true));
 }
 
