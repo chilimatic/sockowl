@@ -148,6 +148,9 @@ pub(crate) struct Monitor<K: Kernel = Probe> {
     pub(crate) packets: Vec<RawPacket>,
     pub(crate) owners: OwnerCache,
     pub(crate) procs: ProcCache,
+    /// The start time of the process with a pid (`procmap::start_time`):
+    /// with the pid it names one process. Tests set their own.
+    pub(crate) start_of: fn(u32) -> Option<u64>,
     pub(crate) rules: Rules,
     /// Interface events. None: fall back to a rescan every 2 ticks.
     pub(crate) links: Option<LinkWatch>,
@@ -326,7 +329,7 @@ impl<K: Kernel> Monitor<K> {
             Err(e) => return Err((probe, anyhow::anyhow!("no random boot nonce for questions: {e}"))),
         };
         let (containers_tx, containers_rx) = container_reader();
-        let mon = Monitor { probe, collector, names, last: Instant::now(), ticks: 0, capture: None, packets: Vec::new(), owners: OwnerCache::default(), procs: ProcCache::default(), rules: Rules::default(), links: None, rules_path: rulefile::DEFAULT_PATH.into(), base_rules_path: rulefile::DEFAULT_PATH.into(), hosts: Default::default(), asks: ask::Asks::new(boot), containers: Vec::new(), containers_asked: None, containers_tx, containers_rx, sni: HashMap::new(), hello_parts: HashMap::new(), prof: crate::profile::Profile::from_env(), containers_tried: HashSet::new(), asks_tried: HashSet::new(), exe_scan_every: 1, guard: Guard::default(), blocked: HashMap::new(), kernel_blocked: HashSet::new(), trusted_hosts: Default::default(), tcp_dns_seen: HashSet::new(), sni_sig: None, listen_watch: Default::default(), new_listeners: Vec::new(), conn_log: None, usage: None, discovery: None, devices: Vec::new(), dns_log: Default::default(), new_dns: Vec::new(), dns_pending: Vec::new(), alerts: Default::default(), new_alerts: Vec::new(), log_done: HashMap::new(), log_pending: HashSet::new(), log_recent: Default::default(), new_log: Vec::new(), log_dropped: (0, None), new_usage: None };
+        let mon = Monitor { probe, collector, names, last: Instant::now(), ticks: 0, capture: None, packets: Vec::new(), owners: OwnerCache::default(), procs: ProcCache::default(), start_of: procmap::start_time, rules: Rules::default(), links: None, rules_path: rulefile::DEFAULT_PATH.into(), base_rules_path: rulefile::DEFAULT_PATH.into(), hosts: Default::default(), asks: ask::Asks::new(boot), containers: Vec::new(), containers_asked: None, containers_tx, containers_rx, sni: HashMap::new(), hello_parts: HashMap::new(), prof: crate::profile::Profile::from_env(), containers_tried: HashSet::new(), asks_tried: HashSet::new(), exe_scan_every: 1, guard: Guard::default(), blocked: HashMap::new(), kernel_blocked: HashSet::new(), trusted_hosts: Default::default(), tcp_dns_seen: HashSet::new(), sni_sig: None, listen_watch: Default::default(), new_listeners: Vec::new(), conn_log: None, usage: None, discovery: None, devices: Vec::new(), dns_log: Default::default(), new_dns: Vec::new(), dns_pending: Vec::new(), alerts: Default::default(), new_alerts: Vec::new(), log_done: HashMap::new(), log_pending: HashSet::new(), log_recent: Default::default(), new_log: Vec::new(), log_dropped: (0, None), new_usage: None };
         Ok((mon, errors))
     }
 
@@ -530,7 +533,7 @@ impl<K: Kernel> Monitor<K> {
         self.collector.resolve(&table, &self.containers, &listeners, kernel);
         self.prof.add("resolve owners", t);
         let t = Instant::now();
-        self.procs.prune(procmap::start_time);
+        self.procs.prune(self.start_of);
         for o in self.collector.flows.values_mut().filter_map(|f| f.owner.as_mut()) {
             self.procs.fill(o, read_details);
         }

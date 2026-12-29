@@ -2184,7 +2184,13 @@ gaps of U2, U8, U11 and U12-S4 and the capture gaps of U11.
   - The process cache (`ProcCache`) keys a process by pid and start time
     (field 22 of `/proc/<pid>/stat`, read before the exe): each tick it
     drops an entry whose pid now has another start time, so a reused
-    pid is read again and never keeps the old exe.
+    pid is read again and never keeps the old exe. Between ticks, a
+    question (`prompt_for`, `ProcCache::fill_fresh`) and the process
+    capture start check (`ProcCache::is_stale`, refused with "process
+    ... changed since the last update") check the start time of the
+    cached entry too. `read_details` reads the start time again after
+    its last read and gives no details when it changed, so one entry
+    never mixes two processes.
   - Limit replies name the exe in its `sanitize()` form, and the
     terminal UI draws its status line (replies, alerts, listener lines)
     through `display()`: no bidi, invisible or control character reaches
@@ -2267,9 +2273,14 @@ gaps of U2, U8, U11 and U12-S4 and the capture gaps of U11.
     `requests_with_an_exe_that_is_not_utf8_are_refused`,
     `limit_replies_show_the_sanitized_exe`, `status_line_is_sanitized`,
     and long and relative paths in `hidden_characters_keep_the_real_exe_for_rules`.
+  - Review round 2 (security R2-1, R2-2) tests:
+    `a_fresh_fill_reads_a_reused_pid_again`, `read_details_of_this_process`,
+    `a_pid_reused_between_ticks_is_read_again` (capture start refused
+    with a cached entry of another start time; a question reads the pid
+    again and never shows the cached exe).
   - Counts (`cargo test --locked`): `sockowl-proto` 167; `sockowl-client`
-    155 (151 before U13); `sockowl` lib 289 (279), with
-    `--features fleet,demo` 300 (288); `sockowl-desktop` 25 (10 lib, 15
+    155 (151 before U13); `sockowl` lib 292 (279), with
+    `--features fleet,demo` 303 (288); `sockowl-desktop` 25 (10 lib, 15
     `main.rs`, unchanged).
 - Not verified:
   - Against a real `sockowld` with a real process whose path has a
@@ -2279,11 +2290,23 @@ gaps of U2, U8, U11 and U12-S4 and the capture gaps of U11.
   - A path that is not UTF-8 or has a control character cannot be named
     by a rule (as before): no Block, limit, program rule or process
     capture for it; capture its connections, block its address.
-  - A pid reused between the read of its start time and of its exe gives
-    the old start time with the new exe for one tick; the next prune
-    sees the new start time and reads the pid again. The daemon's start
-    check and the per-tick filter use the same data, so a capture never
-    takes flows whose details name another file.
+  - A socket whose owner pid was reused before its first fill gets the
+    new process's details: the kernel's owner record has no start time
+    to compare with. Closing it needs the start time recorded at socket
+    creation (a kernel-side change). The window is the time from the
+    socket's creation to the next tick or question.
+  - A flow keeps the details of its first fill for its life (the owner
+    changes only with the socket cookie): correct for the process that
+    owns the socket, since a reused pid gets new sockets.
+  - The rule menu cannot tell two files apart that show the same
+    (security R2-3): if the drawn row's pid is reused by a program whose
+    exact path shows the same (a literal `?` against a zero-width
+    character), the menu names the new file. The rule names a real
+    running file the user cannot tell from the shown one. Accepted.
+  - Each tick's prune reads `/proc/<pid>/stat` once per cached pid
+    (security R2-4), not only a check that the directory exists. The
+    cache holds only pids seen as owners; watch the "process details"
+    profile line on a busy host (S19 budget).
   - Capture ids restart at 1 with each daemon run (security U13-S5):
     a client that holds an id of an earlier run could stop or replace a
     new capture with the same number. The window is about one snapshot:

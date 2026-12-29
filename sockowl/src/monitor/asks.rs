@@ -91,7 +91,8 @@ impl<K: Kernel> Monitor<K> {
         };
         let mut owner = Owner::new(pid, &comm);
         if pid != 0 {
-            self.procs.fill(&mut owner, read_details);
+            // Between ticks: a pid reused since the last prune is read again.
+            self.procs.fill_fresh(&mut owner, read_details, self.start_of);
         }
         let d = owner.details.unwrap_or_default();
         let info = ask::Prompt {

@@ -435,6 +435,23 @@ impl ProcCache {
         self.by_pid.retain(|pid, e| e.start.is_some() && start_of(*pid) == e.start);
     }
 
+    /// True when the cache holds an entry for `pid` that is not of the
+    /// process that has the pid now (`start_of`, as [`start_time`]): the
+    /// pid was reused since the entry was read, or its start was not known.
+    pub fn is_stale(&self, pid: u32, start_of: impl Fn(u32) -> Option<u64>) -> bool {
+        self.by_pid.get(&pid).is_some_and(|e| e.start.is_none() || start_of(pid) != e.start)
+    }
+
+    /// [`ProcCache::fill`] after a check of the start time of the cached
+    /// entry, for a path between ticks (a question): a pid reused since
+    /// the last prune is read again, never shown with the old exe.
+    pub fn fill_fresh(&mut self, owner: &mut Owner, read: impl FnOnce(u32) -> Option<RawDetails>, start_of: impl Fn(u32) -> Option<u64>) {
+        if self.is_stale(owner.pid, start_of) {
+            self.by_pid.remove(&owner.pid);
+        }
+        self.fill(owner, read);
+    }
+
     /// Fills `owner.details` (and `uid` if unknown) from the cache, reading
     /// /proc on the first sight of a pid.
     pub fn fill(&mut self, owner: &mut Owner, read: impl FnOnce(u32) -> Option<RawDetails>) {
@@ -521,6 +538,11 @@ pub fn read_details(pid: u32) -> Option<RawDetails> {
     let cgroup = std::fs::read_to_string(dir.join("cgroup")).unwrap_or_default();
     let cgroup = cgroup.lines().find_map(|l| l.strip_prefix("0::")).unwrap_or("").to_string();
     let name = std::fs::read_to_string(dir.join("comm")).unwrap_or_default().trim_end().to_string();
+    // The pid was reused while it was read: the parts may be of two
+    // processes. None: the owner gets no details now and is read again.
+    if start.is_none() || start_time(pid) != start {
+        return None;
+    }
     Some(RawDetails { name, exe, exe_utf8, uid, cgroup, start })
 }
 
@@ -854,6 +876,33 @@ mod tests {
         cache.fill(&mut b, |_| raw("/usr/bin/evil", 200));
         let d = b.details.unwrap();
         assert_eq!((d.exe.as_str(), d.path.as_deref()), ("/usr/bin/evil", Some("/usr/bin/evil")));
+    }
+
+    /// A question between ticks: the pid was reused after the last
+    /// prune, so the cached entry is of another process and is read again.
+    #[test]
+    fn a_fresh_fill_reads_a_reused_pid_again() {
+        let mut cache = ProcCache { users: Some(HashMap::new()), ..Default::default() };
+        let raw = |exe: &str, start| Some(RawDetails { name: "x".into(), exe: exe.into(), exe_utf8: true, uid: 0, cgroup: String::new(), start: Some(start) });
+        cache.fill(&mut Owner::new(7, "x"), |_| raw("/usr/bin/curl", 100));
+        assert!(!cache.is_stale(7, |_| Some(100)));
+        assert!(!cache.is_stale(8, |_| None), "no entry");
+        let mut same = Owner::new(7, "x");
+        cache.fill_fresh(&mut same, |_| unreachable!("same process"), |_| Some(100));
+        assert_eq!(same.details.unwrap().exe, "/usr/bin/curl");
+        assert!(cache.is_stale(7, |_| Some(200)));
+        assert!(cache.is_stale(7, |_| None), "gone");
+        let mut b = Owner::new(7, "x");
+        cache.fill_fresh(&mut b, |_| raw("/usr/bin/evil", 200), |_| Some(200));
+        assert_eq!(b.details.unwrap().path.as_deref(), Some("/usr/bin/evil"));
+    }
+
+    #[test]
+    fn read_details_of_this_process() {
+        let d = read_details(std::process::id()).unwrap();
+        assert_eq!(d.start, start_time(std::process::id()));
+        assert!(d.exe_utf8 && d.exe.starts_with('/'));
+        assert!(read_details(u32::MAX).is_none());
     }
 
     #[test]

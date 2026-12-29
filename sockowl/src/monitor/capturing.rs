@@ -55,6 +55,11 @@ impl<K: Kernel> Monitor<K> {
             if paths.is_empty() || paths.iter().any(|p| *p != Some(exe.as_str())) {
                 anyhow::bail!("process {pid} does not run this program now: nothing changed");
             }
+            // The details are of the last tick: a pid reused since then
+            // refuses, and the next tick reads it again.
+            if self.procs.is_stale(*pid, self.start_of) {
+                anyhow::bail!("process {pid} changed since the last update: nothing changed, try again");
+            }
         }
         if let Some(cap) = self.capture.as_mut() {
             cap.info.running = false;

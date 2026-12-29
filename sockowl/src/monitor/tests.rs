@@ -1883,6 +1883,37 @@ fn a_process_capture_drops_a_reused_pid() {
     assert_eq!(m.probe.mode, Mode::Flows(HashSet::from([key(50001), key(50003)])));
 }
 
+/// A pid reused after the last tick: its cached details are of the old
+/// process, so a process capture is refused until the next tick reads it
+/// again; and a question reads the pid again, never showing the old exe.
+#[test]
+fn a_pid_reused_between_ticks_is_read_again() {
+    let (mut m, t0) = monitor();
+    m.probe.flows = vec![(key(50001), tx(10))];
+    m.tick_at(secs(t0, 1));
+    m.collector.flows.get_mut(&key(50001)).unwrap().owner = Some(curl_owner());
+    let raw = |start| crate::procmap::RawDetails { name: "curl".into(), exe: "/usr/bin/curl".into(), exe_utf8: true, uid: 0, cgroup: String::new(), start: Some(start) };
+    m.procs.fill(&mut Owner::new(4242, "curl"), |_| Some(raw(5)));
+    m.start_of = |_| Some(6);
+    let msg = m.request(Request::StartCapture { target: curl_target(), replace: None });
+    assert!(msg.contains("process 4242 changed since the last update"), "{msg}");
+    assert!(m.capture.is_none());
+    m.start_of = |_| Some(5);
+    assert_eq!(m.request(Request::StartCapture { target: curl_target(), replace: None }), "");
+
+    // A question of this process, whose cache entry is of another
+    // process with the same pid: read again from /proc.
+    let me = std::process::id();
+    let (mut m, t0) = monitor();
+    let trusted = crate::procmap::RawDetails { exe: "/usr/bin/trusted".into(), ..raw(1) };
+    m.procs.fill(&mut Owner::new(me, "x"), |_| Some(trusted));
+    m.start_of = crate::procmap::start_time;
+    m.probe.asks.push_back(sockowl_common::AskEvent { key: sockowl_common::ConnKey::from_flow(&key(443)), tgid: me, _pad: 0 });
+    m.poll_asks(t0);
+    let real = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+    assert_eq!(m.asks.pending[0].path.as_deref(), Some(real.as_str()));
+}
+
 /// `StopCapture` and `StartCapture` name the capture they end: a click
 /// based on an older snapshot never ends a capture another client
 /// started since.
