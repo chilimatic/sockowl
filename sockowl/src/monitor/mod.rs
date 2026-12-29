@@ -258,6 +258,8 @@ pub(crate) struct Monitor<K: Kernel = Probe> {
     pub(crate) kernel_stale: bool,
     /// When the Stuck table was last written (`write::STUCK_RETRY`).
     pub(crate) stuck_tried: Option<Instant>,
+    /// The table last flipped in, if the kernel is known to hold it.
+    pub(crate) live_table: Option<crate::probe::Table>,
     /// The one lock of every rule change (`write.rs`).
     pub(crate) rule_lock: write::RuleLock,
     /// Goes up with every committed rule change: a prepared change of an
@@ -366,7 +368,7 @@ impl<K: Kernel> Monitor<K> {
             Err(e) => return Err((probe, anyhow::anyhow!("no random boot nonce for questions: {e}"))),
         };
         let (containers_tx, containers_rx) = container_reader();
-        let mon = Monitor { probe, collector, names, last: Instant::now(), ticks: 0, capture: None, packets: Vec::new(), owners: OwnerCache::default(), procs: ProcCache::default(), start_of: procmap::start_time, rules: Rules::default(), links: None, rules_path: rulefile::DEFAULT_PATH.into(), base_rules_path: rulefile::DEFAULT_PATH.into(), hosts: Default::default(), asks: ask::Asks::new(boot), containers: Vec::new(), containers_asked: None, containers_tx, containers_rx, sni: HashMap::new(), hello_parts: HashMap::new(), prof: crate::profile::Profile::from_env(), containers_tried: HashSet::new(), asks_tried: HashSet::new(), exe_scan_every: 1, guard: Guard::default(), blocked: HashMap::new(), kernel_blocked: HashSet::new(), trusted_hosts: Default::default(), tcp_dns_seen: HashSet::new(), sni_sig: None, ledger: None, ledger_status: None, ledger_pending: false, kernel_stale: false, stuck_tried: None, rule_lock: Default::default(), rules_seq: 0, #[cfg(test)] crash_at: None, listen_watch: Default::default(), new_listeners: Vec::new(), conn_log: None, usage: None, discovery: None, devices: Vec::new(), dns_log: Default::default(), new_dns: Vec::new(), dns_pending: Vec::new(), alerts: Default::default(), new_alerts: Vec::new(), log_done: HashMap::new(), log_pending: HashSet::new(), log_recent: Default::default(), new_log: Vec::new(), log_dropped: (0, None), new_usage: None };
+        let mon = Monitor { probe, collector, names, last: Instant::now(), ticks: 0, capture: None, packets: Vec::new(), owners: OwnerCache::default(), procs: ProcCache::default(), start_of: procmap::start_time, rules: Rules::default(), links: None, rules_path: rulefile::DEFAULT_PATH.into(), base_rules_path: rulefile::DEFAULT_PATH.into(), hosts: Default::default(), asks: ask::Asks::new(boot), containers: Vec::new(), containers_asked: None, containers_tx, containers_rx, sni: HashMap::new(), hello_parts: HashMap::new(), prof: crate::profile::Profile::from_env(), containers_tried: HashSet::new(), asks_tried: HashSet::new(), exe_scan_every: 1, guard: Guard::default(), blocked: HashMap::new(), kernel_blocked: HashSet::new(), trusted_hosts: Default::default(), tcp_dns_seen: HashSet::new(), sni_sig: None, ledger: None, ledger_status: None, ledger_pending: false, kernel_stale: false, stuck_tried: None, live_table: None, rule_lock: Default::default(), rules_seq: 0, #[cfg(test)] crash_at: None, listen_watch: Default::default(), new_listeners: Vec::new(), conn_log: None, usage: None, discovery: None, devices: Vec::new(), dns_log: Default::default(), new_dns: Vec::new(), dns_pending: Vec::new(), alerts: Default::default(), new_alerts: Vec::new(), log_done: HashMap::new(), log_pending: HashSet::new(), log_recent: Default::default(), new_log: Vec::new(), log_dropped: (0, None), new_usage: None };
         Ok((mon, errors))
     }
 

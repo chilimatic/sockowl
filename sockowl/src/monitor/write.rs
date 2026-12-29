@@ -181,12 +181,30 @@ impl<K: Kernel> Monitor<K> {
         self.crash_hook(CrashAt::Committed)?;
         let old = std::mem::replace(&mut self.rules, rules);
         let old_path = path.map(|p| std::mem::replace(&mut self.rules_path, p));
-        let written = self.probe.write_inactive(&table);
-        let flip_stage = written.is_ok();
+        // The same table as the live one (a blocklist reload, a comment, an
+        // end time): no kernel write and no flip, so the generation and
+        // the hit counters stay. Never while Stuck: the kernel differs.
+        let same = !self.kernel_stale && self.live_table.as_ref() == Some(&table);
+        let written = if same { Ok(()) } else { self.probe.write_inactive(&table) };
+        let flip_stage = written.is_ok() && !same;
         if flip_stage {
             self.crash_hook(CrashAt::Inactive)?;
         }
-        match written.and_then(|()| self.probe.flip(&table)) {
+        let flipped = if same { Ok(()) } else { written.and_then(|()| self.probe.flip(&table)) };
+        if flip_stage {
+            // A failed flip may have made the table live or not.
+            self.live_table = flipped.is_ok().then(|| table.clone());
+        }
+        match flipped {
+            Ok(()) if same => {
+                tx.step(WriteEvent::Apply);
+                self.rules_seq += 1;
+                // The kernel counters did not restart: the slots and their
+                // bases stay as they were.
+                for (n, o) in self.rules.rules.iter_mut().zip(&old.rules) {
+                    n.hits_base = o.hits_base;
+                }
+            }
             Ok(()) => {
                 tx.step(WriteEvent::Apply);
                 self.rules_seq += 1;
@@ -248,7 +266,9 @@ impl<K: Kernel> Monitor<K> {
         let held = lock.lock();
         // It was built at step 3 already.
         let table = Table::build(self.rules.entries(), self.rules.exe_ids(), self.rules.default.kernel()).ok()?;
-        self.probe.write_inactive(&table).and_then(|()| self.probe.flip(&table)).ok()?;
+        let flipped = self.probe.write_inactive(&table).and_then(|()| self.probe.flip(&table));
+        self.live_table = flipped.is_ok().then(|| table.clone());
+        flipped.ok()?;
         tx.step(WriteEvent::Apply);
         self.kernel_stale = false;
         self.stuck_tried = None;

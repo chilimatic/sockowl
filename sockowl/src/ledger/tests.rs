@@ -182,8 +182,8 @@ fn a_broken_edit_of_the_rules_file_is_kept_and_reported_once() {
     assert!(p.contains("not loaded, the file is kept"), "{p}");
 }
 
-/// Review R2-3: an edit that failed for a reason that goes away (here the
-/// kernel write) is tried again each round, without a change of the file,
+/// Review R2-3: an edit that failed for a reason that goes away (here no
+/// room in the kernel's exe id map) is tried again each round, without a change of the file,
 /// and the problem goes when it loads.
 #[test]
 fn a_failed_load_of_the_rules_file_is_tried_again() {
@@ -191,16 +191,19 @@ fn a_failed_load_of_the_rules_file_is_tried_again() {
     let h = host(&d);
     enabled(&h);
     let (mut m, mut l, f) = h.running();
-    // The rules in force without the revision line: no entry, so a failed
-    // kernel write is a failed load.
-    std::fs::write(&h.rules, crate::rulefile::render(&m.rules)).unwrap();
-    m.probe.fail_block = true;
+    // An exe rule added to the file while the kernel's exe id map has no
+    // room for it (S22: refused at step 3, before any entry): a failed
+    // load whose reason goes away without a new edit.
+    let text = std::fs::read_to_string(&h.rules).unwrap();
+    std::fs::write(&h.rules, format!("{text}\n[[rule]]\naction = \"deny\"\nprocess = \"/usr/bin/curl\"\n")).unwrap();
+    let live = std::mem::take(&mut m.probe.exe_ids);
+    m.probe.exe_ids = (0..crate::probe::EXE_ID_SLOTS as u32).map(|i| (format!("/usr/bin/x{i}"), i + 1)).collect();
     let msg = l.reload(&mut m).unwrap();
     assert!(msg.contains("not loaded") && msg.contains("rule update failed"), "{msg}");
     assert_eq!(l.reload(&mut m), None, "the same reason is logged once");
     l.round(&mut m, &f, Instant::now());
     assert!(m.snapshot().rules.ledger.unwrap().problem.is_some());
-    m.probe.fail_block = false;
+    m.probe.exe_ids = live;
     let msg = l.reload(&mut m).unwrap();
     assert!(msg.contains("changed outside sockowl:"), "{msg}");
     l.round(&mut m, &f, Instant::now());

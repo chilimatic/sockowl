@@ -2134,7 +2134,11 @@ fn a_change_that_does_not_flip_keeps_the_hit_counts() {
     let hits = m.rules.rules[0].hits;
     assert_eq!(m.remove_rule(9999, "j"), "no such rule");
     let by = crate::rules::Origin::Local { user: "j".into() };
-    let a = m.prepare(&by, None, |_| Ok(String::new())).unwrap();
+    let a = m.prepare(&by, None, |r| {
+        r.block(crate::rules::BlockTarget::Port(6, 80))?;
+        Ok(String::new())
+    })
+    .unwrap();
     let b = m.prepare(&by, None, |_| Ok(String::new())).unwrap();
     m.commit(a).unwrap();
     assert!(m.commit(b).unwrap_err().contains("conflict"));
@@ -2143,8 +2147,31 @@ fn a_change_that_does_not_flip_keeps_the_hit_counts() {
     m.refresh_hits();
     // The fake counts 100 + slot and never resets: one flip (the commit of
     // `a`) moved the base once.
-    assert_eq!(m.rules.rules[0].hits, hits + 100);
-    assert_eq!(m.rules.rules[0].hits_base, hits);
+    let first = m.rules.rules.iter().position(|r| r.hits_base == hits).unwrap();
+    assert_eq!(m.rules.rules[first].hits, hits + 100 + first as u64);
+}
+
+/// S22 review R2-2: a change whose table equals the live one (a blocklist
+/// reload, an end time) writes no half and flips nothing: the cached
+/// verdicts and the hit counters stay.
+#[test]
+fn a_change_with_the_live_table_does_not_flip() {
+    let (mut m, _) = monitor();
+    m.toggle_block(crate::rules::BlockTarget::Port(17, 53), "j");
+    let names = Ok((["ads.example".to_string()].into_iter().collect(), 0));
+    m.rules.add_blocklist("/nonexistent/list", "", names).unwrap();
+    m.refresh_hits();
+    let (flips, hits, seq) = (m.probe.flips, m.rules.rules[0].hits, m.rules_seq);
+    assert!(m.reload_blocklists().starts_with("blocklists reloaded"));
+    let id = m.rules.rules[0].id;
+    assert!(m.set_rule_timer(id, Some(60), "j").contains("ends in"));
+    assert_eq!(m.probe.flips, flips, "no flip");
+    assert_eq!(m.rules_seq, seq + 2, "still two transactions");
+    m.refresh_hits();
+    assert_eq!(m.rules.rules[0].hits, hits, "the hits are not counted twice");
+    // A real change flips again.
+    m.toggle_block(crate::rules::BlockTarget::Port(6, 22), "j");
+    assert_eq!(m.probe.flips, flips + 1);
 }
 
 /// S22 review SEC-5: without a ledger, a flip that fails may have made

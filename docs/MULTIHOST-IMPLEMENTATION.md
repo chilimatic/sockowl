@@ -2917,6 +2917,13 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     takes the hit counts as its base; the live rules keep theirs, so a
     refused change, a conflict or an undone kernel write never counts
     the hits twice (code review).
+  - Review round 2, R2-2: a commit whose table equals the live one (a
+    blocklist reload, an end time, a comment) writes no half and flips
+    nothing, so the generation and the hit counters stay
+    (`Monitor::live_table`, the table last flipped in; unknown after a
+    failed flip; never skipped while Stuck). `ReloadBlocklists` from the
+    UI socket now takes the rule change budget of the uid (30, then 2 per
+    second for non-root), so a member cannot force reloads in a loop.
   - The lock (`RuleLock`) is an `Arc<Mutex<()>>`; its guard is a
     `MutexGuard`, and a compile-time check fails the build if the guard
     type were `Send` (invariant 8 by structure). `sockowld` is one
@@ -2963,7 +2970,8 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
       preemptible kernel under CPU pressure) can read a half that is
       being written. Fix in the eBPF program (read `CFG_GEN` before and
       after the scan, and on a change use the safe default without
-      caching): S50 hardening list below.
+      caching): task in S26 (moved there from S50 in review round 2,
+      because S50 is a phase 5 step that may be cut).
     - SEC-7: after a crash between the flip and the save, the restart
       runs the older file until the key is decrypted; if the key never
       opens, the last change stays out of force and is not shown. A red
@@ -2997,6 +3005,11 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   kernel write keep the hit counts; a failed flip without a ledger is
   written again; a change that overflows EXE_IDS is refused before the
   kernel; blocklist removal and reload are transactions (`monitor`).
+  Review round 2, 1 new and 3 changed: a change with the live table does
+  not flip and keeps the hits (`monitor`); the hit count test uses a real
+  change; `ReloadBlocklists` takes the budget (`daemon`); the failed-load
+  retry test fails on exe id room instead of a kernel write (a same
+  table no longer writes the kernel).
 - Not verified: the live root check of the flip under traffic (owner);
   a real `kill -9` of `sockowld` at each step (the tests stop the
   transaction in the process; a crash inside the fjall append itself is
@@ -3116,8 +3129,19 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   controller to accept or revert them.
 - Branch: `feature/drift`. Depends on: S24. Size: M.
 - Touches: `sockowl/src/ledger.rs`, `sockowl/src/fleet.rs`,
-  `sockowl/src/fleet_cli.rs` (`fleet diff`), `sockowl-hub/src/sessions.rs`.
+  `sockowl/src/fleet_cli.rs` (`fleet diff`), `sockowl-hub/src/sessions.rs`;
+  `sockowl-ebpf/src/main.rs` and `sockowl/src/probe.rs` (the S22 SEC-6
+  task).
 - Tasks:
+  - From S22 review SEC-6 (and round 2 R2-1: before S28 makes `fleet` the
+    default; a host without a fleet has the same window): `FLIP_GRACE`
+    is a time, not a barrier. A rule scan that read the old `CFG_ACTIVE`
+    and is preempted longer than 20 ms can read a half that is being
+    written. The eBPF rule scan reads `CFG_GEN` before and after; on a
+    change it uses the safe default (deny, or ask in ask mode) and caches
+    no verdict. Test with the harness: flips in a loop under traffic, no
+    verdict of a torn table. If S26 is late, this task moves to its own
+    small step before S28.
   - From S22 review SEC-8: a profile load writes the active-profile
     marker after its commit; a crash between them makes "ledger wins"
     write the new rules into the old profile's file. Make the active
@@ -3705,10 +3729,6 @@ until a phase 2 desktop plan (`docs/DESKTOP-UI.md`, "Multi-host").
 - Touches: new `sockowl-triage/Cargo.toml`, `sockowl-triage/src/main.rs`;
   `sockowl-hub/src/triage.rs` (new); `dist/sockowl-triage.service`.
 - Tasks:
-  - From S22 review SEC-6 (eBPF hardening, may move to its own step):
-    `FLIP_GRACE` is a time, not a barrier. The rule scan reads
-    `CFG_GEN` before and after; on a change it uses the safe default
-    (deny or ask) and caches nothing.
   - Own unit and user, own sandbox; off by default; OpenAI-compatible
     HTTP endpoint, local by default; the config says that data leaves
     the machine if another endpoint is set.
