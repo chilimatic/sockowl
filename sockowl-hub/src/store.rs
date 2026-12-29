@@ -72,7 +72,9 @@ fn key(stream: &[u8; STREAM_ID_LEN]) -> Key {
 
 fn damage(partition: &'static str, e: &StoreError) -> Damage {
     let stream = match e {
-        StoreError::Tag { key, .. } | StoreError::Cbor { key, .. } => Some(key.stream),
+        StoreError::Tag { key, .. }
+        | StoreError::Cbor { key, .. }
+        | StoreError::Size { key, .. } => Some(key.stream),
         _ => None,
     };
     Damage {
@@ -108,6 +110,7 @@ impl HubStore {
                 })?;
                 let ts = Tai64N::from_bytes(&b.0).map_err(|_| StoreError::Size {
                     partition: TIMESTAMPS.into(),
+                    key: k,
                     len: b.0.len(),
                 })?;
                 Ok((k, ts))
@@ -388,6 +391,42 @@ mod tests {
         assert!(!s.is_damaged(&[1; 32]));
         s.store(&[1; 32], at(300)).unwrap();
         assert_eq!(s.last(&[1; 32]), Some(at(300)));
+    }
+
+    #[test]
+    fn a_short_sealed_value_or_a_wrong_timestamp_length_marks_its_member() {
+        let t = TempDir::new("store-size");
+        let dir = t.0.join("store");
+        {
+            let (mut s, _) = HubStore::open(&dir, &disk()).unwrap();
+            s.store(&[1; 32], at(100)).unwrap();
+            s.store(&[2; 32], at(100)).unwrap();
+            s.store(&[3; 32], at(100)).unwrap();
+            // Member 1: a sealed value cut to less than a nonce and a tag.
+            s.raw_for_tests()
+                .insert_raw_for_tests(TIMESTAMPS, &key(&[1; 32]).to_bytes(), &[0u8; 20])
+                .unwrap();
+            // Member 2: a valid tag over CBOR bytes of a wrong length.
+            let mut b = s.raw_for_tests().batch();
+            b.put(
+                TIMESTAMPS,
+                &key(&[2; 32]),
+                &cbor::to_vec(&Bytes(vec![7; 11])).unwrap(),
+            )
+            .unwrap();
+            b.commit().unwrap();
+        }
+        let (mut s, d) = HubStore::open(&dir, &disk()).unwrap();
+        assert_eq!(d.len(), 2, "{d:?}");
+        let streams: Vec<_> = d.iter().map(|x| x.stream).collect();
+        assert!(streams.contains(&Some([1; 32])), "{d:?}");
+        assert!(streams.contains(&Some([2; 32])), "{d:?}");
+        assert!(s.is_damaged(&[1; 32]));
+        assert!(s.is_damaged(&[2; 32]));
+        assert!(!s.is_damaged(&[3; 32]));
+        assert!(s.store(&[2; 32], at(300)).is_err());
+        s.reset(&[2; 32]).unwrap();
+        s.store(&[2; 32], at(300)).unwrap();
     }
 
     #[test]

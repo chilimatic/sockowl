@@ -89,6 +89,8 @@ LimitCORE=0
 # workers, up to 256 connections before the handshake and 2 sessions per
 # member. S19 measures the memory of the decoders and sets MemoryMax=.
 TasksMax=4096
+# One descriptor per connection plus the store's files.
+LimitNOFILE=16384
 CPUQuota=200%
 
 [Install]

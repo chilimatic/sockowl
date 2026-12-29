@@ -1753,7 +1753,9 @@ network code. They ship together as release 2.
       the member's Noise key, `seq` 0) and `proposals` (stream: the
       proposal id). The timestamps are read into memory at open;
       `TimestampStore::store` commits one batch before it returns. A
-      timestamp that fails its check marks its member: the hub refuses
+      timestamp that fails its check (a wrong tag, a sealed value too
+      short, CBOR, or a TAI64N of a wrong length; `StoreError::Size` now
+      carries its key) marks its member: the hub refuses
       that member's handshakes (`NotMember`) and shows the new red
       problem `StoreDamaged` (in `ProblemKind`, not host-reportable,
       added to the unreleased `hub-to-ui` v1 like `SnapshotReduced`),
@@ -1778,18 +1780,31 @@ network code. They ship together as release 2.
       address when it changed.
     - Connections (`sessions.rs`): one thread per connection
       (`std::thread::Builder`; a thread that cannot start ends its
-      connection). Before key confirmation a connection holds a pending
-      slot: at most 256 in total and 8 per source (an IPv4 address or an
-      IPv6 /64); over a cap the connection is closed at once and
-      counted. Message 1 must come within the accept timeout (3 s) and
-      the confirmation within the handshake timeout (5 s), so full caps
-      free themselves. Only host and user members get in. A host key
+      connection). Before key confirmation a TCP connection holds a
+      pending slot: at most 256 in total and 8 per source (an IPv4
+      address or an IPv6 /64). The last 64 slots are only for sources in
+      the responder's confirmed table (new
+      `Responder::is_confirmed_source`), and an unknown source also
+      counts against 32 per IPv4 /24 or IPv6 /48; so idle connections
+      from many unknown networks cannot lock the members out. The unix
+      socket has its own table: 32 in total and 4 per peer uid
+      (`SO_PEERCRED`). A unix connection's source for the transport's
+      rate limits is `unix_source(uid)`, an address in 0.0.0.0/8 (the
+      low 24 bits of the uid; the transport groups IPv6 by /64, so a
+      synthetic IPv6 address per uid would need the uid above bit 64);
+      the hub refuses TCP sources in 0.0.0.0/8. Over a cap the
+      connection is closed at once and counted. Message 1 must come
+      within the accept timeout (3 s) and the confirmation within the
+      handshake timeout (5 s), so full caps free themselves. Only host and user members get in. A host key
       always gets a host session, a user key a UI session. The third
       session of a key closes its oldest (`MemberSessions`); 3 such
       evictions within 10 minutes show the red problem
       `KeyInTwoSessions` ("the key is probably used on two machines")
-      and count in the metric `evictions`. `ClockAhead` from 3 sources
-      within 10 minutes shows `HubClockBehind`.
+      and count in the metric `evictions`. `ClockAhead` of member keys
+      from 3 sources (IPv4 addresses or IPv6 /64s) within 10 minutes
+      shows `HubClockBehind`; `HandshakeError::ClockAhead` now carries
+      the initiator's public key (message 1 decrypted with it), so keys
+      that are not members do not count.
     - Host sessions: the hello first and once (10 s after confirmation),
       the hub's hello back (head `seq` 0 and the fingerprint) and the
       genesis file as `HubToHost::Manifest` when the relay's head is not
@@ -1800,7 +1815,9 @@ network code. They ship together as release 2.
       over 60 s in the hello is `ClockSkew` until a hello without it.
       Host problems only through `HostProblem::into_problem`; each is
       shown until it has not come for 120 s (`HOST_PROBLEM_HOLD`),
-      details cut to 256 bytes. A session that ends on a bad message
+      details cut to 256 bytes. A host's report never replaces a problem
+      the hub found about it (for example its own `BadMessage` or
+      `ClockSkew`), so a host cannot shorten the hold. A session that ends on a bad message
       (any `NetError`, a protocol `DeltaError`, a hello error, a frame
       error other than a timeout) is the red `BadMessage` for 10
       minutes. A host that had a session and has none for 30 s is
@@ -1811,7 +1828,11 @@ network code. They ship together as release 2.
       that are new, changed or 60 s old (`PROBLEM_REPEAT`), then each
       subscribed host whose snapshot changed, encoded with one `Encoder`
       per host and UI (full first; `NeedSnapshot` forces a full one). A
-      snapshot over the update limits is skipped and counted.
+      host that does not fit goes first at the next tick as a full
+      update, and the hosts after it still go if they fit. A host that
+      does not fit even alone, or a snapshot over the update limits, is
+      skipped, counted as dropped and shown as `SnapshotReduced` of that
+      host.
     - Metrics (`metrics.rs`, `StatusV1`): per member sessions,
       handshakes, refused, evictions, bad messages, updates (full),
       update lag (the age of the last update), log events, alerts,
@@ -1831,8 +1852,8 @@ network code. They ship together as release 2.
     (0755, for `ui.sock`), `SocketBindAllow=tcp:7466` with
     `SocketBindDeny=any`, `InaccessiblePaths=` of the host's sockowl
     files, `ProtectSystem=strict`, `PrivateIPC=yes`, `LimitCORE=0`,
-    `UMask=0077`, `TasksMax=4096`; `ConditionPathExists=` the four fleet
-    files.
+    `UMask=0077`, `TasksMax=4096`, `LimitNOFILE=16384`;
+    `ConditionPathExists=` the four fleet files.
   - Harness: `stub-hub` is gone; `tests/relay.rs` runs the real hub
     with a static genesis of the hub, `h1` (the relay's key) and a
     controller, and reads its status on `admin.sock`. It also removes

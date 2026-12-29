@@ -143,9 +143,11 @@ pub enum StoreError {
         key: Key,
     },
     /// A value over [`MAX_VALUE`], or a stored one too short to hold a
-    /// nonce and a tag.
+    /// nonce and a tag (also: a decrypted value of a wrong length for
+    /// its use). `key` names the entry, so the caller can mark its stream.
     Size {
         partition: String,
+        key: Key,
         len: usize,
     },
     /// A value that is not deterministic CBOR.
@@ -188,9 +190,16 @@ impl fmt::Display for StoreError {
                 cbor::hex(&key.stream),
                 key.seq
             ),
-            StoreError::Size { partition, len } => {
-                write!(f, "store {partition}: value of {len} bytes")
-            }
+            StoreError::Size {
+                partition,
+                key,
+                len,
+            } => write!(
+                f,
+                "store {partition}: value of {} seq {} has {len} bytes",
+                cbor::hex(&key.stream),
+                key.seq
+            ),
             StoreError::Cbor {
                 partition,
                 key,
@@ -334,6 +343,7 @@ impl Store {
         if plain.len() > MAX_VALUE {
             return Err(StoreError::Size {
                 partition: partition.into(),
+                key: *key,
                 len: plain.len(),
             });
         }
@@ -354,6 +364,7 @@ impl Store {
             )
             .map_err(|_| StoreError::Size {
                 partition: partition.into(),
+                key: *key,
                 len: plain.len(),
             })?;
         let mut out = Vec::with_capacity(NONCE_LEN + buf.len() + TAG_LEN);
@@ -375,6 +386,7 @@ impl Store {
         })?;
         let size = || StoreError::Size {
             partition: partition.into(),
+            key,
             len: sealed.len(),
         };
         if sealed.len() < NONCE_LEN + TAG_LEN || sealed.len() > NONCE_LEN + MAX_VALUE + TAG_LEN {

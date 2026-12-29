@@ -9,9 +9,17 @@
 //! cannot start ends its connection, without a panic.
 //!
 //! Before the end of the handshake (key confirmation) a connection holds
-//! a pending slot: at most [`Limits::pending_total`] in total and
+//! a pending slot. TCP: at most [`Limits::pending_total`] in total and
 //! [`Limits::pending_per_source`] per source (an IPv4 address or an IPv6
-//! /64). A connection over a cap is closed at once. A pending connection
+//! /64). The last [`Limits::pending_reserved`] slots are only for sources
+//! in the responder's confirmed table (members that had a session from
+//! there), and an unknown source also counts against
+//! [`Limits::pending_per_net`] per IPv4 /24 or IPv6 /48. So idle
+//! connections from many unknown networks cannot lock the members out.
+//! The unix socket has its own table: [`Limits::unix_pending_total`] and
+//! [`Limits::unix_pending_per_uid`] per peer uid (`SO_PEERCRED`); its
+//! source for the transport's rate limits is [`unix_source`] of that
+//! uid. A connection over a cap is closed at once. A pending connection
 //! must send message 1 within the accept timeout of the transport (3 s)
 //! and confirm within the handshake timeout (5 s), so a full cap frees
 //! itself. After confirmation the sessions are bounded by the members of
@@ -47,13 +55,16 @@
 //! sent what it had, the hub encodes the latest snapshot of each
 //! subscribed host that changed with one [`Encoder`] per host and UI
 //! (a full update first) and sends it with the active problems in one
-//! update of at most [`UI_UPDATE_BYTES`]. Each problem goes again every
+//! update of at most [`Limits::ui_update_bytes`] ([`UI_UPDATE_BYTES`]).
+//! A host that does not fit goes first at the next tick, as a full
+//! update; one that does not fit even alone is skipped, counted as
+//! dropped and shown as `SnapshotReduced`. Each problem goes again every
 //! [`PROBLEM_REPEAT`] while it is active, so a UI can show it the same
 //! way.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{IpAddr, Ipv6Addr, Shutdown, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, TcpListener, TcpStream};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -136,21 +147,38 @@ const CLOSED_KEPT: usize = 16;
 /// The caps of the hub.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Limits {
-    /// Connections before key confirmation, in total.
+    /// TCP connections before key confirmation, in total.
     pub pending_total: usize,
-    /// Connections before key confirmation per source (an IPv4 address
-    /// or an IPv6 /64).
+    /// Of [`Self::pending_total`], the slots only a source in the
+    /// responder's confirmed table may take.
+    pub pending_reserved: usize,
+    /// TCP connections before key confirmation per source (an IPv4
+    /// address or an IPv6 /64).
     pub pending_per_source: usize,
+    /// TCP connections before key confirmation from unknown sources per
+    /// network (an IPv4 /24 or an IPv6 /48).
+    pub pending_per_net: usize,
+    /// Unix socket connections before key confirmation, in total.
+    pub unix_pending_total: usize,
+    /// Unix socket connections before key confirmation per peer uid.
+    pub unix_pending_per_uid: usize,
     /// Snapshot updates applied per host session and tick.
     pub updates_per_tick: u32,
+    /// Most bytes of one update to a UI.
+    pub ui_update_bytes: usize,
 }
 
 impl Default for Limits {
     fn default() -> Limits {
         Limits {
             pending_total: 256,
+            pending_reserved: 64,
             pending_per_source: 8,
+            pending_per_net: 32,
+            unix_pending_total: 32,
+            unix_pending_per_uid: 4,
             updates_per_tick: 4,
+            ui_update_bytes: UI_UPDATE_BYTES,
         }
     }
 }
@@ -176,17 +204,55 @@ fn source_key(src: IpAddr) -> IpAddr {
     }
 }
 
+/// The network of a source for [`Limits::pending_per_net`]: an IPv4 /24
+/// or an IPv6 /48.
+fn net_key(src: IpAddr) -> IpAddr {
+    match source_key(src) {
+        IpAddr::V4(v4) => IpAddr::V4(Ipv4Addr::from(u32::from(v4) & 0xffff_ff00)),
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], 0, 0, 0, 0, 0))
+        }
+    }
+}
+
+/// The source of a unix socket connection of `uid` for the transport's
+/// rate limits and the confirmed table: an address in 0.0.0.0/8 (the
+/// low 24 bits of the uid). That network is never the source of a TCP
+/// connection; [`Hub::serve_tcp`] refuses it anyway, so a TCP peer
+/// cannot share the bucket of a local uid.
+pub fn unix_source(uid: u32) -> IpAddr {
+    IpAddr::V4(Ipv4Addr::from(uid & 0x00ff_ffff))
+}
+
+/// True for a TCP source in the range of [`unix_source`].
+fn is_unix_range(src: IpAddr) -> bool {
+    matches!(source_key(src), IpAddr::V4(v4) if v4.octets()[0] == 0)
+}
+
 #[derive(Debug, Default)]
 struct PendingTable {
     total: usize,
     per: HashMap<IpAddr, usize>,
+    nets: HashMap<IpAddr, usize>,
     refused: u64,
+}
+
+fn decrement(m: &mut HashMap<IpAddr, usize>, k: &IpAddr) {
+    if let Some(n) = m.get_mut(k) {
+        *n = n.saturating_sub(1);
+        if *n == 0 {
+            m.remove(k);
+        }
+    }
 }
 
 /// A pending slot; released on drop.
 struct PendingSlot {
     table: Arc<Mutex<PendingTable>>,
     key: IpAddr,
+    /// The network it counts against (TCP only).
+    net: Option<IpAddr>,
     held: bool,
 }
 
@@ -198,11 +264,9 @@ impl PendingSlot {
         self.held = false;
         let mut t = lock(&self.table);
         t.total = t.total.saturating_sub(1);
-        if let Some(n) = t.per.get_mut(&self.key) {
-            *n = n.saturating_sub(1);
-            if *n == 0 {
-                t.per.remove(&self.key);
-            }
+        decrement(&mut t.per, &self.key);
+        if let Some(net) = &self.net {
+            decrement(&mut t.nets, net);
         }
     }
 }
@@ -228,6 +292,8 @@ struct Active {
     last: Instant,
     /// Shown until `last + hold`; None: until it is cleared.
     hold: Option<Duration>,
+    /// The hub found it itself; a host's report never replaces it.
+    from_hub: bool,
 }
 
 type ProblemKey = (Option<ActorId>, ProblemKind);
@@ -261,6 +327,7 @@ struct State {
     members: HashMap<[u8; 32], Counters>,
     total: TotalStatus,
     closed: VecDeque<String>,
+    /// Members refused with `ClockAhead`: when, and their source key.
     clock_ahead: VecDeque<(Instant, IpAddr)>,
 }
 
@@ -276,6 +343,7 @@ pub struct Hub {
     store: Mutex<HubStore>,
     state: Mutex<State>,
     pending: Arc<Mutex<PendingTable>>,
+    unix_pending: Arc<Mutex<PendingTable>>,
     started: Instant,
 }
 
@@ -431,6 +499,7 @@ impl Hub {
             store: Mutex::new(store),
             state: Mutex::new(state),
             pending: Arc::default(),
+            unix_pending: Arc::default(),
             started: now,
         })
     }
@@ -473,21 +542,55 @@ impl Hub {
         Ok(())
     }
 
-    /// Takes a pending slot for a connection from `src`, or None if a cap
-    /// is full.
-    fn admit(&self, src: IpAddr) -> Option<PendingSlot> {
+    /// Takes a pending slot for a TCP connection from `src`, or None if
+    /// a cap is full. An unknown source may not take the reserved slots
+    /// and counts against the cap of its network.
+    fn admit(&self, src: IpAddr, now: Instant) -> Option<PendingSlot> {
         let key = source_key(src);
+        let confirmed = self.responder.is_confirmed_source(src, now);
+        let net = (!confirmed).then(|| net_key(src));
+        let l = &self.limits;
         let mut t = lock(&self.pending);
         let n = t.per.get(&key).copied().unwrap_or(0);
-        if t.total >= self.limits.pending_total || n >= self.limits.pending_per_source {
+        let total_cap = if confirmed {
+            l.pending_total
+        } else {
+            l.pending_total.saturating_sub(l.pending_reserved)
+        };
+        let net_full =
+            net.is_some_and(|k| t.nets.get(&k).copied().unwrap_or(0) >= l.pending_per_net);
+        if t.total >= total_cap || n >= l.pending_per_source || net_full {
+            t.refused = t.refused.saturating_add(1);
+            return None;
+        }
+        t.total += 1;
+        t.per.insert(key, n + 1);
+        if let Some(k) = net {
+            *t.nets.entry(k).or_insert(0) += 1;
+        }
+        Some(PendingSlot {
+            table: self.pending.clone(),
+            key,
+            net,
+            held: true,
+        })
+    }
+
+    /// Takes a pending slot of the unix socket for the peer `uid`.
+    fn admit_unix(&self, uid: u32) -> Option<PendingSlot> {
+        let key = unix_source(uid);
+        let mut t = lock(&self.unix_pending);
+        let n = t.per.get(&key).copied().unwrap_or(0);
+        if t.total >= self.limits.unix_pending_total || n >= self.limits.unix_pending_per_uid {
             t.refused = t.refused.saturating_add(1);
             return None;
         }
         t.total += 1;
         t.per.insert(key, n + 1);
         Some(PendingSlot {
-            table: self.pending.clone(),
+            table: self.unix_pending.clone(),
             key,
+            net: None,
             held: true,
         })
     }
@@ -496,7 +599,11 @@ impl Hub {
     pub fn status(&self, now: Instant) -> StatusV1 {
         let (pending, pending_refused) = {
             let t = lock(&self.pending);
-            (t.total as u64, t.refused)
+            let u = lock(&self.unix_pending);
+            (
+                (t.total + u.total) as u64,
+                t.refused.saturating_add(u.refused),
+            )
         };
         let (store_bytes, proposals) = {
             let s = lock(&self.store);
@@ -561,26 +668,51 @@ impl Hub {
             let Ok(src) = s.peer_addr().map(|a| a.ip()) else {
                 continue;
             };
-            self.start_connection(Conn::Tcp(s), src);
+            self.start_tcp(s, src);
         }
     }
 
-    /// Accepts connections of local UIs on a unix socket. Their source for
-    /// the caps and the rate limits is `::1`.
+    /// Accepts connections of local UIs on a unix socket. Each peer uid
+    /// has its own pending cap and, as [`unix_source`], its own source for
+    /// the rate limits.
     pub fn serve_unix(self: &Arc<Hub>, listener: UnixListener) {
         for c in listener.incoming() {
             match c {
-                Ok(s) => self.start_connection(Conn::Unix(s), IpAddr::V6(Ipv6Addr::LOCALHOST)),
+                Ok(s) => self.start_unix(s),
                 Err(_) => std::thread::sleep(POLL),
             }
         }
     }
 
-    fn start_connection(self: &Arc<Hub>, c: Conn, src: IpAddr) {
-        let Some(slot) = self.admit(src) else {
-            c.shutdown();
+    fn start_tcp(self: &Arc<Hub>, s: TcpStream, src: IpAddr) {
+        let slot = if is_unix_range(src) {
+            None
+        } else {
+            self.admit(src, Instant::now())
+        };
+        match slot {
+            Some(slot) => self.start_connection(Conn::Tcp(s), src, slot),
+            None => {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+        }
+    }
+
+    fn start_unix(self: &Arc<Hub>, s: UnixStream) {
+        let Ok(cred) = rustix::net::sockopt::socket_peercred(&s) else {
+            let _ = s.shutdown(Shutdown::Both);
             return;
         };
+        let uid = cred.uid.as_raw();
+        match self.admit_unix(uid) {
+            Some(slot) => self.start_connection(Conn::Unix(s), unix_source(uid), slot),
+            None => {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+        }
+    }
+
+    fn start_connection(self: &Arc<Hub>, c: Conn, src: IpAddr, slot: PendingSlot) {
         let accepted = Instant::now();
         let hub = self.clone();
         let started = std::thread::Builder::new()
@@ -605,10 +737,14 @@ impl Hub {
         let (key, member, channel, spare) = match r {
             Ok(x) => x,
             Err(why) => {
+                // Counted before the close, so the count is there when
+                // the peer sees the close.
+                {
+                    let mut st = lock(&self.state);
+                    let n = st.total.refused.entry(why).or_insert(0);
+                    *n = n.saturating_add(1);
+                }
                 c.shutdown();
-                let mut st = lock(&self.state);
-                let n = st.total.refused.entry(why).or_insert(0);
-                *n = n.saturating_add(1);
                 return;
             }
         };
@@ -658,8 +794,8 @@ impl Hub {
         let incoming = match incoming {
             Ok(i) => i,
             Err(e) => {
-                if matches!(e, HandshakeError::ClockAhead) {
-                    self.clock_ahead(src, now);
+                if let HandshakeError::ClockAhead(peer) = &e {
+                    self.clock_ahead(peer, src, now);
                 }
                 return Err(handshake_reason(&e));
             }
@@ -696,9 +832,15 @@ impl Hub {
         Ok((peer, member, channel, spare))
     }
 
-    /// A message 1 refused with `ClockAhead` from `src`: many sources in
-    /// a short time show the red problem "hub clock behind".
-    fn clock_ahead(&self, src: IpAddr, now: Instant) {
+    /// A message 1 of `peer` refused with `ClockAhead` from `src`: many
+    /// sources (IPv4 addresses or IPv6 /64s) of members in a short time
+    /// show the red problem "hub clock behind". A key that is not a
+    /// member does not count.
+    fn clock_ahead(&self, peer: &[u8; 32], src: IpAddr, now: Instant) {
+        if !self.members.contains_key(peer) {
+            return;
+        }
+        let src = source_key(src);
         let mut st = lock(&self.state);
         st.clock_ahead
             .retain(|(t, s)| now.saturating_duration_since(*t) < CLOCK_WINDOW && *s != src);
@@ -828,7 +970,8 @@ fn handshake_reason(e: &HandshakeError) -> String {
     }
 }
 
-/// Records a problem. `since` is when it started; `now` when it was seen.
+/// Records a problem the hub found. `since` is when it started; `now`
+/// when it was seen.
 fn report(
     st: &mut State,
     kind: ProblemKind,
@@ -838,13 +981,45 @@ fn report(
     since: Instant,
     now: Instant,
 ) {
+    put_problem(st, (subject, kind), detail, hold, since, now, true);
+}
+
+/// Records a problem a host reported, unless the hub has the same problem
+/// about it: a host may not change or shorten what the hub shows.
+fn report_host(st: &mut State, p: ProblemV1, since: Instant, now: Instant) {
+    let key = (p.subject, p.kind);
+    if st.problems.get(&key).is_some_and(|a| a.from_hub) {
+        return;
+    }
+    put_problem(
+        st,
+        key,
+        p.detail,
+        Some(HOST_PROBLEM_HOLD),
+        since,
+        now,
+        false,
+    );
+}
+
+fn put_problem(
+    st: &mut State,
+    key: ProblemKey,
+    detail: RawStr,
+    hold: Option<Duration>,
+    since: Instant,
+    now: Instant,
+    from_hub: bool,
+) {
     let detail = short(detail);
+    let kind = key.1;
     st.problems
-        .entry((subject, kind))
+        .entry(key)
         .and_modify(|a| {
             a.last = now;
             a.detail = detail.clone();
             a.hold = hold;
+            a.from_hub = from_hub;
         })
         .or_insert(Active {
             severity_kind: kind,
@@ -852,6 +1027,7 @@ fn report(
             since,
             last: now,
             hold,
+            from_hub,
         });
 }
 
@@ -983,6 +1159,8 @@ fn next_message(
 struct Subscription {
     encoder: Encoder,
     sent: u64,
+    /// It did not fit in the last update: it goes first in the next.
+    deferred: bool,
 }
 
 /// One confirmed or unconfirmed session.
@@ -1230,15 +1408,7 @@ impl Sess<'_> {
                         .problems
                         .get(&(p.subject.clone(), p.kind))
                         .map_or(since, |a| a.since);
-                    report(
-                        &mut st,
-                        p.kind,
-                        p.subject,
-                        p.detail,
-                        Some(HOST_PROBLEM_HOLD),
-                        since,
-                        now,
-                    );
+                    report_host(&mut st, p, since, now);
                 } else {
                     self.count_dropped(1);
                 }
@@ -1274,6 +1444,21 @@ impl Sess<'_> {
         if let Some(c) = st.members.get_mut(&self.key) {
             c.status.dropped = c.status.dropped.saturating_add(n);
         }
+    }
+
+    /// A snapshot of `host` that cannot go to this UI: counted as dropped
+    /// and shown as `SnapshotReduced` of that host.
+    fn too_big(&self, host: &ActorId, why: &str, now: Instant) {
+        self.count_dropped(1);
+        report(
+            &mut lock(&self.hub.state),
+            ProblemKind::SnapshotReduced,
+            Some(host.clone()),
+            RawStr::from(format!("not sent to {}: {why}", self.member.name.as_str()).as_str()),
+            Some(HOST_PROBLEM_HOLD),
+            now,
+            now,
+        );
     }
 
     fn ui(&mut self) -> End {
@@ -1349,7 +1534,14 @@ impl Sess<'_> {
                     if hosts.contains(&h) && !subs.contains_key(&h) {
                         let encoder = Encoder::new(delta::Settings::default())
                             .map_err(|e| End::Bad(e.to_string()))?;
-                        subs.insert(h, Subscription { encoder, sent: 0 });
+                        subs.insert(
+                            h,
+                            Subscription {
+                                encoder,
+                                sent: 0,
+                                deferred: false,
+                            },
+                        );
                     }
                 }
             }
@@ -1382,7 +1574,8 @@ impl Sess<'_> {
         sent: &mut HashMap<ProblemKey, (Instant, RawStr)>,
         now: Instant,
     ) -> Result<(), End> {
-        let (problems, latest) = {
+        let limit = self.hub.limits.ui_update_bytes;
+        let (problems, mut latest) = {
             let mut st = lock(&self.hub.state);
             let problems = active_problems(&mut st, now);
             let latest: Vec<(ActorId, u64, Arc<Snapshot>, u64)> = subs
@@ -1406,6 +1599,8 @@ impl Sess<'_> {
                 .collect();
             (problems, latest)
         };
+        // Hosts that did not fit last time go first (stable sort).
+        latest.sort_by_key(|(h, ..)| !subs.get(h).is_some_and(|s| s.deferred));
         let mut envs = Vec::new();
         let mut size = 0usize;
         let keys: HashSet<ProblemKey> = problems
@@ -1426,7 +1621,7 @@ impl Sess<'_> {
                 .to_envelope(version)
                 .map_err(|e| End::Bad(e.to_string()))?;
             size = size.saturating_add(e.body.0.len() + 64);
-            if size > UI_UPDATE_BYTES {
+            if size > limit {
                 break;
             }
             envs.push(e);
@@ -1436,18 +1631,32 @@ impl Sess<'_> {
             let Some(s) = subs.get_mut(&h) else { continue };
             let update = match s.encoder.encode(&snap, age_ms, now) {
                 Ok(u) => u,
-                Err(_) => {
+                Err(e) => {
                     // Over the limits of an update: skip this snapshot.
                     s.sent = generation;
-                    self.count_dropped(1);
+                    s.deferred = false;
+                    self.too_big(&h, &e.to_string(), now);
                     continue;
                 }
             };
             let bound = update.wire_len_bound();
-            if size.saturating_add(bound) > UI_UPDATE_BYTES {
-                // Next tick, as a full update (this one is not sent).
+            if size.saturating_add(bound) > limit {
+                // Not sent: the next one of this host is a full update.
                 s.encoder.force_full();
-                break;
+                if envs.is_empty() {
+                    // It does not fit even alone: skip this snapshot.
+                    s.sent = generation;
+                    s.deferred = false;
+                    self.too_big(
+                        &h,
+                        &format!("{bound} bytes over the update limit to a UI"),
+                        now,
+                    );
+                } else {
+                    // First in the next update; smaller ones may still fit.
+                    s.deferred = true;
+                }
+                continue;
             }
             let e = HubToUiV1::Host {
                 host: h.clone(),
@@ -1458,6 +1667,7 @@ impl Sess<'_> {
             size = size.saturating_add(bound);
             envs.push(e);
             s.sent = generation;
+            s.deferred = false;
         }
         if !envs.is_empty() {
             self.queue(&envs)?;

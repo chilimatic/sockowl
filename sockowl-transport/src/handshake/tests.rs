@@ -484,12 +484,16 @@ fn confirmation_does_not_refill_and_expires() {
     for _ in 0..RATE_BURST {
         assert!(l.allow(a, t0));
     }
+    assert!(!l.is_confirmed(a, t0));
     l.confirmed(a, &[1; 32], t0);
     assert_eq!(l.tracked(), 0);
     assert_eq!(l.tracked_confirmed(), 1);
     assert_eq!(l.admit(a, t0), None);
-    // Within the time to live it is exempt.
+    // Within the time to live it is exempt; the query takes no token.
     let t1 = t0 + RATE_CONFIRMED_TTL;
+    assert!(l.is_confirmed(a, t1));
+    assert!(!l.is_confirmed(a, t1 + Duration::from_secs(1)));
+    assert!(!l.is_confirmed(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)), t1));
     assert_eq!(l.admit(a, t1), Some(Admission::Exempt));
     // After it, the source is general again.
     let t2 = t1 + Duration::from_secs(1);
@@ -683,7 +687,7 @@ fn initiator_clock_five_days_fast_then_fixed() {
     assert!(matches!(
         p.responder
             .read_initiation(&m1, addr(), now, rw(), &p.resp_store),
-        Err(HandshakeError::ClockAhead)
+        Err(HandshakeError::ClockAhead(k)) if k == *p.initiator_key.public()
     ));
     assert_eq!(p.resp_store.last(p.initiator_key.public()), None);
     // NTP fixes the clock. The initiator still sends last + 1, warns, and
@@ -693,7 +697,7 @@ fn initiator_clock_five_days_fast_then_fixed() {
     assert!(matches!(
         p.responder
             .read_initiation(&m1, addr(), now, rw(), &p.resp_store),
-        Err(HandshakeError::ClockAhead)
+        Err(HandshakeError::ClockAhead(k)) if k == *p.initiator_key.public()
     ));
     // A reset of the initiator's stored value fixes it at once.
     let rs = *p.responder.public();
@@ -727,7 +731,7 @@ fn timestamp_far_ahead_is_refused_and_not_stored() {
     assert!(matches!(
         p.responder
             .read_initiation(&m1, addr(), now, rw(), &p.resp_store),
-        Err(HandshakeError::ClockAhead)
+        Err(HandshakeError::ClockAhead(k)) if k == *p.initiator_key.public()
     ));
     assert_eq!(p.resp_store.last(p.initiator_key.public()), None);
     // Exactly MAX_FUTURE_SKEW ahead is still accepted.

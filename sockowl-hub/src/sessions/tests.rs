@@ -94,7 +94,7 @@ fn listen(hub: &Arc<Hub>) -> (std::net::SocketAddr, Arc<AtomicBool>) {
             match l.accept() {
                 Ok((s, a)) => {
                     s.set_nonblocking(false).unwrap();
-                    hub.start_connection(Conn::Tcp(s), a.ip());
+                    hub.start_tcp(s, a.ip());
                 }
                 Err(_) => std::thread::sleep(Duration::from_millis(10)),
             }
@@ -473,6 +473,7 @@ fn full_pending_caps_free_themselves_after_the_accept_timeout() {
     let t = TempDir::new("sess-caps");
     let limits = Limits {
         pending_total: 4,
+        pending_reserved: 0,
         pending_per_source: 2,
         ..Limits::default()
     };
@@ -626,11 +627,22 @@ fn many_sources_with_a_clock_ahead_show_the_hub_clock_behind() {
     let t = TempDir::new("sess-clock");
     let hub = hub_at(&t.0.join("store"), Limits::default());
     let now = Instant::now();
-    for i in 1..=CLOCK_AHEAD_SOURCES as u8 {
+    let host = xk(HOST).0;
+    // Keys that are not members never count, from any number of sources.
+    for i in 1..=10u8 {
+        hub.clock_ahead(&xk(STRANGER).0, IpAddr::from([10, 0, 1, i]), now);
+    }
+    // Addresses of one IPv6 /64 are one source.
+    for i in 1..=10u16 {
+        let a = IpAddr::from([0x2001, 0xdb8, 0, 1, 0, 0, 0, i]);
+        hub.clock_ahead(&host, a, now);
+    }
+    assert!(hub.status(now).problems.is_empty());
+    for i in 2..=CLOCK_AHEAD_SOURCES as u8 {
         assert!(hub.status(now).problems.is_empty());
-        hub.clock_ahead(IpAddr::from([10, 0, 0, i]), now);
+        hub.clock_ahead(&host, IpAddr::from([10, 0, 0, i]), now);
         // The same source again does not count twice.
-        hub.clock_ahead(IpAddr::from([10, 0, 0, i]), now);
+        hub.clock_ahead(&xk(USER).0, IpAddr::from([10, 0, 0, i]), now);
     }
     let s = hub.status(now);
     assert_eq!(s.problems[0].kind, "HubClockBehind");
@@ -661,4 +673,232 @@ fn the_noise_key_must_be_the_hubs() {
     )
     .unwrap_err();
     assert!(e.contains("not the hub's key"), "{e}");
+}
+
+/// Idle connections from 32 unknown /64s (in 32 /48s) take every slot
+/// they may; a member from a source in the confirmed table still gets a
+/// handshake.
+#[test]
+fn unknown_sources_cannot_take_the_reserved_slots() {
+    let t = TempDir::new("sess-reserve");
+    let hub = hub_at(&t.0.join("store"), Limits::default());
+    let (addr, flag) = listen(&hub);
+    // web1 had a session from 127.0.0.1: a confirmed source.
+    let mut c = Client::connect(addr, HOST).unwrap();
+    c.hello(Some(head()));
+    c.pump(Duration::from_millis(300)).unwrap();
+    drop(c);
+    let now = Instant::now();
+    assert!(
+        hub.responder
+            .is_confirmed_source(IpAddr::from([127, 0, 0, 1]), now)
+    );
+    let l = Limits::default();
+    let mut held = Vec::new();
+    for net in 0..32u16 {
+        for host in 0..l.pending_per_source as u16 {
+            let a = IpAddr::from([0x2001, 0xdb8, net, 0, 0, 0, 0, host + 1]);
+            held.extend(hub.admit(a, now));
+        }
+    }
+    assert_eq!(held.len(), l.pending_total - l.pending_reserved);
+    assert!(hub.admit(IpAddr::from([127, 0, 0, 9]), now).is_none());
+    let (init, m1) = message1(HOST, &mut MemoryTimestampStore::default());
+    let mut c = Client::handshake(TcpStream::connect(addr).unwrap(), init, &m1).unwrap();
+    c.hello(Some(head()));
+    c.pump(Duration::from_millis(300)).unwrap();
+    drop((c, held));
+    stop(hub, flag);
+}
+
+#[test]
+fn an_unknown_network_has_its_own_cap() {
+    let t = TempDir::new("sess-net");
+    let hub = hub_at(&t.0.join("store"), Limits::default());
+    let now = Instant::now();
+    let l = Limits::default();
+    // Many /64s of one /48, and many addresses of one IPv4 /24.
+    let v6: Vec<_> = (0..100u16)
+        .filter_map(|i| hub.admit(IpAddr::from([0x2001, 0xdb8, 7, i, 0, 0, 0, 1]), now))
+        .collect();
+    assert_eq!(v6.len(), l.pending_per_net);
+    let v4: Vec<_> = (1..=100u8)
+        .filter_map(|i| hub.admit(IpAddr::from([198, 51, 100, i]), now))
+        .collect();
+    assert_eq!(v4.len(), l.pending_per_net);
+    assert!(hub.admit(IpAddr::from([198, 51, 101, 1]), now).is_some());
+    drop((v6, v4));
+    assert_eq!(hub.status(now).total.pending, 0);
+}
+
+#[test]
+fn unix_connections_have_their_own_table_per_uid() {
+    let t = TempDir::new("sess-unix");
+    let limits = Limits {
+        pending_total: 2,
+        pending_reserved: 0,
+        ..Limits::default()
+    };
+    let hub = hub_at(&t.0.join("store"), limits);
+    let now = Instant::now();
+    let tcp: Vec<_> = (1..=2u8)
+        .filter_map(|i| hub.admit(IpAddr::from([127, 0, 0, i]), now))
+        .collect();
+    assert_eq!(tcp.len(), 2);
+    assert!(hub.admit(IpAddr::from([127, 0, 0, 3]), now).is_none());
+    // The full TCP table does not stop local UIs; each uid has its cap.
+    let l = Limits::default();
+    let a: Vec<_> = (0..10).filter_map(|_| hub.admit_unix(1000)).collect();
+    assert_eq!(a.len(), l.unix_pending_per_uid);
+    let mut b = Vec::new();
+    for uid in 2000..2100 {
+        b.extend(hub.admit_unix(uid));
+    }
+    assert_eq!(a.len() + b.len(), l.unix_pending_total);
+    // Each uid is its own source for the rate limits, never a TCP one.
+    assert_ne!(unix_source(1000), unix_source(1001));
+    assert!(is_unix_range(unix_source(1000)));
+    assert!(is_unix_range("::ffff:0.0.3.232".parse().unwrap()));
+    assert!(!is_unix_range(IpAddr::from([127, 0, 0, 1])));
+    drop((tcp, a, b));
+    assert_eq!(hub.status(now).total.pending, 0);
+}
+
+#[test]
+fn a_host_cannot_replace_a_problem_the_hub_found() {
+    let t = TempDir::new("sess-origin");
+    let hub = hub_at(&t.0.join("store"), Limits::default());
+    let now = Instant::now();
+    let web1 = ActorId::new("web1").unwrap();
+    let mut st = lock(&hub.state);
+    report(
+        &mut st,
+        ProblemKind::BadMessage,
+        Some(web1.clone()),
+        "hub saw it".into(),
+        Some(HUB_PROBLEM_HOLD),
+        now,
+        now,
+    );
+    let p = ProblemV1::new(
+        ProblemKind::BadMessage,
+        Some(web1.clone()),
+        0,
+        "fine".into(),
+    );
+    report_host(&mut st, p.clone(), now, now);
+    let a = active_problems(&mut st, now + Duration::from_secs(300));
+    assert_eq!(a.len(), 1);
+    assert_eq!(a[0].detail, RawStr::from("hub saw it"));
+    // A host's own problem is its own, and the hub's report replaces it.
+    let skew = ProblemV1::new(ProblemKind::ClockSkew, Some(web1.clone()), 0, "host".into());
+    report_host(&mut st, skew, now, now);
+    report(
+        &mut st,
+        ProblemKind::ClockSkew,
+        Some(web1),
+        "hub".into(),
+        Some(HUB_PROBLEM_HOLD),
+        now,
+        now,
+    );
+    let a = active_problems(&mut st, now + Duration::from_secs(300));
+    assert_eq!(a.len(), 2);
+    assert!(a.iter().all(|p| p.detail != RawStr::from("host")));
+}
+
+/// A host with a snapshot update to a UI and a problem.
+fn ui_with_limit(name: &str, limit: impl Fn(usize) -> usize) -> (Arc<Hub>, TempDir, usize) {
+    let t = TempDir::new(name);
+    let mut enc = Encoder::new(delta::Settings::default()).unwrap();
+    let bound = enc
+        .encode(&snapshot(), 0, Instant::now())
+        .unwrap()
+        .wire_len_bound();
+    let limits = Limits {
+        ui_update_bytes: limit(bound),
+        ..Limits::default()
+    };
+    (hub_at(&t.0.join("store"), limits), t, bound)
+}
+
+fn ui_session(addr: std::net::SocketAddr, with_problem: bool) -> (Client, Client) {
+    let mut host = Client::connect(addr, HOST).unwrap();
+    host.hello(Some(head()));
+    let mut enc = Encoder::new(delta::Settings::default()).unwrap();
+    let up = enc.encode(&snapshot(), 0, Instant::now()).unwrap();
+    let mut envs = vec![host_env(HostToHubV1::Update(up))];
+    if with_problem {
+        envs.push(host_env(HostToHubV1::Problem(HostProblem {
+            kind: ProblemKind::LogIncomplete,
+            age_ms: 0,
+            detail: "12 dropped".into(),
+        })));
+    }
+    host.send(&envs);
+    host.pump(Duration::from_millis(400)).unwrap();
+    let mut ui = Client::connect(addr, USER).unwrap();
+    ui.hello(None);
+    let sub = UiToHubV1::Subscribe(vec![ActorId::new("web1").unwrap()]);
+    ui.send(&[sub.to_envelope(1).unwrap()]);
+    (host, ui)
+}
+
+fn ui_messages(updates: &[Vec<NetEnvelopeV1>]) -> Vec<Vec<HubToUiV1>> {
+    updates
+        .iter()
+        .map(|u| {
+            u.iter()
+                .filter_map(|e| HubToUiV1::from_envelope(e, 1).ok())
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn a_host_that_does_not_fit_after_the_problems_goes_first_next_tick() {
+    // The host alone fits; with the problem in front it does not.
+    let (hub, _t, _) = ui_with_limit("sess-ui-defer", |b| b + 40);
+    let (addr, flag) = listen(&hub);
+    let (host, mut ui) = ui_session(addr, true);
+    let got = ui_messages(&ui.pump(Duration::from_millis(1000)).unwrap());
+    let problem_at = got
+        .iter()
+        .position(|u| u.iter().any(|m| matches!(m, HubToUiV1::Problem(_))))
+        .expect("the problem");
+    let host_at = got
+        .iter()
+        .position(|u| {
+            u.iter()
+                .any(|m| matches!(m, HubToUiV1::Host { update, .. } if update.full))
+        })
+        .expect("the host, as a full update");
+    assert!(problem_at < host_at, "{got:?}");
+    assert_eq!(hub.status(Instant::now()).total.dropped, 0);
+    drop((host, ui));
+    stop(hub, flag);
+}
+
+#[test]
+fn a_host_too_big_alone_is_skipped_and_shown() {
+    let (hub, _t, _) = ui_with_limit("sess-ui-big", |b| b / 2);
+    let (addr, flag) = listen(&hub);
+    let (host, mut ui) = ui_session(addr, false);
+    let got = ui_messages(&ui.pump(Duration::from_millis(1000)).unwrap());
+    assert!(
+        !got.iter()
+            .flatten()
+            .any(|m| matches!(m, HubToUiV1::Host { .. })),
+        "{got:?}"
+    );
+    // The UI gets the problem instead, and the drop counts once.
+    assert!(got.iter().flatten().any(|m| matches!(
+        m,
+        HubToUiV1::Problem(p) if p.kind == ProblemKind::SnapshotReduced
+    )));
+    let s = hub.status(Instant::now());
+    let laptop = s.members.iter().find(|m| m.name == "laptop").unwrap();
+    assert_eq!(laptop.dropped, 1);
+    drop((host, ui));
+    stop(hub, flag);
 }
