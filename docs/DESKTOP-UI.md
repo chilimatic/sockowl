@@ -156,7 +156,8 @@ restarts on a package upgrade (`systemctl try-restart` in the
 ## Reader and state
 
 All socket and state code lives in a module without `slint` (for
-example `sockowl-desktop/src/state/`). The Slint part only reads it.
+example `sockowl-desktop/src/state/`, since U7 `sockowl-client/src/state/`).
+The Slint part only reads it.
 This keeps the logic testable without a display.
 
 - One background thread reads the socket and decodes lines. Requests go
@@ -1230,11 +1231,99 @@ against `sockowl-demo --ask`.
   - The count drawn on the icon itself; now it is in the title, the
     tooltip and the menu.
 
-### U7-U12 – The rest
+### U7 – `sockowl-client` (M)
+
+- Content: see "Shared client logic"; before S38 and before U11.
+- Tests: terminal UI tests pass unchanged; moved code keeps its tests.
+- Out of scope: many hosts.
+- As built:
+  - A pure move: no behaviour change in either UI. The new crate
+    `sockowl-client` is a workspace member and a default member, so
+    `cargo test --locked` runs its tests and `packaging/check-headless.sh`
+    (which checks the default members) checks that it uses no GUI crate.
+    Its dependencies: `sockowl-proto`, `sockowl-common` without features
+    (no aya), `serde_json`, `idna`; `rustix` for the tests only.
+  - From `sockowl/src` (the packet code): `decode.rs`, `pfilter.rs`,
+    `stream.rs`. New `sockowl-client/src/packet.rs` holds what
+    `stream::follow` needs: `Captured` and `raw_packet` (from
+    `capture.rs`) and `RawPacket` (from `proto.rs`). `sockowl` uses them
+    through re-exports at the old paths (`capture::Captured`,
+    `proto::RawPacket`, `crate::pfilter`, `crate::decode`,
+    `crate::stream`), so no call site in `sockowl` changed. The daemon
+    builds its packets with `raw_packet`, so it is in the client crate
+    too. `decode` cleans DNS names with `sockowl_proto::rawstr::sanitize`
+    directly (it was `crate::text::sanitize`, a re-export of the same
+    function).
+  - From `sockowl-desktop/src` (the view model over wire types):
+    `asks.rs`, `conn.rs`, `conns.rs`, `diff.rs`, `graph.rs`, `logs.rs`,
+    `rulemenu.rs`, `rules.rs`, `state.rs`, `usage.rs`, each with its
+    `tests.rs`. The desktop keeps `instance.rs` and `tray.rs` (`ksni` is
+    a GUI crate) and `main.rs`, which now imports the moved modules from
+    `sockowl_client`. The desktop no longer depends on `idna` and
+    `serde_json` directly.
+  - Test helpers that `sockowl` tests use (`tcp_syn`, and the TCP
+    `frame` of the stream tests, now `tcp_frame`) are in
+    `sockowl-client/src/testdata.rs`, compiled for the crate's own tests
+    and with the feature `test-util`. `sockowl` enables the feature only
+    as a dev-dependency, so release builds do not have it.
+    `Captured::from_event` is under the same condition (it was
+    `cfg(test)`). Thin files `sockowl/src/decode.rs` and
+    `sockowl/src/stream.rs` keep the old test paths
+    (`crate::decode::tests::tcp_syn`) and the two stream tests that test
+    the terminal UI's `client::stream_view`
+    (`view_lines_split_text_and_name_holes`, `real_capture_when_present`).
+    No assertion changed; in the moved tests only the `use` lines for
+    the helpers changed.
+  - Tests, by name before and after (`cargo test -- --list`):
+    `sockowl --features fleet,demo` 292 before, 275 after;
+    `sockowl-desktop` 107 before (97 lib, 10 `main.rs`), 20 after
+    (10 lib: `instance` and `tray`; 10 `main.rs`); `sockowl-client` 104
+    (17 from `sockowl`: 10 `decode`, 3 `pfilter`, 4 `stream`; 87 from
+    the desktop). The moved names are exactly the names that left the
+    two crates: 399 before and after.
+  - Formatted with `cargo fmt -p sockowl-client`, so the code moved from
+    `sockowl` now has the default rustfmt layout; the code that stays in
+    `sockowl` was not formatted.
+- Not shared yet (both UIs still have their own):
+  - The terminal UI works on its internal types (`Snapshot`,
+    `Collector`, `Rules`, `Prompt`), the desktop on wire types. The
+    terminal UI's view model (`client.rs`, `app.rs`, `graph.rs`,
+    `learn.rs`, `rulemenu.rs`) and its connection (`remote.rs`) stay in
+    `sockowl`; moving them onto the wire-type view model is a behaviour
+    change, and S38 rewrites `client.rs`, `app.rs` and the connection
+    for many hosts. The two connections differ: `remote.rs` does not cap
+    line length (it trusts the daemon), `conn.rs` caps lines at
+    `MAX_REPLY_LINE` and sorts failures into kinds for the reconnect.
+  - `Capture` (the packet ring, the display filter, the selection) and
+    the `.pcap` writer stay in `sockowl/src/capture.rs`; U11 moves what
+    the desktop needs.
+- Known terminal UI bugs, not fixed here (a pure move; each fix changes
+  behaviour and needs its own test):
+  - `rule_menu` in `sockowl/src/client.rs` treats a connection as
+    inbound when the kernel says so OR when the remote port is 32768 or
+    more and the local port lower. So an outbound flow from a low local
+    port to a high remote port (an NTP client on port 123) loses the port
+    line of its rule menu. The desktop (`sockowl-client/src/rulemenu.rs`)
+    uses the guess only without kernel state (see "U2").
+  - `groups` in `sockowl/src/graph.rs` keys `Targets::outer` by label
+    only: a name shaped like an address ("9.9.9.9" from DNS or SNI,
+    which a program can choose) and that address share one node, and
+    the node's block target depends on the flow order. The desktop keys
+    by kind and label (see "U4b").
+  - When the selected flow (or graph node) goes away, the terminal UI
+    selects the row now at the same index, so a block key can act on a
+    flow the user did not pick. The desktop keeps no selection then
+    (see "U1b" and "U4b").
+- Deferred:
+  - Red rows for flows without a kernel verdict (the terminal UI's
+    `Rules::denies` guess, see "U2"): a new view-model function, not a
+    move.
+  - A wire `RawPacket` to `Captured` conversion for the desktop: U11.
+
+### U8-U12 – The rest
 
 | Step | Content | Size | Tests | Out of scope |
 |------|---------|------|-------|--------------|
-| U7 `sockowl-client` | See "Shared client logic"; before S38 and before U11 | M | terminal UI tests pass unchanged; moved code keeps its tests | many hosts |
 | U8 Processes, Interfaces | both tabs; `ToggleBlock` of exe and QUIC; `SetLimit` | M | limit steps match `next_limit` | many hosts |
 | U9 Hosts | `BlockHost`, `RemoveHost`, `ReloadBlocklists` | S | a pattern from untrusted text carries the `shown()` form, not the `display()` form or raw bytes | editing block list files |
 | U10 Devices | `ScanDevices`, `WakeDevice`, `CheckPorts` | S | requests carry the MAC of the selected row | many hosts |

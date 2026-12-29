@@ -7,15 +7,12 @@ rust-version.workspace = true
 description = "Desktop window of sockowl (Slint), a client of sockowld like the terminal UI"
 
 [dependencies]
-# Punycode form of non-ASCII hostnames (already in the lock file).
-idna = "1.1.0"
 # The tray icon (StatusNotifierItem, U6): pure Rust over zbus 6, no GTK.
 # `zruntime` instead of the default Tokio; `blocking` runs the service on
 # its own thread. zbus 6.9.0 in the lock file shares zruntime 0.2 with
 # ksni (6.10 brings a second runtime, 0.3).
 ksni = { version = "=0.4.0", default-features = false, features = ["blocking", "zruntime"] }
 rustix = { version = "1.1.7", default-features = false, features = ["fs", "net", "process", "std"] }
-serde_json = "1.0.154"
 # 1.16 is the newest Slint whose rust-version (1.88) fits the workspace
 # (1.90); 1.17 needs 1.92. slint and slint-build must have the same version.
 # No default features: they bring the Qt backend and femtovg.
@@ -25,6 +22,7 @@ serde_json = "1.0.154"
 # focus and occlusion events that re-arm Allow; Slint is pinned, so the
 # unstable API cannot change under us.
 slint = { version = "=1.16.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "accessibility", "unstable-winit-030"] }
+sockowl-client = { path = "../sockowl-client" }
 sockowl-proto = { path = "../sockowl-proto" }
 
 [dev-dependencies]

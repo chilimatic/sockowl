@@ -40,7 +40,9 @@ pub fn fields(data: &[u8]) -> Fields {
     let l3 = off + 2;
     let l4 = match et {
         0x0800 => {
-            let Some(b) = data.get(l3..l3 + 20) else { return f };
+            let Some(b) = data.get(l3..l3 + 20) else {
+                return f;
+            };
             let ihl = (b[0] & 0x0f) as usize * 4;
             f.proto = b[9];
             f.src = Some(IpAddr::from([b[12], b[13], b[14], b[15]]));
@@ -53,7 +55,9 @@ pub fn fields(data: &[u8]) -> Fields {
             l3 + ihl
         }
         0x86dd => {
-            let Some(b) = data.get(l3..l3 + 40) else { return f };
+            let Some(b) = data.get(l3..l3 + 40) else {
+                return f;
+            };
             f.proto = b[6];
             let a = |i: usize| -> [u8; 16] { b[i..i + 16].try_into().unwrap_or([0; 16]) };
             f.src = Some(IpAddr::from(a(8)));
@@ -97,7 +101,10 @@ pub struct Filter {
 
 impl Filter {
     pub fn parse(text: &str) -> Result<Filter, String> {
-        let words: Vec<String> = text.split_whitespace().map(str::to_ascii_lowercase).collect();
+        let words: Vec<String> = text
+            .split_whitespace()
+            .map(str::to_ascii_lowercase)
+            .collect();
         if words.is_empty() {
             return Err("empty filter".into());
         }
@@ -123,7 +130,10 @@ impl Filter {
         if groups.iter().any(Vec::is_empty) {
             return Err("a filter cannot end with \"and\", \"or\" or \"not\"".into());
         }
-        Ok(Filter { groups, text: words.join(" ") })
+        Ok(Filter {
+            groups,
+            text: words.join(" "),
+        })
     }
 
     pub fn text(&self) -> &str {
@@ -131,22 +141,32 @@ impl Filter {
     }
 
     pub fn matches(&self, f: &Fields) -> bool {
-        self.groups.iter().any(|g| g.iter().all(|t| term_matches(t, f)))
+        self.groups
+            .iter()
+            .any(|g| g.iter().all(|t| term_matches(t, f)))
     }
 }
 
 /// One term from the start of `w`, and the number of words it used.
 fn term(w: &[String]) -> Result<(Term, usize), String> {
     let num = |i: usize, what: &str| -> Result<u16, String> {
-        w.get(i).and_then(|s| s.parse().ok()).ok_or_else(|| format!("\"{what}\" needs a port number"))
+        w.get(i)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| format!("\"{what}\" needs a port number"))
     };
     let ip = |i: usize| -> Result<IpAddr, String> {
-        w.get(i).and_then(|s| s.parse().ok()).ok_or_else(|| "\"host\" needs an IP address".to_string())
+        w.get(i)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| "\"host\" needs an IP address".to_string())
     };
     let first = w[0].as_str();
     Ok(match first {
         "not" | "!" => {
-            let (t, n) = term(w.get(1..).filter(|r| !r.is_empty()).ok_or("\"not\" needs a term after it")?)?;
+            let (t, n) = term(
+                w.get(1..)
+                    .filter(|r| !r.is_empty())
+                    .ok_or("\"not\" needs a term after it")?,
+            )?;
             (Term::Not(Box::new(t)), n + 1)
         }
         "tcp" => (Term::Proto(IPPROTO_TCP), 1),
@@ -177,13 +197,24 @@ fn term(w: &[String]) -> Result<(Term, usize), String> {
             let (a, len) = s.split_once('/').unwrap_or((s, ""));
             let a: IpAddr = a.parse().map_err(|_| format!("net {s:?}: not a network"))?;
             let max = if a.is_ipv4() { 32 } else { 128 };
-            let len = if len.is_empty() { max } else { len.parse().ok().filter(|l| *l <= max).ok_or(format!("net {s:?}: bad prefix"))? };
+            let len = if len.is_empty() {
+                max
+            } else {
+                len.parse()
+                    .ok()
+                    .filter(|l| *l <= max)
+                    .ok_or(format!("net {s:?}: bad prefix"))?
+            };
             (Term::Net(a, len), 2)
         }
         // A bare address or number: "1.1.1.1", "443".
         s if s.parse::<IpAddr>().is_ok() => (Term::Host(Dir::Any, ip(0)?), 1),
         s if s.parse::<u16>().is_ok() => (Term::Port(Dir::Any, num(0, "port")?), 1),
-        s => return Err(format!("unknown word {s:?}: use tcp, udp, icmp, arp, ip, ip6, port N, host IP, net CIDR, dns, http, tls, quic, not, and, or")),
+        s => {
+            return Err(format!(
+                "unknown word {s:?}: use tcp, udp, icmp, arp, ip, ip6, port N, host IP, net CIDR, dns, http, tls, quic, not, and, or"
+            ));
+        }
     })
 }
 
@@ -198,7 +229,10 @@ fn term_matches(t: &Term, f: &Fields) -> bool {
         Term::Host(Dir::Any, ip) => f.src == Some(*ip) || f.dst == Some(*ip),
         Term::Host(Dir::Src, ip) => f.src == Some(*ip),
         Term::Host(Dir::Dst, ip) => f.dst == Some(*ip),
-        Term::Net(net, len) => [f.src, f.dst].into_iter().flatten().any(|a| in_net(a, *net, *len)),
+        Term::Net(net, len) => [f.src, f.dst]
+            .into_iter()
+            .flatten()
+            .any(|a| in_net(a, *net, *len)),
         Term::ProtoPort(proto, p) => proto.is_none_or(|x| f.proto == x) && port(*p),
         Term::Not(t) => !term_matches(t, f),
     }
@@ -206,8 +240,12 @@ fn term_matches(t: &Term, f: &Fields) -> bool {
 
 fn in_net(a: IpAddr, net: IpAddr, len: u8) -> bool {
     match (a, net) {
-        (IpAddr::V4(a), IpAddr::V4(n)) => len == 0 || (u32::from(a) ^ u32::from(n)) >> (32 - len as u32) == 0,
-        (IpAddr::V6(a), IpAddr::V6(n)) => len == 0 || (u128::from(a) ^ u128::from(n)) >> (128 - len as u32) == 0,
+        (IpAddr::V4(a), IpAddr::V4(n)) => {
+            len == 0 || (u32::from(a) ^ u32::from(n)) >> (32 - len as u32) == 0
+        }
+        (IpAddr::V6(a), IpAddr::V6(n)) => {
+            len == 0 || (u128::from(a) ^ u128::from(n)) >> (128 - len as u32) == 0
+        }
         _ => false,
     }
 }
@@ -237,18 +275,38 @@ mod tests {
     #[test]
     fn reads_ipv4_ipv6_and_vlan_fields() {
         let f = fields(&v4(IPPROTO_TCP, [10, 0, 0, 2], [1, 1, 1, 1], 50000, 443));
-        assert_eq!((f.proto, f.sport, f.dport), (IPPROTO_TCP, Some(50000), Some(443)));
+        assert_eq!(
+            (f.proto, f.sport, f.dport),
+            (IPPROTO_TCP, Some(50000), Some(443))
+        );
         assert_eq!(f.dst, Some("1.1.1.1".parse().unwrap()));
         let mut tagged = v4(IPPROTO_UDP, [10, 0, 0, 2], [8, 8, 8, 8], 40000, 53);
         tagged.splice(12..12, [0x81, 0x00, 0x00, 0x05]);
         assert_eq!(fields(&tagged).dport, Some(53), "VLAN tag skipped");
         let mut v6 = vec![0u8; 12];
         v6.extend_from_slice(&[0x86, 0xdd, 0x60, 0, 0, 0, 0, 20, IPPROTO_UDP, 64]);
-        v6.extend_from_slice(&"2001:db8::1".parse::<std::net::Ipv6Addr>().unwrap().octets());
-        v6.extend_from_slice(&"2606:4700::1111".parse::<std::net::Ipv6Addr>().unwrap().octets());
+        v6.extend_from_slice(
+            &"2001:db8::1"
+                .parse::<std::net::Ipv6Addr>()
+                .unwrap()
+                .octets(),
+        );
+        v6.extend_from_slice(
+            &"2606:4700::1111"
+                .parse::<std::net::Ipv6Addr>()
+                .unwrap()
+                .octets(),
+        );
         v6.extend_from_slice(&[0x9c, 0x40, 0x01, 0xbb]);
         let f = fields(&v6);
-        assert_eq!((f.proto, f.dport, f.dst), (IPPROTO_UDP, Some(443), Some("2606:4700::1111".parse().unwrap())));
+        assert_eq!(
+            (f.proto, f.dport, f.dst),
+            (
+                IPPROTO_UDP,
+                Some(443),
+                Some("2606:4700::1111".parse().unwrap())
+            )
+        );
         assert_eq!(fields(&[0; 10]), Fields::default(), "short frame");
     }
 
@@ -260,14 +318,19 @@ mod tests {
         assert!(m("tls", &https) && !m("quic", &https));
         assert!(m("dns", &dns) && m("udp and port 53", &dns));
         assert!(m("dst port 443", &https) && !m("src port 443", &https));
-        assert!(m("host 1.1.1.1", &https) && m("dst 1.1.1.1", &https) && !m("src host 1.1.1.1", &https));
+        assert!(
+            m("host 1.1.1.1", &https) && m("dst 1.1.1.1", &https) && !m("src host 1.1.1.1", &https)
+        );
         assert!(m("net 10.0.0.0/8", &dns) && !m("net 192.168.0.0/16", &dns));
         assert!(m("not tcp", &dns) && !m("not tcp", &https));
         assert!(m("dns or tls", &https) && m("dns or tls", &dns));
         assert!(m("tcp and port 443 or port 53", &dns), "and binds first");
         assert!(m("1.1.1.1", &https) && m("443", &https));
         assert!(!m("icmp", &https) && !m("arp", &https) && m("ip", &https) && !m("ip6", &https));
-        assert_eq!(Filter::parse("  TCP   Port 443 ").unwrap().text(), "tcp port 443");
+        assert_eq!(
+            Filter::parse("  TCP   Port 443 ").unwrap().text(),
+            "tcp port 443"
+        );
     }
 
     #[test]
