@@ -66,12 +66,16 @@ pub struct Row {
     /// A list the daemon could not read.
     pub error: bool,
     pub remove: Remove,
+    /// Earlier entries of the same kind, id and bytes (0 for the first):
+    /// with it the identity is unique, so a selection never lands on
+    /// another row.
+    pub copy: usize,
 }
 
 impl Keyed for Row {
-    type Id = (Kind, u32);
-    fn id(&self) -> (Kind, u32) {
-        (self.kind, self.id)
+    type Id = (Kind, u32, RawStr, usize);
+    fn id(&self) -> Self::Id {
+        (self.kind, self.id, self.raw.clone(), self.copy)
     }
 }
 
@@ -145,9 +149,19 @@ impl Row {
     /// nothing.
     pub fn remove(&self, newest: &Rules) -> Result<Request, String> {
         let shown = || rawstr::display(&self.name);
-        match target(newest, self.id) {
-            Some((k, raw)) if k == self.kind && raw == &self.raw => {}
-            _ => {
+        // The same entry in the newest snapshot (kind, id, bytes and copy),
+        // and `RemoveHost` reaches it there.
+        let now = rows(newest).into_iter().find(|r| r.id() == self.id());
+        match now {
+            Some(r) if r.remove == Remove::Yes => {}
+            Some(_) => {
+                return Err(format!(
+                    "remove {}: another entry has id {}: nothing sent",
+                    shown(),
+                    self.id
+                ));
+            }
+            None => {
                 return Err(format!(
                     "{} changed since it was shown: nothing sent",
                     shown()
@@ -209,6 +223,7 @@ pub fn rows(r: &Rules) -> Vec<Row> {
             hits: h.hits,
             error: false,
             remove: remove(Kind::Host, &h.pattern, h.id),
+            copy: 0,
         }
     });
     let lists = r.blocklists.iter().map(|l| Row {
@@ -231,8 +246,16 @@ pub fn rows(r: &Rules) -> Vec<Row> {
         hits: l.hits,
         error: !l.error.is_empty(),
         remove: remove(Kind::List, &l.path, l.id),
+        copy: 0,
     });
-    hosts.chain(lists).collect()
+    let mut out: Vec<Row> = hosts.chain(lists).collect();
+    for i in 0..out.len() {
+        out[i].copy = out[..i]
+            .iter()
+            .filter(|r| (r.kind, r.id, &r.raw) == (out[i].kind, out[i].id, &out[i].raw))
+            .count();
+    }
+    out
 }
 
 /// `host_pattern` of the daemon: the normal form of a pattern (trimmed,

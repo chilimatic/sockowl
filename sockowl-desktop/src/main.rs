@@ -3270,6 +3270,17 @@ mod tests {
         );
         click("Reload block lists");
         assert_eq!(sent(&client_shared), Request::ReloadBlocklists);
+        // Two host blocks with one id: a click on the second selects the
+        // second; sockowld would remove the first, so Remove is off.
+        set(vec![host(5, "x.com"), host(5, "y.com")], 3);
+        refresh(&ui, &shared, &view);
+        ui.invoke_select_host(1);
+        assert_eq!(ui.get_host_selected(), 1);
+        assert!(ui.get_host_detail().starts_with("host block y.com"));
+        assert_eq!(ui.get_host_remove_text(), "Remove: unknown");
+        assert!(!ui.get_host_can_remove());
+        click("Remove: unknown");
+        none_sent("a shadowed entry");
         ui.hide().unwrap();
     }
 }

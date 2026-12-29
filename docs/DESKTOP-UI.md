@@ -1487,8 +1487,10 @@ against `sockowl-demo --ask`.
   - Cells put what the daemon makes first: Kind, Addrs, Hits, then the
     pattern or path, the addresses and the comment (the terminal UI: Host
     first). Every text cell and the detail go through `display()`.
-  - Identity: (kind, id), so a list and a host with the same id are two
-    rows. The diff and the held list are the generic `procs::Table` of
+  - Identity: (kind, id, pattern or path bytes, copy), where copy counts
+    earlier entries with the same three; so two entries that share an id
+    (even exact duplicates) are two rows, and a click on the second never
+    selects the first (review fix). The diff and the held list are the generic `procs::Table` of
     U8: the selection never moves, an entry that goes leaves no
     selection, and while the pointer is over the list a snapshot changes
     no row. Rows are built only while the tab is open and the window
@@ -1521,18 +1523,22 @@ against `sockowl-demo --ask`.
       detail says why.
     - At the click both are checked against the newest snapshot: Block
       runs `block_state` again; Remove needs the entry that `RemoveHost`
-      reaches in the newest snapshot to be the shown row (kind, id, same
-      pattern or path bytes). The request carries only the id and a new
+      reaches in the newest snapshot to be the shown row: the row with
+      the same identity in the newest snapshot must not be shadowed, and
+      the shown row must not have been either. The request carries only the id and a new
       profile reuses ids, so a changed entry sends nothing and the reply
       says so.
-  - Tests: `sockowl-client` `hosts::tests` (6): rows and cells against the
+  - Tests: `sockowl-client` `hosts::tests` (7): rows and cells against the
     terminal UI's; `display()` in cells and detail;
     `a_pattern_carries_the_shown_form` (a text with a zero-width space,
     combining marks and more than `MAX_DISPLAY_CHARS` characters: the
     pattern equals `shown()`, differs from `display()` and the raw bytes,
     and Block is off); `block_state` against `add_host` (normal form,
     already blocked, bad patterns, the limit); Remove with gone, changed
-    and shared ids; the table's selection and held list. In `sockowl`
+    and shared ids; the table's selection and held list;
+    `rows_with_one_id_keep_their_own_selection` (two and three entries
+    with one id: the second stays selected, its Remove is unknown and
+    sends nothing). In `sockowl`
     `monitor::tests::host_state_matches_the_daemon` cross-checks against a
     real `Monitor`: for 4 sets of hosts and lists (with shared ids) and 12
     typed texts, Block means `m.request(BlockHost)` (with the daemon's own
@@ -1545,11 +1551,13 @@ against `sockowl-demo --ask`.
     Remove sends the id, the held list keeps its rows and a Remove of an
     entry gone in the newest snapshot sends nothing, the selection goes
     with its row, Block off for an existing pattern and a pasted
-    zero-width space, Block sends the typed text, Reload.
+    zero-width space, Block sends the typed text, Reload; two host blocks
+    with one id: a click on the second selects it, Remove reads "Remove:
+    unknown", is off and sends nothing.
   - Screenshots: `screenshots.sh` walks 9 tabs (`01-connections.png` to
     `09-questions.png`, `06-hosts.png`); the check is unchanged.
     `keyboard_walk_of_the_screenshot_script` walks 8 steps.
-  - Counts (`cargo test --locked`): `sockowl-client` 119 (113 before);
+  - Counts (`cargo test --locked`): `sockowl-client` 120 (113 before);
     `sockowl` lib 270 (269), with `--features fleet,demo` 279 (278);
     `sockowl-desktop` 22 (10 lib, 12 `main.rs`; 21 before).
 - Not verified:

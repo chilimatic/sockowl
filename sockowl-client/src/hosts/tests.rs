@@ -51,7 +51,7 @@ fn rows_hosts_then_lists_as_the_terminal_ui() {
         ],
     );
     let r = rows(&s.rules);
-    let ids: Vec<_> = r.iter().map(Keyed::id).collect();
+    let ids: Vec<_> = r.iter().map(|r| (r.kind, r.id)).collect();
     assert_eq!(
         ids,
         [
@@ -239,4 +239,45 @@ fn table_keeps_the_selection_and_holds_under_the_pointer() {
     let s = snap(vec![host(1, "a.com", 0)], vec![list(1, "/l.txt", "")]);
     t.update(rows(&s.rules), 2, |_| {});
     assert_eq!(t.selected(), None);
+}
+
+/// Two entries with one id (also with the same bytes): a click on the
+/// second selects the second, never the first, and its Remove sends
+/// nothing, as the daemon would remove the first.
+#[test]
+fn rows_with_one_id_keep_their_own_selection() {
+    let s = snap(
+        vec![
+            host(5, "x.com", 0),
+            host(5, "y.com", 0),
+            host(5, "y.com", 0),
+        ],
+        Vec::new(),
+    );
+    let mut t: Table<Row> = Table::default();
+    t.update(rows(&s.rules), 1, |_| {});
+    assert_eq!(t.rows().len(), 3);
+    for i in [1, 2] {
+        t.select(i);
+        assert_eq!(t.selected(), Some(i));
+        let r = t.selected_row().unwrap();
+        assert_eq!((r.name.as_str(), r.copy), ("y.com", i - 1));
+        assert_eq!(r.remove, Remove::Unknown);
+        assert!(r.detail().contains("Remove: unknown"));
+        assert!(r.remove(&s.rules).is_err());
+    }
+    t.select(0);
+    assert_eq!(
+        t.selected_row().unwrap().remove(&s.rules),
+        Ok(Request::RemoveHost(5))
+    );
+    // x.com goes: the first y.com is now the one the daemon reaches, but
+    // the window showed it as shadowed: its click still sends nothing
+    // until the window shows it again.
+    let after = snap(vec![host(5, "y.com", 0), host(5, "y.com", 0)], Vec::new());
+    let shown = &rows(&s.rules)[1];
+    assert!(shown.remove(&after.rules).is_err());
+    let now = &rows(&after.rules)[0];
+    assert_eq!(now.remove(&after.rules), Ok(Request::RemoveHost(5)));
+    assert!(rows(&after.rules)[1].remove(&after.rules).is_err());
 }
