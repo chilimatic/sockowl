@@ -632,7 +632,7 @@ fn open_group(path: &Path, gid: u32, relay: Option<u32>) -> anyhow::Result<()> {
         && let Err(e) = grant_users(&fd, &[uid])
     {
         eprintln!(
-            "warning: no ACL on {} for {RELAY_USER}: {e}; the relay cannot connect unless it is in group sockowl",
+            "warning: no ACL on {} for {RELAY_USER}: {e}; the relay cannot connect: check that the file system of /run supports POSIX ACLs, then restart sockowld",
             path.display()
         );
     }

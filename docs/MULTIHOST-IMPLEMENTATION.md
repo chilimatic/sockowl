@@ -2020,7 +2020,10 @@ network code. They ship together as release 2.
     `rules.toml`, the block lists and `/var/lib/sockowl` are readable by
     others. The packages remove `sockowl-relay` from group `sockowl`
     (`gpasswd -d`, errors ignored). A file system without ACLs logs a
-    warning (the relay then needs the group again). No new group: an ACL entry for the uid is narrower
+    warning (check ACL support of /run, then restart `sockowld`). The
+    Arch scriptlets run `systemd-sysusers sockowl-fleet.conf` before the
+    restart of `sockowld`, as the .deb postinst does, so `sockowld` starts
+    with the relay's uid. No new group: an ACL entry for the uid is narrower
     than a group `sockowl-socket`, and users of the UI keep their one
     group.
   - Relay: `reset-timestamp`. When a handshake whose timestamp is more
@@ -2036,7 +2039,9 @@ network code. They ship together as release 2.
     127.0.0.1:47466 (the egress filter of `IPAddressDeny=any` refuses it
     with `EPERM`; a TCP connect would only time out) and tries a bind on
     it (`SocketBindDeny=any`); the hub tries the bind. A hub address of
-    127.0.0.1 lets the datagram through: the warning says so. Anything but `EPERM`
+    127.0.0.1 lets the datagram through: the warning says so. A UDP socket that cannot
+    be bound gives "could not check", never "in effect": only the send
+    decides. Anything but `EPERM`
     logs a warning that the filter is not in effect (or could not be
     checked). The start goes on: the filters are a second line.
   - Hub: `ui.sock` is mode 0660 with the group `--ui-group` (default
@@ -2054,7 +2059,10 @@ network code. They ship together as release 2.
     `ProtectSystem=strict`). The drop-in
     `dist/sockowl-hub-passphrase.conf` makes the hub require the socket
     and read `LoadCredential=hub-disk.pass:` from it, with
-    `--disk-passphrase-file`. So each start of the hub asks once; there is
+    `--disk-passphrase-file`. A question waits at most 10 minutes
+    (`--timeout=600`, `RuntimeMaxSec=11min`), so a cancelled hub start
+    does not keep the one connection of the socket. Each start of the hub
+    asks once; there is
     no cache (a cached wrong passphrase would stick). Off by default.
   - Units: relay `MemoryMax=128M` and `CPUQuota=10%` stay (not lowered):
     a normal host is far below, but the largest snapshot that encodes

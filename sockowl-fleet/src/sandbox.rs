@@ -46,9 +46,19 @@ pub fn under_systemd() -> bool {
 /// only time out: the filter drops the SYN). It goes through when a hub
 /// address is 127.0.0.1; [`warning`] says so.
 pub fn check_address_deny() -> Filter {
-    let r = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .and_then(|s| s.send_to(b"sockowl sandbox check", (Ipv4Addr::LOCALHOST, PROBE_PORT)));
-    classify(&r)
+    send_filter(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)), |s| {
+        s.send_to(b"sockowl sandbox check", (Ipv4Addr::LOCALHOST, PROBE_PORT))
+    })
+}
+
+/// Only the send decides: a socket that could not be bound (for example
+/// `SocketBindDeny=any` refuses the bind to port 0) says nothing about
+/// `IPAddressDeny=`.
+fn send_filter<S>(bound: io::Result<S>, send: impl FnOnce(&S) -> io::Result<usize>) -> Filter {
+    match bound {
+        Ok(s) => classify(&send(&s)),
+        Err(_) => Filter::Unknown,
+    }
 }
 
 /// Tries a TCP bind on 127.0.0.1, which `SocketBindDeny=any` refuses
@@ -102,5 +112,14 @@ mod tests {
         // through.
         assert_ne!(check_bind_deny(), Filter::InEffect);
         assert_eq!(check_address_deny(), Filter::Missing);
+    }
+
+    #[test]
+    fn a_refused_bind_says_nothing_about_the_address_filter() {
+        let eperm = || io::Error::from_raw_os_error(libc::EPERM);
+        let unused = |_: &()| -> io::Result<usize> { panic!("no send without a socket") };
+        assert_eq!(send_filter(Err::<(), _>(eperm()), unused), Filter::Unknown);
+        assert_eq!(send_filter(Ok(()), |_| Err(eperm())), Filter::InEffect);
+        assert_eq!(send_filter(Ok(()), |_| Ok(21)), Filter::Missing);
     }
 }

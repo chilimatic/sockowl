@@ -17,7 +17,14 @@ relay_leaves_group() {
     gpasswd -d sockowl-relay sockowl >/dev/null 2>&1 || true
 }
 
+# The fleet users now, not only in the sysusers hook after this script:
+# sockowld reads the uid of sockowl-relay at its start.
+fleet_users() {
+    systemd-sysusers sockowl-fleet.conf >/dev/null 2>&1 || true
+}
+
 post_install() {
+    fleet_users
     relay_leaves_group
     cat <<'EOF2'
 sockowl is installed. To start the firewall daemon and use the UI without sudo:
@@ -35,6 +42,7 @@ post_upgrade() {
     # protocol changed. A restart keeps the rules in force: the new
     # sockowld takes over the pinned programs.
     systemctl daemon-reload >/dev/null 2>&1 || true
+    fleet_users
     systemctl try-restart sockowld.service >/dev/null 2>&1 || true
     relay_leaves_group
     netmon_note

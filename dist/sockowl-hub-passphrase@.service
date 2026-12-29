@@ -10,7 +10,10 @@ CollectMode=inactive-or-failed
 StandardInput=null
 StandardOutput=socket
 StandardError=journal
-ExecStart=/usr/bin/systemd-ask-password --timeout=0 --id=sockowl-hub:disk "Passphrase of the sockowl hub disk key:"
+# A time limit, so a hub start that was cancelled while it waits does not
+# keep the one connection of the socket (MaxConnections=1) for ever.
+RuntimeMaxSec=11min
+ExecStart=/usr/bin/systemd-ask-password --timeout=600 --id=sockowl-hub:disk "Passphrase of the sockowl hub disk key:"
 NoNewPrivileges=yes
 # systemd-ask-password asks through /run/systemd/ask-password; the rest of
 # the system stays read-only.
