@@ -10,13 +10,19 @@
 //! writes and beacons of the hub are dropped: no write passes before
 //! step S23.
 //!
-//! Threads: one reads `sockowld`, one dials, and one reads and one writes
-//! each hub connection. The main loop owns all state and never waits for
-//! the network: it gets every input as an [`Event`].
+//! Threads: one reads and one writes `sockowld`, one dials, and one reads
+//! and one writes each hub connection. The main loop owns all state and
+//! never waits for a socket: it gets every input as an [`Event`] and hands
+//! every output to a writer thread through a bounded queue.
+//!
+//! A rekey dials a new session while the old one goes on. The new one
+//! takes over once it has the hub's hello; the old one then sends what it
+//! has queued and closes, so no update is lost.
 //!
 //! Usage: `sockowl-relay [--socket PATH] [--key PATH] [--state DIR]`.
 //! The key is the host's Noise key file (`relay-noise.key`), by default
-//! from `$CREDENTIALS_DIRECTORY` (systemd `LoadCredential=`). The state
+//! from `$CREDENTIALS_DIRECTORY` (systemd `LoadCredential=`; that file is
+//! read with the checks of a credential, `keyfile::read_credential`). The state
 //! directory (default `$STATE_DIRECTORY`) holds the last sent handshake
 //! timestamp per hub key.
 
@@ -54,6 +60,9 @@ const LOCAL_RETRY: Duration = Duration::from_millis(500);
 const MAX_LOCAL_RETRY: Duration = Duration::from_secs(10);
 /// Longest wait for the hello of `sockowld`, and for a write to it.
 const LOCAL_TIMEOUT: Duration = Duration::from_secs(5);
+/// Requests waiting for the writer of the `sockowld` connection; more are
+/// dropped (a head is read again later, the hub sends manifest data again).
+const LOCAL_QUEUE: usize = 8;
 /// First wait before the next dial after a failure; it doubles up to
 /// `MAX_DIAL_RETRY` and starts again after a session got the hub's hello.
 const DIAL_RETRY: Duration = Duration::from_secs(1);
@@ -73,6 +82,9 @@ const MANIFESTS_PER_UPDATE: usize = 4;
 const EVENTS: usize = 256;
 /// Longest time the main loop waits without a wakeup.
 const MAX_WAIT: Duration = Duration::from_secs(1);
+/// Longest time an old session after a rekey may take to send what it has
+/// queued.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// An input of the main loop. The `u64` is the generation of the
 /// connection it belongs to; events of an older one are dropped.
@@ -114,6 +126,17 @@ struct Dialed {
     clock_warning: bool,
 }
 
+/// Which hub session an event is for.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Slot {
+    /// The session that carries the updates.
+    Main,
+    /// A new session after a rekey, before the hub's hello.
+    Next,
+    /// The old session after a rekey, until its queue is empty.
+    Draining,
+}
+
 /// A hub session with its threads.
 struct Conn {
     generation: u64,
@@ -126,21 +149,43 @@ struct Conn {
 }
 
 impl Conn {
+    /// Closes the connection now; what is queued is lost. Dropping a
+    /// `Conn` instead lets its writer send what it has, then close.
     fn close(self) {
         let _ = self.stream.shutdown(Shutdown::Both);
     }
 }
 
+/// Hands `msgs` to the writer of a connection.
+fn send_out(out: &SyncSender<Vec<u8>>, msgs: Vec<Vec<u8>>) -> Result<(), String> {
+    for m in msgs {
+        match out.try_send(m) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => return Err("the hub takes no data".into()),
+            Err(TrySendError::Disconnected(_)) => return Err("write to the hub failed".into()),
+        }
+    }
+    Ok(())
+}
+
+/// True for the counts at which a repeated event is logged: 1, 2, 4, ...
+fn log_now(n: u64) -> bool {
+    n.is_power_of_two()
+}
+
 struct Args {
     socket: PathBuf,
     key: PathBuf,
+    /// The key is the systemd credential (no `--key`).
+    credential: bool,
     state: PathBuf,
 }
 
 fn parse_args() -> Result<Args, String> {
     const USAGE: &str = "usage: sockowl-relay [--socket PATH] [--key PATH] [--state DIR]";
-    let key_dir = std::env::var_os("CREDENTIALS_DIRECTORY")
-        .map_or_else(|| PathBuf::from(keys::SYSTEM_DIR), PathBuf::from);
+    let creds = std::env::var_os("CREDENTIALS_DIRECTORY");
+    let credential = creds.is_some();
+    let key_dir = creds.map_or_else(|| PathBuf::from(keys::SYSTEM_DIR), PathBuf::from);
     let state = std::env::var("STATE_DIRECTORY")
         .ok()
         .and_then(|s| s.split(':').next().map(PathBuf::from))
@@ -148,13 +193,17 @@ fn parse_args() -> Result<Args, String> {
     let mut a = Args {
         socket: PathBuf::from(DEFAULT_SOCKET),
         key: key_dir.join(keys::RELAY_NOISE_KEY),
+        credential,
         state,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let slot = match arg.as_str() {
             "--socket" => &mut a.socket,
-            "--key" => &mut a.key,
+            "--key" => {
+                a.credential = false;
+                &mut a.key
+            }
             "--state" => &mut a.state,
             "-h" | "--help" => return Err(USAGE.into()),
             _ => return Err(format!("unknown argument {arg:?}\n{USAGE}")),
@@ -172,7 +221,12 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let key = match keyfile::read_plain(&args.key, KeyKind::Noise)
+    let read = if args.credential {
+        keyfile::read_credential
+    } else {
+        keyfile::read_plain
+    };
+    let key = match read(&args.key, KeyKind::Noise)
         .map_err(|e| e.to_string())
         .and_then(|s| StaticKey::new(s).map_err(|e| e.to_string()))
     {
@@ -186,22 +240,11 @@ fn main() -> ExitCode {
     let local_tx = tx.clone();
     let socket = args.socket.clone();
     std::thread::spawn(move || local_thread(&socket, &local_tx));
-    let now = Instant::now();
-    let mut relay = Relay {
+    let mut relay = Relay::new(
         key,
-        store: FileTimestampStore::new(args.state.join(TIMESTAMPS)),
+        FileTimestampStore::new(args.state.join(TIMESTAMPS)),
         tx,
-        local: None,
-        head: None,
-        head_due: now,
-        pending: Pending::default(),
-        conn: None,
-        dialing: None,
-        generation: 0,
-        next_dial: now,
-        backoff: DIAL_RETRY,
-        dropped_writes: 0,
-    };
+    );
     eprintln!(
         "sockowl-relay: started, key {}, sockowld at {}",
         hex(relay.key.public()),
@@ -216,11 +259,16 @@ struct Relay {
     key: Arc<StaticKey>,
     store: FileTimestampStore,
     tx: SyncSender<Event>,
-    local: Option<(u64, UnixStream)>,
+    /// The writer queue of the `sockowld` connection.
+    local: Option<(u64, SyncSender<Vec<u8>>)>,
     head: Option<VerifiedHead>,
     head_due: Instant,
     pending: Pending,
     conn: Option<Conn>,
+    /// The new session of a rekey, until it has the hub's hello.
+    next: Option<Conn>,
+    /// The old session of a rekey, and since when it drains.
+    draining: Option<(Conn, Instant)>,
     /// The generation of the dial that runs.
     dialing: Option<u64>,
     generation: u64,
@@ -228,9 +276,39 @@ struct Relay {
     backoff: Duration,
     /// Signed writes and beacons of the hub dropped so far.
     dropped_writes: u64,
+    /// Manifest data of the hub dropped so far (too many or too large).
+    dropped_manifests: u64,
+    /// Requests to `sockowld` dropped because its writer was behind.
+    dropped_requests: u64,
+    /// Replies and errors of `sockowld` so far (a hub can cause them).
+    local_lines: u64,
 }
 
 impl Relay {
+    fn new(key: Arc<StaticKey>, store: FileTimestampStore, tx: SyncSender<Event>) -> Relay {
+        let now = Instant::now();
+        Relay {
+            key,
+            store,
+            tx,
+            local: None,
+            head: None,
+            head_due: now,
+            pending: Pending::default(),
+            conn: None,
+            next: None,
+            draining: None,
+            dialing: None,
+            generation: 0,
+            next_dial: now,
+            backoff: DIAL_RETRY,
+            dropped_writes: 0,
+            dropped_manifests: 0,
+            dropped_requests: 0,
+            local_lines: 0,
+        }
+    }
+
     fn run(&mut self, rx: &Receiver<Event>) {
         loop {
             let now = Instant::now();
@@ -248,8 +326,15 @@ impl Relay {
         let mut t = now + MAX_WAIT;
         if let Some(c) = &self.conn {
             t = t.min(c.link.next_wakeup());
-        } else if self.dialing.is_none() && self.target().is_some() {
+        } else if self.dialing.is_none() && self.next.is_none() && self.target().is_some() {
             t = t.min(self.next_dial);
+        }
+        for c in self
+            .next
+            .iter()
+            .chain(self.draining.as_ref().map(|(c, _)| c))
+        {
+            t = t.min(c.link.next_wakeup());
         }
         if self.local.is_some() {
             t = t.min(self.head_due);
@@ -266,7 +351,9 @@ impl Relay {
         match ev {
             Event::LocalUp(g, w) => {
                 eprintln!("sockowl-relay: connected to sockowld");
-                self.local = Some((g, w));
+                let (out, rx) = mpsc::sync_channel(LOCAL_QUEUE);
+                std::thread::spawn(move || write_local(w, &rx));
+                self.local = Some((g, out));
                 self.head_due = now;
             }
             Event::Local(g, m) if self.local.as_ref().is_some_and(|(l, _)| *l == g) => {
@@ -282,12 +369,14 @@ impl Relay {
                 self.dialing = None;
                 self.on_dialed(g, target, r, now);
             }
-            Event::Net(g, r) if self.conn.as_ref().is_some_and(|c| c.generation == g) => match r {
-                Ok(msg) => self.on_net(&msg, now),
-                Err(why) => self.close(&why, now),
+            Event::Net(g, r) => match (self.slot_of(g), r) {
+                (Some(s), Ok(msg)) => self.on_net(s, &msg, now),
+                (Some(s), Err(why)) => self.end(s, &why, now),
+                // Of a connection that is gone.
+                (None, _) => {}
             },
             // Of a connection that is gone.
-            Event::Local(..) | Event::Dialed(..) | Event::Net(..) => {}
+            Event::Local(..) | Event::Dialed(..) => {}
         }
     }
 
@@ -299,8 +388,9 @@ impl Relay {
             ToClient::Listener(l) => self.pending.listener(l, now),
             ToClient::Usage(u) => self.pending.usage(u),
             ToClient::Head(h) => self.on_head(h, now),
-            ToClient::Reply(r) => eprintln!("sockowl-relay: sockowld: {}", r.msg.display()),
-            ToClient::Error(e) => eprintln!("sockowl-relay: sockowld: {}", e.display()),
+            // Answers to manifest deliveries: the hub can make many.
+            ToClient::Reply(r) => self.local_line(&r.msg.display()),
+            ToClient::Error(e) => self.local_line(&e.display()),
             // Not in the relay stream of sockowld.
             ToClient::Hello(_) | ToClient::Packets(_) | ToClient::Status(_) | ToClient::Dns(_) => {}
         }
@@ -309,6 +399,16 @@ impl Relay {
     /// A new head: a session to another hub (key, addresses or port) ends,
     /// and the relay dials the new one at once. No head: no fleet, no
     /// session.
+    fn local_line(&mut self, text: &str) {
+        self.local_lines += 1;
+        if log_now(self.local_lines) {
+            eprintln!(
+                "sockowl-relay: sockowld: {text} (reply {} of this run)",
+                self.local_lines
+            );
+        }
+    }
+
     fn on_head(&mut self, h: Option<VerifiedHead>, now: Instant) {
         let target = h.as_ref().and_then(Target::of);
         if h.is_some() && target.is_none() {
@@ -327,6 +427,12 @@ impl Relay {
                 .is_some_and(|c| Some(&c.target) != target.as_ref())
             {
                 self.close("the hub of the verified head changed", now);
+            }
+            if let Some(c) = self.next.take() {
+                c.close();
+            }
+            if let Some((c, _)) = self.draining.take() {
+                c.close();
             }
             self.backoff = DIAL_RETRY;
             self.next_dial = now;
@@ -384,11 +490,7 @@ impl Relay {
         std::thread::spawn(move || read_net(reader, &rest, g, &tx));
         std::thread::spawn(move || write_net(writer, &out_rx));
         eprintln!("sockowl-relay: connected to the hub at {}", d.addr);
-        // A rekey: the new session replaces the old one.
-        if let Some(old) = self.conn.take() {
-            old.close();
-        }
-        self.conn = Some(Conn {
+        self.adopt(Conn {
             generation: g,
             link,
             out,
@@ -399,16 +501,88 @@ impl Relay {
         });
     }
 
-    fn on_net(&mut self, msg: &[u8], now: Instant) {
-        let Some(c) = self.conn.as_mut() else { return };
+    /// A new hub session. On a rekey the old session goes on until the new
+    /// one has the hub's hello ([`Relay::promote`]).
+    fn adopt(&mut self, c: Conn) {
+        if self.conn.is_none() {
+            self.conn = Some(c);
+        } else if let Some(old) = self.next.replace(c) {
+            old.close();
+        }
+    }
+
+    /// The new session of a rekey has the hub's hello: it carries the
+    /// updates from now on, and the old one drains.
+    fn promote(&mut self, now: Instant) {
+        let Some(new) = self.next.take() else { return };
+        if let Some(old) = self.conn.replace(new)
+            && let Some((d, _)) = self.draining.replace((old, now))
+        {
+            d.close();
+        }
+    }
+
+    fn slot_of(&self, g: u64) -> Option<Slot> {
+        let is = |c: Option<&Conn>| c.is_some_and(|c| c.generation == g);
+        if is(self.conn.as_ref()) {
+            Some(Slot::Main)
+        } else if is(self.next.as_ref()) {
+            Some(Slot::Next)
+        } else if is(self.draining.as_ref().map(|(c, _)| c)) {
+            Some(Slot::Draining)
+        } else {
+            None
+        }
+    }
+
+    fn conn_mut(&mut self, s: Slot) -> Option<&mut Conn> {
+        match s {
+            Slot::Main => self.conn.as_mut(),
+            Slot::Next => self.next.as_mut(),
+            Slot::Draining => self.draining.as_mut().map(|(c, _)| c),
+        }
+    }
+
+    /// Ends the session in `s` now.
+    fn end(&mut self, s: Slot, why: &str, now: Instant) {
+        match s {
+            Slot::Main => self.close(why, now),
+            Slot::Next => {
+                if let Some(c) = self.next.take() {
+                    eprintln!(
+                        "sockowl-relay: new session with the hub at {} closed: {why}",
+                        c.addr
+                    );
+                    c.close();
+                    self.retry_later(now);
+                }
+            }
+            Slot::Draining => {
+                if let Some((c, _)) = self.draining.take() {
+                    eprintln!(
+                        "sockowl-relay: old session with the hub at {} closed: {why}",
+                        c.addr
+                    );
+                    c.close();
+                }
+            }
+        }
+    }
+
+    fn on_net(&mut self, s: Slot, msg: &[u8], now: Instant) {
+        let Some(c) = self.conn_mut(s) else { return };
         let msgs = match c.link.receive(msg, now) {
             Ok(m) => m,
-            Err(e) => return self.close(&e.to_string(), now),
+            Err(e) => return self.end(s, &e.to_string(), now),
         };
-        if c.link.is_ready() && !c.ready {
+        let up = c.link.is_ready() && !c.ready;
+        if up {
             c.ready = true;
-            self.backoff = DIAL_RETRY;
             eprintln!("sockowl-relay: session with the hub at {} is up", c.addr);
+            self.backoff = DIAL_RETRY;
+            if s == Slot::Next {
+                self.promote(now);
+            }
         }
         let mut manifests = 0;
         for m in msgs {
@@ -416,9 +590,13 @@ impl Relay {
                 HubToHostV1::Manifest(bytes) => {
                     manifests += 1;
                     if manifests > MANIFESTS_PER_UPDATE || bytes.0.len() > MAX_MANIFEST {
-                        eprintln!(
-                            "sockowl-relay: manifest data of the hub dropped (too many or too large)"
-                        );
+                        self.dropped_manifests += 1;
+                        if log_now(self.dropped_manifests) {
+                            eprintln!(
+                                "sockowl-relay: {} manifest data of the hub dropped (too many or too large)",
+                                self.dropped_manifests
+                            );
+                        }
                         continue;
                     }
                     // sockowld checks the bytes; the head may change.
@@ -429,7 +607,7 @@ impl Relay {
                 }
                 HubToHostV1::Request(_) | HubToHostV1::Beacon(_) => {
                     self.dropped_writes += 1;
-                    if self.dropped_writes.is_power_of_two() {
+                    if log_now(self.dropped_writes) {
                         eprintln!(
                             "sockowl-relay: {} signed writes or beacons of the hub dropped: no write passes in this version",
                             self.dropped_writes
@@ -464,31 +642,54 @@ impl Relay {
             self.head_due = now + HEAD_EVERY;
             self.local_send(Request::ReadVerifiedHead);
         }
+        if let Some(c) = self.next.as_mut() {
+            // Only its hello and heartbeats until it takes over.
+            let r = c.link.poll(now, &mut Pending::default(), wall_secs());
+            if let Err(why) = r
+                .map_err(|e| e.to_string())
+                .and_then(|m| send_out(&c.out, m))
+            {
+                self.end(Slot::Next, &why, now);
+            }
+        }
+        if let Some((c, since)) = self.draining.as_mut() {
+            let r = c.link.drain(now);
+            match r
+                .map_err(|e| e.to_string())
+                .and_then(|m| send_out(&c.out, m))
+            {
+                // Dropped: the writer sends what it has, then closes.
+                Ok(()) if c.link.queued() == 0 => self.draining = None,
+                Ok(()) if now.saturating_duration_since(*since) > DRAIN_TIMEOUT => {
+                    self.end(Slot::Draining, "its queue did not drain in time", now);
+                }
+                Ok(()) => {}
+                Err(why) => self.end(Slot::Draining, &why, now),
+            }
+        }
         if let Some(c) = self.conn.as_mut() {
             let r = c.link.poll(now, &mut self.pending, wall_secs());
             for n in c.link.take_notes() {
                 eprintln!("sockowl-relay: {n}");
             }
-            match r {
-                Ok(msgs) => {
-                    for m in msgs {
-                        match c.out.try_send(m) {
-                            Ok(()) => {}
-                            Err(TrySendError::Full(_)) => {
-                                return self.close("the hub takes no data", now);
-                            }
-                            Err(TrySendError::Disconnected(_)) => {
-                                return self.close("write to the hub failed", now);
-                            }
-                        }
-                    }
-                }
-                Err(e) => return self.close(&e.to_string(), now),
+            if let Err(why) = r
+                .map_err(|e| e.to_string())
+                .and_then(|m| send_out(&c.out, m))
+            {
+                return self.close(&why, now);
             }
-            if c.link.needs_rekey(now) && self.dialing.is_none() && now >= self.next_dial {
+            if c.link.needs_rekey(now)
+                && self.dialing.is_none()
+                && self.next.is_none()
+                && now >= self.next_dial
+            {
                 self.dial();
             }
-        } else if self.dialing.is_none() && now >= self.next_dial && self.target().is_some() {
+        } else if self.dialing.is_none()
+            && self.next.is_none()
+            && now >= self.next_dial
+            && self.target().is_some()
+        {
             self.dial();
         }
     }
@@ -505,10 +706,10 @@ impl Relay {
         });
     }
 
-    /// Sends a request to `sockowld`. A failed write ends the connection;
-    /// the reader thread then connects again.
+    /// Hands a request to the writer of the `sockowld` connection; never
+    /// waits. A full queue drops the request.
     fn local_send(&mut self, req: Request) {
-        let Some((_, w)) = self.local.as_mut() else {
+        let Some((_, w)) = self.local.as_ref() else {
             return;
         };
         let mut line = match serde_json::to_vec(&ToDaemon::Request(req)) {
@@ -516,12 +717,33 @@ impl Relay {
             Err(e) => return eprintln!("sockowl-relay: request: {e}"),
         };
         line.push(b'\n');
-        if let Err(e) = w.write_all(&line) {
-            eprintln!("sockowl-relay: write to sockowld: {e}");
-            let _ = w.shutdown(Shutdown::Both);
-            self.local = None;
+        match w.try_send(line) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                self.dropped_requests += 1;
+                if log_now(self.dropped_requests) {
+                    eprintln!(
+                        "sockowl-relay: {} requests to sockowld dropped: it reads too slowly",
+                        self.dropped_requests
+                    );
+                }
+            }
+            // The writer failed; the reader then ends and connects again.
+            Err(TrySendError::Disconnected(_)) => self.local = None,
         }
     }
+}
+
+/// Writes the requests to `sockowld` until the relay drops the queue or a
+/// write fails; then closes the connection, so the reader connects again.
+fn write_local(mut w: UnixStream, rx: &Receiver<Vec<u8>>) {
+    for line in rx {
+        if let Err(e) = w.write_all(&line) {
+            eprintln!("sockowl-relay: write to sockowld: {e}");
+            break;
+        }
+    }
+    let _ = w.shutdown(Shutdown::Both);
 }
 
 /// Connects to `sockowld` again and again; each connection gets a new
@@ -756,3 +978,7 @@ fn wall_secs() -> u64 {
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
+
+#[cfg(test)]
+#[path = "main_tests.rs"]
+mod tests;

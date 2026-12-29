@@ -262,7 +262,25 @@ pub fn read_plain(path: &Path, kind: KeyKind) -> Result<Secret, KeyFileError> {
         return Err(KeyFileError::NeedsPassphrase);
     }
     let data = read_secret_file(path, PLAIN_LEN)?;
-    check_head(&data, PLAIN_MAGIC, PLAIN_LEN, kind)?;
+    plain_secret(&data, kind)
+}
+
+/// [`read_plain`] for a key file that systemd passed with
+/// `LoadCredential=`: systemd makes it owned by root, mode 0400 with an ACL
+/// for the service user, so its mode shows 0440. Accepted: owner root or
+/// the effective user, no write bit for anyone, no access for others. Only
+/// for files in `$CREDENTIALS_DIRECTORY`; a key path given by the user goes
+/// through [`read_plain`].
+pub fn read_credential(path: &Path, kind: KeyKind) -> Result<Secret, KeyFileError> {
+    if needs_passphrase(kind) {
+        return Err(KeyFileError::NeedsPassphrase);
+    }
+    let data = read_file_checked(path, PLAIN_LEN, euid(), Check::Credential)?;
+    plain_secret(&data, kind)
+}
+
+fn plain_secret(data: &[u8], kind: KeyKind) -> Result<Secret, KeyFileError> {
+    check_head(data, PLAIN_MAGIC, PLAIN_LEN, kind)?;
     let mut s = Zeroizing::new([0u8; 32]);
     s.copy_from_slice(&data[10..]);
     Ok(Secret(s))
@@ -413,11 +431,30 @@ fn check_owner(file_uid: u32, dir_uid: u32, uid: u32) -> Result<(), KeyFileError
     Ok(())
 }
 
+/// The checks of a key file's owner and mode.
+#[derive(Clone, Copy, PartialEq)]
+enum Check {
+    /// Owned by the user, no access for group or others.
+    Strict,
+    /// A systemd credential: owned by root or the user, no write bits,
+    /// no access for others (the group bits show the ACL).
+    Credential,
+}
+
 /// [`read_secret_file`] for the user `uid`.
 fn read_secret_file_as(
     path: &Path,
     max: usize,
     uid: u32,
+) -> Result<Zeroizing<Vec<u8>>, KeyFileError> {
+    read_file_checked(path, max, uid, Check::Strict)
+}
+
+fn read_file_checked(
+    path: &Path,
+    max: usize,
+    uid: u32,
+    check: Check,
 ) -> Result<Zeroizing<Vec<u8>>, KeyFileError> {
     // O_NONBLOCK: opening a FIFO does not wait for a writer; it is then
     // refused as not a regular file.
@@ -437,7 +474,11 @@ fn read_secret_file_as(
         return Err(KeyFileError::NotAFile);
     }
     let mode = meta.permissions().mode() & 0o7777;
-    if mode & 0o077 != 0 {
+    let refused = match check {
+        Check::Strict => 0o077,
+        Check::Credential => 0o7227,
+    };
+    if mode & refused != 0 {
         return Err(KeyFileError::OpenToOthers { mode });
     }
     let dir = fs::metadata(parent(path))?;
@@ -445,7 +486,17 @@ fn read_secret_file_as(
     if dir_mode & 0o022 != 0 {
         return Err(KeyFileError::DirOpenToOthers { mode: dir_mode });
     }
-    check_owner(meta.uid(), dir.uid(), uid)?;
+    match check {
+        Check::Strict => check_owner(meta.uid(), dir.uid(), uid)?,
+        Check::Credential => {
+            if meta.uid() != uid && meta.uid() != 0 {
+                return Err(KeyFileError::NotOwner { uid: meta.uid() });
+            }
+            if dir.uid() != uid && dir.uid() != 0 {
+                return Err(KeyFileError::DirNotOwned { uid: dir.uid() });
+            }
+        }
+    }
     let mut data = Zeroizing::new(Vec::with_capacity(max + 1));
     f.take(max as u64 + 1).read_to_end(&mut data)?;
     Ok(data)
@@ -673,6 +724,41 @@ mod tests {
         }
         fs::set_permissions(&p, fs::Permissions::from_mode(0o400)).unwrap();
         read_plain(&p, KeyKind::Host).unwrap();
+    }
+
+    /// A systemd credential shows mode 0440 (0400 and an ACL for the
+    /// service user): only `read_credential` takes it, and only without
+    /// write bits or access for others.
+    #[test]
+    fn a_credential_may_have_group_read_but_no_write_or_others() {
+        let d = TempDir::new("cred");
+        let p = d.0.join("relay-noise.key");
+        write_plain(&p, KeyKind::Noise, &secret()).unwrap();
+        for m in [0o440, 0o400] {
+            fs::set_permissions(&p, fs::Permissions::from_mode(m)).unwrap();
+            let back = read_credential(&p, KeyKind::Noise).unwrap();
+            assert_eq!(back.expose(), secret().expose(), "{m:o}");
+        }
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o440)).unwrap();
+        assert!(matches!(
+            read_plain(&p, KeyKind::Noise),
+            Err(KeyFileError::OpenToOthers { mode: 0o440 })
+        ));
+        for m in [0o640, 0o460, 0o444, 0o404, 0o600, 0o4400] {
+            fs::set_permissions(&p, fs::Permissions::from_mode(m)).unwrap();
+            assert!(
+                matches!(
+                    read_credential(&p, KeyKind::Noise),
+                    Err(KeyFileError::OpenToOthers { mode }) if mode == m
+                ),
+                "{m:o}"
+            );
+        }
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o400)).unwrap();
+        assert!(matches!(
+            read_credential(&p, KeyKind::Controller),
+            Err(KeyFileError::NeedsPassphrase)
+        ));
     }
 
     #[test]

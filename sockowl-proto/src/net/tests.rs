@@ -507,6 +507,7 @@ fn problems_have_a_default_severity() {
         Drift,
         UnknownVersion,
         SnapshotReduced,
+        LogIncomplete,
     ];
     for k in grey {
         assert_eq!(k.default_severity(), Severity::Grey);

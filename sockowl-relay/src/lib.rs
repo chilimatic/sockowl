@@ -25,11 +25,18 @@
 //!   with an empty send queue, the latest snapshot from `sockowld` (older
 //!   ones were replaced) becomes one update, with the log events, alerts,
 //!   listeners and usage that fit in the same transport update.
-//! - When the encoder refuses a snapshot as too large
-//!   ([`DeltaError::TreeTooLarge`], [`DeltaError::TooLarge`]), the relay
-//!   sends it without the traffic part and reports the yellow problem
-//!   [`ProblemKind::SnapshotReduced`]; it tries the whole snapshot again
-//!   after [`REDUCED_RETRY`]. The session stays open: no reconnect loop.
+//! - When the encoder refuses a snapshot (too large: `TreeTooLarge`,
+//!   `TooLarge`, `TooMany`, `TableFull`, `StringTooLong`, or any other
+//!   error of [`delta::DeltaError`]), the relay sends it without the traffic part and reports the
+//!   yellow problem [`ProblemKind::SnapshotReduced`]; it tries the whole
+//!   snapshot again after [`REDUCED_RETRY`]. The session stays open: no
+//!   reconnect loop.
+//! - `NeedSnapshot` of the hub makes at most one full update per
+//!   [`FULL_EVERY`]: a hub that asks in every update cannot make the relay
+//!   convert and send the whole tree each second.
+//! - Log events, alerts and listeners wait in [`Pending`] up to
+//!   [`MAX_PENDING`] items and [`MAX_PENDING_BYTES`]; more drop the oldest,
+//!   and the hub gets the yellow problem [`ProblemKind::LogIncomplete`].
 
 #![forbid(unsafe_code)]
 
@@ -38,7 +45,7 @@ use std::fmt;
 use std::time::{Duration, Instant};
 
 use sockowl_proto::cbor;
-use sockowl_proto::delta::{self, DeltaError, Encoder, Snapshot, UpdateV1};
+use sockowl_proto::delta::{self, Encoder, Snapshot, UpdateV1};
 use sockowl_proto::hello::{self, HOST_SESSION, HelloError, HelloV1, ManifestHead, SUPPORTED};
 use sockowl_proto::limits::MAX_UPDATE;
 use sockowl_proto::local::NewListener;
@@ -58,8 +65,16 @@ pub const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// drop the oldest.
 pub const MAX_PENDING: usize = 16_384;
 
-/// Log events in one `Log` message at most.
+/// Bytes of the log events, alerts and listeners kept (counted by
+/// [`item_size`]). More drop the oldest.
+pub const MAX_PENDING_BYTES: usize = 8 * 1024 * 1024;
+
+/// Log events in one `Log` message at most; an update holds more `Log`
+/// messages while it has room.
 pub const LOG_BATCH: usize = 1024;
+
+/// A forced full update (the hub's `NeedSnapshot`) at most this often.
+pub const FULL_EVERY: Duration = Duration::from_secs(30);
 
 /// How long a reduced snapshot stays reduced before the relay tries the
 /// whole snapshot again.
@@ -142,14 +157,30 @@ enum Item {
     Listener(NewListener),
 }
 
+/// The bytes an item holds in [`Pending`]: its strings and a fixed part.
+fn item_size(item: &Item) -> usize {
+    const FIXED: usize = 128;
+    FIXED
+        + match item {
+            Item::Log(e) => [&e.host, &e.comm, &e.exe, &e.parent]
+                .iter()
+                .map(|s| s.as_bytes().len())
+                .sum(),
+            Item::Alert(t) => t.as_bytes().len(),
+            Item::Listener(l) => l.comm.as_bytes().len() + l.exe.as_bytes().len(),
+        }
+}
+
 /// What `sockowld` sent and the hub has not got yet. Only the latest
 /// snapshot and the latest usage are kept; log events, alerts and
-/// listeners queue up to [`MAX_PENDING`].
+/// listeners queue up to [`MAX_PENDING`] items and [`MAX_PENDING_BYTES`].
 #[derive(Default)]
 pub struct Pending {
     snapshot: Option<Taken>,
     usage: Option<Usage>,
     items: VecDeque<(Item, Instant)>,
+    /// The [`item_size`] of all items.
+    bytes: usize,
     dropped: u64,
 }
 
@@ -181,11 +212,22 @@ impl Pending {
     }
 
     fn push(&mut self, item: Item, at: Instant) {
-        if self.items.len() >= MAX_PENDING {
-            self.items.pop_front();
+        let size = item_size(&item);
+        while !self.items.is_empty()
+            && (self.items.len() >= MAX_PENDING || self.bytes + size > MAX_PENDING_BYTES)
+        {
+            self.pop();
             self.dropped += 1;
         }
+        self.bytes += size;
         self.items.push_back((item, at));
+    }
+
+    /// Takes the oldest item off the queue.
+    fn pop(&mut self) {
+        if let Some((item, _)) = self.items.pop_front() {
+            self.bytes -= item_size(&item);
+        }
     }
 
     /// Items dropped because the queue was full, since the last call.
@@ -196,6 +238,11 @@ impl Pending {
     /// Items waiting.
     pub fn len(&self) -> usize {
         self.items.len()
+    }
+
+    /// The [`item_size`] of the items waiting.
+    pub fn bytes(&self) -> usize {
+        self.bytes
     }
 
     pub fn is_empty(&self) -> bool {
@@ -228,6 +275,14 @@ pub struct Link {
     /// An update is due as soon as the send queue is empty.
     send_next: bool,
     reduced: Option<Reduced>,
+    /// The hub asked for a full update.
+    full_wanted: bool,
+    /// When the last full update for the hub was forced.
+    full_forced: Option<Instant>,
+    /// Items dropped from [`Pending`] and not reported to the hub yet.
+    lost: u64,
+    /// When the problem of dropped items went out last.
+    lost_reported: Option<Instant>,
     notes: Vec<String>,
 }
 
@@ -257,6 +312,10 @@ impl Link {
             encoder,
             send_next: false,
             reduced: None,
+            full_wanted: false,
+            full_forced: None,
+            lost: 0,
+            lost_reported: None,
             notes: Vec::new(),
         })
     }
@@ -264,6 +323,17 @@ impl Link {
     /// True after the hub's hello.
     pub fn is_ready(&self) -> bool {
         self.versions.is_some()
+    }
+
+    /// Bytes of updates not yet sent (see [`Channel::queued`]).
+    pub fn queued(&self) -> usize {
+        self.channel.queued()
+    }
+
+    /// The stream bytes to send now, without a new update: for an old
+    /// session after a rekey, until [`Link::queued`] is 0.
+    pub fn drain(&mut self, now: Instant) -> Result<Vec<Vec<u8>>, LinkError> {
+        Ok(self.channel.poll_send(now)?)
     }
 
     /// True when the relay should make a new session (see
@@ -288,7 +358,8 @@ impl Link {
 
     /// Reads one transport message of the hub. Returns the hub's messages
     /// that the caller handles: manifest data, requests and beacons.
-    /// `NeedSnapshot` is handled here (the next update is full).
+    /// `NeedSnapshot` is handled here (a full update, at most one per
+    /// [`FULL_EVERY`]).
     pub fn receive(&mut self, msg: &[u8], now: Instant) -> Result<Vec<HubToHostV1>, LinkError> {
         let Some(update) = self.channel.receive(msg, now)? else {
             return Ok(Vec::new());
@@ -320,7 +391,7 @@ impl Link {
         let mut out = Vec::new();
         for e in rest {
             match HubToHostV1::from_envelope(e, down)? {
-                HubToHostV1::NeedSnapshot => self.encoder.force_full(),
+                HubToHostV1::NeedSnapshot => self.full_wanted = true,
                 m => out.push(m),
             }
         }
@@ -365,6 +436,15 @@ impl Link {
         };
         let mut envs = Vec::new();
         let mut size = 0usize;
+        if self.full_wanted
+            && self
+                .full_forced
+                .is_none_or(|t| now.saturating_duration_since(t) >= FULL_EVERY)
+        {
+            self.full_wanted = false;
+            self.full_forced = Some(now);
+            self.encoder.force_full();
+        }
         if let Some(t) = pending.snapshot.take()
             && let Some(u) = self.encode(t, now)
         {
@@ -376,6 +456,27 @@ impl Link {
             && let Some(r) = self.reduced.as_mut()
         {
             r.reported = Some(now);
+        }
+        self.lost = self.lost.saturating_add(pending.take_dropped());
+        if self.lost > 0
+            && self
+                .lost_reported
+                .is_none_or(|t| now.saturating_duration_since(t) >= PROBLEM_EVERY)
+        {
+            let detail = format!(
+                "{} log events, alerts or listeners dropped: the relay's queue was full",
+                self.lost
+            );
+            let p = HostProblem {
+                kind: ProblemKind::LogIncomplete,
+                age_ms: 0,
+                detail: detail.as_str().into(),
+            };
+            if add(&HostToHubV1::Problem(p), up, &mut envs, &mut size, false)? {
+                self.notes.push(detail);
+                self.lost = 0;
+                self.lost_reported = Some(now);
+            }
         }
         if let Some(u) = pending.usage.take()
             && !add(
@@ -393,8 +494,8 @@ impl Link {
                 pending.usage = Some(u);
             }
         }
-        // The items in order: a batch of log events, or one alert or
-        // listener each, while they fit.
+        // The items in order while they fit: log events in batches of up
+        // to LOG_BATCH, alerts and listeners one each.
         let mut logs: Vec<NetLogEvent> = Vec::new();
         while let Some((item, at)) = pending.items.front() {
             let age_ms = millis(now.saturating_duration_since(*at));
@@ -405,21 +506,22 @@ impl Link {
                     if len > UPDATE_BUDGET {
                         // It fits no update: dropped, so it cannot stop
                         // the queue.
-                        pending.items.pop_front();
+                        pending.pop();
                         self.notes
                             .push("log event too large for an update, not sent".into());
                         continue;
                     }
-                    if logs.len() >= LOG_BATCH || size.saturating_add(len) > UPDATE_BUDGET {
+                    if size.saturating_add(len) > UPDATE_BUDGET {
                         break;
                     }
+                    if logs.len() >= LOG_BATCH {
+                        envs.push(HostToHubV1::Log(std::mem::take(&mut logs)).to_envelope(up)?);
+                    }
                     size += len;
-                    pending.items.pop_front();
+                    pending.pop();
                     logs.push(ev);
                     continue;
                 }
-                // The log batch goes first: the order stays.
-                _ if !logs.is_empty() => break,
                 Item::Alert(text) => HostToHubV1::Alert(NetAlert {
                     age_ms,
                     text: text.clone(),
@@ -429,6 +531,10 @@ impl Link {
                     listener: l.clone(),
                 }),
             };
+            // The log batch before goes first: the order stays.
+            if !logs.is_empty() {
+                envs.push(HostToHubV1::Log(std::mem::take(&mut logs)).to_envelope(up)?);
+            }
             if !add(&msg, up, &mut envs, &mut size, false)? {
                 if !envs.is_empty() {
                     break;
@@ -436,16 +542,10 @@ impl Link {
                 self.notes
                     .push("alert or listener too large for an update, not sent".into());
             }
-            pending.items.pop_front();
+            pending.pop();
         }
         if !logs.is_empty() {
             envs.push(HostToHubV1::Log(logs).to_envelope(up)?);
-        }
-        let dropped = pending.take_dropped();
-        if dropped > 0 {
-            self.notes.push(format!(
-                "{dropped} log events, alerts or listeners dropped: queue full"
-            ));
         }
         if envs.is_empty() {
             return Ok(None);
@@ -460,7 +560,12 @@ impl Link {
         delta::to_ages(&mut snap, wall);
         let age_ms = millis(now.saturating_duration_since(at));
         let try_whole = self.reduced.as_ref().is_none_or(|r| now >= r.retry_full);
+        let mut why = None;
         if try_whole {
+            // Every error counts as too large (TreeTooLarge, TooLarge,
+            // TooMany, TableFull, StringTooLong): the flows are the part
+            // that grows; without them the snapshot goes, else the problem
+            // says it went not at all.
             match self.encoder.encode(&snap, age_ms, now) {
                 Ok(u) => {
                     if self.reduced.take().is_some() {
@@ -468,11 +573,7 @@ impl Link {
                     }
                     return Some(u);
                 }
-                Err(DeltaError::TreeTooLarge | DeltaError::TooLarge) => {}
-                Err(e) => {
-                    self.notes.push(format!("snapshot not sent: {e}"));
-                    return None;
-                }
+                Err(e) => why = Some(e),
             }
         }
         snap.collector.flows.clear();
@@ -480,7 +581,10 @@ impl Link {
         let r = self.encoder.encode(&snap, age_ms, now);
         let notes = &mut self.notes;
         let reduced = self.reduced.get_or_insert_with(|| {
-            notes.push("snapshot over the update limits: sent without flows".into());
+            let why = why.as_ref().map_or_else(String::new, |e| format!(" ({e})"));
+            notes.push(format!(
+                "snapshot over the update limits{why}: sent without flows"
+            ));
             Reduced {
                 since: now,
                 retry_full: now,

@@ -636,6 +636,10 @@ pub enum ProblemKind {
     /// sends it without the traffic part (flows and rate history), or not
     /// at all.
     SnapshotReduced,
+    /// The host's relay dropped log events, alerts or listeners: its queue
+    /// was full (the hub was not reachable, or the host makes more than
+    /// the session carries).
+    LogIncomplete,
 }
 
 impl ProblemKind {
@@ -653,7 +657,8 @@ impl ProblemKind {
             | ClockSkew
             | Drift
             | UnknownVersion
-            | SnapshotReduced => Severity::Yellow,
+            | SnapshotReduced
+            | LogIncomplete => Severity::Yellow,
             Offline | MembershipExpired | InvalidSignature | BindingChanged | KeyInTwoSessions
             | ControllerSuspended | Objection | AttestationMissing | ConfirmationMissed | Fork
             | NoHeadBeacon | RulesMismatch | LedgerRolledBack | RecoveryPending
@@ -693,7 +698,7 @@ pub struct HostProblem {
 
 /// The kinds a host may report about itself. The hub finds the others
 /// itself.
-pub const HOST_REPORTABLE: [ProblemKind; 9] = [
+pub const HOST_REPORTABLE: [ProblemKind; 10] = [
     ProblemKind::ClockSkew,
     ProblemKind::Drift,
     ProblemKind::ManifestUndecodable,
@@ -703,6 +708,7 @@ pub const HOST_REPORTABLE: [ProblemKind; 9] = [
     ProblemKind::NoHeadBeacon,
     ProblemKind::LedgerRolledBack,
     ProblemKind::SnapshotReduced,
+    ProblemKind::LogIncomplete,
 ];
 
 impl HostProblem {

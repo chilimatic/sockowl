@@ -1646,6 +1646,7 @@ cause is gone:
 | Clock skew over 60 s | yellow |
 | Drift (local changes since the baseline) | yellow, with who and when, and a diff view |
 | Snapshot of a host over the update limits | yellow; the relay sends it without flows |
+| Log of a host incomplete (the relay's queue was full) | yellow, with the count of dropped events |
 
 - The problems are shown in three places: on the node in the fleet graph,
   in a Problems list (one line per problem, newest first), and as an alert

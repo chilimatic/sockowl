@@ -383,19 +383,160 @@ fn log_events_alerts_listeners_and_usage_follow() {
             m => format!("{m:?}"),
         })
         .collect();
-    // The batch of two events, then the alert ends the batch; the last
-    // event waits for the next update.
-    assert_eq!(kinds, ["usage", "log 2"]);
-    let got = hub.relay_tick(&mut link, &mut pending, t0 + S * 2);
-    let msgs = hub.decode(&got[0], t0 + S * 2);
-    // Made right after the tick before, so 1 s old.
-    assert!(
-        matches!(&msgs[0], HostToHubV1::Alert(a) if a.age_ms == 1000),
-        "{msgs:?}"
-    );
-    assert!(matches!(&msgs[1], HostToHubV1::Listener(l) if l.listener == listener));
-    assert!(matches!(&msgs[2], HostToHubV1::Log(l) if l.len() == 1));
+    // All in one update, in order: the alert ends the first log batch.
+    assert_eq!(kinds, ["usage", "log 2", "alert 0", "listener nc", "log 1"]);
+    assert!(matches!(&msgs[3], HostToHubV1::Listener(l) if l.listener == listener));
+    assert!(pending.is_empty() && pending.bytes() == 0);
+}
+
+fn log_event() -> LogEvent {
+    serde_json::from_str(
+        include_str!("../../sockowl-proto/testdata/sockowl/local/log-event/v1.jsonl")
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+/// Review of PR #40: a busy host's log goes in more than one `Log`
+/// message per update, so the queue drains faster than one batch a tick.
+#[test]
+fn an_update_holds_more_than_one_log_batch() {
+    let t0 = Instant::now();
+    let (mut link, mut hub) = ready(t0);
+    let mut pending = Pending::default();
+    pending.log(vec![log_event(); LOG_BATCH * 3 + 5], t0);
+    hub.relay_tick(&mut link, &mut pending, t0);
+    let got = hub.relay_tick(&mut link, &mut pending, t0 + S);
+    let msgs = hub.decode(&got[0], t0 + S);
+    let batches: Vec<usize> = msgs
+        .iter()
+        .filter_map(|m| match m {
+            HostToHubV1::Log(l) => Some(l.len()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(batches, [LOG_BATCH, LOG_BATCH, LOG_BATCH, 5]);
     assert!(pending.is_empty());
+}
+
+/// Review of PR #40: items dropped from a full queue reach the hub as the
+/// yellow problem LogIncomplete, with their count, at most every
+/// PROBLEM_EVERY.
+#[test]
+fn dropped_items_are_reported_to_the_hub() {
+    let t0 = Instant::now();
+    let (mut link, mut hub) = ready(t0);
+    let mut pending = Pending::default();
+    for _ in 0..MAX_PENDING + 7 {
+        pending.alert("a".into(), t0);
+    }
+    let problems = |msgs: &[HostToHubV1]| -> Vec<String> {
+        msgs.iter()
+            .filter_map(|m| match m {
+                HostToHubV1::Problem(p) => {
+                    assert_eq!(p.kind, ProblemKind::LogIncomplete);
+                    assert_eq!(p.kind.default_severity(), Severity::Yellow);
+                    Some(p.detail.display().to_string())
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    // The alerts take a few ticks at the steady rate.
+    let mut first = Vec::new();
+    for i in 0..5 {
+        first.extend(problems(&hub.step(&mut link, &mut pending, t0 + S * i)));
+    }
+    assert_eq!(first.len(), 1);
+    assert!(first[0].starts_with("7 "), "{first:?}");
+    // More drops within PROBLEM_EVERY wait for the next report.
+    for _ in 0..MAX_PENDING + 3 {
+        pending.alert("b".into(), t0 + S * 5);
+    }
+    let mut later = Vec::new();
+    for i in 5..PROBLEM_EVERY.as_secs() as u32 + 4 {
+        later.extend(problems(&hub.step(&mut link, &mut pending, t0 + S * i)));
+    }
+    assert_eq!(later.len(), 1, "{later:?}");
+}
+
+/// Security review M2: the queue has a byte limit too; large items push
+/// the oldest out.
+#[test]
+fn pending_items_have_a_byte_limit() {
+    let t0 = Instant::now();
+    let mut p = Pending::default();
+    let mut big = log_event();
+    big.exe = RawStr::from_bytes(vec![b'e'; 4096]);
+    big.parent = RawStr::from_bytes(vec![b'p'; 4096]);
+    for _ in 0..MAX_PENDING {
+        p.log(vec![big.clone()], t0);
+    }
+    assert!(p.bytes() <= MAX_PENDING_BYTES, "{}", p.bytes());
+    assert!(p.len() < MAX_PENDING / 10, "{}", p.len());
+    assert_eq!(p.take_dropped() as usize, MAX_PENDING - p.len());
+}
+
+/// Security review L2: NeedSnapshot in every update makes one full update
+/// per FULL_EVERY, not one per tick.
+#[test]
+fn need_snapshot_forces_at_most_one_full_update_per_period() {
+    let t0 = Instant::now();
+    let (mut link, mut hub) = ready(t0);
+    let mut pending = Pending::default();
+    let need = HubToHostV1::NeedSnapshot.to_envelope(1).unwrap();
+    let mut full = Vec::new();
+    for i in 0..FULL_EVERY.as_secs() as u32 + 5 {
+        let now = t0 + S * i;
+        pending.snapshot(marked(i as u16), now, WALL);
+        hub.send(&mut link, std::slice::from_ref(&need), now)
+            .unwrap();
+        for envs in hub.relay_tick(&mut link, &mut pending, now) {
+            for u in updates(&hub.decode(&envs, now)) {
+                full.push((i, u.full));
+            }
+        }
+    }
+    let fulls: Vec<u32> = full.iter().filter(|(_, f)| *f).map(|(i, _)| *i).collect();
+    // The first update (full anyway), the first forced one, then the next
+    // forced one only after FULL_EVERY.
+    assert_eq!(fulls.len(), 3, "{full:?}");
+    assert_eq!(fulls[2] - fulls[1], FULL_EVERY.as_secs() as u32, "{full:?}");
+    assert!(full.len() > 20, "deltas in between: {full:?}");
+}
+
+/// Review of PR #40: a list over MAX_LIST (TooMany) is a size error like
+/// TreeTooLarge: the snapshot goes without the traffic part, with the
+/// problem.
+#[test]
+fn too_many_items_go_like_a_too_large_snapshot() {
+    let t0 = Instant::now();
+    let (mut link, mut hub) = ready(t0);
+    let mut big = snapshot();
+    // Under the tree limits, over MAX_LIST.
+    big.collector.total_history = vec![(1.0, 2.0); sockowl_proto::limits::MAX_LIST + 1];
+    let mut pending = Pending::default();
+    pending.snapshot(big, t0, WALL);
+    hub.relay_tick(&mut link, &mut pending, t0);
+    let notes = link.take_notes();
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("too many items") && n.contains("without flows")),
+        "{notes:?}"
+    );
+    let got = hub.relay_tick(&mut link, &mut pending, t0 + S);
+    let msgs = hub.decode(&got[0], t0 + S);
+    assert_eq!(updates(&msgs).len(), 1, "the snapshot still goes");
+    let last = hub.last.as_ref().unwrap();
+    assert!(last.collector.flows.is_empty() && last.collector.total_history.is_empty());
+    assert!(
+        msgs.iter().any(
+            |m| matches!(m, HostToHubV1::Problem(p) if p.kind == ProblemKind::SnapshotReduced)
+        )
+    );
 }
 
 /// A snapshot whose tree is over the limits goes without its flows, with
