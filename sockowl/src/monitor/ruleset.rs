@@ -138,22 +138,27 @@ impl<K: Kernel> Monitor<K> {
         })
     }
 
-    /// Reads every host block list again (SIGHUP, r in the Hosts tab).
+    /// Reads every host block list again (SIGHUP, r in the Hosts tab). A
+    /// write transaction (`auto`: the lists are not in the ledger, so it
+    /// makes no entry), so it takes the rule lock like every change.
     pub(crate) fn reload_blocklists(&mut self) -> String {
         if self.rules.blocklists.is_empty() {
             return "no blocklists in the rules file".into();
         }
-        let mut left = crate::blocklist::MAX_NAMES;
-        let mut parts = Vec::new();
-        for l in &mut self.rules.blocklists {
-            let names = read_blocklist(Path::new(&l.path), left);
-            left -= names.as_ref().map_or(0, |(n, _)| n.len());
-            l.set_names(names);
-            parts.push(if l.error.is_empty() { format!("{} {}", l.path, l.count) } else { format!("{} failed: {}", l.path, l.error) });
+        let r = self.change_rules_checked(&rules::Origin::Auto { cause: "blocklist reload".into() }, |r| {
+            let mut left = crate::blocklist::MAX_NAMES;
+            let mut parts = Vec::new();
+            for l in &mut r.blocklists {
+                let names = read_blocklist(Path::new(&l.path), left);
+                left -= names.as_ref().map_or(0, |(n, _)| n.len());
+                l.set_names(names);
+                parts.push(if l.error.is_empty() { format!("{} {}", l.path, l.count) } else { format!("{} failed: {}", l.path, l.error) });
+            }
+            Ok(format!("blocklists reloaded: {}", parts.join(", ")))
+        });
+        match r {
+            Ok(m) | Err(m) => m,
         }
-        let (hosts, sni) = (self.sync_host_blocks(Instant::now()), self.sync_sni());
-        let err = hosts.or(sni).map(|e| format!("; {e}")).unwrap_or_default();
-        format!("blocklists reloaded: {}{err}", parts.join(", "))
     }
 
     /// Writes the blocked server names to the kernel, which drops a TLS
@@ -176,10 +181,12 @@ impl<K: Kernel> Monitor<K> {
 
     pub(crate) fn remove_host(&mut self, id: u32) -> String {
         if self.rules.blocklists.iter().any(|l| l.id == id) {
-            let path = self.rules.remove_blocklist(id).unwrap_or_default();
-            let (hosts, sni) = (self.sync_host_blocks(Instant::now()), self.sync_sni());
-            let err = hosts.or(sni).map(|e| format!("; {e}")).unwrap_or_default();
-            return format!("removed blocklist {path} (s saves the rules file without it){err}");
+            // A write transaction like every change (no ledger entry: the
+            // lists are not in the ledger).
+            return self.change_rules(&rules::Origin::default(), |r| {
+                let path = r.remove_blocklist(id).ok_or("blocklist already removed")?;
+                Ok(format!("removed blocklist {path} (s saves the rules file without it)"))
+            });
         }
         let mut name = String::new();
         let msg = self.change_rules(&rules::Origin::default(), |r| {
@@ -270,9 +277,7 @@ impl<K: Kernel> Monitor<K> {
     /// change, empty if none ended.
     pub(crate) fn expire_rules(&mut self, now: u64) -> Option<String> {
         let ids = self.rules.expired(now);
-        // Stuck: no change until the kernel table is written again; the
-        // rule ends then.
-        if ids.is_empty() || self.kernel_stale {
+        if ids.is_empty() {
             return None;
         }
         // `auto`: the end of a timed rule raises no revision counter.
@@ -407,11 +412,10 @@ impl<K: Kernel> Monitor<K> {
         {
             let path = profile_path(&base, &name);
             if path.exists() {
-                self.rules.profile = name;
-                return self.load_rules_path(&path, true, false, &rules::Origin::File);
+                return self.load_rules_path(&path, true, false, &rules::Origin::File, Some(name));
             }
         }
-        self.load_rules_path(&base, args.rules.is_some(), false, &rules::Origin::File)
+        self.load_rules_path(&base, args.rules.is_some(), false, &rules::Origin::File, None)
     }
 
     /// Switches to profile `name` ("default": the rules file sockowld
@@ -423,11 +427,11 @@ impl<K: Kernel> Monitor<K> {
         }
         let base = self.base_rules_path.clone();
         let path = if name == DEFAULT_PROFILE { base.clone() } else { profile_path(&base, name) };
-        let msg = match self.load_rules_path(&path, true, true, &rules::Origin::Local { user: user.to_string() }) {
+        let profile = if name == DEFAULT_PROFILE { String::new() } else { name.to_string() };
+        let msg = match self.load_rules_path(&path, true, true, &rules::Origin::Local { user: user.to_string() }, Some(profile)) {
             Ok(m) => m.unwrap_or_default(),
             Err(e) => return e,
         };
-        self.rules.profile = if name == DEFAULT_PROFILE { String::new() } else { name.to_string() };
         self.drop_decided_asks();
         // Remembered for the next start.
         let active = base.with_file_name(ACTIVE_PROFILE_FILE);
@@ -465,14 +469,15 @@ impl<K: Kernel> Monitor<K> {
     #[cfg_attr(not(feature = "fleet"), allow(dead_code))]
     pub(crate) fn reload_rules_file(&mut self, by: &rules::Origin) -> Result<String, String> {
         let path = self.rules_path.clone();
-        match self.load_rules_path(&path, true, true, by) {
+        match self.load_rules_path(&path, true, true, by, None) {
             Ok(Some(m)) => Ok(m),
             Ok(None) => Err(format!("rules file {} is gone", path.display())),
             Err(e) => Err(e),
         }
     }
 
-    fn load_rules_path(&mut self, path: &Path, required: bool, replace: bool, by: &rules::Origin) -> Result<Option<String>, String> {
+    /// `profile`: the profile name the rules get with the change.
+    fn load_rules_path(&mut self, path: &Path, required: bool, replace: bool, by: &rules::Origin, profile: Option<String>) -> Result<Option<String>, String> {
         let path = path.to_path_buf();
         let fail = |e: String| Err(format!("rules file {}: {e}; no file rules loaded", path.display()));
         let text = match rulefile::read(&path, required) {
@@ -507,6 +512,9 @@ impl<K: Kernel> Monitor<K> {
         let mut failed = false;
         let (mut timed_dropped, mut session_dropped) = (0usize, 0usize);
         let msg = self.change_rules_from(by, Some(path.clone()), |rules| {
+            if let Some(p) = profile {
+                rules.profile = p;
+            }
             if replace {
                 // Session rules stay. Timed and unsaved rules go with the
                 // old rules: the reply counts the timed ones.

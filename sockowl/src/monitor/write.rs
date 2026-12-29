@@ -2,18 +2,21 @@
 //! by the S06 table `sockowl_proto::fsm::WriteFsm`:
 //!
 //! 1. Received, 2. Verified: a local request was checked by the socket
-//!    (uid, group, rule budget) before it got here; a Stuck host refuses.
+//!    (uid, group, rule budget) before it got here; a Stuck host refuses
+//!    all but `auto` changes (the end of a timed rule).
 //! 3. Prepared: the new rules and the kernel table are built and checked
-//!    in memory only ([`Prepared`]); nothing else changed.
+//!    in memory only ([`Prepared`]), with room in the kernel maps for the
+//!    switch; nothing else changed.
 //! 4. Committed: under the rule lock, the base is compared (a change in
 //!    between is a conflict and the prepared table is thrown away), and
 //!    the ledger entry is appended with one `fsync`.
 //! 5. Applied: still under the lock, the table goes into the inactive
 //!    half of the kernel map (after the flip grace time) and `CFG_ACTIVE`
 //!    flips; then the lock goes. A failed map write after the entry is
-//!    Stuck: the new rules stay (the ledger is the truth), new changes are
-//!    refused, and the table is written again from the fold every
-//!    [`STUCK_RETRY`] (`retry_kernel`).
+//!    Stuck: the new rules stay (the ledger is the truth), new changes
+//!    other than `auto` are refused, and the table is written again from
+//!    the fold every [`STUCK_RETRY`] (`retry_kernel`); any later commit
+//!    that flips ends Stuck too.
 //! 6. Saved: after the unlock, the rules file is written from the fold
 //!    with its revision line (fleet host with an open ledger only).
 //! 7. Acked: the reply.
@@ -130,24 +133,31 @@ impl<K: Kernel> Monitor<K> {
         edit: impl FnOnce(&mut Rules) -> Result<String, String>,
     ) -> Result<Prepared, String> {
         let mut tx = Tx(WriteState::Received);
-        if self.kernel_stale {
+        // Stuck: only `auto` changes (a timed rule that ends) go on, so a
+        // temporary rule never outlives its end. Their commit writes the
+        // whole table, which ends Stuck when it works.
+        if self.kernel_stale && !matches!(by, rules::Origin::Auto { .. }) {
             tx.step(WriteEvent::Refuse);
             return Err(format!("rule change refused: {STUCK}"));
         }
         tx.step(WriteEvent::Verify);
-        // Positions change below: keep the hits counted so far.
+        // Positions change below: the copy keeps the hits counted so far
+        // as its base. The live rules keep theirs: their kernel counters
+        // reset only when a new table is flipped in.
         self.refresh_hits();
-        for r in &mut self.rules.rules {
+        let mut rules = self.rules.clone();
+        for r in &mut rules.rules {
             r.hits_base = r.hits;
         }
-        let mut rules = self.rules.clone();
         // A failed edit can have changed some rules of the copy already (a
         // rules file that fails at its third rule): none of it counts.
         let msg = edit(&mut rules).inspect_err(|_| tx.step(WriteEvent::Refuse))?;
-        let table = Table::build(rules.entries(), rules.exe_ids(), rules.default.kernel()).map_err(|e| {
-            tx.step(WriteEvent::Refuse);
-            format!("rule update failed: {e:#}")
-        })?;
+        let table = Table::build(rules.entries(), rules.exe_ids(), rules.default.kernel())
+            .and_then(|t| self.probe.fits(&t).map(|()| t))
+            .map_err(|e| {
+                tx.step(WriteEvent::Refuse);
+                format!("rule update failed: {e:#}")
+            })?;
         tx.step(WriteEvent::Prepare);
         let base_rev = self.ledger.as_ref().map(|l| l.revision());
         Ok(Prepared { tx, by: by.clone(), base_seq: self.rules_seq, base_rev, rules, table, path, msg })
@@ -172,13 +182,17 @@ impl<K: Kernel> Monitor<K> {
         let old = std::mem::replace(&mut self.rules, rules);
         let old_path = path.map(|p| std::mem::replace(&mut self.rules_path, p));
         let written = self.probe.write_inactive(&table);
-        if written.is_ok() {
+        let flip_stage = written.is_ok();
+        if flip_stage {
             self.crash_hook(CrashAt::Inactive)?;
         }
         match written.and_then(|()| self.probe.flip(&table)) {
             Ok(()) => {
                 tx.step(WriteEvent::Apply);
                 self.rules_seq += 1;
+                // A whole table from the fold is in force: no longer Stuck.
+                self.kernel_stale = false;
+                self.stuck_tried = None;
             }
             // Stuck: the entry is durable, so the new rules stay.
             Err(e) if recorded => {
@@ -190,12 +204,19 @@ impl<K: Kernel> Monitor<K> {
                     "{msg}; the kernel table was not written ({e:#}): it differs from the ledger until a retry works, and rule changes are refused until then"
                 ));
             }
-            // No ledger entry: the change is undone in memory, the live
-            // half never changed.
+            // No ledger entry: the change is undone in memory. A failed
+            // inactive half never went live; a flip that failed may have
+            // made it live (`CFG_ACTIVE` written, the rest not), so the
+            // retry writes the old rules again.
             Err(e) => {
                 self.rules = old;
                 if let Some(p) = old_path {
                     self.rules_path = p;
+                }
+                if flip_stage {
+                    self.kernel_stale = true;
+                    self.stuck_tried = Some(Instant::now());
+                    return Err(format!("rule update failed: {e:#}; the kernel table is written again within 10 s"));
                 }
                 return Err(format!("rule update failed: {e:#}"));
             }

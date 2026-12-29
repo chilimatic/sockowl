@@ -3,7 +3,7 @@
 
 use std::{
     os::unix::fs::DirBuilderExt,
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs::File,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
@@ -76,6 +76,9 @@ pub struct Probe {
     flipped: Option<std::time::Instant>,
     /// `write_inactive` filled the inactive half since the last flip.
     written: bool,
+    /// Exe paths `write_inactive` put into EXE_IDS that the live table does
+    /// not name yet (no flip since).
+    staged_ids: BTreeSet<String>,
     /// Ids of tc_ingress and tc_egress, to find them on an interface.
     tc_ids: Option<(u32, u32)>,
     generation: u32,
@@ -122,8 +125,9 @@ pub const PIN_DIR: &str = "/sys/fs/bpf/sockowl";
 const FLIP_GRACE: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// A rule table built and checked in memory (step 3, Prepared, of the
-/// write transaction): at most MAX_RULES rules, every exe path fits the
-/// exe id map. Nothing in the kernel changes until `write_inactive`.
+/// write transaction): at most MAX_RULES rules, and every exe path is a
+/// valid EXE_IDS key. Room in EXE_IDS for the switch is checked by
+/// `Kernel::fits`. Nothing in the kernel changes until `write_inactive`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Table {
     pub(crate) rules: Vec<RuleEntry>,
@@ -141,6 +145,20 @@ impl Table {
         }
         Ok(Table { rules, exe_ids: exe_ids.clone(), default })
     }
+}
+
+/// Entries of EXE_IDS (`with_max_entries(MAX_RULES)` in sockowl-ebpf).
+pub(crate) const EXE_ID_SLOTS: usize = MAX_RULES as usize;
+
+/// Ok if EXE_IDS holds the exe ids of the live table and of `next`
+/// together: `write_inactive` adds the new ones before `flip` removes the
+/// old ones.
+pub(crate) fn exe_ids_fit(live: &BTreeMap<String, u32>, next: &Table) -> anyhow::Result<()> {
+    let n = live.keys().chain(next.exe_ids.keys()).collect::<BTreeSet<_>>().len();
+    if n > EXE_ID_SLOTS {
+        bail!("{n} programs in the old and new rules together, the kernel map holds {EXE_ID_SLOTS}: make the change in two steps");
+    }
+    Ok(())
 }
 
 /// Magic number of the BPF file system (statfs f_type).
@@ -285,6 +303,7 @@ impl Probe {
             active: 0,
             flipped: None,
             written: false,
+            staged_ids: BTreeSet::new(),
             tc_ids,
             generation: 0,
             conns,
@@ -625,6 +644,8 @@ pub trait Kernel {
     /// the write transaction, under its lock), after the flip grace time.
     /// The live half does not change: on error the old table stays live.
     fn write_inactive(&mut self, table: &Table) -> anyhow::Result<()>;
+    /// Ok if the kernel maps have room for the switch to `table` (step 3).
+    fn fits(&self, table: &Table) -> anyhow::Result<()>;
     /// Makes the half that `write_inactive` wrote the live one (one word,
     /// `CFG_ACTIVE`). Hit counters of the new table start at 0 and every
     /// connection is decided again. Fails without a `write_inactive`
@@ -966,14 +987,42 @@ impl Kernel for Probe {
         }
     }
 
+    fn fits(&self, table: &Table) -> anyhow::Result<()> {
+        exe_ids_fit(&self.exe_ids, table)
+    }
+
     fn write_inactive(&mut self, table: &Table) -> anyhow::Result<()> {
         let Table { rules, exe_ids, default } = table;
+        self.written = false;
+        // Ids an earlier write staged for a table that never went live go
+        // first, so the map never fills with ids nothing tracks.
+        let stale: Vec<String> = self.staged_ids.iter().filter(|p| !exe_ids.contains_key(*p) && !self.exe_ids.contains_key(*p)).cloned().collect();
+        for path in stale {
+            if let Ok(k) = exe_key(&path)
+                && self.exe_id_map.remove(&k).is_ok()
+            {
+                self.staged_ids.remove(&path);
+            }
+        }
         // New exe ids first: the new table may name them. Ids are stable
         // while a rule names the exe, so the old table never sees a changed
-        // id.
+        // id. A failed insert takes back the ids this call added.
         for (path, id) in exe_ids {
             if self.exe_ids.get(path) != Some(id) {
-                self.exe_id_map.insert(exe_key(path)?, *id, 0)?;
+                if let Err(e) = exe_key(path).and_then(|k| Ok(self.exe_id_map.insert(k, *id, 0)?)) {
+                    let added: Vec<String> = self.staged_ids.iter().filter(|p| !self.exe_ids.contains_key(*p)).cloned().collect();
+                    for p in added {
+                        if let Ok(k) = exe_key(&p)
+                            && self.exe_id_map.remove(&k).is_ok()
+                        {
+                            self.staged_ids.remove(&p);
+                        }
+                    }
+                    return Err(e);
+                }
+                if !self.exe_ids.contains_key(path) {
+                    self.staged_ids.insert(path.clone());
+                }
             }
         }
         // A CPU can still walk the half that was live until the last
@@ -1001,18 +1050,24 @@ impl Kernel for Probe {
         }
         let half = 1 - self.active;
         self.rule_cfg.set(CFG_ACTIVE, half, 0)?;
+        // The new table is live from here on: the state below follows it
+        // whatever fails, and a failure is reported after it (the caller
+        // writes the table again, which bumps the generation again).
         self.written = false;
         self.active = half;
         self.flipped = Some(std::time::Instant::now());
+        self.staged_ids.clear();
         // Cached verdicts are stale now. Bumped last, so no packet caches a
         // verdict of the old table under the new generation.
         self.generation = self.generation.wrapping_add(1);
-        self.rule_cfg.set(CFG_GEN, self.generation, 0)?;
+        let generation = self.rule_cfg.set(CFG_GEN, self.generation, 0);
         // Then drop exe ids no rule names any more, with their marks.
         let exe_ids = &table.exe_ids;
         for (path, id) in &self.exe_ids {
-            if !exe_ids.contains_key(path) {
-                let _ = self.exe_id_map.remove(&exe_key(path)?);
+            if !exe_ids.contains_key(path)
+                && let Ok(k) = exe_key(path)
+            {
+                let _ = self.exe_id_map.remove(&k);
             }
             if !exe_ids.values().any(|v| v == id) {
                 let marked: Vec<u32> =
@@ -1024,6 +1079,7 @@ impl Kernel for Probe {
         }
         self.exe_ids = exe_ids.clone();
         let _ = self.refresh_exe_inodes();
+        generation.context("the new table is live, but cached verdicts were not reset")?;
         Ok(())
     }
 

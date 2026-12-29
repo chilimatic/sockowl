@@ -594,3 +594,77 @@ fn a_profile_load_saves_to_the_profile_file() {
     let text = std::fs::read_to_string(&p).unwrap();
     assert_eq!(crate::rulefile::read_revision(&text), Some((2, rev(&m).hash)), "{text}");
 }
+
+/// S22 review SEC-3: while Stuck a timed rule still ends (an `auto`
+/// transaction); its commit writes the whole table and ends Stuck.
+#[test]
+fn a_timed_rule_ends_while_stuck_and_ends_stuck() {
+    let d = Dir::new("ledger-stuck-timer");
+    let h = host(&d);
+    enabled(&h);
+    let (mut m, l, _f) = h.running();
+    let timed = Request::AddRules {
+        action: rules::Action::Allow,
+        rules: vec![(rules::Match { exe: Some("/usr/bin/curl".into()), ..Default::default() }, String::new())],
+        time: RuleTime::Hour,
+        place: Place::Bottom,
+        source: RuleSource::Local,
+    };
+    m.request_as(timed, "j");
+    let until = m.rules.rules.iter().find_map(|r| r.until).unwrap();
+    m.probe.fail_block = true;
+    m.toggle_block(BlockTarget::Port(17, 53), "j");
+    assert!(m.kernel_stale);
+    // The kernel write of the timer end fails too: still Stuck, but the
+    // rule is gone from the rules and the ledger.
+    assert!(m.expire_rules(until).unwrap().contains("rule ended"));
+    assert!(m.kernel_stale && m.rules.rules.iter().all(|r| r.until.is_none()));
+    m.probe.fail_block = false;
+    let id = m.rules.rules[0].id;
+    assert!(m.set_rule_timer(id, Some(60), "j").contains("rule change refused"), "a local change is refused while Stuck");
+    // A timed rule that ends after the kernel works again ends Stuck.
+    m.kernel_stale = false;
+    m.set_rule_timer(id, Some(60), "j");
+    let until = m.rules.rules.iter().find_map(|r| r.until).unwrap();
+    m.probe.fail_block = true;
+    m.toggle_block(BlockTarget::Port(6, 22), "j");
+    assert!(m.kernel_stale);
+    m.probe.fail_block = false;
+    assert!(m.expire_rules(until).unwrap().contains("rule ended"));
+    assert!(!m.kernel_stale);
+    invariant_5(&m, &l);
+}
+
+/// S22 review SEC-1 and SEC-9: the save lock is a private file, never the
+/// directory; a held lock is an error at once, not a wait; a FIFO at the
+/// rules path does not block; a symlink as the lock file is refused.
+#[test]
+fn the_save_lock_never_waits_and_a_fifo_never_blocks() {
+    use std::os::fd::AsRawFd;
+    let d = Dir::new("ledger-lock");
+    crate::rulefile::TRUST_OWN_FILES.with(|t| t.set(true));
+    let path = d.0.join("rules.toml");
+    let yes = |_: u64, _: sockowl_proto::Hash| true;
+    assert!(crate::rulefile::save_newer(&path, "a\n", 1, yes).unwrap());
+    let lock_path = d.0.join(crate::rulefile::LOCK_FILE);
+    assert_eq!(std::fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777, 0o600);
+    let held = std::fs::File::open(&lock_path).unwrap();
+    // SAFETY: a valid open descriptor.
+    assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let t = Instant::now();
+    assert!(crate::rulefile::save_newer(&path, "b\n", 2, yes).is_err());
+    assert!(t.elapsed() < Duration::from_secs(1));
+    drop(held);
+    // A FIFO in place of the rules file: read without waiting, then
+    // replaced by the save.
+    std::fs::remove_file(&path).unwrap();
+    let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: a valid C string.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    assert!(crate::rulefile::save_newer(&path, "c\n", 3, yes).unwrap());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "c\n");
+    std::fs::remove_file(&lock_path).unwrap();
+    std::os::unix::fs::symlink(d.0.join("elsewhere"), &lock_path).unwrap();
+    assert!(crate::rulefile::save_newer(&path, "d\n", 4, yes).is_err());
+    assert!(!d.0.join("elsewhere").exists());
+}

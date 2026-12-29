@@ -627,25 +627,59 @@ pub fn save(path: &Path, text: &str) -> Result<(), String> {
     write_atomic(dir, path, text)
 }
 
+/// The lock file of [`save_newer`] in the directory of the rules file.
+pub(crate) const LOCK_FILE: &str = ".rules.lock";
+
+/// Tries to take the save lock, 2 ms apart, before a save gives up.
+const LOCK_TRIES: u32 = 5;
+
 /// [`save`] of a text with revision `counter` (step 6 of the write
-/// transaction), under a lock of the directory (`flock`, the small file
-/// lock of the design): a file whose first line names a higher revision
-/// that `known` accepts (a newer save of the same ledger) stays, and
-/// Ok(false) says so. A higher revision the ledger does not know is no
-/// save of it and is written over.
+/// transaction), under the small file lock of the design: `flock` on
+/// [`LOCK_FILE`], made 0600 by `sockowld`'s user, never through a symlink
+/// (a world-readable directory would let any user hold a lock on it). The
+/// lock is never waited for: a lock that stays taken is an error, and the
+/// next change or the start writes the file. A file whose first line
+/// names a higher revision that `known` accepts (a newer save of the same
+/// ledger) stays, and Ok(false) says so. A higher revision the ledger does
+/// not know is no save of it and is written over.
 #[cfg_attr(not(feature = "fleet"), allow(dead_code))]
 pub(crate) fn save_newer(path: &Path, text: &str, counter: u64, known: impl FnOnce(u64, sockowl_proto::Hash) -> bool) -> Result<bool, String> {
     use std::io::Read;
     use std::os::fd::AsRawFd;
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let lock = std::fs::File::open(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    // SAFETY: a valid open descriptor; the lock goes with `lock`.
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(format!("lock {}: {}", dir.display(), io::Error::last_os_error()));
+    let meta = std::fs::metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if let Some(why) = unsafe_owner(meta.uid(), meta.mode()) {
+        return Err(format!("directory {} {why}", dir.display()));
     }
-    // The first line only, never through a symlink.
+    let lock_path = dir.join(LOCK_FILE);
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(&lock_path)
+        .map_err(|e| format!("lock {}: {e}", lock_path.display()))?;
+    let m = lock.metadata().map_err(|e| format!("lock {}: {e}", lock_path.display()))?;
+    // SAFETY: geteuid has no preconditions.
+    if !m.is_file() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
+        return Err(format!("lock {}: not a private file of this user", lock_path.display()));
+    }
+    let mut tries = 0;
+    // SAFETY: a valid open descriptor; the lock goes with `lock`.
+    while unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        tries += 1;
+        if tries >= LOCK_TRIES {
+            return Err(format!("lock {}: {}", lock_path.display(), io::Error::last_os_error()));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    // The first line only, of a regular file, never through a symlink and
+    // never waiting on a FIFO.
     let mut head = Vec::new();
-    if let Ok(f) = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path) {
+    if let Ok(f) = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)
+        && f.metadata().is_ok_and(|m| m.is_file())
+    {
         let _ = f.take(256).read_to_end(&mut head);
     }
     if let Some((c, h)) = read_revision(&String::from_utf8_lossy(&head))
