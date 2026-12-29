@@ -2874,6 +2874,157 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   20 ms, so the window stays short. A failed map write moves the
   transaction to Stuck (retry from the fold, red problem, new writes
   refused); test it with an injected map error. Live root check of the flip under traffic.
+- As built:
+  - `Kernel::set_rules` is split (`sockowl/src/probe.rs`): `Table::build`
+    (step 3: the table in memory, at most `MAX_RULES` rules, every exe
+    path fits the exe id map), `write_inactive` (the exe ids, the flip
+    grace wait, the inactive half and its count and default) and `flip`
+    (`CFG_ACTIVE`, the generation, stale exe ids). `flip` refuses without
+    a `write_inactive` since the last flip. Step 3 also asks
+    `Kernel::fits`: EXE_IDS (256 entries) must hold the ids of the live
+    table and of the new one together, because `write_inactive` adds the
+    new ids before `flip` removes the old ones (review SEC-2); a bigger
+    switch is refused before the entry ("make the change in two steps").
+    A failed `write_inactive` takes back the ids it added, and ids staged
+    for a table that never went live go at the next write, so a retry
+    finds room. Once `CFG_ACTIVE` is written, `flip` brings its state in
+    line with the new table whatever fails after it; a failed generation
+    bump is still an error (review SEC-5): with a ledger it is Stuck, and
+    without one the old rules stay in memory and the retry writes them
+    again within 10 s (the retry bumps the generation, so no cached
+    verdict of the wrong table stays).
+  - The transaction is `sockowl/src/monitor/write.rs` (new), driven by
+    `sockowl_proto::fsm::WriteFsm` (the S06 table, unchanged).
+    `Monitor::prepare` (steps 1 to 3) runs the edit on a copy of the
+    rules and builds the table; nothing else changes, and dropping the
+    `Prepared` throws it away. `Monitor::commit` takes the rule lock,
+    compares the base (a counter of committed changes, and the ledger
+    revision on a fleet host; a change in between is `Conflict`), appends
+    the entry (one `SyncAll`), writes the inactive half, flips, unlocks,
+    runs the sync after the kernel write (host blocks, limits, server
+    names, exe marks), then saves the file (step 6) and replies (step 7).
+    `change_rules`/`change_rules_checked` are `prepare` + `commit`, so
+    every rule change (UI, ask answers, learn mode, timers, profile loads,
+    the file watch, the open's "ledger wins") takes the same lock.
+    `SetRuleTimer` is a full transaction now (it also writes the kernel
+    table, so its connections are decided again). Review SEC-4: removing
+    a blocklist (`remove_host`), the blocklist reload (`auto`, cause
+    `blocklist reload`) and the profile name of a profile load (set in
+    the edit) go through the transaction too, so they take the lock,
+    raise the change counter and are refused while Stuck (the reload
+    is `auto` and goes on). They make no ledger entry: blocklists and
+    the profile name are not in the ledger's rule set. A prepared copy
+    takes the hit counts as its base; the live rules keep theirs, so a
+    refused change, a conflict or an undone kernel write never counts
+    the hits twice (code review).
+  - Review round 2, R2-2: a commit whose table equals the live one (a
+    blocklist reload, an end time, a comment) writes no half and flips
+    nothing, so the generation and the hit counters stay
+    (`Monitor::live_table`, the table last flipped in; unknown after a
+    failed flip; never skipped while Stuck). `ReloadBlocklists` from the
+    UI socket now takes the rule change budget of the uid (30, then 2 per
+    second for non-root), so a member cannot force reloads in a loop.
+  - The lock (`RuleLock`) is an `Arc<Mutex<()>>`; its guard is a
+    `MutexGuard`, and a compile-time check fails the build if the guard
+    type were `Send` (invariant 8 by structure). `sockowld` is one
+    thread today, so the lock never waits; it is there for S23.
+  - Stuck: a map write or flip that fails after the entry keeps the new
+    rules (the live half is untouched), refuses new rule changes (and
+    `LedgerHost::writable`), shows the red problem "the kernel table
+    differs from the rule history" in the UIs, and writes the table again
+    every 10 s (`STUCK_RETRY`); the retry also runs step 6. Only `auto`
+    changes go on while Stuck (review SEC-3): a timed rule ends at its
+    time through a normal transaction, so a temporary allow never
+    outlives its timer in the rules and the ledger, and when that
+    commit's kernel write works it ends Stuck (any flip does). Root's
+    changes stay refused (owner decision below): letting them through
+    would need the uid in the transaction, and a restart of `sockowld`
+    (`RestartKeepRules`) already writes the fold. On a host without a
+    ledger a failed kernel write undoes the change in memory, as before.
+  - Step 6 (fleet host with an open ledger, after every recorded
+    change): `rulefile::save_newer` checks the directory owner, takes
+    `flock` with `LOCK_NB` on `.rules.lock` in the rules directory (made
+    0600 by `sockowld`, opened with `O_NOFOLLOW`, must be a private
+    regular file of `sockowld`'s user; 5 tries 2 ms apart, then an
+    error and never a wait: review SEC-1, a lock on the world-readable
+    directory let any user stop `sockowld`), reads the first line of the
+    file (`O_NOFOLLOW | O_NONBLOCK`, regular files only, so a FIFO never
+    blocks: review SEC-9), and skips the save when it names a
+    higher revision that this ledger knows; a higher revision the ledger
+    does not know (an edit) is written over. Temp file, `fsync`, rename,
+    directory `fsync` as before. A profile load saves to the new
+    profile's file (the path moves with the commit). A save error is a
+    warning in the reply; the next change or the start repairs it.
+  - Test hooks (`#[cfg(test)]`, `Monitor::crash_at`): the transaction
+    stops after Prepared, after Committed, after the inactive half is
+    written, after Applied and after Saved, as a kill would.
+  - Proto and versions: none (no local or wire type changed).
+  - Owner decisions (2026-12-29): saving the rules file after every
+    change on a fleet host is fine, as long as the rules stay specific to
+    that host; an end time may rewrite the kernel table; refusing all
+    changes while Stuck is fine. Changed after the review: the end of a
+    timed rule (`auto`) is no longer refused while Stuck (SEC-3).
+  - Review notes (not changed):
+    - SEC-6: `FLIP_GRACE` (20 ms) is a time, not a barrier. A program
+      that read the old `CFG_ACTIVE` and is preempted longer (a
+      preemptible kernel under CPU pressure) can read a half that is
+      being written. Fix in the eBPF program (read `CFG_GEN` before and
+      after the scan, and on a change use the safe default without
+      caching): task in S26 (moved there from S50 in review round 2,
+      because S50 is a phase 5 step that may be cut).
+    - SEC-7: after a crash between the flip and the save, the restart
+      runs the older file until the key is decrypted; if the key never
+      opens, the last change stays out of force and is not shown. A red
+      problem needs a revision readable without the key: S25 (with the
+      revision the hub acknowledges).
+    - SEC-8: a crash between a profile load's commit and the
+      active-profile marker restarts on the old profile, and "ledger
+      wins" writes the new rules into the old profile's file. Integrity
+      of the profile file only: S26 (make the active profile part of
+      the fold, or write the marker inside the commit).
+    - The save lock file `.rules.lock` stays in `/etc/sockowl` (and in
+      `profiles/`); packaging removes it with the directory.
+- Tests: `sockowl` (cargo feature `fleet`, `ledger` tests), 6 new and 1
+  changed: a crash at each of the 5 points, then a restart (new maps,
+  the file loaded, the ledger replayed): invariant 5 holds, a change
+  stopped before its entry is nowhere and one with its entry is in force,
+  no entry is made at the restart, the file names the revision again; a
+  crash while Stuck (failed flip) applies the fold at the restart; two
+  writes prepared at once: one applied, one conflict, the kernel equals
+  the fold, one flip; a table that does not fit is refused before the
+  entry (and `Table::build` refuses too many rules and a long exe path);
+  step 6 saves each change without `s`, never over a newer save of the
+  ledger, but over an unknown revision line; a profile load saves to the
+  profile's file. The Stuck test now checks the red problem, refused
+  changes and fleet writes, the 10 s retry and the save after it. The
+  fake kernel has the two halves (`inactive`, `fail_flip`, `flips`).
+  Review round 1, 6 new: a timed rule ends while Stuck and a working
+  flip ends Stuck, a local change is refused (`ledger`); the save lock
+  never waits, a FIFO at the rules path does not block, a symlink lock
+  file is refused (`ledger`); a refused edit, a conflict and an undone
+  kernel write keep the hit counts; a failed flip without a ledger is
+  written again; a change that overflows EXE_IDS is refused before the
+  kernel; blocklist removal and reload are transactions (`monitor`).
+  Review round 2, 1 new and 3 changed: a change with the live table does
+  not flip and keeps the hits (`monitor`); the hit count test uses a real
+  change; `ReloadBlocklists` takes the budget (`daemon`); the failed-load
+  retry test fails on exe id room instead of a kernel write (a same
+  table no longer writes the kernel).
+- Not verified: the live root check of the flip under traffic (owner);
+  a real `kill -9` of `sockowld` at each step (the tests stop the
+  transaction in the process; a crash inside the fjall append itself is
+  fjall's journal).
+- Deferred:
+  - S23: fleet writes call `prepare` after their checks (outside the
+    lock) and `commit`; `base_rev` of the write goes into the compare
+    (S24). The Stuck answer `committed, not applied` and the `applied`
+    ack are S24.
+  - S25: the hub sees Stuck (red) with the state statements.
+  - Known window: after a crash between the flip and the save, the
+    restart puts the rules file (one change older) into the kernel until
+    the ledger key is decrypted (a few seconds), then the ledger's rules.
+    Both are recorded rule sets; no unrecorded rule is ever applied.
+- Owner questions: answered 2026-12-29 (see "Owner decisions" above).
 
 ### S23 – Signed writes: checks, classes, content binding
 
@@ -2947,6 +3098,11 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
 - Touches: `sockowl/src/fleet.rs`, `sockowl-fleet/src/statement.rs`
   (new), `sockowl-hub/src/sessions.rs`, `sockowl/src/fleet_cli.rs`.
 - Tasks:
+  - From S22 review SEC-7: after a crash between the flip and the save,
+    the file is one change behind the ledger until the key opens. Show a
+    red problem at start when the file's revision is behind a revision
+    readable without the key (for example the one the hub acknowledged),
+    and hold fleet changes until the ledger opens.
   - State statement (`sockowl/state/v1`) about once a minute and after
     every change, with a counter that never goes down (stored).
   - Head beacon (`sockowl/beacon/v1`) once a minute from a running
@@ -2973,8 +3129,24 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   controller to accept or revert them.
 - Branch: `feature/drift`. Depends on: S24. Size: M.
 - Touches: `sockowl/src/ledger.rs`, `sockowl/src/fleet.rs`,
-  `sockowl/src/fleet_cli.rs` (`fleet diff`), `sockowl-hub/src/sessions.rs`.
+  `sockowl/src/fleet_cli.rs` (`fleet diff`), `sockowl-hub/src/sessions.rs`;
+  `sockowl-ebpf/src/main.rs` and `sockowl/src/probe.rs` (the S22 SEC-6
+  task).
 - Tasks:
+  - From S22 review SEC-6 (and round 2 R2-1: before S28 makes `fleet` the
+    default; a host without a fleet has the same window): `FLIP_GRACE`
+    is a time, not a barrier. A rule scan that read the old `CFG_ACTIVE`
+    and is preempted longer than 20 ms can read a half that is being
+    written. The eBPF rule scan reads `CFG_GEN` before and after; on a
+    change it uses the safe default (deny, or ask in ask mode) and caches
+    no verdict. Test with the harness: flips in a loop under traffic, no
+    verdict of a torn table. If S26 is late, this task moves to its own
+    small step before S28.
+  - From S22 review SEC-8: a profile load writes the active-profile
+    marker after its commit; a crash between them makes "ledger wins"
+    write the new rules into the old profile's file. Make the active
+    profile part of the fold, or write the marker inside the commit
+    before step 6.
   - Signed baseline (`sockowl/baseline/v1`); an applied controller
     write moves the baseline in the same ledger entry.
   - Drift = `local` or `file` entries after the baseline. Yellow problem

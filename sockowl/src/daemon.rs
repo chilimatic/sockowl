@@ -912,6 +912,9 @@ fn changes_rules(req: &Request) -> bool {
             | Request::Answer { answer: crate::app::Answer::Rule { .. }, .. }
             | Request::SetLimit { .. }
             | Request::AddRules { .. }
+            // A write transaction too (no entry): the budget keeps a
+            // member from forcing reloads in a loop (S22 review R2-2).
+            | Request::ReloadBlocklists
     )
 }
 
@@ -1756,6 +1759,7 @@ mod tests {
         };
         assert!(!changes_rules(&answer(crate::app::Answer::Once { allow: true })));
         assert!(changes_rules(&answer(crate::app::Answer::Rule { allow: true, time: crate::rules::RuleTime::Session })));
+        assert!(changes_rules(&Request::ReloadBlocklists));
     }
 
     /// The limit on the request path: a group session gets the burst

@@ -138,22 +138,27 @@ impl<K: Kernel> Monitor<K> {
         })
     }
 
-    /// Reads every host block list again (SIGHUP, r in the Hosts tab).
+    /// Reads every host block list again (SIGHUP, r in the Hosts tab). A
+    /// write transaction (`auto`: the lists are not in the ledger, so it
+    /// makes no entry), so it takes the rule lock like every change.
     pub(crate) fn reload_blocklists(&mut self) -> String {
         if self.rules.blocklists.is_empty() {
             return "no blocklists in the rules file".into();
         }
-        let mut left = crate::blocklist::MAX_NAMES;
-        let mut parts = Vec::new();
-        for l in &mut self.rules.blocklists {
-            let names = read_blocklist(Path::new(&l.path), left);
-            left -= names.as_ref().map_or(0, |(n, _)| n.len());
-            l.set_names(names);
-            parts.push(if l.error.is_empty() { format!("{} {}", l.path, l.count) } else { format!("{} failed: {}", l.path, l.error) });
+        let r = self.change_rules_checked(&rules::Origin::Auto { cause: "blocklist reload".into() }, |r| {
+            let mut left = crate::blocklist::MAX_NAMES;
+            let mut parts = Vec::new();
+            for l in &mut r.blocklists {
+                let names = read_blocklist(Path::new(&l.path), left);
+                left -= names.as_ref().map_or(0, |(n, _)| n.len());
+                l.set_names(names);
+                parts.push(if l.error.is_empty() { format!("{} {}", l.path, l.count) } else { format!("{} failed: {}", l.path, l.error) });
+            }
+            Ok(format!("blocklists reloaded: {}", parts.join(", ")))
+        });
+        match r {
+            Ok(m) | Err(m) => m,
         }
-        let (hosts, sni) = (self.sync_host_blocks(Instant::now()), self.sync_sni());
-        let err = hosts.or(sni).map(|e| format!("; {e}")).unwrap_or_default();
-        format!("blocklists reloaded: {}{err}", parts.join(", "))
     }
 
     /// Writes the blocked server names to the kernel, which drops a TLS
@@ -176,10 +181,12 @@ impl<K: Kernel> Monitor<K> {
 
     pub(crate) fn remove_host(&mut self, id: u32) -> String {
         if self.rules.blocklists.iter().any(|l| l.id == id) {
-            let path = self.rules.remove_blocklist(id).unwrap_or_default();
-            let (hosts, sni) = (self.sync_host_blocks(Instant::now()), self.sync_sni());
-            let err = hosts.or(sni).map(|e| format!("; {e}")).unwrap_or_default();
-            return format!("removed blocklist {path} (s saves the rules file without it){err}");
+            // A write transaction like every change (no ledger entry: the
+            // lists are not in the ledger).
+            return self.change_rules(&rules::Origin::default(), |r| {
+                let path = r.remove_blocklist(id).ok_or("blocklist already removed")?;
+                Ok(format!("removed blocklist {path} (s saves the rules file without it)"))
+            });
         }
         let mut name = String::new();
         let msg = self.change_rules(&rules::Origin::default(), |r| {
@@ -254,21 +261,16 @@ impl<K: Kernel> Monitor<K> {
     /// Rule `id` ends `secs` from now, or never (None). `user` set it.
     pub(crate) fn set_rule_timer(&mut self, id: u32, secs: Option<u64>, user: &str) -> String {
         let until = secs.map(|s| rules::unix_now() + s);
-        let Some(before) = self.rules.rules.iter().find(|r| r.id == id).map(|r| r.until) else {
-            return "no such rule".into();
-        };
-        // Only the list changes, not the kernel table; the ledger records
-        // the new end time first.
-        self.rules.set_until(id, until);
-        if let Err(e) = self.record_change(&rules::Origin::Local { user: user.to_string() }) {
-            self.rules.set_until(id, before);
-            return format!("rule change refused: {e}");
-        }
-        let rule = self.rules.rules.iter().find(|r| r.id == id).map(|r| r.to_string()).unwrap_or_default();
-        match secs {
-            Some(s) => format!("{rule} ends in {}", rules::time_left(s, 0)),
-            None => format!("{rule} has no end time"),
-        }
+        self.change_rules(&rules::Origin::Local { user: user.to_string() }, |r| {
+            let Some(rule) = r.rules.iter().find(|r| r.id == id).map(|r| r.to_string()) else {
+                return Err("no such rule".into());
+            };
+            r.set_until(id, until);
+            Ok(match secs {
+                Some(s) => format!("{rule} ends in {}", rules::time_left(s, 0)),
+                None => format!("{rule} has no end time"),
+            })
+        })
     }
 
     /// Removes the rules whose end time passed. Returns a message for each
@@ -339,50 +341,24 @@ impl<K: Kernel> Monitor<K> {
 
     /// [`Self::change_rules`] with the outcome: Ok (the message may end in
     /// warnings of the sync after the kernel write) when the new rules
-    /// are in force or recorded, Err when the old rules stay.
+    /// are in force or recorded, Err when the old rules stay. One write
+    /// transaction (`write.rs`).
     pub(crate) fn change_rules_checked(&mut self, by: &rules::Origin, edit: impl FnOnce(&mut Rules) -> Result<String, String>) -> Result<String, String> {
-        // Positions change below: keep the hits counted so far.
-        self.refresh_hits();
-        for r in &mut self.rules.rules {
-            r.hits_base = r.hits;
-        }
-        let old = self.rules.clone();
-        let msg = match edit(&mut self.rules) {
-            Ok(m) => m,
-            // A failed edit can have changed some rules already (a rules
-            // file that fails at its third rule): none of it stays.
-            Err(e) => {
-                self.rules = old;
-                return Err(e);
-            }
-        };
-        let recorded = match self.record_change(by) {
-            Ok(r) => r,
-            Err(e) => {
-                self.rules = old;
-                return Err(format!("rule change refused: {e}"));
-            }
-        };
-        match self.probe.set_rules(&self.rules.entries(), self.rules.exe_ids(), self.rules.default.kernel()) {
-            Ok(()) => Ok(match self.after_kernel_write() {
-                Some(e) => format!("{msg}; {e}"),
-                None => msg,
-            }),
-            Err(e) if recorded => {
-                self.kernel_stale = true;
-                Ok(format!("{msg}; the kernel table was not written ({e:#}): it differs from the ledger until a retry works"))
-            }
-            Err(e) => {
-                self.rules = old;
-                Err(format!("rule update failed: {e:#}"))
-            }
-        }
+        self.change_rules_from(by, None, edit)
+    }
+
+    /// [`Self::change_rules_checked`] with the rules file the new rules
+    /// come from (a profile load): step 6 saves there.
+    fn change_rules_from(&mut self, by: &rules::Origin, path: Option<std::path::PathBuf>, edit: impl FnOnce(&mut Rules) -> Result<String, String>) -> Result<String, String> {
+        let p = self.prepare(by, path, edit)?;
+        self.crash_hook(super::write::CrashAt::Prepared)?;
+        self.commit(p)
     }
 
     /// After the rule table is in the kernel: the host blocks, the limits,
     /// the server names and the exe marks follow the rules. The last
     /// error, if any.
-    fn after_kernel_write(&mut self) -> Option<String> {
+    pub(super) fn after_kernel_write(&mut self) -> Option<String> {
         let mut host_error = self.sync_host_blocks(Instant::now());
         if let Err(e) = self.probe.set_limits(&self.rules.kernel_limits()) {
             host_error = Some(format!("bandwidth limits not set: {e:#}"));
@@ -407,37 +383,19 @@ impl<K: Kernel> Monitor<K> {
         }
     }
 
-    /// Records the current rules as changed by `by` in the ledger, if
-    /// there is one. Ok(true): an entry is on the disk.
+    /// Records `rules` as changed by `by` in the ledger, if there is one.
+    /// Ok(true): an entry is on the disk.
     /// While the ledger of a fleet host is still being opened (the key is
     /// being decrypted), changes are refused, so none goes unrecorded;
     /// only `auto` changes (a timed rule that ends) pass: the open removes
     /// them from the ledger as `auto` entries too.
-    pub(crate) fn record_change(&mut self, by: &rules::Origin) -> Result<bool, String> {
+    pub(crate) fn record_change(&mut self, by: &rules::Origin, rules: &Rules) -> Result<bool, String> {
         match &mut self.ledger {
-            Some(l) => l.record(by, &self.rules),
+            Some(l) => l.record(by, rules),
             None if self.ledger_pending && !matches!(by, rules::Origin::Auto { .. }) => {
                 Err("rule history not open yet: try again in a few seconds".into())
             }
             None => Ok(false),
-        }
-    }
-
-    /// Writes the rule table to the kernel again after a failed write that
-    /// the ledger had already recorded. A message when it worked.
-    pub(crate) fn retry_kernel(&mut self) -> Option<String> {
-        if !self.kernel_stale {
-            return None;
-        }
-        match self.probe.set_rules(&self.rules.entries(), self.rules.exe_ids(), self.rules.default.kernel()) {
-            Ok(()) => {
-                self.kernel_stale = false;
-                Some(match self.after_kernel_write() {
-                    Some(e) => format!("kernel table written again: it equals the ledger; {e}"),
-                    None => "kernel table written again: it equals the ledger".into(),
-                })
-            }
-            Err(_) => None,
         }
     }
 
@@ -454,11 +412,10 @@ impl<K: Kernel> Monitor<K> {
         {
             let path = profile_path(&base, &name);
             if path.exists() {
-                self.rules.profile = name;
-                return self.load_rules_path(&path, true, false, &rules::Origin::File);
+                return self.load_rules_path(&path, true, false, &rules::Origin::File, Some(name));
             }
         }
-        self.load_rules_path(&base, args.rules.is_some(), false, &rules::Origin::File)
+        self.load_rules_path(&base, args.rules.is_some(), false, &rules::Origin::File, None)
     }
 
     /// Switches to profile `name` ("default": the rules file sockowld
@@ -470,11 +427,11 @@ impl<K: Kernel> Monitor<K> {
         }
         let base = self.base_rules_path.clone();
         let path = if name == DEFAULT_PROFILE { base.clone() } else { profile_path(&base, name) };
-        let msg = match self.load_rules_path(&path, true, true, &rules::Origin::Local { user: user.to_string() }) {
+        let profile = if name == DEFAULT_PROFILE { String::new() } else { name.to_string() };
+        let msg = match self.load_rules_path(&path, true, true, &rules::Origin::Local { user: user.to_string() }, Some(profile)) {
             Ok(m) => m.unwrap_or_default(),
             Err(e) => return e,
         };
-        self.rules.profile = if name == DEFAULT_PROFILE { String::new() } else { name.to_string() };
         self.drop_decided_asks();
         // Remembered for the next start.
         let active = base.with_file_name(ACTIVE_PROFILE_FILE);
@@ -512,14 +469,15 @@ impl<K: Kernel> Monitor<K> {
     #[cfg_attr(not(feature = "fleet"), allow(dead_code))]
     pub(crate) fn reload_rules_file(&mut self, by: &rules::Origin) -> Result<String, String> {
         let path = self.rules_path.clone();
-        match self.load_rules_path(&path, true, true, by) {
+        match self.load_rules_path(&path, true, true, by, None) {
             Ok(Some(m)) => Ok(m),
             Ok(None) => Err(format!("rules file {} is gone", path.display())),
             Err(e) => Err(e),
         }
     }
 
-    fn load_rules_path(&mut self, path: &Path, required: bool, replace: bool, by: &rules::Origin) -> Result<Option<String>, String> {
+    /// `profile`: the profile name the rules get with the change.
+    fn load_rules_path(&mut self, path: &Path, required: bool, replace: bool, by: &rules::Origin, profile: Option<String>) -> Result<Option<String>, String> {
         let path = path.to_path_buf();
         let fail = |e: String| Err(format!("rules file {}: {e}; no file rules loaded", path.display()));
         let text = match rulefile::read(&path, required) {
@@ -553,7 +511,10 @@ impl<K: Kernel> Monitor<K> {
             .collect();
         let mut failed = false;
         let (mut timed_dropped, mut session_dropped) = (0usize, 0usize);
-        let msg = self.change_rules_checked(by, |rules| {
+        let msg = self.change_rules_from(by, Some(path.clone()), |rules| {
+            if let Some(p) = profile {
+                rules.profile = p;
+            }
             if replace {
                 // Session rules stay. Timed and unsaved rules go with the
                 // old rules: the reply counts the timed ones.

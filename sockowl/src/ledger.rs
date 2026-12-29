@@ -60,6 +60,10 @@ impl RuleLedger for Recorder {
     fn revision(&self) -> RevisionV1 {
         self.0.lock().map_or(RevisionV1 { counter: 0, hash: Hash::ZERO }, |l| l.revision())
     }
+
+    fn knows(&self, rev: &RevisionV1) -> bool {
+        self.0.lock().is_ok_and(|l| matches!(l.set_at(rev), Ok(Some(_))))
+    }
 }
 
 /// What identifies a version of the rules file without reading it.
@@ -99,6 +103,9 @@ pub(crate) struct LedgerHost {
     /// as the ledger problem, and the file is checked again each round
     /// until it loads or equals the ledger's rules.
     file_problem: Option<String>,
+    /// The write transaction is Stuck (`Monitor::kernel_stale`): a red
+    /// problem, and fleet writes are refused.
+    stuck: bool,
 }
 
 fn real_wait(d: Duration) {
@@ -127,6 +134,7 @@ impl LedgerHost {
             watched: None,
             checked: None,
             file_problem: None,
+            stuck: false,
         };
         if let Err(e) = ledgerkey::check_systemd(&*h.creds) {
             h.fail(e.to_string());
@@ -158,6 +166,9 @@ impl LedgerHost {
     /// Fleet writes (S23) only with an open ledger and no problem.
     #[allow(dead_code)]
     pub(crate) fn writable(&self) -> Result<(), String> {
+        if self.stuck {
+            return Err(format!("fleet writes refused: {}", crate::monitor::write::STUCK));
+        }
         match (&self.ledger, &self.problem) {
             (Some(_), None) => Ok(()),
             (_, Some(p)) => Err(format!("fleet writes refused: {p}")),
@@ -167,7 +178,8 @@ impl LedgerHost {
 
     /// The status for the snapshot.
     fn status(&self) -> LedgerStatusV1 {
-        let problem = self.problem.as_deref().or(self.file_problem.as_deref());
+        let stuck = self.stuck.then_some(crate::monitor::write::STUCK);
+        let problem = stuck.or(self.problem.as_deref()).or(self.file_problem.as_deref());
         LedgerStatusV1 { revision: None, key: self.source, problem: problem.map(Into::into) }
     }
 
@@ -200,6 +212,7 @@ impl LedgerHost {
         // none may go unrecorded. A ledger that fails for good is a red
         // problem, and the host runs on as a local firewall.
         mon.ledger_pending = self.key_rx.is_some();
+        self.stuck = mon.kernel_stale;
         if self.ledger.is_some() && self.checked.is_none_or(|t| now.saturating_duration_since(t) >= WATCH_EVERY) {
             self.checked = Some(now);
             if let Some(msg) = self.check_file(mon) {

@@ -65,15 +65,21 @@ pub(crate) struct Fake {
     ring: VecDeque<PacketEvent>,
     mode: Mode,
     drops: u64,
-    table: Vec<RuleEntry>,
-    exe_ids: std::collections::BTreeMap<String, u32>,
-    default: u8,
+    pub(crate) table: Vec<RuleEntry>,
+    pub(crate) exe_ids: std::collections::BTreeMap<String, u32>,
+    pub(crate) default: u8,
     conns: HashMap<sockowl_common::ConnKey, sockowl_common::ConnState>,
     names: VecDeque<sockowl_common::NameEvent>,
     asks: VecDeque<sockowl_common::AskEvent>,
     denies: VecDeque<sockowl_common::DenyEvent>,
     verdicts: Vec<(sockowl_common::ConnKey, u8)>,
     pub(crate) fail_block: bool,
+    /// The flip (`CFG_ACTIVE`) fails after the inactive half is written.
+    pub(crate) fail_flip: bool,
+    /// The inactive half, as `write_inactive` left it.
+    pub(crate) inactive: Option<crate::probe::Table>,
+    /// Flips so far.
+    pub(crate) flips: usize,
     /// `set_limits` fails: a warning after the rule table is written.
     pub(crate) fail_limits: bool,
     fail_capture: bool,
@@ -152,18 +158,27 @@ impl Kernel for Fake {
     fn listeners(&self) -> Vec<(u8, std::net::SocketAddr, sockowl_common::SockOwner)> {
         Vec::new()
     }
-    fn set_rules(
-        &mut self,
-        rules: &[RuleEntry],
-        exe_ids: &std::collections::BTreeMap<String, u32>,
-        default: u8,
-    ) -> anyhow::Result<()> {
+    fn write_inactive(&mut self, table: &crate::probe::Table) -> anyhow::Result<()> {
+        self.inactive = None;
         if self.fail_block {
             anyhow::bail!("map full");
         }
-        self.table = rules.to_vec();
-        self.exe_ids = exe_ids.clone();
-        self.default = default;
+        self.inactive = Some(table.clone());
+        Ok(())
+    }
+    fn fits(&self, table: &crate::probe::Table) -> anyhow::Result<()> {
+        crate::probe::exe_ids_fit(&self.exe_ids, table)
+    }
+    fn flip(&mut self, table: &crate::probe::Table) -> anyhow::Result<()> {
+        if self.fail_flip {
+            anyhow::bail!("flip failed");
+        }
+        let Some(t) = self.inactive.take() else { anyhow::bail!("the inactive half is not written") };
+        assert_eq!(&t, table, "flip of another table than the one written");
+        self.flips += 1;
+        self.table = t.rules;
+        self.exe_ids = t.exe_ids;
+        self.default = t.default;
         Ok(())
     }
     fn conn(&self, key: &sockowl_common::ConnKey) -> Option<sockowl_common::ConnState> {
@@ -243,6 +258,9 @@ pub(crate) fn monitor() -> (Monitor<Fake>, Instant) {
         denies: VecDeque::new(),
         verdicts: Vec::new(),
         fail_block: false,
+        fail_flip: false,
+        inactive: None,
+        flips: 0,
         fail_limits: false,
         fail_capture: false,
         marked: Vec::new(),
@@ -2104,4 +2122,101 @@ fn profiles_and_suggestions_match_the_daemon() {
     let p = learn::Picker::open(log, "the log".into(), &wire, Default::default(), t0).unwrap();
     let left: Vec<String> = p.rows().iter().map(lab).collect();
     assert_eq!(left, ["allow out exe /usr/bin/git tcp port 22", "allow out exe /usr/bin/smtp tcp port 25"]);
+}
+
+/// S22 review: a refused edit, a conflict and an undone kernel write keep
+/// the hit counts: the kernel counters reset only on a flip.
+#[test]
+fn a_change_that_does_not_flip_keeps_the_hit_counts() {
+    let (mut m, _) = monitor();
+    m.toggle_block(crate::rules::BlockTarget::Port(17, 53), "j");
+    m.refresh_hits();
+    let hits = m.rules.rules[0].hits;
+    assert_eq!(m.remove_rule(9999, "j"), "no such rule");
+    let by = crate::rules::Origin::Local { user: "j".into() };
+    let a = m.prepare(&by, None, |r| {
+        r.block(crate::rules::BlockTarget::Port(6, 80))?;
+        Ok(String::new())
+    })
+    .unwrap();
+    let b = m.prepare(&by, None, |_| Ok(String::new())).unwrap();
+    m.commit(a).unwrap();
+    assert!(m.commit(b).unwrap_err().contains("conflict"));
+    m.probe.fail_block = true;
+    assert!(m.toggle_block(crate::rules::BlockTarget::Port(6, 22), "j").contains("rule update failed"));
+    m.refresh_hits();
+    // The fake counts 100 + slot and never resets: one flip (the commit of
+    // `a`) moved the base once.
+    let first = m.rules.rules.iter().position(|r| r.hits_base == hits).unwrap();
+    assert_eq!(m.rules.rules[first].hits, hits + 100 + first as u64);
+}
+
+/// S22 review R2-2: a change whose table equals the live one (a blocklist
+/// reload, an end time) writes no half and flips nothing: the cached
+/// verdicts and the hit counters stay.
+#[test]
+fn a_change_with_the_live_table_does_not_flip() {
+    let (mut m, _) = monitor();
+    m.toggle_block(crate::rules::BlockTarget::Port(17, 53), "j");
+    let names = Ok((["ads.example".to_string()].into_iter().collect(), 0));
+    m.rules.add_blocklist("/nonexistent/list", "", names).unwrap();
+    m.refresh_hits();
+    let (flips, hits, seq) = (m.probe.flips, m.rules.rules[0].hits, m.rules_seq);
+    assert!(m.reload_blocklists().starts_with("blocklists reloaded"));
+    let id = m.rules.rules[0].id;
+    assert!(m.set_rule_timer(id, Some(60), "j").contains("ends in"));
+    assert_eq!(m.probe.flips, flips, "no flip");
+    assert_eq!(m.rules_seq, seq + 2, "still two transactions");
+    m.refresh_hits();
+    assert_eq!(m.rules.rules[0].hits, hits, "the hits are not counted twice");
+    // A real change flips again.
+    m.toggle_block(crate::rules::BlockTarget::Port(6, 22), "j");
+    assert_eq!(m.probe.flips, flips + 1);
+}
+
+/// S22 review SEC-5: without a ledger, a flip that fails may have made
+/// the new table live; the old rules stay in memory and the retry writes
+/// them to the kernel again.
+#[test]
+fn a_failed_flip_without_a_ledger_writes_the_old_rules_again() {
+    let (mut m, t0) = monitor();
+    m.probe.fail_flip = true;
+    let msg = m.toggle_block(crate::rules::BlockTarget::Port(17, 53), "j");
+    assert!(msg.contains("written again within 10 s"), "{msg}");
+    assert!(m.rules.rules.is_empty() && m.kernel_stale);
+    m.probe.fail_flip = false;
+    assert!(m.retry_kernel(t0 + super::write::STUCK_RETRY * 2).is_some());
+    assert!(!m.kernel_stale && m.probe.table.is_empty());
+}
+
+/// S22 review SEC-2: EXE_IDS holds the old and the new ids during a
+/// switch; a change that would overflow it is refused at step 3.
+#[test]
+fn a_change_that_overflows_the_exe_id_map_is_refused_before_the_kernel() {
+    let (mut m, _) = monitor();
+    m.probe.exe_ids = (0..crate::probe::EXE_ID_SLOTS as u32).map(|i| (format!("/usr/bin/x{i}"), i + 1)).collect();
+    let msg = m.toggle_block(crate::rules::BlockTarget::Exe("/usr/bin/curl".into()), "j");
+    assert!(msg.contains("in two steps"), "{msg}");
+    assert!(m.rules.rules.is_empty() && m.probe.flips == 0);
+}
+
+/// S22 review SEC-4: removing a blocklist and reloading the lists are
+/// write transactions: removal is refused while Stuck, a reload (`auto`)
+/// is not; both raise the change counter.
+#[test]
+fn blocklist_changes_are_write_transactions() {
+    let (mut m, _) = monitor();
+    let names = Ok((["ads.example".to_string()].into_iter().collect(), 0));
+    let id = m.rules.add_blocklist("/nonexistent/list", "", names).unwrap();
+    let seq = m.rules_seq;
+    assert!(m.reload_blocklists().starts_with("blocklists reloaded"));
+    assert_eq!(m.rules_seq, seq + 1);
+    m.kernel_stale = true;
+    let msg = m.remove_host(id);
+    assert!(msg.contains("rule change refused"), "{msg}");
+    assert_eq!(m.rules.blocklists.len(), 1);
+    m.kernel_stale = false;
+    assert!(m.remove_host(id).starts_with("removed blocklist"));
+    assert!(m.rules.blocklists.is_empty());
+    assert_eq!(m.rules_seq, seq + 2);
 }

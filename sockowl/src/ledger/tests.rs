@@ -2,6 +2,7 @@ use super::*;
 use crate::fleet::tests::{Dir, genesis, paths};
 use crate::ledgerkey::tests::Fake;
 use crate::monitor::tests::Fake as Kern;
+use crate::monitor::write;
 use crate::proto::{Place, Request, RuleSource, RuleTime};
 use crate::rules::BlockTarget;
 use sockowl_fleet::Secret;
@@ -181,8 +182,8 @@ fn a_broken_edit_of_the_rules_file_is_kept_and_reported_once() {
     assert!(p.contains("not loaded, the file is kept"), "{p}");
 }
 
-/// Review R2-3: an edit that failed for a reason that goes away (here the
-/// kernel write) is tried again each round, without a change of the file,
+/// Review R2-3: an edit that failed for a reason that goes away (here no
+/// room in the kernel's exe id map) is tried again each round, without a change of the file,
 /// and the problem goes when it loads.
 #[test]
 fn a_failed_load_of_the_rules_file_is_tried_again() {
@@ -190,16 +191,19 @@ fn a_failed_load_of_the_rules_file_is_tried_again() {
     let h = host(&d);
     enabled(&h);
     let (mut m, mut l, f) = h.running();
-    // The rules in force without the revision line: no entry, so a failed
-    // kernel write is a failed load.
-    std::fs::write(&h.rules, crate::rulefile::render(&m.rules)).unwrap();
-    m.probe.fail_block = true;
+    // An exe rule added to the file while the kernel's exe id map has no
+    // room for it (S22: refused at step 3, before any entry): a failed
+    // load whose reason goes away without a new edit.
+    let text = std::fs::read_to_string(&h.rules).unwrap();
+    std::fs::write(&h.rules, format!("{text}\n[[rule]]\naction = \"deny\"\nprocess = \"/usr/bin/curl\"\n")).unwrap();
+    let live = std::mem::take(&mut m.probe.exe_ids);
+    m.probe.exe_ids = (0..crate::probe::EXE_ID_SLOTS as u32).map(|i| (format!("/usr/bin/x{i}"), i + 1)).collect();
     let msg = l.reload(&mut m).unwrap();
     assert!(msg.contains("not loaded") && msg.contains("rule update failed"), "{msg}");
     assert_eq!(l.reload(&mut m), None, "the same reason is logged once");
     l.round(&mut m, &f, Instant::now());
     assert!(m.snapshot().rules.ledger.unwrap().problem.is_some());
-    m.probe.fail_block = false;
+    m.probe.exe_ids = live;
     let msg = l.reload(&mut m).unwrap();
     assert!(msg.contains("changed outside sockowl:"), "{msg}");
     l.round(&mut m, &f, Instant::now());
@@ -225,7 +229,8 @@ fn rule_changes_wait_for_the_ledger_to_open() {
     let msg = m.toggle_block(BlockTarget::Port(17, 53), "j");
     assert!(msg.contains("rule history not open yet"), "{msg}");
     assert!(m.rules.find_block(&BlockTarget::Port(17, 53)).is_none());
-    assert!(m.record_change(&rules::Origin::Auto { cause: "timer".into() }).is_ok());
+    let r = m.rules.clone();
+    assert!(m.record_change(&rules::Origin::Auto { cause: "timer".into() }, &r).is_ok());
     drop(tx);
     l.round(&mut m, &f, Instant::now());
     assert!(!m.ledger_pending && l.failed);
@@ -375,21 +380,37 @@ fn a_failed_kernel_write_after_the_entry_is_retried() {
     let d = Dir::new("ledger-kernel");
     let h = host(&d);
     enabled(&h);
-    let (mut m, _l, _f) = h.running();
+    let (mut m, mut l, f) = h.running();
+    let live = m.probe.table.clone();
     m.probe.fail_block = true;
     let msg = m.toggle_block(BlockTarget::Port(17, 53), "j");
     assert!(msg.contains("differs from the ledger"), "{msg}");
     assert!(m.rules.find_block(&BlockTarget::Port(17, 53)).is_some());
     assert_eq!(rev(&m).counter, 2);
     assert!(m.kernel_stale);
-    assert_eq!(m.retry_kernel(), None, "still failing");
+    assert_eq!(m.probe.table, live, "the live half stays as it was");
+    // S22 Stuck: a red problem, new changes and fleet writes refused.
+    l.round(&mut m, &f, Instant::now());
+    assert!(m.snapshot().rules.ledger.unwrap().problem.unwrap().shown().contains("differs from the rule history"));
+    assert!(l.writable().is_err());
+    let msg = m.toggle_block(BlockTarget::Port(6, 22), "j");
+    assert!(msg.contains("rule change refused") && msg.contains("kernel map write failed"), "{msg}");
+    assert_eq!(rev(&m).counter, 2, "no entry while Stuck");
+    let t0 = m.stuck_tried.unwrap();
     m.probe.fail_block = false;
+    assert_eq!(m.retry_kernel(t0 + Duration::from_secs(9)), None, "a retry every 10 s");
     // Review item 5: the retry does what a change does after the kernel
     // write, and says what failed there.
     m.probe.fail_limits = true;
-    let msg = m.retry_kernel().unwrap();
+    let msg = m.retry_kernel(t0 + write::STUCK_RETRY).unwrap();
     assert!(msg.contains("bandwidth limits not set"), "{msg}");
     assert!(!m.kernel_stale);
+    assert_eq!(m.probe.table, m.rules.entries(), "invariant 5");
+    l.round(&mut m, &f, Instant::now());
+    assert!(l.writable().is_ok());
+    // Step 6 after the retry: the file names the revision.
+    let text = std::fs::read_to_string(&h.rules).unwrap();
+    assert_eq!(crate::rulefile::read_revision(&text), Some((2, rev(&m).hash)));
 }
 
 /// The open waits for a manifest that names this host's key.
@@ -404,4 +425,249 @@ fn a_host_the_manifest_does_not_name_waits() {
     assert!(p.contains("does not name this host"), "{p}");
     assert!(!l.failed && l.ledger.is_none());
     assert!(crate::ledgerkey::tests::paths(&d.0, false).config.exists());
+}
+
+/// The fold of the open ledger.
+fn fold(l: &LedgerHost) -> sockowl_proto::ledger::RuleSetV1 {
+    l.ledger.as_ref().unwrap().lock().unwrap().fold().set.clone()
+}
+
+/// Invariant 5: the live kernel table is the table of the ledger fold,
+/// and the rules in force are the fold.
+fn invariant_5(m: &Monitor<Kern>, l: &LedgerHost) {
+    assert_eq!(m.rules.ledger_set(), fold(l), "the rules in force are the fold");
+    assert_eq!(m.probe.table, m.rules.entries(), "the live kernel table");
+    assert_eq!(m.probe.default, m.rules.default.kernel(), "the live default");
+    assert!(!m.kernel_stale);
+}
+
+/// S22 acceptance: `sockowld` stops (as killed) at each step of the write
+/// transaction. After the restart invariant 5 holds; a change stopped
+/// before its entry is nowhere (not applied), a change with its entry is
+/// in force (never lost); the file names the revision again.
+#[test]
+fn a_crash_at_each_step_of_the_write_transaction_keeps_invariant_5() {
+    use write::CrashAt;
+    let target = BlockTarget::Port(17, 53);
+    for (at, recorded) in [
+        (CrashAt::Prepared, false),
+        (CrashAt::Committed, true),
+        (CrashAt::Inactive, true),
+        (CrashAt::Applied, true),
+        (CrashAt::Saved, true),
+    ] {
+        let d = Dir::new(&format!("ledger-crash-{at:?}"));
+        let h = host(&d);
+        enabled(&h);
+        let (mut m, l, f) = h.running();
+        let live = m.probe.table.clone();
+        m.crash_at = Some(at);
+        assert_eq!(m.toggle_block(target.clone(), "j"), write::CRASHED, "{at:?}");
+        match at {
+            // Nothing in the kernel yet; the live half never changed.
+            CrashAt::Prepared | CrashAt::Committed => assert!(m.probe.inactive.is_none() && m.probe.table == live, "{at:?}"),
+            CrashAt::Inactive => assert!(m.probe.inactive.is_some() && m.probe.table == live, "{at:?}"),
+            CrashAt::Applied | CrashAt::Saved => assert_ne!(m.probe.table, live, "{at:?}"),
+        }
+        let file = crate::rulefile::read_revision(&std::fs::read_to_string(&h.rules).unwrap()).unwrap().0;
+        assert_eq!(file, if at == CrashAt::Saved { 2 } else { 1 }, "{at:?}: the file is saved at step 6 only");
+        drop((m, l, f));
+
+        // The restart: new maps (the pins of the old run are replaced),
+        // the rules file loaded, then the ledger replayed.
+        let (m, l, _f) = h.running();
+        invariant_5(&m, &l);
+        assert_eq!(rev(&m).counter, if recorded { 2 } else { 1 }, "{at:?}");
+        assert_eq!(m.rules.find_block(&target).is_some(), recorded, "{at:?}");
+        assert_eq!(entries(&l).len(), if recorded { 2 } else { 1 }, "{at:?}: no entry made at the restart");
+        let text = std::fs::read_to_string(&h.rules).unwrap();
+        assert_eq!(crate::rulefile::read_revision(&text), Some((rev(&m).counter, rev(&m).hash)), "{at:?}");
+    }
+}
+
+/// A crash while Stuck: the restart writes the kernel table from the fold.
+#[test]
+fn a_crash_while_stuck_applies_the_fold_at_the_restart() {
+    let d = Dir::new("ledger-crash-stuck");
+    let h = host(&d);
+    enabled(&h);
+    let (mut m, l, f) = h.running();
+    // The flip fails after the inactive half is written.
+    m.probe.fail_flip = true;
+    let msg = m.toggle_block(BlockTarget::Port(17, 53), "j");
+    assert!(msg.contains("differs from the ledger"), "{msg}");
+    assert!(m.kernel_stale && m.probe.flips == 1, "only the start flipped");
+    drop((m, l, f));
+    let (m, l, _f) = h.running();
+    invariant_5(&m, &l);
+    assert!(m.rules.find_block(&BlockTarget::Port(17, 53)).is_some());
+}
+
+/// S22 acceptance: two writes prepared at the same time give one applied
+/// and one conflict; the live kernel table equals the fold after both.
+#[test]
+fn two_writes_prepared_at_once_give_one_applied_and_one_conflict() {
+    use sockowl_proto::fsm::WriteState;
+    let d = Dir::new("ledger-conflict");
+    let h = host(&d);
+    enabled(&h);
+    let (mut m, l, _f) = h.running();
+    let by = rules::Origin::Local { user: "j".into() };
+    let block = |t: BlockTarget| {
+        move |r: &mut Rules| {
+            r.block(t.clone())?;
+            Ok(format!("blocked {t}"))
+        }
+    };
+    let a = m.prepare(&by, None, block(BlockTarget::Port(17, 53))).unwrap();
+    let b = m.prepare(&by, None, block(BlockTarget::Port(6, 22))).unwrap();
+    assert_eq!((a.tx.state(), b.tx.state()), (WriteState::Prepared, WriteState::Prepared));
+    assert!(m.rules.find_block(&BlockTarget::Port(17, 53)).is_none(), "prepared is in memory only");
+    assert_eq!(rev(&m).counter, 1);
+    assert!(m.commit(a).unwrap().starts_with("blocked"));
+    let e = m.commit(b).unwrap_err();
+    assert!(e.contains("conflict"), "{e}");
+    assert_eq!(rev(&m).counter, 2);
+    assert!(m.rules.find_block(&BlockTarget::Port(6, 22)).is_none());
+    invariant_5(&m, &l);
+    assert_eq!(m.probe.flips, 2, "the start and one write");
+}
+
+/// A table that does not fit is refused at step 3: no entry, no kernel
+/// write, so the host never gets Stuck on it.
+#[test]
+fn a_table_that_does_not_fit_is_refused_before_the_entry() {
+    let d = Dir::new("ledger-prepare");
+    let h = host(&d);
+    enabled(&h);
+    let (mut m, l, _f) = h.running();
+    let long = format!("/{}", "a".repeat(sockowl_common::MAX_EXE_PATH));
+    let msg = m.toggle_block(BlockTarget::Exe(long), "j");
+    assert!(msg.contains("absolute path under"), "{msg}");
+    // The table check of step 3 on its own (the rules refuse first).
+    let ids = std::collections::BTreeMap::from([(format!("/{}", "a".repeat(sockowl_common::MAX_EXE_PATH)), 1)]);
+    assert!(crate::probe::Table::build(Vec::new(), &ids, 0).is_err());
+    let many = vec![sockowl_common::RuleEntry::default(); sockowl_common::MAX_RULES as usize + 1];
+    assert!(crate::probe::Table::build(many, &Default::default(), 0).is_err());
+    assert_eq!(rev(&m).counter, 1);
+    invariant_5(&m, &l);
+}
+
+/// Step 6 saves every recorded change at once, under the file lock; a
+/// file of a newer revision of the same ledger stays, any other is
+/// written over.
+#[test]
+fn step_6_saves_each_change_and_never_over_a_newer_save() {
+    let d = Dir::new("ledger-save");
+    let h = host(&d);
+    enabled(&h);
+    let (mut m, l, _f) = h.running();
+    let first = rev(&m);
+    m.toggle_block(BlockTarget::Port(17, 53), "j");
+    let text = std::fs::read_to_string(&h.rules).unwrap();
+    assert_eq!(crate::rulefile::read_revision(&text), Some((2, rev(&m).hash)), "saved without `s`");
+    assert!(text.contains("53"), "{text}");
+    let known = |c: u64, hsh: sockowl_proto::Hash| l.ledger.as_ref().unwrap().lock().unwrap().set_at(&RevisionV1 { counter: c, hash: hsh }).unwrap().is_some();
+    // An older save (revision 1) never goes over the newer file.
+    let old = crate::rulefile::save_newer(&h.rules, "old\n", first.counter, known).unwrap();
+    assert!(!old);
+    assert_eq!(std::fs::read_to_string(&h.rules).unwrap(), text);
+    // A revision line the ledger does not know is no save of it.
+    let fake = format!("{}default = \"deny\"\n", crate::rulefile::revision_line(99, &first.hash));
+    std::fs::write(&h.rules, &fake).unwrap();
+    assert!(crate::rulefile::save_newer(&h.rules, &text, 2, known).unwrap());
+    assert_eq!(std::fs::read_to_string(&h.rules).unwrap(), text);
+}
+
+/// A profile load saves step 6 to the profile's file, never over the
+/// file of the profile before.
+#[test]
+fn a_profile_load_saves_to_the_profile_file() {
+    let d = Dir::new("ledger-profile");
+    let h = host(&d);
+    enabled(&h);
+    let (mut m, _l, _f) = h.running();
+    let base = std::fs::read_to_string(&h.rules).unwrap();
+    let p = crate::monitor::profile_path(&h.rules, "work");
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(&p, "default = \"deny\"\n").unwrap();
+    let msg = m.load_profile("work", "j");
+    assert!(msg.starts_with("profile work"), "{msg}");
+    assert_eq!(std::fs::read_to_string(&h.rules).unwrap(), base, "the old profile's file stays");
+    let text = std::fs::read_to_string(&p).unwrap();
+    assert_eq!(crate::rulefile::read_revision(&text), Some((2, rev(&m).hash)), "{text}");
+}
+
+/// S22 review SEC-3: while Stuck a timed rule still ends (an `auto`
+/// transaction); its commit writes the whole table and ends Stuck.
+#[test]
+fn a_timed_rule_ends_while_stuck_and_ends_stuck() {
+    let d = Dir::new("ledger-stuck-timer");
+    let h = host(&d);
+    enabled(&h);
+    let (mut m, l, _f) = h.running();
+    let timed = Request::AddRules {
+        action: rules::Action::Allow,
+        rules: vec![(rules::Match { exe: Some("/usr/bin/curl".into()), ..Default::default() }, String::new())],
+        time: RuleTime::Hour,
+        place: Place::Bottom,
+        source: RuleSource::Local,
+    };
+    m.request_as(timed, "j");
+    let until = m.rules.rules.iter().find_map(|r| r.until).unwrap();
+    m.probe.fail_block = true;
+    m.toggle_block(BlockTarget::Port(17, 53), "j");
+    assert!(m.kernel_stale);
+    // The kernel write of the timer end fails too: still Stuck, but the
+    // rule is gone from the rules and the ledger.
+    assert!(m.expire_rules(until).unwrap().contains("rule ended"));
+    assert!(m.kernel_stale && m.rules.rules.iter().all(|r| r.until.is_none()));
+    m.probe.fail_block = false;
+    let id = m.rules.rules[0].id;
+    assert!(m.set_rule_timer(id, Some(60), "j").contains("rule change refused"), "a local change is refused while Stuck");
+    // A timed rule that ends after the kernel works again ends Stuck.
+    m.kernel_stale = false;
+    m.set_rule_timer(id, Some(60), "j");
+    let until = m.rules.rules.iter().find_map(|r| r.until).unwrap();
+    m.probe.fail_block = true;
+    m.toggle_block(BlockTarget::Port(6, 22), "j");
+    assert!(m.kernel_stale);
+    m.probe.fail_block = false;
+    assert!(m.expire_rules(until).unwrap().contains("rule ended"));
+    assert!(!m.kernel_stale);
+    invariant_5(&m, &l);
+}
+
+/// S22 review SEC-1 and SEC-9: the save lock is a private file, never the
+/// directory; a held lock is an error at once, not a wait; a FIFO at the
+/// rules path does not block; a symlink as the lock file is refused.
+#[test]
+fn the_save_lock_never_waits_and_a_fifo_never_blocks() {
+    use std::os::fd::AsRawFd;
+    let d = Dir::new("ledger-lock");
+    crate::rulefile::TRUST_OWN_FILES.with(|t| t.set(true));
+    let path = d.0.join("rules.toml");
+    let yes = |_: u64, _: sockowl_proto::Hash| true;
+    assert!(crate::rulefile::save_newer(&path, "a\n", 1, yes).unwrap());
+    let lock_path = d.0.join(crate::rulefile::LOCK_FILE);
+    assert_eq!(std::fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777, 0o600);
+    let held = std::fs::File::open(&lock_path).unwrap();
+    // SAFETY: a valid open descriptor.
+    assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let t = Instant::now();
+    assert!(crate::rulefile::save_newer(&path, "b\n", 2, yes).is_err());
+    assert!(t.elapsed() < Duration::from_secs(1));
+    drop(held);
+    // A FIFO in place of the rules file: read without waiting, then
+    // replaced by the save.
+    std::fs::remove_file(&path).unwrap();
+    let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: a valid C string.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    assert!(crate::rulefile::save_newer(&path, "c\n", 3, yes).unwrap());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "c\n");
+    std::fs::remove_file(&lock_path).unwrap();
+    std::os::unix::fs::symlink(d.0.join("elsewhere"), &lock_path).unwrap();
+    assert!(crate::rulefile::save_newer(&path, "d\n", 4, yes).is_err());
+    assert!(!d.0.join("elsewhere").exists());
 }
