@@ -249,11 +249,83 @@ fn unblock_and_red_rows_follow_the_rules() {
         toggle(&r, &s.rules, false).unwrap(),
         Request::ToggleBlock(BlockTarget::Exe(exe.into()))
     );
-    // A rule exe with a zero-width character matches the shown exe.
+    // A rule exe with a zero-width character shows like the exe: red, as
+    // in the terminal UI, but the toggle cannot tell; see below.
     s.rules.rules = vec![deny(4, target_match("/usr/bin/cu\u{200b}rl", false))];
     s.collector.flows = vec![flow(1, 7, 1.0, "curl", "/usr/bin/cu\u{200b}rl", 2)];
     let r = proc_rows(&s, &Options::default()).remove(0);
-    assert_eq!((r.block, r.denied), (Toggle::Unblock, true));
+    assert_eq!((r.block, r.denied), (Toggle::Unknown, true));
+}
+
+/// The daemon turns the shown exe back into the running process's path
+/// and then matches exactly. The window claims Unblock or a limit step
+/// only when that match is certain; `sockowl` cross-checks this against
+/// `Rules::find_block` and `Rules::set_limit`
+/// (`client::exe_state_matches_the_daemon`).
+#[test]
+fn exe_states_the_window_cannot_tell_send_nothing() {
+    let raw = "/usr/bin/cu\u{200b}rl";
+    let shown = "/usr/bin/cu?rl";
+    let mut s = snap(vec![flow(1, 7, 1.0, "curl", raw, 2)]);
+    let row = |s: &Snapshot| proc_rows(s, &Options::default()).remove(0);
+    // Nothing that shows like the exe: Block and the first step are sure.
+    let r = row(&s);
+    assert_eq!(
+        (r.block, r.quic, r.limit_set),
+        (Toggle::Block, Toggle::Block, Found::Absent)
+    );
+    assert!(toggle(&r, &s.rules, false).is_ok() && set_limit(&r, &s.rules).is_ok());
+    // A rule or limit for the real path, or for a literal "?" path: the
+    // window cannot tell which one the daemon's path is.
+    for exe in [raw, shown] {
+        s.rules.rules = vec![
+            deny(1, target_match(exe, false)),
+            deny(2, target_match(exe, true)),
+        ];
+        s.rules.limits = vec![limit(exe, Some(1.0), Some(1.0))];
+        let r = row(&s);
+        assert_eq!(
+            (r.block, r.quic, r.limit_set),
+            (Toggle::Unknown, Toggle::Unknown, Found::Unknown),
+            "{exe:?}"
+        );
+        assert_eq!(
+            r.limit,
+            Some((Some(1.0), Some(1.0))),
+            "the cell still shows the limit"
+        );
+        assert_eq!(limit_button(r.limit_set), "Limit: unknown");
+        for quic in [false, true] {
+            assert!(
+                toggle(&r, &s.rules, quic)
+                    .unwrap_err()
+                    .contains("cannot tell")
+            );
+        }
+        assert!(set_limit(&r, &s.rules).unwrap_err().contains("cannot tell"));
+        let d = r.detail();
+        assert!(
+            d.contains("program: unknown") && d.contains("limit button: unknown"),
+            "{d}"
+        );
+    }
+    // Invalid bytes in a rule's exe: shown as U+FFFD, never the exact path.
+    let clean = "/usr/bin/x\u{fffd}y";
+    s.collector.flows = vec![flow(1, 7, 1.0, "x", clean, 2)];
+    let mut m = target_match(clean, false);
+    m.exe = Some(RawStr::from_bytes(b"/usr/bin/x\xffy".to_vec()));
+    s.rules.rules = vec![deny(1, m)];
+    s.rules.limits = vec![];
+    assert_eq!(row(&s).block, Toggle::Unknown);
+    // A clean path: the exact entry is the daemon's.
+    s.rules.rules = vec![deny(1, target_match(clean, false))];
+    s.rules.limits = vec![limit(clean, Some(5.0), Some(5.0))];
+    let r = row(&s);
+    assert_eq!(
+        (r.block, r.limit_set),
+        (Toggle::Unblock, Found::Exact((Some(5.0), Some(5.0))))
+    );
+    assert_eq!(limit_button(r.limit_set), "Limit to 20 MB/s");
 }
 
 /// The terminal UI's `next_limit` in `sockowl/src/client.rs`, step by
@@ -272,7 +344,7 @@ fn limit_steps_match_the_terminal_ui() {
     let mut seen = Vec::new();
     for _ in 0..4 {
         let r = proc_rows(&s, &Options::default()).remove(0);
-        let label = limit_button(r.limit);
+        let label = limit_button(r.limit_set);
         let Request::SetLimit { up_mb, down_mb, .. } = set_limit(&r, &s.rules).unwrap() else {
             panic!()
         };
@@ -300,7 +372,7 @@ fn limit_steps_match_the_terminal_ui() {
     ] {
         s.rules.limits = vec![l];
         let r = proc_rows(&s, &Options::default()).remove(0);
-        assert_eq!(limit_button(r.limit), "Limit off");
+        assert_eq!(limit_button(r.limit_set), "Limit off");
         let Request::SetLimit { up_mb, down_mb, .. } = set_limit(&r, &s.rules).unwrap() else {
             panic!()
         };

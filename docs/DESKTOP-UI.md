@@ -1373,12 +1373,33 @@ against `sockowl-demo --ask`.
       off, 1, 5, 20, off; an uneven limit or one that is not a step goes
       to off).
     The exe is the `shown()` form of the selected row. The button texts
-    are fixed; Unblock shows when a deny rule with exactly the target's
-    match exists (`find_block`, exe by `shown()`). At the click each
+    are fixed. At the click each
     request is checked against the newest snapshot's rules, as in U4b: a
     block state or a limit that changed since the window showed the row
     sends nothing, and the reply says so. None has the Allow delay: like
     the other block buttons (U1b, U4a, U4b), they take effect at once.
+  - Which rule the daemon changes (review fix): the window has only the
+    `shown()` form S of the exe. `sockowld` turns S back into the path R
+    of a running process (`ProcMap::raw_exe`, only when R has characters
+    that S shows as `?`) and then needs an exact match: `Rules::find_block`
+    (`r.m == m`) for `ToggleBlock`, `l.exe == exe` in `Rules::set_limit`.
+    Comparing by `shown()` was wrong: with a rule for `/usr/bin/cu<U+200B>rl`
+    and a running `/usr/bin/cu?rl`, the window said Unblock and the daemon
+    added a second rule; a limit under the real path made the next step a
+    new limit and "Limit off" failed with "no limit for ...". Now
+    (`procs::exact`, `procs::Found`):
+    - no rule (or limit) whose exe shows as S: Block, and the first limit
+      step; the daemon finds nothing either;
+    - S has no `?`: the daemon looks for S itself, so a rule or limit whose
+      exe is exactly S decides Unblock or the next step;
+    - else (S has `?`, or the entry's bytes differ, for example invalid
+      UTF-8): unknown. The button reads "program: unknown", "QUIC:
+      unknown" or "Limit: unknown", is off, and a click sends nothing; the
+      detail says why and points to the Rules tab (it removes a rule by
+      id) or to `rules.toml` for the limit. The red row and the Limit cell
+      still follow the `shown()` form, as in the terminal UI.
+    The Graph tab's exe block (`graph::BlockState::of`, U4b) has the same
+    fix: a new state `Unknown`, Block off, "Block: unknown for ...".
   - The detail pane names what each button acts on: "Block program acts
     on: /usr/bin/curl", "Block QUIC acts on: outbound udp port 443 of
     /usr/bin/curl", "limit now none; the limit button sets ↓1 ↑1 MB/s";
@@ -1398,8 +1419,19 @@ against `sockowl-demo --ask`.
     character; the limit steps against the terminal UI's values, a full
     cycle through the rules, uneven limits, the click-time refusal; the
     held table and the selection; interfaces, the history path and its
-    cut. In `sockowl` `client::limit_steps_match_the_desktop` compares
-    `next_limit` with `sockowl_client::procs::next_limit` directly. In
+    cut; `exe_states_the_window_cannot_tell_send_nothing` (a rule or
+    limit for the real path or a literal `?` path, invalid bytes, a clean
+    path); in `graph::tests` `exe_block_state_uses_the_daemons_exact_match`.
+    In `sockowl` `client::limit_steps_match_the_desktop` compares
+    `next_limit` with `sockowl_client::procs::next_limit` directly, and
+    `client::exe_state_matches_the_daemon` cross-checks the window's state
+    against this daemon's `Rules`: for every set of up to two of
+    `/usr/bin/curl`, `/usr/bin/cu<U+200B>rl`, `/usr/bin/cu?rl` and
+    `/usr/bin/cu<U+202E>rl` with exe blocks, QUIC blocks and limits (1 and
+    20 MB/s), and each of them as the running path, Block means
+    `find_block` finds nothing for the path the daemon uses, Unblock means
+    it finds the rule, and the limit step is the one `set_limit` makes
+    (also off). With the old `shown()` comparison this test fails. In
     `main.rs` `processes_and_interfaces_tabs`: no rows while the tab is
     closed, catch-up when it opens, a row click sends nothing, the held
     list keeps every row while hovered and catches up after, a pointer
@@ -1407,8 +1439,8 @@ against `sockowl-demo --ask`.
     next step, a changed limit sends nothing, Space, Enter and every
     accessibility action send nothing, a process that goes leaves no
     selection, the Interfaces tab rows and history.
-  - Counts (`cargo test --locked`): `sockowl-client` 111 (104 before);
-    `sockowl` lib 268 (267 before); `sockowl-desktop` 21 (10 lib, 11
+  - Counts (`cargo test --locked`): `sockowl-client` 113 (104 before
+    U8); `sockowl` lib 269 (267 before); `sockowl-desktop` 21 (10 lib, 11
     `main.rs`; 20 before).
 - Not verified:
   - How the tabs and the history bars look on a real screen (the testing
@@ -1418,6 +1450,20 @@ against `sockowl-demo --ask`.
     each click hands to the writer (a client without a daemon answers
     "not sent"), not the daemon's reply.
 - Deferred:
+  - Owner question, a daemon change (proposal): let a request name the
+    exe so that the daemon's match is certain, for example one of
+    - the snapshot carries an exe id (or the raw bytes) per flow, and
+      `ToggleBlock`/`SetLimit` name that id: the window would know the
+      exact path and could also lift a rule for `/usr/bin/cu<U+200B>rl`;
+    - or the daemon matches a target whose exe holds `?` by `shown()`
+      form, as `same_exe` does for flows, and refuses when two entries
+      show the same.
+    Either needs a protocol or matching change; until then the window
+    leaves these cases to the Rules tab and `rules.toml`. The open owner
+    question of U2 (match the exe by raw bytes or an exe id) is the same.
+    The terminal UI's `b`, `Q` and `L` send the same requests; it shows
+    no toggle state, but its limit step reads `limit_of` (`same_exe`), so
+    `L` has the same gap.
   - Capture from a process or interface (the terminal UI's Enter): U11.
   - The rule menu of a process (the terminal UI's `a` in Processes).
   - Keyboard selection of rows.

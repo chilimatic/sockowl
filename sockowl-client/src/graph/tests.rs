@@ -707,3 +707,65 @@ fn a_name_shaped_like_an_address_is_not_that_address() {
         assert!(t.detail().starts_with("remote name "), "{}", t.detail());
     }
 }
+
+/// An exe block whose rule names a path that only shows like the exe:
+/// the daemon matches exactly, so the window claims neither Block nor
+/// Unblock (see `procs::Found`).
+#[test]
+fn exe_block_state_uses_the_daemons_exact_match() {
+    let rule = |exe: &str| Rule {
+        id: 1,
+        action: Action::Deny,
+        m: Match {
+            net: None,
+            proto: None,
+            ports: None,
+            exe: Some(exe.into()),
+            dir: None,
+        },
+        comment: "".into(),
+        hits: 0,
+        hits_base: 0,
+        temporary: false,
+        until: None,
+        origin: Origin::Local { user: "j".into() },
+    };
+    let mut s = snapshot(vec![flow(
+        1,
+        [9, 9, 9, 9],
+        1.0,
+        "curl",
+        "/usr/bin/cu\u{200b}rl",
+    )]);
+    let target = Target::Exe("/usr/bin/cu?rl".into());
+    assert_eq!(BlockState::of(&target, &s.rules), BlockState::Block);
+    for exe in ["/usr/bin/cu\u{200b}rl", "/usr/bin/cu?rl"] {
+        s.rules.rules = vec![rule(exe)];
+        assert_eq!(
+            BlockState::of(&target, &s.rules),
+            BlockState::Unknown,
+            "{exe:?}"
+        );
+    }
+    let mut t = Table::default();
+    t.update(&s, 1, |_| {});
+    let i = t
+        .rows()
+        .iter()
+        .position(|r| r.kind == Kind::Process)
+        .unwrap();
+    t.select(i);
+    assert_eq!(t.block_state(), BlockState::Unknown);
+    assert!(
+        t.detail()
+            .contains("Block: unknown for program /usr/bin/cu?rl"),
+        "{}",
+        t.detail()
+    );
+    assert!(t.block(&s.rules).unwrap_err().contains("cannot tell"));
+    s.rules.rules = vec![rule("/usr/bin/curl")];
+    assert_eq!(
+        BlockState::of(&Target::Exe("/usr/bin/curl".into()), &s.rules),
+        BlockState::Unblock
+    );
+}

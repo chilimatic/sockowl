@@ -509,25 +509,27 @@ impl View {
         let r = t.selected_row();
         ui.set_proc_selected(t.selected().map_or(-1, |i| i as i32));
         ui.set_proc_detail(r.map(|r| r.detail()).unwrap_or_default().into());
-        ui.set_proc_can_act(r.is_some_and(|r| !r.exe.is_empty()));
-        let verb = |t: procs::Toggle| {
-            if t == procs::Toggle::Unblock {
-                "Unblock"
-            } else {
-                "Block"
-            }
+        let toggle = |t: Option<procs::Toggle>, what: &str| {
+            let t = t.unwrap_or_default();
+            let text = match t {
+                procs::Toggle::Unblock => format!("Unblock {what}"),
+                procs::Toggle::Unknown => format!("{what}: unknown"),
+                _ => format!("Block {what}"),
+            };
+            let can = matches!(t, procs::Toggle::Block | procs::Toggle::Unblock);
+            (slint::SharedString::from(text), can)
         };
-        ui.set_proc_block_text(
-            format!(
-                "{} program",
-                verb(r.map_or(procs::Toggle::None, |r| r.block))
-            )
-            .into(),
+        let (text, can) = toggle(r.map(|r| r.block), "program");
+        ui.set_proc_block_text(text);
+        ui.set_proc_can_block(can);
+        let (text, can) = toggle(r.map(|r| r.quic), "QUIC");
+        ui.set_proc_quic_text(text);
+        ui.set_proc_can_quic(can);
+        let limit = r.map_or(procs::Found::Absent, |r| r.limit_set);
+        ui.set_proc_limit_text(procs::limit_button(limit).into());
+        ui.set_proc_can_limit(
+            r.is_some_and(|r| !r.exe.is_empty()) && limit != procs::Found::Unknown,
         );
-        ui.set_proc_quic_text(
-            format!("{} QUIC", verb(r.map_or(procs::Toggle::None, |r| r.quic))).into(),
-        );
-        ui.set_proc_limit_text(procs::limit_button(r.and_then(|r| r.limit)).into());
     }
 
     /// Shows the selected interface, its detail and its history, from
@@ -2852,12 +2854,12 @@ mod tests {
         assert_eq!(lines[1].exe, "/usr/bin/cu?rl");
         assert!(!lines[1].process.contains('\u{202e}'));
         // Nothing selected: the buttons are off and send nothing.
-        assert!(!ui.get_proc_can_act() && ui.get_proc_selected() == -1);
+        assert!(!ui.get_proc_can_block() && ui.get_proc_selected() == -1);
         ui.invoke_proc_block();
         assert_eq!(ui.get_reply(), "no process selected");
         // A click on a row selects it, and sends nothing.
         ui.invoke_select_proc(1);
-        assert!(ui.get_proc_can_act());
+        assert!(ui.get_proc_can_block() && ui.get_proc_can_quic() && ui.get_proc_can_limit());
         assert!(ui.get_proc_detail().starts_with("exe /usr/bin/cu?rl\n"));
         assert_eq!(ui.get_proc_limit_text(), "Limit to 1 MB/s");
         none_sent("a click on a row");
@@ -2917,9 +2919,16 @@ mod tests {
             s.snapshots = 3;
         }
         refresh(&ui, &shared, &view);
-        assert_eq!(ui.get_proc_limit_text(), "Limit to 5 MB/s");
+        // The limit names the real path, which only shows like the exe:
+        // the window cannot tell what sockowld would change, so the
+        // button is off and sends nothing. The cell still shows it.
+        assert_eq!(ui.get_proc_limit_text(), "Limit: unknown");
+        assert!(!ui.get_proc_can_limit() && ui.get_proc_can_block());
         assert!(ui.get_proc_lines().row_data(0).unwrap().limited);
-        // It goes again before the click: nothing is sent.
+        ui.invoke_proc_limit();
+        assert!(ui.get_reply().contains("cannot tell"), "{}", ui.get_reply());
+        none_sent("a limit the window cannot tell");
+        // It goes again: the first step again.
         shared
             .take()
             .snapshot
@@ -2928,6 +2937,17 @@ mod tests {
             .rules
             .limits
             .clear();
+        shared.take().snapshots = 4;
+        refresh(&ui, &shared, &view);
+        assert_eq!(ui.get_proc_limit_text(), "Limit to 1 MB/s");
+        // It comes back before the click: nothing is sent.
+        shared.take().snapshot.as_mut().unwrap().rules.limits = vec![BandwidthLimit {
+            id: 2,
+            exe: "/usr/bin/cu\u{200b}rl".into(),
+            up_mb: Some(1.0),
+            down_mb: Some(1.0),
+            comment: "".into(),
+        }];
         ui.invoke_proc_limit();
         assert!(
             ui.get_reply().contains("changed since"),
@@ -2940,7 +2960,7 @@ mod tests {
             ui.window()
                 .dispatch_event(slint::platform::WindowEvent::KeyPressed { text: k.into() });
         }
-        for label in ["Block program", "Block QUIC", "Limit to 5 MB/s"] {
+        for label in ["Block program", "Block QUIC", "Limit to 1 MB/s"] {
             for e in ElementHandle::find_by_accessible_label(&ui, label) {
                 e.invoke_accessible_default_action();
             }
@@ -2950,11 +2970,11 @@ mod tests {
         {
             let mut s = shared.take();
             s.snapshot.as_mut().unwrap().collector.flows.remove(0);
-            s.snapshots = 4;
+            s.snapshots = 5;
         }
         refresh(&ui, &shared, &view);
         assert_eq!(ui.get_proc_selected(), -1);
-        assert!(!ui.get_proc_can_act());
+        assert!(!ui.get_proc_can_block() && !ui.get_proc_can_quic() && !ui.get_proc_can_limit());
         ui.invoke_proc_quic();
         assert_eq!(ui.get_reply(), "no process selected");
         none_sent("a process that went");

@@ -25,6 +25,41 @@ use crate::{
 const UDP: u8 = 17;
 const QUIC_PORT: u16 = 443;
 
+/// What the daemon's exact lookup finds for a request that names an exe,
+/// as far as the window can tell.
+///
+/// The window has only the `shown()` form S of the exe (the flows carry
+/// it). `sockowld` turns S back into the real path R of a running
+/// process (`ProcMap::raw_exe`: only when R has characters that S shows
+/// as `?`) and then looks for an entry whose exe is exactly that path
+/// (`Rules::find_block`, `Rules::set_limit`). So:
+/// - no entry whose exe shows as S: the daemon finds none ([`Found::Absent`]);
+/// - S has no `?`: the daemon looks for S itself, so an entry whose exe is
+///   exactly S is the one it finds ([`Found::Exact`]);
+/// - else an entry shows as S, but the window cannot tell whether the
+///   daemon's path is that entry's ([`Found::Unknown`]): another path
+///   (`/usr/bin/cu?rl` against `/usr/bin/cu<U+200B>rl`) shows the same.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Found<T> {
+    Absent,
+    Exact(T),
+    Unknown,
+}
+
+/// [`Found`] for `exe` (the `shown()` form) among entries with their exe.
+pub fn exact<'a, T>(entries: impl IntoIterator<Item = (&'a RawStr, T)>, exe: &str) -> Found<T> {
+    let mut found = Found::Absent;
+    for (e, t) in entries {
+        if !exe.contains('?') && e.as_bytes() == exe.as_bytes() {
+            return Found::Exact(t);
+        }
+        if e.shown() == exe {
+            found = Found::Unknown;
+        }
+    }
+    found
+}
+
 /// What a toggle button does to the exe of a row, by the rules of the
 /// snapshot. `ToggleBlock` lifts a deny rule whose match is exactly the
 /// target (`find_block` in `sockowl/src/rules.rs`), else adds one.
@@ -35,17 +70,38 @@ pub enum Toggle {
     None,
     Block,
     Unblock,
+    /// A deny rule names a path that shows like the exe, but the window
+    /// cannot tell whether the daemon would lift it (see [`Found`]):
+    /// nothing to send.
+    Unknown,
 }
 
-impl Toggle {
-    fn of(blocked: bool) -> Self {
-        if blocked {
-            Toggle::Unblock
-        } else {
-            Toggle::Block
-        }
+/// The toggle state of the `ToggleBlock` target of `exe` (the exe alone,
+/// or its QUIC), with the daemon's exact match.
+pub fn exe_toggle(rules: &Rules, exe: &str, quic: bool) -> Toggle {
+    let m = target_match(exe, quic);
+    let same = |r: &&sockowl_proto::local::Rule| {
+        r.action == Action::Deny
+            && r.m.net == m.net
+            && r.m.proto == m.proto
+            && r.m.ports == m.ports
+            && r.m.dir == m.dir
+    };
+    let rules = rules
+        .rules
+        .iter()
+        .filter(same)
+        .filter_map(|r| Some((r.m.exe.as_ref()?, ())));
+    match exact(rules, exe) {
+        Found::Absent => Toggle::Block,
+        Found::Exact(()) => Toggle::Unblock,
+        Found::Unknown => Toggle::Unknown,
     }
 }
+
+/// Why a button with an unknown state sends nothing.
+const UNKNOWN: &str = "a rule names a path that shows like this exe (characters shown as ?): \
+the window cannot tell which one sockowld would change, so nothing is sent";
 
 /// The match of a `ToggleBlock` target, as `Match::from(BlockTarget)` of
 /// the terminal UI: the exe alone, or its outbound UDP 443.
@@ -57,19 +113,6 @@ fn target_match(exe: &str, quic: bool) -> Match {
         exe: Some(exe.into()),
         dir: quic.then_some(Dir::Out),
     }
-}
-
-/// Whether a deny rule with exactly this match exists. The exe is
-/// compared by its `shown()` form: the flows carry that form.
-fn find_block(rules: &Rules, m: &Match) -> bool {
-    rules.rules.iter().any(|r| {
-        r.action == Action::Deny
-            && r.m.net == m.net
-            && r.m.proto == m.proto
-            && r.m.ports == m.ports
-            && r.m.dir == m.dir
-            && r.m.exe.as_ref().map(RawStr::shown) == m.exe.as_ref().map(RawStr::shown)
-    })
 }
 
 /// `Rules::denies_exe` of the terminal UI: a deny rule names the exe and
@@ -88,7 +131,8 @@ fn denies_exe(rules: &Rules, exe: &str) -> bool {
 /// The bandwidth limit of an exe: MB/s up and down.
 pub type Limit = (Option<f64>, Option<f64>);
 
-/// `Rules::limit_of` of the terminal UI, exe by its `shown()` form.
+/// `Rules::limit_of` of the terminal UI, exe by its `shown()` form: what
+/// the Limit cell shows.
 pub fn limit_of(rules: &Rules, exe: &str) -> Option<Limit> {
     rules
         .limits
@@ -128,11 +172,30 @@ pub fn limit_step(limit: Option<Limit>) -> Option<f64> {
     limit.and_then(|(up, down)| if up == down { down } else { Some(f64::NAN) })
 }
 
+/// The limit `Rules::set_limit` changes for a `SetLimit` of `exe`, with
+/// the daemon's exact match (see [`Found`]).
+pub fn limit_found(rules: &Rules, exe: &str) -> Found<Limit> {
+    exact(
+        rules.limits.iter().map(|l| (&l.exe, (l.up_mb, l.down_mb))),
+        exe,
+    )
+}
+
+/// The next step from a limit the daemon would change; None: unknown.
+fn next_of(found: Found<Limit>) -> Option<Option<f64>> {
+    match found {
+        Found::Absent => Some(next_limit(None)),
+        Found::Exact(l) => Some(next_limit(limit_step(Some(l)))),
+        Found::Unknown => None,
+    }
+}
+
 /// The text of the limit button: fixed, never daemon text.
-pub fn limit_button(limit: Option<Limit>) -> String {
-    match next_limit(limit_step(limit)) {
-        Some(n) => format!("Limit to {n} MB/s"),
-        None => "Limit off".into(),
+pub fn limit_button(found: Found<Limit>) -> String {
+    match next_of(found) {
+        Some(Some(n)) => format!("Limit to {n} MB/s"),
+        Some(None) => "Limit off".into(),
+        None => "Limit: unknown".into(),
     }
 }
 
@@ -161,7 +224,10 @@ pub struct ProcRow {
     pub denied: bool,
     pub block: Toggle,
     pub quic: Toggle,
+    /// The limit whose exe shows as this exe: the Limit cell.
     pub limit: Option<Limit>,
+    /// The limit a `SetLimit` would change; the limit button steps it.
+    pub limit_set: Found<Limit>,
 }
 
 impl Keyed for ProcRow {
@@ -233,24 +299,27 @@ impl ProcRow {
             return lines.join("\n");
         }
         let exe = d(&self.exe);
-        let verb = |t: Toggle| {
-            if t == Toggle::Unblock {
-                "Unblock"
-            } else {
-                "Block"
+        let act = |t: Toggle, what: &str, target: String| match t {
+            Toggle::Unknown => {
+                format!("{what}: unknown, {UNKNOWN}; the Rules tab removes a rule")
             }
+            Toggle::Unblock => format!("Unblock {what} acts on: {target}"),
+            _ => format!("Block {what} acts on: {target}"),
         };
-        lines.push(format!("{} program acts on: {exe}", verb(self.block)));
-        lines.push(format!(
-            "{} QUIC acts on: outbound udp port 443 of {exe}",
-            verb(self.quic)
+        lines.push(act(self.block, "program", exe.clone()));
+        lines.push(act(
+            self.quic,
+            "QUIC",
+            format!("outbound udp port 443 of {exe}"),
         ));
         let now = self.limit.map_or("none".into(), limit_label);
-        let next = match next_limit(limit_step(self.limit)) {
-            Some(n) => format!("↓{n} ↑{n} MB/s"),
-            None => "none".into(),
-        };
-        lines.push(format!("limit now {now}; the limit button sets {next}"));
+        lines.push(match next_of(self.limit_set) {
+            Some(Some(n)) => format!("limit now {now}; the limit button sets ↓{n} ↑{n} MB/s"),
+            Some(None) => format!("limit now {now}; the limit button sets none"),
+            None => format!(
+                "limit now {now}; limit button: unknown, {UNKNOWN}; change it in rules.toml"
+            ),
+        });
         lines.join("\n")
     }
 }
@@ -284,6 +353,7 @@ pub fn proc_rows(s: &Snapshot, o: &Options) -> Vec<ProcRow> {
                 block: Toggle::None,
                 quic: Toggle::None,
                 limit: None,
+                limit_set: Found::Absent,
             });
         r.conns += 1;
         r.tx_rate += f.tx_rate;
@@ -303,9 +373,10 @@ pub fn proc_rows(s: &Snapshot, o: &Options) -> Vec<ProcRow> {
             let rules = &s.rules;
             r.denied = denies_exe(rules, &r.exe);
             if !r.exe.is_empty() {
-                r.block = Toggle::of(find_block(rules, &target_match(&r.exe, false)));
-                r.quic = Toggle::of(find_block(rules, &target_match(&r.exe, true)));
+                r.block = exe_toggle(rules, &r.exe, false);
+                r.quic = exe_toggle(rules, &r.exe, true);
                 r.limit = limit_of(rules, &r.exe);
+                r.limit_set = limit_found(rules, &r.exe);
             }
             r
         })
@@ -331,8 +402,11 @@ pub fn toggle(r: &ProcRow, rules: &Rules, quic: bool) -> Result<Request, String>
         return Err("exe unknown for this process: block its remote address instead".into());
     }
     let shown = if quic { r.quic } else { r.block };
-    if Toggle::of(find_block(rules, &target_match(&r.exe, quic))) != shown {
+    if exe_toggle(rules, &r.exe, quic) != shown {
         return Err("the block state changed since the window showed it: nothing sent".into());
+    }
+    if shown == Toggle::Unknown {
+        return Err(UNKNOWN.into());
     }
     let exe: RawStr = r.exe.as_str().into();
     Ok(Request::ToggleBlock(if quic {
@@ -349,10 +423,12 @@ pub fn set_limit(r: &ProcRow, rules: &Rules) -> Result<Request, String> {
     if r.exe.is_empty() {
         return Err("exe unknown for this process: no limit possible".into());
     }
-    if limit_of(rules, &r.exe) != r.limit {
+    if limit_found(rules, &r.exe) != r.limit_set {
         return Err("the limit changed since the window showed it: nothing sent".into());
     }
-    let next = next_limit(limit_step(r.limit));
+    let Some(next) = next_of(r.limit_set) else {
+        return Err(UNKNOWN.into());
+    };
     Ok(Request::SetLimit {
         exe: r.exe.as_str().into(),
         up_mb: next,

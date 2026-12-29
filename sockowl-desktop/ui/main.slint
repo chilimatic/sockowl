@@ -333,8 +333,11 @@ export component MainWindow inherits Window {
     // The selected process in full (`display()` form) and what each
     // button acts on.
     in property <string> proc-detail;
-    // The exe is known: the buttons have a target.
-    in property <bool> proc-can-act;
+    // Each button has a target whose state the window knows: the exe is
+    // known, and no rule names a path that only shows like it.
+    in property <bool> proc-can-block;
+    in property <bool> proc-can-quic;
+    in property <bool> proc-can-limit;
     // Fixed texts, never daemon text.
     in property <string> proc-block-text: "Block program";
     in property <string> proc-quic-text: "Block QUIC";
@@ -1032,7 +1035,7 @@ export component MainWindow inherits Window {
                             // Pointer clicks only; no key sends a request.
                             PointerButton {
                                 text: root.proc-block-text;
-                                enabled: root.proc-selected >= 0 && root.proc-can-act && root.connected;
+                                enabled: root.proc-selected >= 0 && root.proc-can-block && root.connected;
                                 clicked => {
                                     root.proc-block();
                                 }
@@ -1040,7 +1043,7 @@ export component MainWindow inherits Window {
 
                             PointerButton {
                                 text: root.proc-quic-text;
-                                enabled: root.proc-selected >= 0 && root.proc-can-act && root.connected;
+                                enabled: root.proc-selected >= 0 && root.proc-can-quic && root.connected;
                                 clicked => {
                                     root.proc-quic();
                                 }
@@ -1048,7 +1051,7 @@ export component MainWindow inherits Window {
 
                             PointerButton {
                                 text: root.proc-limit-text;
-                                enabled: root.proc-selected >= 0 && root.proc-can-act && root.connected;
+                                enabled: root.proc-selected >= 0 && root.proc-can-limit && root.connected;
                                 clicked => {
                                     root.proc-limit();
                                 }

@@ -674,3 +674,65 @@ fn limit_steps_match_the_desktop() {
         assert_eq!(a, b, "{now:?}");
     }
 }
+
+/// The desktop's Block/Unblock and limit state of a process
+/// (`sockowl_client::procs`) agrees with what this daemon's
+/// `Rules::find_block` and `Rules::set_limit` do for the request the
+/// desktop sends: the `shown()` exe, which `ProcMap::raw_exe` turns back
+/// into a running process's path only when that path shows as `?`.
+#[cfg(test)]
+#[test]
+fn exe_state_matches_the_daemon() {
+    use crate::rules::{BlockTarget, Rules};
+    use sockowl_client::procs::{self, Found, Toggle};
+    let paths = ["/usr/bin/curl", "/usr/bin/cu\u{200b}rl", "/usr/bin/cu?rl", "/usr/bin/cu\u{202e}rl"];
+    // Every set of up to two paths with rules and limits.
+    let mut sets: Vec<Vec<&str>> = vec![vec![]];
+    for (i, a) in paths.iter().enumerate() {
+        sets.push(vec![a]);
+        for b in &paths[i + 1..] {
+            sets.push(vec![a, b]);
+        }
+    }
+    let target = |exe: &str, quic: bool| if quic { BlockTarget::Quic(exe.into()) } else { BlockTarget::Exe(exe.into()) };
+    let mut claims = 0;
+    for set in &sets {
+        for limit in [1.0, 20.0] {
+            let mut rules = Rules::default();
+            for p in set {
+                rules.block(target(p, false)).unwrap();
+                rules.block(target(p, true)).unwrap();
+                rules.set_limit(p, Some(limit), Some(limit), "").unwrap();
+            }
+            let wire = sockowl_proto::local::Rules::from(&rules);
+            for running in paths {
+                // The flow carries the shown form; the daemon maps it back
+                // to the running path when they differ.
+                let shown = crate::text::sanitize(running);
+                let daemon_exe = running;
+                for quic in [false, true] {
+                    let found = rules.find_block(&target(daemon_exe, quic)).is_some();
+                    match procs::exe_toggle(&wire, &shown, quic) {
+                        Toggle::Unblock => assert!(found, "{set:?} {running:?} {quic}"),
+                        Toggle::Block => assert!(!found, "{set:?} {running:?} {quic}"),
+                        _ => continue,
+                    }
+                    claims += 1;
+                }
+                let next = match procs::limit_found(&wire, &shown) {
+                    Found::Absent => procs::next_limit(None),
+                    Found::Exact(l) => procs::next_limit(procs::limit_step(Some(l))),
+                    Found::Unknown => continue,
+                };
+                let mut after = rules.clone();
+                let msg = after.set_limit(daemon_exe, next, next, "");
+                assert!(msg.is_ok(), "{set:?} {running:?}: {msg:?}");
+                let l = after.limit_of(daemon_exe).filter(|l| l.exe == daemon_exe);
+                assert_eq!(l.map(|l| (l.up_mb, l.down_mb)), next.map(|n| (Some(n), Some(n))), "{set:?} {running:?}");
+                assert!(after.limits.len() <= rules.limits.len() + 1);
+                claims += 1;
+            }
+        }
+    }
+    assert!(claims > 50, "{claims}");
+}
