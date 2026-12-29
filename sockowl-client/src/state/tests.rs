@@ -501,6 +501,52 @@ fn message_rules() {
     assert_eq!(s.notes.items.back().unwrap().text(), "ALERT: a");
 }
 
+/// Packets of an old capture never show under a new one: a snapshot
+/// with another capture id empties the packet ring; the same id keeps it.
+#[test]
+fn a_new_capture_drops_the_old_packets() {
+    use sockowl_proto::local::{Bytes, CaptureInfo, Target};
+    let with = |id: Option<u64>| {
+        let mut s = empty();
+        s.capture = id.map(|id| CaptureInfo {
+            id,
+            target: Target::Interface {
+                index: 2,
+                name: "eth0".into(),
+            },
+            running: true,
+            dropped: 0,
+        });
+        Box::new(s)
+    };
+    let packets = |n: usize| {
+        ToClient::Packets(
+            (0..n)
+                .map(|i| RawPacket {
+                    time: std::time::UNIX_EPOCH,
+                    ifindex: 2,
+                    egress: true,
+                    orig_len: i as u32,
+                    data: Bytes(vec![0; 14]),
+                })
+                .collect(),
+        )
+    };
+    let mut s = State::default();
+    s.connected(1000, Vec::new(), with(None));
+    s.apply(ToClient::Snapshot(with(Some(1))));
+    s.apply(packets(3));
+    s.apply(ToClient::Snapshot(with(Some(1))));
+    assert_eq!(s.packets.items.len(), 3, "the same capture keeps them");
+    s.apply(ToClient::Snapshot(with(Some(2))));
+    assert!(s.packets.items.is_empty(), "a new capture drops them");
+    s.apply(packets(2));
+    // The numbers never repeat: the new packets are not the old rows.
+    assert_eq!(s.packets.numbered().next().map(|(n, _)| n), Some(3));
+    s.apply(ToClient::Snapshot(with(None)));
+    assert!(s.packets.items.is_empty());
+}
+
 #[test]
 fn lists_over_max_list_are_cut_and_counted() {
     let mut big = empty();

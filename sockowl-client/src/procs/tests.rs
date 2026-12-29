@@ -9,7 +9,7 @@ use sockowl_proto::local::{
     ProcDetails,
 };
 
-fn flow(port: u16, pid: u32, rate: f64, comm: &str, exe: &str, ifindex: u32) -> Flow {
+pub(crate) fn flow(port: u16, pid: u32, rate: f64, comm: &str, exe: &str, ifindex: u32) -> Flow {
     let mut key = FlowKey {
         local_addr: [0; 16],
         remote_addr: [0; 16],
@@ -58,7 +58,7 @@ fn flow(port: u16, pid: u32, rate: f64, comm: &str, exe: &str, ifindex: u32) -> 
     }
 }
 
-fn snap(flows: Vec<Flow>) -> Snapshot {
+pub(crate) fn snap(flows: Vec<Flow>) -> Snapshot {
     let mut s = snapshot(Vec::new(), Vec::new());
     s.collector.flows = flows;
     s.names = Names(BTreeMap::from([

@@ -11,6 +11,8 @@ description = "Client logic of sockowl shared by the terminal UI and the desktop
 [dependencies]
 # Punycode form of non-ASCII hostnames.
 idna = "1.1.0"
+# O_NOFOLLOW for the .pcap file (`packet::create_pcap`).
+libc = "0.2.192"
 # Without features: only the shared constants and structs, no aya.
 sockowl-common = { path = "../sockowl-common" }
 sockowl-proto = { path = "../sockowl-proto" }

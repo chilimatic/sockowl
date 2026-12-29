@@ -646,4 +646,4 @@ impl<R: Keyed + PartialEq> Table<R> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

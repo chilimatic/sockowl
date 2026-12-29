@@ -225,6 +225,14 @@ impl State {
     }
 
     fn set_snapshot(&mut self, mut s: Box<Snapshot>) {
+        // A new capture: the packets before belong to the old one.
+        // sockowld empties its packet queue when a capture starts and
+        // sends this snapshot before any packet of the new capture
+        // (`start_capture` in `sockowl/src/monitor/capturing.rs`).
+        let id = |s: &Snapshot| s.capture.as_ref().map(|c| c.id);
+        if self.snapshot.as_deref().map(id) != Some(id(&s)) {
+            self.packets.clear();
+        }
         self.cut_rows = cut_snapshot(&mut s);
         self.snapshot = Some(s);
         self.snapshots += 1;

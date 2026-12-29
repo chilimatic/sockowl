@@ -1702,3 +1702,60 @@ fn host_state_matches_the_daemon() {
     }
     assert!(claims > 50, "{claims}");
 }
+
+/// The desktop's "Capture packets" buttons (`sockowl_client::capture`):
+/// every target the window sends is captured by this daemon as the
+/// window says, and a process whose pid now has flows of another program
+/// sends nothing, because the daemon would capture those too.
+#[test]
+fn capture_target_matches_the_daemon() {
+    use sockowl_client::{capture, conns, procs};
+    let (mut m, t0) = monitor();
+    m.probe.flows = (50001..=50004).map(|p| (key(p), tx(10))).collect();
+    m.tick_at(secs(t0, 1));
+    let own = |m: &mut Monitor<Fake>, port, pid, comm: &str| {
+        m.collector.flows.get_mut(&key(port)).unwrap().owner = Some(Owner::new(pid, comm));
+    };
+    own(&mut m, 50001, 4242, "curl");
+    own(&mut m, 50002, 4242, "curl");
+    own(&mut m, 50003, 7, "firefox");
+    let wire = sockowl_proto::local::current::Snapshot::from(&m.snapshot());
+    let o = conns::Options { show_virtual: true, ..conns::Options::default() };
+    let keys = |ks: Vec<&sockowl_proto::local::FlowKey>| -> HashSet<_> {
+        ks.into_iter().map(|k| crate::proto::from_flow_key(k.clone())).collect()
+    };
+    let mut started = 0;
+    for r in procs::proc_rows(&wire, &o) {
+        match capture::process_target(&r, &wire) {
+            Ok(req) => {
+                let Ok(pid) = r.pid.parse::<u32>() else { panic!("{r:?}") };
+                assert_eq!(m.request(Request::from(req)), "");
+                let want = keys(capture::flows_of(&wire, pid));
+                assert_eq!(want, m.process_flows(pid));
+                assert_eq!(m.probe.mode, Mode::Flows(want), "{r:?}");
+                started += 1;
+            }
+            Err(e) => assert_eq!(r.pid, "-", "{e}"),
+        }
+    }
+    for r in procs::iface_rows(&wire, &o) {
+        let req = capture::iface_target(&r, &wire).unwrap();
+        assert_eq!(m.request(Request::from(req)), "");
+        assert_eq!(m.probe.mode, Mode::Iface(r.index));
+        started += 1;
+    }
+    for r in conns::rows(&wire, &o) {
+        let req = capture::conn_target(&r, &wire).unwrap();
+        assert_eq!(m.request(Request::from(req)), "");
+        assert_eq!(m.probe.mode, Mode::Flows(keys(vec![&r.key])));
+        started += 1;
+    }
+    assert_eq!(started, 2 + 1 + 4, "two processes, one interface, four flows");
+    // pid 4242 is reused by another program for one flow: the daemon
+    // would capture it with curl's, so the window sends nothing.
+    let curl = procs::proc_rows(&wire, &o).into_iter().find(|r| r.pid == "4242").unwrap();
+    own(&mut m, 50002, 4242, "evil");
+    let newest = sockowl_proto::local::current::Snapshot::from(&m.snapshot());
+    assert!(m.process_flows(4242).contains(&key(50002)));
+    assert!(capture::process_target(&curl, &newest).is_err());
+}

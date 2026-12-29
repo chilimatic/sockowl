@@ -2,7 +2,7 @@
 // text, no links. Every daemon string arrives already through
 // `RawStr::display()`.
 
-import { AboutSlint, Button, CheckBox, LineEdit, ListView, Palette, TabWidget, VerticalBox, HorizontalBox } from "std-widgets.slint";
+import { AboutSlint, Button, CheckBox, LineEdit, ListView, Palette, ScrollView, TabWidget, VerticalBox, HorizontalBox } from "std-widgets.slint";
 
 // One row of the Connections table; every text through `display()`.
 export struct ConnRow {
@@ -130,6 +130,27 @@ export struct DeviceLine {
     name: string,
     // Not seen for 15 min: gray.
     offline: bool,
+}
+
+// One captured packet; every text through `display()`.
+export struct PacketLine {
+    no: string,
+    time: string,
+    dir: string,
+    iface: string,
+    src: string,
+    dst: string,
+    proto: string,
+    len: string,
+    info: string,
+    egress: bool,
+}
+
+// One line of a followed TCP stream, through `display()`. `side`: 0 the
+// client, 1 the server, 2 a note of the window.
+export struct StreamLine {
+    text: string,
+    side: int,
 }
 
 // One open question; every text through `display()`.
@@ -414,6 +435,44 @@ export component MainWindow inherits Window {
     callback device-scan();
     callback device-wake();
     callback device-ports();
+
+    // The Capture tab, newest packet first. Built only while the tab is
+    // open; the pointer over the list or a selected packet holds it, as
+    // the Log tab.
+    in property <[PacketLine]> packet-lines;
+    in property <int> packet-selected: -1;
+    in-out property <string> capture-filter;
+    // Why the typed display filter does not parse; empty when it does.
+    in property <string> capture-filter-error;
+    // What is captured, whether it runs, the counts.
+    in property <string> capture-header;
+    // "N new packets, click to show" while the list is held.
+    in property <string> capture-pending;
+    // The selected packet: decoded headers, and its bytes as a hex dump.
+    in property <string> packet-detail;
+    in property <string> packet-bytes;
+    // The selected packet is TCP: its stream can be followed.
+    in property <bool> packet-tcp;
+    // The capture the window shows runs: Stop works.
+    in property <bool> capture-running;
+    // The followed TCP stream, in place of the packet detail.
+    in property <bool> stream-open;
+    in property <string> stream-title;
+    in property <[StreamLine]> stream-lines;
+    callback select-packet(int);
+    callback capture-hover(bool);
+    callback capture-filter-changed();
+    callback show-new-packets();
+    callback capture-stop();
+    callback capture-clear();
+    callback capture-save();
+    callback follow-stream();
+    callback close-stream();
+    // "Capture packets" of the selected row in Connections, Processes and
+    // Interfaces.
+    callback capture-conn();
+    callback capture-proc();
+    callback capture-iface();
 
     // The throughput chart above the tabs: bars as SVG path commands in
     // the view box 120 x 200, download above the middle, upload below.
@@ -906,6 +965,14 @@ export component MainWindow inherits Window {
                                 }
                             }
                         }
+
+                        PointerButton {
+                            text: "Capture packets";
+                            enabled: root.selected >= 0 && root.connected;
+                            clicked => {
+                                root.capture-conn();
+                            }
+                        }
                     }
 
                     // What the cells elide, in full.
@@ -1115,6 +1182,14 @@ export component MainWindow inherits Window {
                                     root.proc-limit();
                                 }
                             }
+
+                            PointerButton {
+                                text: "Capture packets";
+                                enabled: root.proc-selected >= 0 && root.connected;
+                                clicked => {
+                                    root.capture-proc();
+                                }
+                            }
                         }
 
                         // What the cells elide, in full, and what each
@@ -1265,6 +1340,272 @@ export component MainWindow inherits Window {
                             fit: fill;
                             commands: root.iface-history;
                             fill: #30a030;
+                        }
+
+                        HorizontalBox {
+                            padding: 0;
+                            // Pointer clicks only; no key sends a request.
+                            PointerButton {
+                                text: "Capture packets";
+                                enabled: root.iface-selected >= 0 && root.connected;
+                                clicked => {
+                                    root.capture-iface();
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Tab {
+                    title: "Capture";
+                    VerticalBox {
+                        HorizontalBox {
+                            padding: 0;
+                            LineEdit {
+                                placeholder-text: "Display filter: tcp, udp, dns, tls, port 443, host 1.1.1.1, net 10.0.0.0/8, not, or";
+                                text: root.capture-filter;
+                                horizontal-stretch: 1;
+                                edited(t) => {
+                                    root.capture-filter = t;
+                                    root.capture-filter-changed();
+                                }
+                            }
+
+                            // Pointer clicks only; no key sends a request.
+                            PointerButton {
+                                text: "Stop capture";
+                                enabled: root.capture-running && root.connected;
+                                clicked => {
+                                    root.capture-stop();
+                                }
+                            }
+
+                            PointerButton {
+                                text: "Save .pcap";
+                                enabled: root.packet-lines.length > 0 || root.capture-pending != "";
+                                clicked => {
+                                    root.capture-save();
+                                }
+                            }
+
+                            PointerButton {
+                                text: "Clear";
+                                enabled: root.packet-lines.length > 0 || root.capture-pending != "";
+                                clicked => {
+                                    root.capture-clear();
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: root.capture-header;
+                            wrap: word-wrap;
+                        }
+
+                        if root.capture-filter-error != "": Text {
+                            text: root.capture-filter-error;
+                            color: #d03030;
+                            wrap: word-wrap;
+                        }
+                        VerticalLayout {
+                            vertical-stretch: 1;
+                            opacity: root.connected ? 1.0 : 0.5;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                padding-left: 4px;
+                                padding-right: 16px;
+                                height: 24px;
+                                Head {
+                                    text: "No.";
+                                    width: 56px;
+                                    horizontal-alignment: right;
+                                }
+                                Head {
+                                    text: "Time (UTC)";
+                                    width: 90px;
+                                }
+                                Head {
+                                    text: "";
+                                    width: 14px;
+                                }
+                                Head {
+                                    text: "Iface";
+                                    width: 70px;
+                                }
+                                Head {
+                                    text: "Source";
+                                    width: 170px;
+                                }
+                                Head {
+                                    text: "Destination";
+                                    width: 170px;
+                                }
+                                Head {
+                                    text: "Proto";
+                                    width: 50px;
+                                }
+                                Head {
+                                    text: "Len";
+                                    width: 44px;
+                                    horizontal-alignment: right;
+                                }
+                                Head {
+                                    text: "Info";
+                                    horizontal-stretch: 1;
+                                    min-width: 100px;
+                                }
+                            }
+
+                            TouchArea {
+                                vertical-stretch: 1;
+                                // The pointer over the list holds it.
+                                changed has-hover => {
+                                    root.capture-hover(self.has-hover);
+                                }
+                                ListView {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    for p[i] in root.packet-lines: Rectangle {
+                                        height: 22px;
+                                        background: i == root.packet-selected ? Palette.selection-background : transparent;
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            padding-left: 4px;
+                                            Cell {
+                                                text: p.no;
+                                                width: 56px;
+                                                horizontal-alignment: right;
+                                            }
+                                            Cell {
+                                                text: p.time;
+                                                width: 90px;
+                                            }
+                                            // Out magenta, in green, as the
+                                            // terminal UI.
+                                            Cell {
+                                                text: p.dir;
+                                                width: 14px;
+                                                color: p.egress ? #b040b0 : #30a030;
+                                            }
+                                            Cell {
+                                                text: p.iface;
+                                                width: 70px;
+                                            }
+                                            Cell {
+                                                text: p.src;
+                                                width: 170px;
+                                            }
+                                            Cell {
+                                                text: p.dst;
+                                                width: 170px;
+                                            }
+                                            Cell {
+                                                text: p.proto;
+                                                width: 50px;
+                                            }
+                                            Cell {
+                                                text: p.len;
+                                                width: 44px;
+                                                horizontal-alignment: right;
+                                            }
+                                            Cell {
+                                                text: p.info;
+                                                horizontal-stretch: 1;
+                                                min-width: 100px;
+                                            }
+                                        }
+
+                                        TouchArea {
+                                            clicked => {
+                                                root.select-packet(i);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        // A fixed height: the row never moves the
+                        // buttons below.
+                        HorizontalLayout {
+                            height: 28px;
+                            spacing: 12px;
+                            if root.capture-pending != "": PointerButton {
+                                text: root.capture-pending;
+                                clicked => {
+                                    root.show-new-packets();
+                                }
+                            }
+                            Rectangle {
+                                horizontal-stretch: 1;
+                            }
+                        }
+
+                        if !root.stream-open: HorizontalBox {
+                            padding: 0;
+                            PointerButton {
+                                text: "Follow TCP stream";
+                                enabled: root.packet-selected >= 0 && root.packet-tcp;
+                                clicked => {
+                                    root.follow-stream();
+                                }
+                            }
+                        }
+                        if !root.stream-open: HorizontalLayout {
+                            height: 220px;
+                            spacing: 6px;
+                            ScrollView {
+                                horizontal-stretch: 1;
+                                viewport-width: self.visible-width;
+                                viewport-height: decoded.preferred-height;
+                                decoded := Text {
+                                    width: parent.width;
+                                    text: root.packet-detail;
+                                    wrap: word-wrap;
+                                }
+                            }
+
+                            ScrollView {
+                                width: 560px;
+                                viewport-width: max(self.visible-width, bytes.preferred-width);
+                                viewport-height: bytes.preferred-height;
+                                bytes := Text {
+                                    text: root.packet-bytes;
+                                    font-family: "monospace";
+                                }
+                            }
+                        }
+                        if root.stream-open: VerticalLayout {
+                            height: 260px;
+                            spacing: 4px;
+                            HorizontalLayout {
+                                spacing: 12px;
+                                Text {
+                                    text: root.stream-title;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                    horizontal-stretch: 1;
+                                }
+
+                                PointerButton {
+                                    text: "Close stream";
+                                    clicked => {
+                                        root.close-stream();
+                                    }
+                                }
+                            }
+
+                            ListView {
+                                vertical-stretch: 1;
+                                for l in root.stream-lines: Text {
+                                    height: 18px;
+                                    text: l.text;
+                                    overflow: elide;
+                                    font-family: "monospace";
+                                    // Client red, server blue, as the
+                                    // terminal UI.
+                                    color: l.side == 0 ? #d03030 : l.side == 1 ? #3060d0 : Palette.foreground;
+                                }
+                            }
                         }
                     }
                 }
