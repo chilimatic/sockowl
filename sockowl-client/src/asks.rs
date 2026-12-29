@@ -203,9 +203,18 @@ fn next_scope(s: &Scope) -> Scope {
 
 /// The text from the daemon's reply to a request. An `Answer` that lost
 /// the race gets [`ALREADY_ANSWERED`]; the rest is the reply as sent
-/// (`display()` form).
+/// (`display()` form). sockowld answers a capture that started or
+/// stopped with an empty text; the window says what happened, as the
+/// terminal UI does.
 pub fn reply_text(r: &Reply) -> String {
     let msg = r.msg.shown();
+    match r.req {
+        Request::StartCapture(_) if msg.is_empty() => {
+            return "capture started: see the Capture tab".into();
+        }
+        Request::StopCapture if msg.is_empty() => return "capture stopped".into(),
+        _ => {}
+    }
     if matches!(r.req, Request::Answer { .. })
         && (msg.starts_with("question already answered or timed out")
             || msg.starts_with("destination already answered"))

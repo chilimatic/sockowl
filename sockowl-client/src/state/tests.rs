@@ -501,6 +501,79 @@ fn message_rules() {
     assert_eq!(s.notes.items.back().unwrap().text(), "ALERT: a");
 }
 
+/// Packets of an old capture never show under a new one: a snapshot
+/// with another capture id empties the packet ring; the same id keeps it.
+#[test]
+fn a_new_capture_drops_the_old_packets() {
+    use sockowl_proto::local::{Bytes, CaptureInfo, Target};
+    let with = |id: Option<u64>| {
+        let mut s = empty();
+        s.capture = id.map(|id| CaptureInfo {
+            id,
+            target: Target::Interface {
+                index: 2,
+                name: "eth0".into(),
+            },
+            running: true,
+            dropped: 0,
+        });
+        Box::new(s)
+    };
+    let packets = |n: usize| {
+        ToClient::Packets(
+            (0..n)
+                .map(|i| RawPacket {
+                    time: std::time::UNIX_EPOCH,
+                    ifindex: 2,
+                    egress: true,
+                    orig_len: i as u32,
+                    data: Bytes(vec![0; 14]),
+                })
+                .collect(),
+        )
+    };
+    let mut s = State::default();
+    s.connected(1000, Vec::new(), with(None));
+    s.apply(ToClient::Snapshot(with(Some(1))));
+    s.apply(packets(3));
+    s.apply(ToClient::Snapshot(with(Some(1))));
+    assert_eq!(s.packets.items.len(), 3, "the same capture keeps them");
+    s.apply(ToClient::Snapshot(with(Some(2))));
+    assert!(s.packets.items.is_empty(), "a new capture drops them");
+    s.apply(packets(2));
+    // The numbers never repeat: the new packets are not the old rows.
+    assert_eq!(s.packets.numbered().next().map(|(n, _)| n), Some(3));
+    s.apply(ToClient::Snapshot(with(None)));
+    assert!(s.packets.items.is_empty());
+}
+
+/// The ring keeps at most `MAX_FRAME` bytes per packet: a larger frame
+/// (from a broken or forged daemon) is cut before it is stored.
+#[test]
+fn the_ring_stores_frames_cut_to_max_frame() {
+    use crate::packet::MAX_FRAME;
+    use sockowl_proto::local::Bytes;
+    let packet = |len: usize| RawPacket {
+        time: std::time::UNIX_EPOCH,
+        ifindex: 2,
+        egress: true,
+        orig_len: len as u32,
+        data: Bytes(vec![7; len]),
+    };
+    let mut s = State::default();
+    s.connected(1000, Vec::new(), Box::new(empty()));
+    s.apply(ToClient::Packets(vec![
+        packet(70_000),
+        packet(60),
+        packet(MAX_FRAME),
+    ]));
+    let lens: Vec<usize> = s.packets.items.iter().map(|p| p.data.0.len()).collect();
+    assert_eq!(lens, [MAX_FRAME, 60, MAX_FRAME]);
+    assert!(s.packets.items[0].data.0.capacity() <= MAX_FRAME);
+    // orig_len stays: the .pcap file says how long the frame was.
+    assert_eq!(s.packets.items[0].orig_len, 70_000);
+}
+
 #[test]
 fn lists_over_max_list_are_cut_and_counted() {
     let mut big = empty();

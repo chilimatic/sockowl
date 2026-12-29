@@ -1696,6 +1696,212 @@ against `sockowl-demo --ask`.
     a pointer click on a selected row; say if a second step is wanted.
   - Keyboard selection of rows.
 
+### U11 – Capture (L)
+
+- Content: the Capture tab on `sockowl-client`; `StartCapture`,
+  `StopCapture`, the display filter, the TCP stream, the `.pcap` save
+  (the row in "U9-U12 – The rest"). One pull request.
+- Tests: the packet ring is bounded; decoded text is sanitized.
+- Out of scope: capture on other hosts.
+- As built:
+  - A Capture tab after Interfaces, in the terminal UI's order:
+    Connections, Processes, Interfaces, Capture, Rules, Graph, Hosts, Log,
+    Usage, Devices, Questions. It goes through `changed current-index`
+    like every tab. The tab indexes after it moved by one.
+  - Moved from `sockowl/src/capture.rs` to `sockowl-client/src/packet.rs`
+    (no behaviour change in the terminal UI): `write_pcap`, and the file
+    rule of `save` as `create_pcap` (a new file `sockowl-<unix
+    time>.pcap`, `create_new`, `O_NOFOLLOW`, mode 0600, `-1` to `-99`
+    when the name is taken). `capture::save` of the terminal UI uses
+    both and still hands the file to the sudo user. New:
+    `Captured::from_wire`, the conversion of a wire `RawPacket` that U7
+    deferred; it cuts the data to `MAX_FRAME` (`CAPTURE_LEN` + 14 bytes).
+    The reader cuts each packet to `MAX_FRAME` before it goes into the
+    ring (`State::apply`, review fix), so a broken or forged daemon
+    cannot make the window keep more per packet; `orig_len` stays.
+    `sockowl-client` now depends on `libc` (for `O_NOFOLLOW`;
+    already in the lock file).
+  - `sockowl-client/src/capture.rs` (no Slint): `PacketRow` is a
+    `logs::Line` over the reader's packet ring (`State::packets`, at
+    most `state::PACKETS` = 20 000, as `capture::MAX_PACKETS`). So the
+    table is the Log tab's `logs::Table`: newest first, a row is built
+    (decoded) once per packet, the identity is the packet's number in
+    the ring, and the selection never moves to another packet. While the
+    pointer is over the list or a packet is selected, no row moves; new
+    packets wait, and "N new packets, click to show" puts them on top. A
+    selected packet that leaves the ring leaves no selection. `Line` has
+    a new associated type `Filter` (the logs keep their lower-case text;
+    the capture has a compiled `pfilter::Filter`).
+  - A new capture: `State` empties the packet ring when a snapshot
+    carries another capture id. sockowld empties its own queue when a
+    capture starts and sends that snapshot before any packet of the new
+    capture, so packets of the old capture never show under the new one.
+    `monitor::tests::a_started_capture_sends_no_old_packets` pins the
+    daemon's part (the reply to a start carries no packet, the old queue
+    and kernel ring are gone, the next step sends only new packets). That
+    `serve` sends the snapshot after each batch of requests, before the
+    next step, is not tested: if that order changes, the first packets
+    of a capture are dropped (lost, never mixed).
+    The terminal UI pushes such packets into the old capture, which it
+    then drops; the result is the same.
+  - Cells: No. (counted from the capture's first packet), Time (UTC,
+    milliseconds), direction (↑ magenta, ↓ green), Iface, Source,
+    Destination, Proto, Len, Info. The detail: the decoded headers as the
+    terminal UI's pane, and the hex dump in a monospace font, both
+    scrollable. Every text from a packet goes through `display()`, line
+    by line; the hex dump shows printable ASCII only.
+  - The header above the list: the target, capturing or stopped, kept,
+    received, the kernel's ring drops, and the packets the window
+    dropped. Without a capture it says how to start one.
+  - Display filter: the terminal UI's syntax (`pfilter`). It applies on
+    each edit when it parses; a text that does not parse leaves the last
+    filter in use and the line under the field says why.
+  - Follow TCP stream: a button for a selected TCP packet. The stream is
+    built from every packet in the ring (also the hidden ones), as the
+    terminal UI's `S`, and shows in place of the detail: client lines
+    red, server lines blue, notes for missing bytes and TLS. At most
+    `STREAM_CHARS` (64 Ki) characters and `STREAM_LINES` (2 000) lines;
+    a note says when it was cut. Tabs become spaces. A line longer than
+    `MAX_DISPLAY_CHARS` (1 024) goes on in more rows (review fix), so
+    `display()` never cuts out the middle of a line. A new capture
+    closes the stream.
+  - Save .pcap: the packets of the ring that the filter shows (also the
+    ones that wait), as the terminal UI's `s`. The file rule: a new file
+    in the home directory (`$HOME`, must be an absolute directory), by
+    `create_pcap`: it never overwrites a file and never follows a
+    symlink in its place, mode 0600. The reply names the full path. No
+    file dialog: Slint has none, and a portal dialog would need a new
+    dependency. The window writes as its own user, so no `fchown`. Known
+    limit: another user who can write to `$HOME` can take the 100 names
+    of the current second, and Save fails with "no free file name"; the
+    content and other files stay safe. `$HOME` is normally private.
+  - Clear: empties the window's packets (the terminal UI's `c`); the
+    daemon keeps capturing.
+  - Requests, each a `PointerButton`; no key and no accessibility action
+    sends one:
+    - "Capture packets" in Connections, Processes and Interfaces:
+      `StartCapture` of the selected row (the terminal UI's Enter). At
+      the click, against the newest snapshot (`capture::conn_target`,
+      `process_target`, `iface_target`):
+      - connection: the flow key must still be there. The label names
+        the address, never the hostname (DNS or SNI chooses that);
+      - process: sockowld captures every flow whose owner has the pid,
+        and new ones as they come (`process_flows`). A pid can be reused,
+        so the newest snapshot must have flows of the pid, and each one
+        whose details are known must have the row's exe (`shown()` form,
+        from `/proc/<pid>/exe`); else nothing is sent. Review fix: the
+        first version compared the process label, but the kernel records
+        the name of the thread that opened a socket, so one program has
+        flows with many labels ("firefox", "DNS Resolver #3") and every
+        normal multi-threaded program was refused. Flows without details
+        yet are skipped; a row without an exe is sent only while no flow
+        of the pid has one. A row without an owner says "owner unknown",
+        as the terminal UI;
+      - interface: the index must still be there with the same name.
+    - "Stop capture": `StopCapture` (the terminal UI's `x`), only while
+      the newest snapshot's capture is the one the tab showed (same id)
+      and still runs. A capture that another client started since is not
+      stopped by this click.
+    The window does not switch to the Capture tab after a start (a
+    switch would put other buttons under the pointer); the reply says
+    "capture started: see the Capture tab" (sockowld answers a start
+    and a stop with an empty text; `asks::reply_text`).
+  - Cost: rows are built only while the tab is open and the window
+    shown; the tab catches up when it opens. A new filter decodes the
+    ring again (at most 20 000 packets). Save and Follow copy the ring
+    under the lock (at most 20 000 x `MAX_FRAME` bytes), then decode it
+    and write the file on the UI thread without the lock (review fix),
+    so the reader goes on and sockowld does not drop the window as too
+    slow.
+  - Screenshots: `screenshots.sh` walks 11 tabs (`01-connections.png` to
+    `11-questions.png`, `04-capture.png`). `sockowl-demo` has a capture
+    of firefox with packets. `keyboard_walk_of_the_screenshot_script`
+    walks 10 steps.
+  - Tests: `sockowl-client` `capture::tests` (10): rows, cells and the
+    display filter against the terminal UI's; `decoded_text_is_sanitized`
+    (a DNS name with an escape sequence, U+202E and U+200B in cells,
+    detail and hex dump, and an interface name with U+202E);
+    `packet_ring_and_frames_are_bounded` (the ring keeps 20 000 and
+    counts the rest, a 70 000-byte wire frame is cut to `MAX_FRAME`, the
+    No. column after drops); the selection stays on its packet, waits,
+    and goes with it; Stop only for the shown capture; the start targets
+    against a newer snapshot (pid reused by another exe, another exe
+    with the same label, pid gone, no owner, interface renamed or gone,
+    connection closed); `a_process_with_thread_labels_can_be_captured`
+    (one program with three thread labels and a flow without details:
+    every row starts; a row without an exe; a reused pid); the stream:
+    sides, escapes and tabs, a non-TCP packet, the cut by lines and
+    characters, one long line in two rows with nothing hidden; Save writes only what the filter shows to a new 0600 file,
+    never twice to one name, and never follows a planted symlink. In
+    `state::tests` `a_new_capture_drops_the_old_packets` and
+    `the_ring_stores_frames_cut_to_max_frame` (what the ring stores, not
+    only the decoded copy). In `sockowl`
+    `monitor::tests::capture_target_matches_the_daemon` cross-checks
+    against a real `Monitor`: for every process, interface and
+    connection row of the wire snapshot (a program with two thread
+    labels gives two rows), the request the window sends makes the
+    daemon capture exactly the flows the window names (`flows_of` equals
+    `process_flows`), the interface, or the one flow; and a pid that now
+    owns a flow of another exe sends nothing, while the daemon's
+    `process_flows` would include that flow. With the exe check taken
+    out of `process_target` the test fails; with the old label check it
+    fails too (the thread row is refused).
+    `monitor::tests::a_started_capture_sends_no_old_packets`: see "A new
+    capture" above. In
+    `main.rs` `capture_tab`: no rows while the tab is closed, newest
+    first, a row click sends nothing, the detail and hex dump, the held
+    list and "1 new packets, click to show", the selection stays on its
+    packet, the stream opens and closes, the filter and a bad filter,
+    keys and accessibility actions send nothing, Stop sends
+    `StopCapture` and nothing for another client's capture, Clear, each
+    "Capture packets" sends its target, also with a flow of a thread
+    with another name, and nothing for a pid with another exe, the reply
+    after a start.
+  - Counts (`cargo test --locked`): `sockowl-client` 140 (128 before);
+    `sockowl` lib 275 (273), with `--features fleet,demo` 284 (282);
+    `sockowl-desktop` 24 (10 lib, 14 `main.rs`; 23 before).
+- Not verified:
+  - How the tab looks on a real screen, the scroll views of the detail
+    and the stream, and the screenshot walk over 11 tabs (no Xvfb on
+    this machine; the CI job runs it).
+  - The requests against a real `sockowld` and a real capture: the tests
+    hand each request to a client without a daemon; the daemon side is
+    the `Monitor` test with the fake kernel.
+  - The Save button in the window (the test would write into the real
+    home directory); `capture::save` is tested on a temp directory.
+  - The time Save, Follow and a new filter take with 20 000 packets.
+- Known gaps (security review, need a local protocol change, so not in
+  this step):
+  - `StopCapture` carries no capture id, and sockowld stops whatever
+    runs. The window's check (same id, still running) uses its newest
+    snapshot: a capture that another client started within about one
+    snapshot interval before the click is stopped. The other way round,
+    "Capture packets" ends a running capture of another client without
+    a warning (`start_capture` ends the old one first; the terminal UI
+    does the same). Fix: `StopCapture { id }`, and sockowld refuses an
+    id that does not run; optionally `StartCapture` refuses while
+    another client's capture runs.
+  - A process capture names only the pid, and sockowld follows the pid
+    for the whole capture. A pid that is reused after the click (also
+    after the check) is captured with its new program. The window
+    compares the `shown()` form of the exe, so two exe paths that show
+    the same pass. Fix: `Target::Process` carries an exe id (or the raw
+    exe bytes, or the start time), and sockowld drops flows whose owner
+    no longer matches. This is the open owner question of U2 and U8
+    (match the exe by raw bytes or an exe id).
+  Both are one local-protocol step (a new `VERSION`, touches
+  `sockowl-desktop` and the terminal UI): proposed together with the
+  exe-id change of that owner question, after U12 and before the phase 2
+  desktop plan. Not scheduled; the owner decides.
+- Deferred:
+  - Owner question: the save directory. `$HOME` now; the XDG download
+    directory (`xdg-user-dir DOWNLOAD`) or a file dialog through the
+    desktop portal are options.
+  - Keyboard selection of packets and the terminal UI's Home/End/follow
+    keys; the list here is newest first and holds while a packet is
+    selected.
+  - Capture from the Graph tab (the terminal UI has none either).
+
 ### U9-U12 – The rest
 
 | Step | Content | Size | Tests | Out of scope |

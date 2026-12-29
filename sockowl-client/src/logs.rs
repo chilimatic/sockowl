@@ -28,13 +28,16 @@ use crate::{
 /// A line of a log table, built from one ring entry.
 pub trait Line: PartialEq {
     type Entry;
+    /// The filter of the table: the lower-case text of the filter field
+    /// for the logs, a compiled display filter for the capture.
+    type Filter: Default + PartialEq + std::fmt::Debug;
     /// `n` is the entry's number in the ring ([`Ring::numbered`]).
     fn new(n: u64, e: &Self::Entry) -> Self;
     /// The identity of the line: its number in the ring.
     fn n(&self) -> u64;
-    /// Any column contains `needle` (lower case), as the terminal UI's
-    /// filter.
-    fn matches(&self, needle: &str) -> bool;
+    /// The line passes the filter. For the logs: any column contains the
+    /// text, as the terminal UI's filter.
+    fn matches(&self, filter: &Self::Filter) -> bool;
 }
 
 /// The date and time of Unix seconds in UTC, "2026-12-27 10:00:00", as
@@ -126,6 +129,7 @@ pub struct LogCells {
 
 impl Line for LogRow {
     type Entry = LogEvent;
+    type Filter = String;
 
     fn new(n: u64, e: &LogEvent) -> Self {
         LogRow {
@@ -159,7 +163,7 @@ impl Line for LogRow {
         self.n
     }
 
-    fn matches(&self, needle: &str) -> bool {
+    fn matches(&self, needle: &String) -> bool {
         let (remote, port, pid) = (
             self.remote.to_string(),
             self.port.to_string(),
@@ -368,6 +372,7 @@ pub struct DnsCells {
 
 impl Line for DnsRow {
     type Entry = DnsEntry;
+    type Filter = String;
 
     fn new(n: u64, e: &DnsEntry) -> Self {
         DnsRow {
@@ -388,7 +393,7 @@ impl Line for DnsRow {
         self.n
     }
 
-    fn matches(&self, needle: &str) -> bool {
+    fn matches(&self, needle: &String) -> bool {
         let (server, pid) = (
             self.server.to_string(),
             self.pid.map(|p| p.to_string()).unwrap_or_default(),
@@ -510,15 +515,14 @@ pub enum LogOp<'a, R> {
 /// moves to another index; the new entries wait and are counted
 /// ([`Table::pending`]). Removal from the end moves no row either.
 #[derive(Debug)]
-pub struct Table<R> {
+pub struct Table<R: Line> {
     rows: VecDeque<R>,
     selected: Option<u64>,
     /// Ring entries below this number have been looked at.
     next: u64,
     /// `pushed` and length of the ring at the newest update.
     applied: Option<(u64, usize)>,
-    /// Lower case.
-    filter: String,
+    filter: R::Filter,
     dirty: bool,
     hover: bool,
     /// Apply the waiting entries at the next update, frozen or not.
@@ -527,14 +531,14 @@ pub struct Table<R> {
     built: u64,
 }
 
-impl<R> Default for Table<R> {
+impl<R: Line> Default for Table<R> {
     fn default() -> Self {
         Table {
             rows: VecDeque::new(),
             selected: None,
             next: 0,
             applied: None,
-            filter: String::new(),
+            filter: R::Filter::default(),
             dirty: false,
             hover: false,
             show: false,
@@ -544,14 +548,20 @@ impl<R> Default for Table<R> {
     }
 }
 
+impl<R: Line<Filter = String>> Table<R> {
+    /// A new filter text takes effect at the next update.
+    pub fn set_filter(&mut self, f: &str) {
+        self.set_filter_to(f.to_lowercase());
+    }
+}
+
 impl<R: Line> Table<R> {
     pub fn rows(&self) -> &VecDeque<R> {
         &self.rows
     }
 
     /// A new filter takes effect at the next update.
-    pub fn set_filter(&mut self, f: &str) {
-        let f = f.to_lowercase();
+    pub fn set_filter_to(&mut self, f: R::Filter) {
         if f != self.filter {
             self.filter = f;
             self.dirty = true;

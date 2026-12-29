@@ -1702,3 +1702,96 @@ fn host_state_matches_the_daemon() {
     }
     assert!(claims > 50, "{claims}");
 }
+
+/// The desktop's "Capture packets" buttons (`sockowl_client::capture`):
+/// every target the window sends is captured by this daemon as the
+/// window says (also for a row of a thread with another name), and a
+/// process whose pid now has flows of another exe sends nothing, because
+/// the daemon would capture those too.
+#[test]
+fn capture_target_matches_the_daemon() {
+    use sockowl_client::{capture, conns, procs};
+    let (mut m, t0) = monitor();
+    m.probe.flows = (50001..=50004).map(|p| (key(p), tx(10))).collect();
+    m.tick_at(secs(t0, 1));
+    let own = |m: &mut Monitor<Fake>, port, pid, comm: &str, exe: &str| {
+        let details = crate::procmap::ProcDetails { exe: exe.into(), ..Default::default() };
+        let owner = Owner { details: Some(details), ..Owner::new(pid, comm) };
+        m.collector.flows.get_mut(&key(port)).unwrap().owner = Some(owner);
+    };
+    // Two flows of curl, one opened by a thread with another name.
+    own(&mut m, 50001, 4242, "curl", "/usr/bin/curl");
+    own(&mut m, 50002, 4242, "curl worker", "/usr/bin/curl");
+    own(&mut m, 50003, 7, "firefox", "/usr/lib/firefox/firefox");
+    let wire = sockowl_proto::local::current::Snapshot::from(&m.snapshot());
+    let o = conns::Options { show_virtual: true, ..conns::Options::default() };
+    let keys = |ks: Vec<&sockowl_proto::local::FlowKey>| -> HashSet<_> {
+        ks.into_iter().map(|k| crate::proto::from_flow_key(k.clone())).collect()
+    };
+    let mut started = 0;
+    for r in procs::proc_rows(&wire, &o) {
+        match capture::process_target(&r, &wire) {
+            Ok(req) => {
+                let Ok(pid) = r.pid.parse::<u32>() else { panic!("{r:?}") };
+                assert_eq!(m.request(Request::from(req)), "");
+                let want = keys(capture::flows_of(&wire, pid));
+                assert_eq!(want, m.process_flows(pid));
+                assert_eq!(m.probe.mode, Mode::Flows(want), "{r:?}");
+                started += 1;
+            }
+            Err(e) => assert_eq!(r.pid, "-", "{e}"),
+        }
+    }
+    for r in procs::iface_rows(&wire, &o) {
+        let req = capture::iface_target(&r, &wire).unwrap();
+        assert_eq!(m.request(Request::from(req)), "");
+        assert_eq!(m.probe.mode, Mode::Iface(r.index));
+        started += 1;
+    }
+    for r in conns::rows(&wire, &o) {
+        let req = capture::conn_target(&r, &wire).unwrap();
+        assert_eq!(m.request(Request::from(req)), "");
+        assert_eq!(m.probe.mode, Mode::Flows(keys(vec![&r.key])));
+        started += 1;
+    }
+    assert_eq!(started, 3 + 1 + 4, "three process rows (two of curl), one interface, four flows");
+    // pid 4242 is reused by another program for one flow: the daemon
+    // would capture it with curl's, so the window sends nothing.
+    let curl = procs::proc_rows(&wire, &o).into_iter().find(|r| r.pid == "4242").unwrap();
+    own(&mut m, 50002, 4242, "curl", "/usr/bin/evil");
+    let newest = sockowl_proto::local::current::Snapshot::from(&m.snapshot());
+    assert!(m.process_flows(4242).contains(&key(50002)));
+    assert!(capture::process_target(&curl, &newest).is_err());
+}
+
+/// The order the desktop relies on (`State::set_snapshot` in
+/// `sockowl-client`): packets of an old capture never follow the start of
+/// a new one. The reply to StartCapture carries no packet, the queued and
+/// the kernel's old packets are gone, and the next step sends only new
+/// ones. `serve` in `daemon.rs` sends the snapshot with the new capture id
+/// after the batch of requests, before the next step.
+#[test]
+fn a_started_capture_sends_no_old_packets() {
+    use crate::{engine::Engine, proto::ToClient};
+    let (mut m, t0) = monitor();
+    m.probe.flows = vec![(key(50001), tx(10))];
+    m.tick_at(secs(t0, 1));
+    let eth = || Target::Interface { index: 2, name: "eth0".into() };
+    m.start_capture(eth()).unwrap();
+    m.probe.ring.extend([packet(), packet()]);
+    m.drain_capture(usize::MAX);
+    m.probe.ring.push_back(packet());
+    let mut e = Engine::new(m, Duration::from_secs(60));
+    let out = e.request_quiet(Request::StartCapture(eth()), "root");
+    assert!(matches!(out.as_slice(), [ToClient::Reply { msg, .. }] if msg.is_empty()), "{} messages", out.len());
+    e.mon.probe.ring.push_back(packet());
+    let packets: Vec<usize> = e
+        .step(Instant::now())
+        .iter()
+        .filter_map(|m| match m {
+            ToClient::Packets(p) => Some(p.len()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(packets, [1], "only the packet of the new capture");
+}

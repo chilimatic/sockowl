@@ -13,6 +13,7 @@ use std::{
 use slint::{Model, VecModel};
 use sockowl_client::{
     asks,
+    capture::{self, PacketRow},
     conn::{self, Failure},
     conns::{self, Op, Options, Sort, Table},
     devices, diff, graph, hosts,
@@ -174,6 +175,7 @@ fn window(args: Args, instance: Option<instance::Instance>) -> Result<(), String
     connect_procs(&ui, &shared, &view, &client);
     connect_hosts(&ui, &shared, &view, &client);
     connect_devices(&ui, &shared, &view, &client);
+    connect_capture(&ui, &shared, &view, &client);
     // A second start, a tray click: the window comes to the front. Both
     // run on other threads and reach the window only through this.
     // True: the event loop took it.
@@ -297,6 +299,14 @@ struct View {
     host_model: Rc<VecModel<HostLine>>,
     devices: RefCell<procs::Table<devices::Row>>,
     device_model: Rc<VecModel<DeviceLine>>,
+    packets: RefCell<logs::Table<PacketRow>>,
+    packet_model: Rc<VecModel<PacketLine>>,
+    /// The display filter in use (the last one that parsed); Save uses it.
+    capture_filter: RefCell<Option<sockowl_client::pfilter::Filter>>,
+    /// The id of the capture the Capture tab showed at its last refresh;
+    /// Stop acts only on it.
+    capture_shown: Cell<Option<u64>>,
+    stream_model: Rc<VecModel<StreamLine>>,
     /// The snapshot count the chart shows; None: draw it at the next
     /// refresh.
     chart_applied: Cell<Option<u64>>,
@@ -346,6 +356,10 @@ impl View {
         ui.set_host_lines(host_model.clone().into());
         let device_model = Rc::new(VecModel::default());
         ui.set_device_lines(device_model.clone().into());
+        let packet_model = Rc::new(VecModel::default());
+        ui.set_packet_lines(packet_model.clone().into());
+        let stream_model = Rc::new(VecModel::default());
+        ui.set_stream_lines(stream_model.clone().into());
         View {
             table: RefCell::new(Table::default()),
             model,
@@ -374,6 +388,11 @@ impl View {
             host_model,
             devices: RefCell::new(procs::Table::default()),
             device_model,
+            packets: RefCell::new(logs::Table::default()),
+            packet_model,
+            capture_filter: RefCell::new(None),
+            capture_shown: Cell::new(None),
+            stream_model,
             chart_applied: Cell::new(None),
             arm_timer: slint::Timer::default(),
             hidden: Cell::new(true),
@@ -603,6 +622,34 @@ impl View {
         ui.set_device_wake_text(r.map_or("Wake".into(), |r| r.wake_button()).into());
         ui.set_device_can_wake(r.is_some_and(|r| r.wake_state().is_ok()));
         ui.set_device_can_ports(r.is_some_and(|r| r.ports_state().is_ok()));
+    }
+
+    /// Shows the selected packet: its decoded headers, its bytes, and
+    /// whether its TCP stream can be followed. `names`: the interfaces of
+    /// the newest snapshot.
+    fn show_packet_selection(
+        &self,
+        ui: &MainWindow,
+        ring: &state::Ring<sockowl_proto::local::RawPacket>,
+        names: Option<&sockowl_proto::local::Names>,
+    ) {
+        let t = self.packets.borrow();
+        ui.set_packet_selected(t.selected().map_or(-1, |i| i as i32));
+        let empty = sockowl_proto::local::Names(Default::default());
+        let d = t
+            .selected_row()
+            .and_then(|r| capture::detail(ring, r.n, names.unwrap_or(&empty)))
+            .unwrap_or_default();
+        ui.set_packet_detail(d.decoded.into());
+        ui.set_packet_bytes(d.bytes.into());
+        ui.set_packet_tcp(d.tcp);
+    }
+
+    /// Closes the followed TCP stream.
+    fn close_stream(&self, ui: &MainWindow) {
+        ui.set_stream_open(false);
+        ui.set_stream_title(Default::default());
+        self.stream_model.set_vec(Vec::new());
     }
 
     /// Shows the selected rule and its detail.
@@ -903,16 +950,18 @@ fn slint_log(r: &LogRow) -> LogLine {
 const PROCS_TAB: i32 = 1;
 /// The index of the Interfaces tab in the window's tab bar.
 const IFACES_TAB: i32 = 2;
+/// The index of the Capture tab in the window's tab bar.
+const CAPTURE_TAB: i32 = 3;
 /// The index of the Graph tab in the window's tab bar.
-const GRAPH_TAB: i32 = 4;
+const GRAPH_TAB: i32 = 5;
 /// The index of the Hosts tab in the window's tab bar.
-const HOSTS_TAB: i32 = 5;
+const HOSTS_TAB: i32 = 6;
 /// The index of the Log tab in the window's tab bar.
-const LOG_TAB: i32 = 6;
+const LOG_TAB: i32 = 7;
 /// The index of the Devices tab in the window's tab bar.
-const DEVICES_TAB: i32 = 8;
+const DEVICES_TAB: i32 = 9;
 /// The index of the Questions tab in the window's tab bar.
-const QUESTIONS_TAB: i32 = 9;
+const QUESTIONS_TAB: i32 = 10;
 
 /// Shows the window, out of the tray or minimized, and in front where the
 /// desktop lets it. A window that was hidden or minimized shows something
@@ -977,7 +1026,11 @@ fn on_tray(ui: &MainWindow, shared: &Arc<Shared>, view: &View, a: tray::Action) 
 /// row by row, and lines that left the ring go from the end, so the rows
 /// in between keep their data; a large batch replaces the rows at once
 /// (the list is not frozen then, see `logs::Table`).
-fn apply_log_op<R, L: Clone + 'static>(m: &VecModel<L>, op: logs::LogOp<R>, line: fn(&R) -> L) {
+fn apply_log_op<R, L: Clone + 'static>(
+    m: &VecModel<L>,
+    op: logs::LogOp<R>,
+    line: impl Fn(&R) -> L,
+) {
     match op {
         logs::LogOp::Truncate(n) => {
             for i in (n..m.row_count()).rev() {
@@ -985,7 +1038,7 @@ fn apply_log_op<R, L: Clone + 'static>(m: &VecModel<L>, op: logs::LogOp<R>, line
             }
         }
         logs::LogOp::Prepend(rows) if rows.len() > diff::MAX_REMOVALS => {
-            let mut v: Vec<L> = rows.iter().map(line).collect();
+            let mut v: Vec<L> = rows.iter().map(&line).collect();
             v.extend(m.iter());
             m.set_vec(v);
         }
@@ -994,7 +1047,7 @@ fn apply_log_op<R, L: Clone + 'static>(m: &VecModel<L>, op: logs::LogOp<R>, line
                 m.insert(0, line(r));
             }
         }
-        logs::LogOp::Reset(rows) => m.set_vec(rows.iter().map(line).collect::<Vec<_>>()),
+        logs::LogOp::Reset(rows) => m.set_vec(rows.iter().map(&line).collect::<Vec<_>>()),
     }
 }
 
@@ -1423,6 +1476,180 @@ fn connect_devices(ui: &MainWindow, shared: &Arc<Shared>, view: &Rc<View>, clien
     });
 }
 
+fn slint_packet(r: &PacketRow, base: u64, names: &sockowl_proto::local::Names) -> PacketLine {
+    let c = r.cells(base, names);
+    PacketLine {
+        no: c.no.into(),
+        time: c.time.into(),
+        dir: c.dir.into(),
+        iface: c.iface.into(),
+        src: c.src.into(),
+        dst: c.dst.into(),
+        proto: c.proto.into(),
+        len: c.len.into(),
+        info: c.info.into(),
+        egress: c.egress,
+    }
+}
+
+/// The Capture tab and the "Capture packets" buttons of Connections,
+/// Processes and Interfaces. Only a pointer click on a button sends a
+/// request (`StartCapture`, `StopCapture`), each checked against the
+/// newest snapshot. Filter, Clear, Save and the stream stay in the window.
+fn connect_capture(ui: &MainWindow, shared: &Arc<Shared>, view: &Rc<View>, client: &Rc<Client>) {
+    let (weak, v, s) = (ui.as_weak(), view.clone(), shared.clone());
+    ui.on_select_packet(move |i| {
+        if let Some(ui) = weak.upgrade() {
+            v.packets.borrow_mut().select(i.max(0) as usize);
+            let st = s.take();
+            v.show_packet_selection(&ui, &st.packets, st.snapshot.as_ref().map(|x| &x.names));
+        }
+    });
+    let (weak, v, s) = (ui.as_weak(), view.clone(), shared.clone());
+    ui.on_capture_hover(move |hover| {
+        if let Some(ui) = weak.upgrade() {
+            v.packets.borrow_mut().set_hover(hover);
+            refresh(&ui, &s, &v);
+        }
+    });
+    let (weak, v, s) = (ui.as_weak(), view.clone(), shared.clone());
+    ui.on_show_new_packets(move || {
+        if let Some(ui) = weak.upgrade() {
+            v.packets.borrow_mut().show_pending();
+            refresh(&ui, &s, &v);
+        }
+    });
+    // A filter that does not parse leaves the last one in use, and says
+    // so.
+    let (weak, v, s) = (ui.as_weak(), view.clone(), shared.clone());
+    ui.on_capture_filter_changed(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        match capture::parse_filter(&ui.get_capture_filter()) {
+            Ok(f) => {
+                *v.capture_filter.borrow_mut() = f.clone();
+                v.packets.borrow_mut().set_filter_to(f);
+                ui.set_capture_filter_error(Default::default());
+                refresh(&ui, &s, &v);
+            }
+            Err(e) => {
+                let now = match v.capture_filter.borrow().as_ref() {
+                    Some(f) => format!("the list keeps the filter [{}]", f.text()),
+                    None => "the list shows every packet".into(),
+                };
+                ui.set_capture_filter_error(rawstr::display(&format!("filter: {e}; {now}")).into());
+            }
+        }
+    });
+    let (weak, v, c, s) = (ui.as_weak(), view.clone(), client.clone(), shared.clone());
+    ui.on_capture_stop(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let newest = s.take().snapshot.as_ref().and_then(|x| x.capture.clone());
+        send(
+            &ui,
+            &c,
+            capture::stop(v.capture_shown.get(), newest.as_ref()),
+        );
+    });
+    // The packets go from the window only; the daemon keeps capturing.
+    let (weak, v, s) = (ui.as_weak(), view.clone(), shared.clone());
+    ui.on_capture_clear(move || {
+        if let Some(ui) = weak.upgrade() {
+            s.take().packets.clear();
+            v.close_stream(&ui);
+            refresh(&ui, &s, &v);
+        }
+    });
+    let (weak, v, s) = (ui.as_weak(), view.clone(), shared.clone());
+    ui.on_capture_save(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        // A copy, taken under the lock: the reader goes on while the file
+        // is written.
+        let ring = s.take().packets.clone();
+        let saved = capture::save_dir()
+            .and_then(|dir| capture::save(&ring, v.capture_filter.borrow().as_ref(), &dir));
+        let text = match saved {
+            Ok((path, n)) => format!("saved {n} packets to {}", path.display()),
+            Err(e) => e,
+        };
+        ui.set_reply(rawstr::display(&text).into());
+    });
+    let (weak, v, s) = (ui.as_weak(), view.clone(), shared.clone());
+    ui.on_follow_stream(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let Some(n) = v.packets.borrow().selected_row().map(|r| r.n) else {
+            ui.set_reply("no packet selected".into());
+            return;
+        };
+        // A copy, taken under the lock: the reader goes on while every
+        // packet is decoded.
+        let ring = s.take().packets.clone();
+        match capture::follow(&ring, n) {
+            Ok(view) => {
+                v.stream_model.set_vec(
+                    view.lines
+                        .into_iter()
+                        .map(|(side, text)| StreamLine {
+                            text: text.into(),
+                            side: match side {
+                                capture::Side::Client => 0,
+                                capture::Side::Server => 1,
+                                capture::Side::Note => 2,
+                            },
+                        })
+                        .collect::<Vec<_>>(),
+                );
+                ui.set_stream_title(view.title.into());
+                ui.set_stream_open(true);
+            }
+            Err(e) => ui.set_reply(rawstr::display(&e).into()),
+        }
+    });
+    let (weak, v) = (ui.as_weak(), view.clone());
+    ui.on_close_stream(move || {
+        if let Some(ui) = weak.upgrade() {
+            v.close_stream(&ui);
+        }
+    });
+    for tab in [0, PROCS_TAB, IFACES_TAB] {
+        let (weak, v, c, s) = (ui.as_weak(), view.clone(), client.clone(), shared.clone());
+        let f = move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let st = s.take();
+            let Some(snap) = st.snapshot.as_ref() else {
+                ui.set_reply("no snapshot".into());
+                return;
+            };
+            let req = match tab {
+                PROCS_TAB => v
+                    .procs
+                    .borrow()
+                    .selected_row()
+                    .ok_or_else(|| "no process selected".to_string())
+                    .and_then(|r| capture::process_target(r, snap)),
+                IFACES_TAB => v
+                    .ifaces
+                    .borrow()
+                    .selected_row()
+                    .ok_or_else(|| "no interface selected".to_string())
+                    .and_then(|r| capture::iface_target(r, snap)),
+                _ => v
+                    .table
+                    .borrow()
+                    .selected_row()
+                    .ok_or_else(|| "no connection selected".to_string())
+                    .and_then(|r| capture::conn_target(r, snap)),
+            };
+            drop(st);
+            send(&ui, &c, req);
+        };
+        match tab {
+            PROCS_TAB => ui.on_capture_proc(f),
+            IFACES_TAB => ui.on_capture_iface(f),
+            _ => ui.on_capture_conn(f),
+        }
+    }
+}
+
 fn options(ui: &MainWindow) -> Options {
     Options {
         filter: ui.get_filter().to_string(),
@@ -1518,6 +1745,34 @@ fn refresh(ui: &MainWindow, shared: &Arc<Shared>, view: &View) {
             Default::default()
         });
         view.show_log_selection(ui);
+    }
+    // The Capture tab costs only while open; it catches up when it opens.
+    // Rows are built once per packet; a held list takes no new rows.
+    if ui.get_current_tab() == CAPTURE_TAB {
+        let info = s.snapshot.as_ref().and_then(|x| x.capture.as_ref());
+        let id = info.map(|c| c.id);
+        // Another capture: the stream of the old one closes.
+        if view.capture_shown.replace(id) != id {
+            view.close_stream(ui);
+        }
+        ui.set_capture_running(info.is_some_and(|c| c.running));
+        ui.set_capture_header(capture::header(info, &s.packets).into());
+        let names = s.snapshot.as_ref().map(|x| &x.names);
+        let mut t = view.packets.borrow_mut();
+        if t.stale(&s.packets) {
+            let base = capture::base(&s.packets);
+            let empty = sockowl_proto::local::Names(Default::default());
+            let n = names.unwrap_or(&empty);
+            t.update(&s.packets, |op| {
+                apply_log_op(&view.packet_model, op, |r| slint_packet(r, base, n))
+            });
+        }
+        ui.set_capture_pending(match t.pending() {
+            0 => Default::default(),
+            n => format!("{n} new packets, click to show").into(),
+        });
+        drop(t);
+        view.show_packet_selection(ui, &s.packets, names);
     }
     let mut u = view.usage.borrow_mut();
     if u.stale(s.usage_updates) {
@@ -2240,7 +2495,8 @@ mod tests {
         // the elements.
         assert!(ui.get_show_hosts());
         for (tab, buttons) in [
-            ("Connections", 4),
+            ("Connections", 5),
+            ("Capture", 4),
             ("Rules", 3),
             ("Graph", 1),
             ("Log", 4),
@@ -3247,7 +3503,7 @@ mod tests {
         key(Key::Tab.into());
         key(Key::Tab.into());
         assert_eq!(ui.get_current_tab(), 0);
-        for want in 1..10 {
+        for want in 1..11 {
             key(Key::RightArrow.into());
             key(Key::Return.into());
             assert_eq!(ui.get_current_tab(), want);
@@ -3553,6 +3809,273 @@ mod tests {
         assert!(!ui.get_device_can_wake() && !ui.get_device_can_ports());
         click("Wake: unknown");
         none_sent("two rows with one MAC");
+        ui.hide().unwrap();
+    }
+
+    /// The Capture tab: rows only while open, newest first, the held list
+    /// and a selection that stays on its packet, the display filter, the
+    /// stream, Clear; Stop only for the shown capture; the "Capture
+    /// packets" buttons checked against the newest snapshot. No key and no
+    /// accessibility action sends a request. Save is tested in
+    /// `sockowl-client` (it writes into the home directory).
+    #[test]
+    fn capture_tab() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::platform::PointerEventButton;
+        use sockowl_proto::local::{Bytes, CaptureInfo, IfaceStats, Kind, RawPacket, Target};
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = MainWindow::new().unwrap();
+        let view = Rc::new(View::new(&ui));
+        let shared = Shared::new();
+        let client_shared = Shared::new();
+        let client = Rc::new(Client::start(
+            Config::new("/nonexistent/sockowl.sock".into()),
+            client_shared.clone(),
+            || {},
+        ));
+        connect_table(&ui, &shared, &view, &client);
+        connect_procs(&ui, &shared, &view, &client);
+        connect_capture(&ui, &shared, &view, &client);
+        let none_sent = |why: &str| {
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(client_shared.take().replies.is_empty(), "{why}");
+        };
+        // Ethernet + IPv4 + TCP SYN 10.0.0.2:40000 -> 1.1.1.1:443.
+        let syn = || {
+            let mut b = vec![0u8; 54];
+            b[0..6].copy_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]);
+            b[6..12].copy_from_slice(&[0x02, 0, 0, 0, 0, 1]);
+            b[12..14].copy_from_slice(&[0x08, 0x00]);
+            b[14] = 0x45;
+            b[16..18].copy_from_slice(&40u16.to_be_bytes());
+            b[23] = 6;
+            b[26..30].copy_from_slice(&[10, 0, 0, 2]);
+            b[30..34].copy_from_slice(&[1, 1, 1, 1]);
+            b[34..36].copy_from_slice(&40000u16.to_be_bytes());
+            b[36..38].copy_from_slice(&443u16.to_be_bytes());
+            b[46] = 0x50;
+            b[47] = 0x02;
+            RawPacket {
+                time: std::time::UNIX_EPOCH,
+                ifindex: 2,
+                egress: true,
+                orig_len: 54,
+                data: Bytes(b),
+            }
+        };
+        let info = |id: u64| CaptureInfo {
+            id,
+            target: Target::Interface {
+                index: 2,
+                name: "eth0".into(),
+            },
+            running: true,
+            dropped: 0,
+        };
+        // A flow of pid 40001 whose details name this exe.
+        let curl = |comm: &str, exe: &str| {
+            let mut f = flow(40001, 1.0, comm);
+            f.owner.as_mut().unwrap().details = Some(sockowl_proto::local::ProcDetails {
+                name: "curl".into(),
+                exe: exe.into(),
+                user: "j".into(),
+                unit: "".into(),
+                cgroup: "".into(),
+            });
+            f
+        };
+        let set = |flows: Vec<Flow>, capture: Option<CaptureInfo>, n: u64| {
+            let mut s = shared.take();
+            s.phase = Phase::Connected;
+            let mut snap = snapshot(flows);
+            snap.names = Names(BTreeMap::from([(2, ("eth0".into(), Kind::Physical))]));
+            snap.collector.ifaces = BTreeMap::from([(
+                2,
+                IfaceStats {
+                    tx_rate: 0.0,
+                    rx_rate: 0.0,
+                    tx_total: 0,
+                    rx_total: 0,
+                    history: Vec::new(),
+                },
+            )]);
+            snap.capture = capture;
+            s.snapshot = Some(snap);
+            s.snapshots = n;
+        };
+        set(vec![curl("curl", "/usr/bin/curl")], Some(info(1)), 1);
+        shared.take().packets.extend((0..3).map(|_| syn()));
+        ui.show().unwrap();
+        refresh(&ui, &shared, &view);
+        assert_eq!(ui.get_packet_lines().row_count(), 0, "not the current tab");
+        ui.set_current_tab(CAPTURE_TAB);
+        refresh(&ui, &shared, &view);
+        let lines = ui.get_packet_lines();
+        assert_eq!(lines.row_count(), 3);
+        let top = lines.row_data(0).unwrap();
+        assert_eq!(
+            (
+                top.no.as_str(),
+                top.proto.as_str(),
+                top.src.as_str(),
+                top.iface.as_str()
+            ),
+            ("3", "TCP", "10.0.0.2:40000", "eth0")
+        );
+        assert!(
+            ui.get_capture_header()
+                .starts_with("capturing interface eth0")
+        );
+        assert!(ui.get_capture_running());
+        let click = |label: &str| {
+            ElementHandle::find_by_accessible_label(&ui, label)
+                .next()
+                .unwrap()
+                .mock_single_click(PointerEventButton::Left);
+        };
+        // A row click selects and sends nothing; the detail shows the
+        // packet.
+        click("Follow TCP stream");
+        assert!(!ui.get_stream_open(), "off without a selection");
+        ui.invoke_select_packet(1);
+        none_sent("a click on a row");
+        assert_eq!(ui.get_packet_selected(), 1);
+        assert!(
+            ui.get_packet_detail().contains("TCP     40000 → 443"),
+            "{}",
+            ui.get_packet_detail()
+        );
+        assert!(ui.get_packet_bytes().starts_with("0000  aa bb cc dd ee ff"));
+        assert!(ui.get_packet_tcp());
+        // A selected packet holds the list: new packets wait.
+        shared.take().packets.extend([syn()]);
+        refresh(&ui, &shared, &view);
+        assert_eq!(ui.get_packet_lines().row_count(), 3);
+        assert_eq!(ui.get_capture_pending(), "1 new packets, click to show");
+        ui.invoke_show_new_packets();
+        assert_eq!(ui.get_packet_lines().row_count(), 4);
+        assert_eq!(ui.get_packet_selected(), 2, "the same packet");
+        assert_eq!(ui.get_capture_pending(), "");
+        // The stream of the selected packet, and Close.
+        click("Follow TCP stream");
+        assert!(ui.get_stream_open());
+        assert!(
+            ui.get_stream_title()
+                .starts_with("TCP stream 10.0.0.2:40000 (client")
+        );
+        click("Close stream");
+        assert!(!ui.get_stream_open());
+        // The display filter; a bad one keeps the last and says why.
+        ui.set_capture_filter("dns".into());
+        ui.invoke_capture_filter_changed();
+        assert_eq!(ui.get_packet_lines().row_count(), 0);
+        assert_eq!(ui.get_packet_selected(), -1);
+        ui.set_capture_filter("port".into());
+        ui.invoke_capture_filter_changed();
+        assert!(
+            ui.get_capture_filter_error()
+                .contains("the list keeps the filter [dns]")
+        );
+        ui.set_capture_filter("tls".into());
+        ui.invoke_capture_filter_changed();
+        assert_eq!(ui.get_packet_lines().row_count(), 4);
+        assert_eq!(ui.get_capture_filter_error(), "");
+        // Keys and accessibility actions send nothing.
+        for k in [" ", "\n"] {
+            ui.window()
+                .dispatch_event(slint::platform::WindowEvent::KeyPressed { text: k.into() });
+        }
+        for label in ["Stop capture", "Save .pcap", "Clear", "Follow TCP stream"] {
+            for e in ElementHandle::find_by_accessible_label(&ui, label) {
+                e.invoke_accessible_default_action();
+            }
+        }
+        none_sent("keys and accessibility actions");
+        assert_eq!(
+            ui.get_packet_lines().row_count(),
+            4,
+            "Clear needs a pointer click"
+        );
+        // Stop: the shown capture only.
+        click("Stop capture");
+        assert_eq!(sent(&client_shared), Request::StopCapture);
+        set(vec![curl("curl", "/usr/bin/curl")], Some(info(2)), 2);
+        click("Stop capture");
+        none_sent("another client's capture");
+        assert!(
+            ui.get_reply().contains("another capture started"),
+            "{}",
+            ui.get_reply()
+        );
+        // Clear empties the window, not the daemon's capture.
+        refresh(&ui, &shared, &view);
+        click("Clear");
+        none_sent("Clear");
+        assert_eq!(ui.get_packet_lines().row_count(), 0);
+        assert!(shared.take().packets.items.is_empty());
+        // "Capture packets" of a connection, a process, an interface.
+        ui.invoke_select(0);
+        ui.invoke_capture_conn();
+        let Request::StartCapture(Target::Connection { label, .. }) = sent(&client_shared) else {
+            panic!()
+        };
+        assert_eq!(label.shown(), "tcp 10.0.0.2:40001 → 1.1.1.1:443 on eth0");
+        ui.set_current_tab(PROCS_TAB);
+        refresh(&ui, &shared, &view);
+        ui.invoke_select_proc(0);
+        ui.invoke_capture_proc();
+        assert_eq!(
+            sent(&client_shared),
+            Request::StartCapture(Target::Process {
+                pid: 40001,
+                comm: "curl".into()
+            })
+        );
+        // A flow of a thread with another name: the same program.
+        set(
+            vec![curl("curl", "/usr/bin/curl"), {
+                let mut f = curl("worker", "/usr/bin/curl");
+                f.key.local_port = 40002;
+                f
+            }],
+            Some(info(2)),
+            2,
+        );
+        ui.invoke_capture_proc();
+        assert!(matches!(
+            sent(&client_shared),
+            Request::StartCapture(Target::Process { pid: 40001, .. })
+        ));
+        // The pid now belongs to another program in the newest snapshot.
+        set(vec![curl("curl", "/usr/bin/other")], Some(info(2)), 2);
+        ui.invoke_capture_proc();
+        none_sent("a reused pid");
+        assert!(
+            ui.get_reply().contains("another program"),
+            "{}",
+            ui.get_reply()
+        );
+        ui.set_current_tab(IFACES_TAB);
+        refresh(&ui, &shared, &view);
+        ui.invoke_select_iface(0);
+        ui.invoke_capture_iface();
+        assert_eq!(
+            sent(&client_shared),
+            Request::StartCapture(Target::Interface {
+                index: 2,
+                name: "eth0".into()
+            })
+        );
+        // sockowld's empty answer to a start says where to look.
+        shared.take().replies.push(Reply {
+            req: Request::StartCapture(Target::Interface {
+                index: 2,
+                name: "eth0".into(),
+            }),
+            msg: "".into(),
+        });
+        refresh(&ui, &shared, &view);
+        assert_eq!(ui.get_reply(), "capture started: see the Capture tab");
         ui.hide().unwrap();
     }
 }

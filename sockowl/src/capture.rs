@@ -2,16 +2,15 @@
 
 use std::{
     collections::VecDeque,
-    fs::OpenOptions,
     io::{BufWriter, Write},
-    os::unix::fs::{OpenOptionsExt, fchown},
+    os::unix::fs::fchown,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use sockowl_common::FlowKey;
 
-pub use sockowl_client::packet::{Captured, raw_packet};
+pub use sockowl_client::packet::{Captured, create_pcap, raw_packet, write_pcap};
 // For the tests, which had them from the code now in `sockowl_client::packet`.
 #[cfg(test)]
 use {crate::proto::RawPacket, sockowl_common::PacketEvent, std::time::Duration};
@@ -128,51 +127,14 @@ pub fn mono_to_wall_offset() -> i128 {
     wall - mono
 }
 
-const LINKTYPE_ETHERNET: u32 = 1;
-
-/// Writes packets as a classic pcap file (microsecond timestamps).
-pub fn write_pcap<'a>(w: &mut impl Write, packets: impl IntoIterator<Item = &'a Captured>) -> std::io::Result<()> {
-    w.write_all(&0xa1b2_c3d4u32.to_le_bytes())?;
-    w.write_all(&2u16.to_le_bytes())?;
-    w.write_all(&4u16.to_le_bytes())?;
-    w.write_all(&0i32.to_le_bytes())?; // thiszone
-    w.write_all(&0u32.to_le_bytes())?; // sigfigs
-    w.write_all(&65_535u32.to_le_bytes())?; // snaplen
-    w.write_all(&LINKTYPE_ETHERNET.to_le_bytes())?;
-    for p in packets {
-        let t = p.time.duration_since(UNIX_EPOCH).unwrap_or_default();
-        w.write_all(&(t.as_secs() as u32).to_le_bytes())?;
-        w.write_all(&t.subsec_micros().to_le_bytes())?;
-        w.write_all(&(p.data.len() as u32).to_le_bytes())?;
-        w.write_all(&p.orig_len.max(p.data.len() as u32).to_le_bytes())?;
-        w.write_all(&p.data)?;
-    }
-    Ok(())
-}
-
 /// Saves the capture to `dir/sockowl-<unix time>.pcap`.
 ///
 /// sockowl usually runs as root, and the directory may be writable by other
 /// users. So the file is created new (never overwritten), symlinks are not
-/// followed, and the mode is 0600 because captures hold payloads. Under sudo
-/// the open file is handed to the invoking user.
+/// followed, and the mode is 0600 because captures hold payloads
+/// (`create_pcap`). Under sudo the open file is handed to the invoking user.
 pub fn save(cap: &Capture, dir: &Path) -> std::io::Result<PathBuf> {
-    let secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-    let open = |path: &Path| {
-        OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(path)
-    };
-    // A name can be taken (two saves in one second, or a planted file).
-    let (path, file) = (0..100)
-        .map(|n| match n {
-            0 => dir.join(format!("sockowl-{secs}.pcap")),
-            n => dir.join(format!("sockowl-{secs}-{n}.pcap")),
-        })
-        .find_map(|p| match open(&p) {
-            Ok(f) => Some(Ok((p, f))),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
-            Err(e) => Some(Err(e)),
-        })
-        .unwrap_or_else(|| Err(std::io::Error::other("no free file name")))?;
+    let (path, file) = create_pcap(dir)?;
     let id = |var: &str| std::env::var(var).ok().and_then(|v| v.parse::<u32>().ok());
     if let (Some(uid), Some(gid)) = (id("SUDO_UID"), id("SUDO_GID")) {
         fchown(&file, Some(uid), Some(gid))?;

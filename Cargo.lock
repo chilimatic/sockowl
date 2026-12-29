@@ -6014,6 +6014,7 @@ name = "sockowl-client"
 version = "0.2.1"
 dependencies = [
  "idna",
+ "libc",
  "rustix 1.1.7",
  "serde_json",
  "sockowl-common",
