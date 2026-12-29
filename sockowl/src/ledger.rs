@@ -19,7 +19,9 @@
 //!   the key is decrypted, rule changes are refused (`ledger_pending`).
 //! - The rules file is watched (every `WATCH_EVERY` and on SIGHUP): a file
 //!   whose rules differ from the ledger's is read again and recorded as
-//!   `file`; one that does not load is kept and reported once.
+//!   `file`; one that does not load is kept, shown as the ledger problem
+//!   and checked again each round until it loads (reported once per
+//!   reason).
 //! - Any problem (no key, a damaged ledger, systemd too old) is shown red
 //!   in the UIs; `sockowld` runs on as a local firewall and
 //!   [`LedgerHost::writable`] refuses fleet writes.
@@ -93,6 +95,10 @@ pub(crate) struct LedgerHost {
     /// The rules file and its stamp when last checked.
     watched: Option<(PathBuf, Option<Stamp>)>,
     checked: Option<Instant>,
+    /// An edit of the rules file outside sockowl that did not load: shown
+    /// as the ledger problem, and the file is checked again each round
+    /// until it loads or equals the ledger's rules.
+    file_problem: Option<String>,
 }
 
 fn real_wait(d: Duration) {
@@ -120,6 +126,7 @@ impl LedgerHost {
             failed: false,
             watched: None,
             checked: None,
+            file_problem: None,
         };
         if let Err(e) = ledgerkey::check_systemd(&*h.creds) {
             h.fail(e.to_string());
@@ -160,7 +167,8 @@ impl LedgerHost {
 
     /// The status for the snapshot.
     fn status(&self) -> LedgerStatusV1 {
-        LedgerStatusV1 { revision: None, key: self.source, problem: self.problem.as_deref().map(Into::into) }
+        let problem = self.problem.as_deref().or(self.file_problem.as_deref());
+        LedgerStatusV1 { revision: None, key: self.source, problem: problem.map(Into::into) }
     }
 
     /// Each round of the main loop: takes the key, opens the ledger,
@@ -261,18 +269,22 @@ impl LedgerHost {
         let path = mon.rules_path.clone();
         let now = stamp(&path);
         match &self.watched {
-            Some((p, s)) if *p == path && *s == now => return None,
+            // A file that did not load is checked again (a refusal of the
+            // ledger, a full disk, can go away).
+            Some((p, s)) if *p == path && *s == now && self.file_problem.is_none() => return None,
             // Another profile: its file is new to the watch.
             Some((p, _)) if *p != path => {
                 self.watched = Some((path, now));
+                self.file_problem = None;
                 return None;
             }
             _ => {}
         }
-        // A new stamp is checked once: a file that does not load is
-        // reported once, not every round.
         self.watched = Some((path.clone(), now));
-        now?;
+        if now.is_none() {
+            self.file_problem = None;
+            return None;
+        }
         let rev = mon.ledger.as_ref()?.revision();
         let text = rulefile::read(&path, false).ok()??;
         // sockowld's own save: the current revision line and the rules of
@@ -280,11 +292,13 @@ impl LedgerHost {
         if rulefile::read_revision(&text) == Some((rev.counter, rev.hash)) {
             let fold = self.ledger.as_ref()?.lock().ok()?.fold().set.clone();
             if file_rule_set(&text, rules::unix_now()).as_ref() == Ok(&settled(fold, rules::unix_now())) {
+                self.file_problem = None;
                 return None;
             }
         }
         match mon.reload_rules_file(&rules::Origin::File) {
             Ok(msg) => {
+                self.file_problem = None;
                 // The file now names the revision it was recorded as.
                 if let Err(e) = rulefile::save(&path, &mon.rules_text()) {
                     return Some(format!("{msg}; rules file {}: {e}", path.display()));
@@ -293,14 +307,20 @@ impl LedgerHost {
                 Some(format!("rules file {} changed outside sockowl: {msg}", path.display()))
             }
             // The admin's file stays as it is: the rules in force and the
-            // ledger did not change.
-            Err(e) => Some(format!("rules file {} changed outside sockowl and was not loaded, the file is kept: {e}", path.display())),
+            // ledger did not change. The UI shows it until the file loads;
+            // the log gets each new reason once.
+            Err(e) => {
+                let why = format!("rules file {} changed outside sockowl and was not loaded, the file is kept: {e}", path.display());
+                let new = self.file_problem.as_deref() != Some(why.as_str());
+                self.file_problem = Some(why.clone());
+                new.then_some(why)
+            }
         }
     }
 
     /// `OpenLedger` (root): makes the key if there is none and the ledger
     /// directory is empty, then decrypts it and opens the ledger.
-    pub(crate) fn open_request(&mut self) -> String {
+    pub(crate) fn open_request<K: Kernel>(&mut self, mon: &mut Monitor<K>) -> String {
         if self.ledger.is_some() {
             return "the host ledger is open".into();
         }
@@ -313,6 +333,9 @@ impl LedgerHost {
                 self.failed = false;
                 self.key = None;
                 self.decrypt();
+                // From now on, not from the next round: a rule change
+                // queued behind this request waits too.
+                mon.ledger_pending = true;
                 if made { "ledger key made, opening the ledger".into() } else { "opening the ledger".into() }
             }
             Err(e) => {

@@ -281,7 +281,7 @@ impl DaemonFleet {
             Request::ReadVerifiedHead => Some((Some(ToClient::Head(self.host.verified_head())), false)),
             Request::OpenLedger => {
                 let msg = match &mut self.ledger {
-                    Some(l) => l.open_request(),
+                    Some(l) => l.open_request(mon),
                     None => "no host ledger in this sockowld".into(),
                 };
                 Some((Some(ToClient::Reply { req: Request::OpenLedger, msg }), true))

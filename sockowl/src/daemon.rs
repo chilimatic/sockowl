@@ -80,9 +80,10 @@ const AGGREGATOR_USER: &str = "sockowl-aggregator";
 const DEFAULT_GUARD_PORT: u16 = 22;
 /// UIs connected at most; more are refused.
 const MAX_CLIENTS: usize = 16;
-/// Rule changes a client that is not root may send at once, and per
-/// second after that: on a fleet host each one is a ledger entry on the
-/// disk, so one client cannot fill the disk or the main loop.
+/// Rule changes a user that is not root may send at once, and per second
+/// after that, over all its connections: on a fleet host each one is a
+/// ledger entry on the disk, so one user cannot fill the disk or the main
+/// loop.
 const RULE_CHANGE_BURST: f64 = 30.0;
 const RULE_CHANGES_PER_SEC: f64 = 2.0;
 /// Connections of the relay at most, and of the aggregator at most. They
@@ -786,7 +787,13 @@ struct Conns {
     clients: AtomicUsize,
     relay: AtomicUsize,
     aggregator: AtomicUsize,
+    /// The rule change budget of each uid: it outlives the connections,
+    /// so a new connection gets no new burst.
+    budgets: Budgets,
 }
+
+/// One [`RuleBudget`] per peer uid.
+type Budgets = Mutex<HashMap<u32, RuleBudget>>;
 
 impl Conns {
     /// The counter and the limit of `peer`.
@@ -878,7 +885,7 @@ fn client(stream: UnixStream, id: u64, access: Access, name_of: fn(u32) -> Strin
         bail!("refused: too many clients of kind {peer:?}");
     }
     let user: Arc<str> = name.into();
-    let result = session(stream, id, peer, tx, &user);
+    let result = session(stream, id, peer, tx, &user, (&conns.budgets, cred.uid));
     count.fetch_sub(1, Ordering::SeqCst);
     let _ = tx.send(Incoming::Left(id));
     result
@@ -892,7 +899,7 @@ fn light_may_send(peer: Peer, req: &Request) -> bool {
 }
 
 /// True for a request that can change the rules (a ledger entry on a fleet
-/// host).
+/// host). An answer "once" makes no rule.
 fn changes_rules(req: &Request) -> bool {
     matches!(
         req,
@@ -902,13 +909,13 @@ fn changes_rules(req: &Request) -> bool {
             | Request::BlockHost { .. }
             | Request::RemoveHost(_)
             | Request::LoadProfile(_)
-            | Request::Answer { .. }
+            | Request::Answer { answer: crate::app::Answer::Rule { .. }, .. }
             | Request::SetLimit { .. }
             | Request::AddRules { .. }
     )
 }
 
-/// A token bucket for the rule changes of one session.
+/// A token bucket for the rule changes of one uid.
 struct RuleBudget {
     tokens: f64,
     last: Instant,
@@ -931,7 +938,7 @@ impl RuleBudget {
     }
 }
 
-fn session(stream: UnixStream, id: u64, peer: Peer, tx: &SyncSender<Incoming>, user: &Arc<str>) -> anyhow::Result<()> {
+fn session(stream: UnixStream, id: u64, peer: Peer, tx: &SyncSender<Incoming>, user: &Arc<str>, (budgets, uid): (&Budgets, u32)) -> anyhow::Result<()> {
     let mut lines = BufReader::new(stream.try_clone()?);
     let max = peer.max_line();
     stream.set_read_timeout(Some(HELLO_TIMEOUT))?;
@@ -952,7 +959,11 @@ fn session(stream: UnixStream, id: u64, peer: Peer, tx: &SyncSender<Incoming>, u
     std::thread::spawn(move || write_lines(writer, &queue));
     let refuse = out.clone();
     tx.send(Incoming::Joined { id, out, stream: Stream::of(peer, light) })?;
-    let mut budget = RuleBudget::new(Instant::now());
+    let may_change = || {
+        let now = Instant::now();
+        let mut b = budgets.lock().unwrap_or_else(|p| p.into_inner());
+        b.entry(uid).or_insert_with(|| RuleBudget::new(now)).take(now)
+    };
     while let Some(msg) = read_request(&mut lines, max)? {
         match msg {
             // The relay and the aggregator send only their fleet requests;
@@ -963,7 +974,7 @@ fn session(stream: UnixStream, id: u64, peer: Peer, tx: &SyncSender<Incoming>, u
             // rules of an "always" answer; nothing else.
             ToDaemon::Request(req) if light && !light_may_send(peer, &req) => bail!("request not allowed for a light client"),
             // Root is never limited: it must always be able to fix the rules.
-            ToDaemon::Request(req) if peer != Peer::Root && changes_rules(&req) && !budget.take(Instant::now()) => {
+            ToDaemon::Request(req) if peer != Peer::Root && changes_rules(&req) && !may_change() => {
                 refuse.push(proto::line(&ToClient::Error("too many rule changes: wait a moment and try again".into())).into(), false);
             }
             ToDaemon::Request(req) => tx.send(Incoming::Request { id, req, user: user.clone() })?,
@@ -1691,6 +1702,16 @@ mod tests {
         let later = t0 + Duration::from_secs(3600);
         assert_eq!((0..100).filter(|_| b.take(later)).count(), RULE_CHANGE_BURST as usize);
         assert!(changes_rules(&add_rules()) && !changes_rules(&Request::SaveRules) && !changes_rules(&Request::OpenLedger));
+        // Review R2-2: only an answer that makes a rule counts.
+        let answer = |answer| Request::Answer {
+            question: crate::ask::AskId { boot: 7, n: 3 },
+            exe: "/usr/bin/x".into(),
+            dest: proto::DestId { remote: [192, 0, 2, 1].into(), port: 443, proto: 6 },
+            scope: crate::ask::Scope::Program,
+            answer,
+        };
+        assert!(!changes_rules(&answer(crate::app::Answer::Once { allow: true })));
+        assert!(changes_rules(&answer(crate::app::Answer::Rule { allow: true, time: crate::rules::RuleTime::Session })));
     }
 
     /// The limit on the request path: a group session gets the burst
@@ -1698,20 +1719,26 @@ mod tests {
     #[test]
     fn a_group_session_is_limited_and_root_is_not() {
         let n = RULE_CHANGE_BURST as usize + 20;
-        let run = |peer: Peer| {
+        let budgets = Budgets::default();
+        let run = |peer: Peer, uid: u32| {
             let (a, b) = UnixStream::pair().unwrap();
             let (tx, rx) = mpsc::sync_channel(n + 8);
             let input = std::iter::once(hello_line()).chain((0..n).map(|_| req_line(add_rules()))).collect::<String>();
             (&a).write_all(input.as_bytes()).unwrap();
             a.shutdown(std::net::Shutdown::Write).unwrap();
-            session(b, 1, peer, &tx, &Arc::from("u")).unwrap();
+            session(b, 1, peer, &tx, &Arc::from("u"), (&budgets, uid)).unwrap();
             drop(tx);
             rx.iter().filter(|m| matches!(m, Incoming::Request { .. })).count()
         };
-        let group = run(Peer::Group);
+        let group = run(Peer::Group, 1000);
         // Two per second may come back while the test runs.
         assert!((RULE_CHANGE_BURST as usize..RULE_CHANGE_BURST as usize + 5).contains(&group), "{group}");
-        assert_eq!(run(Peer::Root), n);
+        // Review R2-1: a new connection of the same uid gets no new burst;
+        // another uid has its own budget.
+        assert!(run(Peer::Group, 1000) < 5);
+        assert!(run(Peer::Group, 1001) >= RULE_CHANGE_BURST as usize);
+        assert_eq!(run(Peer::Root, 0), n);
+        assert_eq!(run(Peer::Root, 0), n);
     }
 
     /// The request path of `sockowl fleet enable`: a light root session
@@ -1726,7 +1753,7 @@ mod tests {
             let input = format!("{hello}{}{}", req_line(Request::RestartKeepRules), req_line(Request::OpenLedger));
             (&a).write_all(input.as_bytes()).unwrap();
             a.shutdown(std::net::Shutdown::Write).unwrap();
-            let r = session(b, 1, peer, &tx, &Arc::from("root"));
+            let r = session(b, 1, peer, &tx, &Arc::from("root"), (&Budgets::default(), 0));
             drop(tx);
             let got: Vec<String> = rx
                 .iter()

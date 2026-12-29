@@ -176,6 +176,36 @@ fn a_broken_edit_of_the_rules_file_is_kept_and_reported_once() {
     l.round(&mut m, &_f, Instant::now());
     assert_eq!(l.check_file(&mut m), None);
     assert_eq!(std::fs::read_to_string(&h.rules).unwrap(), broken);
+    // Review R2-3: the UI shows it as the ledger problem.
+    let p = m.snapshot().rules.ledger.unwrap().problem.unwrap().shown();
+    assert!(p.contains("not loaded, the file is kept"), "{p}");
+}
+
+/// Review R2-3: an edit that failed for a reason that goes away (here the
+/// kernel write) is tried again each round, without a change of the file,
+/// and the problem goes when it loads.
+#[test]
+fn a_failed_load_of_the_rules_file_is_tried_again() {
+    let d = Dir::new("ledger-retry");
+    let h = host(&d);
+    enabled(&h);
+    let (mut m, mut l, f) = h.running();
+    // The rules in force without the revision line: no entry, so a failed
+    // kernel write is a failed load.
+    std::fs::write(&h.rules, crate::rulefile::render(&m.rules)).unwrap();
+    m.probe.fail_block = true;
+    let msg = l.reload(&mut m).unwrap();
+    assert!(msg.contains("not loaded") && msg.contains("rule update failed"), "{msg}");
+    assert_eq!(l.reload(&mut m), None, "the same reason is logged once");
+    l.round(&mut m, &f, Instant::now());
+    assert!(m.snapshot().rules.ledger.unwrap().problem.is_some());
+    m.probe.fail_block = false;
+    let msg = l.reload(&mut m).unwrap();
+    assert!(msg.contains("changed outside sockowl:"), "{msg}");
+    l.round(&mut m, &f, Instant::now());
+    assert_eq!(m.snapshot().rules.ledger.unwrap().problem, None);
+    let text = std::fs::read_to_string(&h.rules).unwrap();
+    assert_eq!(crate::rulefile::read_revision(&text), Some((rev(&m).counter, rev(&m).hash)));
 }
 
 /// Review F-4: while the ledger key is decrypted a rule change is
@@ -200,6 +230,24 @@ fn rule_changes_wait_for_the_ledger_to_open() {
     l.round(&mut m, &f, Instant::now());
     assert!(!m.ledger_pending && l.failed);
     assert!(m.toggle_block(BlockTarget::Port(17, 53), "j").starts_with("blocked"));
+}
+
+/// Review I-R2-1: `OpenLedger` makes rule changes wait at once, not
+/// from the next round; the ledger then opens with the change refused.
+#[test]
+fn open_ledger_makes_rule_changes_wait_at_once() {
+    let d = Dir::new("ledger-openwait");
+    let h = host(&d);
+    let (mut m, mut l, f) = h.running();
+    assert!(!m.ledger_pending && l.ledger.is_none());
+    let msg = l.open_request(&mut m);
+    assert!(msg.contains("ledger key made"), "{msg}");
+    assert!(m.ledger_pending);
+    let msg = m.toggle_block(BlockTarget::Port(17, 53), "j");
+    assert!(msg.contains("rule history not open yet"), "{msg}");
+    settle(&mut m, &mut l, &f);
+    assert!(!m.ledger_pending && l.ledger.is_some());
+    assert!(m.rules.find_block(&BlockTarget::Port(17, 53)).is_none());
 }
 
 /// A file that equals the rules of the revision in its first line is an
@@ -315,7 +363,7 @@ fn a_ledger_of_another_key_is_a_red_problem() {
     // OpenLedger never makes a new key for a directory with data.
     std::fs::remove_file(h.keys.cred()).unwrap();
     let mut l = l;
-    let msg = l.open_request();
+    let msg = l.open_request(&mut m);
     assert!(msg.contains("no new key is made"), "{msg}");
     assert!(!h.keys.cred().exists());
 }

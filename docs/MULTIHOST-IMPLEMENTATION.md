@@ -2639,21 +2639,27 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     ledger's (with or without the current revision line, review F-5) is
     loaded again and recorded as `file`, and then saved with the new
     revision line. A file that does not load is kept as the admin wrote
-    it, the rules and the ledger stay, and it is reported once per
-    change of the file (review F-6). With an open ledger every save
+    it, the rules and the ledger stay (review F-6); the reason shows as
+    the ledger problem in the UIs, the log gets each new reason once,
+    and the file is tried again each round until it loads or equals the
+    ledger's rules, so a reason that goes away (a full disk, a failed
+    kernel write) needs no new edit (review R2-3). With an open ledger every save
     starts with `# sockowl revision <n> <hash>`. A kernel write that is
     tried again does all that a rule change does after the kernel write
     (host blocks, limits, server names, exe marks; one helper).
   - While the ledger key is being decrypted, rule changes are refused
     with "rule history not open yet" (review F-4, the default until the
     owner decides); only the end of a timed rule goes through (the open
-    records it as `auto`). A host with no key yet, a ledger that fails
+    records it as `auto`). `OpenLedger` sets this at once, not at the
+    next round (review I-R2-1). A host with no key yet, a ledger that fails
     for good (red problem) and a host the manifest does not name yet
     work as a local firewall, and their changes become one `file` entry
     at the open.
-  - Rule changes of a client that is not root: 30 at once, then 2 per
-    second per connection (at most 16 group connections); more get an
-    error line. Root is never limited (review F-3). On a full disk the
+  - Rule changes of a user that is not root: 30 at once, then 2 per
+    second, one budget per uid over all its connections, kept after a
+    connection ends (a new connection gets no new burst, review R2-1);
+    more get an error line. An ask answer counts only when it makes a
+    rule, not "once" (review R2-2). Root is never limited (review F-3). On a full disk the
     ledger append fails and every rule change is refused, also for root:
     the firewall keeps the rules in force, and the admin frees space.
     The replay at the open runs in the main loop; it reads the whole
@@ -2739,7 +2745,12 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   the kernel write do not fail the open, the retry reports what failed
   after the kernel write (`ledger`); private files are tightened, never
   through a symlink (`rulefile`); the drop-in has `LimitCORE=0` and only
-  `Restart=on-failure`/`always` pass.
+  `Restart=on-failure`/`always` pass. Review round 2: a new connection
+  of the same uid gets no new burst, another uid has its own, an answer
+  "once" does not count (`daemon`); a broken edit shows as the ledger
+  problem, a failed load is tried again without a new edit and the
+  problem goes when it loads, `OpenLedger` makes changes wait at once
+  (`ledger`).
 - Deferred:
   - S22: the write transaction (prepared half, lock, step 6 writes the
     file from the fold). S21 writes the file only at the open, on `s`
@@ -2777,6 +2788,16 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     zeroed on drop but not `mlock`ed. `LimitCORE=0` in the drop-in keeps
     them out of core dumps; swap is the remaining case (S50
     hardening).
+  - Review I-R2-2 (not done): an `auto` entry may remove a timed rule
+    whose end time has not come. Binding it to the signed `issued_at`
+    would make a host with a clock that disagrees refuse the end of its
+    timed rules (they would stay in force), and `issued_at` is
+    information only; S25 can flag such entries on the hub.
+  - Review I-R2-3: `fleet enable` checks `Restart=` only. A unit with
+    75 in `RestartPreventExitStatus=`, or one that hit its start limit,
+    does not come back either; `fleet enable` then reports that
+    `sockowld` did not come back within 60 s (see `journalctl -u
+    sockowld`). The shipped unit has neither.
   - `ledgerkey::make` checks only that the ledger directory is empty;
     the spec says every fleet store must be empty. Only the ledger
     store exists on a host at S21; S27 (join) must check all.
