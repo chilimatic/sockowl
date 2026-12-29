@@ -11,6 +11,8 @@ const HUB: u8 = 0x05;
 const HOST: u8 = 0x06;
 const USER: u8 = 0x01;
 const STRANGER: u8 = 0x30;
+/// A second host, only for counts over members.
+const HOST2: u8 = 0x08;
 
 fn secret(seed: u8) -> Secret {
     Secret::from_bytes([seed; 32])
@@ -57,10 +59,12 @@ fn genesis() -> Genesis {
     hub.addrs = vec![HubAddr("192.0.2.10".parse().unwrap())];
     let mut web1 = member("web1", MemberKind::Host, Role::None, xk(HOST));
     web1.host_key = Some(edk(KeyKind::Host, 0x07));
+    let mut web2 = member("web2", MemberKind::Host, Role::None, xk(HOST2));
+    web2.host_key = Some(edk(KeyKind::Host, 0x09));
     Genesis::sign(
         1_798_329_600_000,
         edk(KeyKind::Recovery, 0x0a),
-        vec![web1, ctl, hub],
+        vec![web1, web2, ctl, hub],
         &SecretKey::new(KeyKind::Controller, &secret(0x03)).unwrap(),
     )
     .unwrap()
@@ -719,30 +723,29 @@ fn host_problems_hold_for_two_minutes_and_offline_hosts_show() {
 }
 
 #[test]
-fn many_sources_with_a_clock_ahead_show_the_hub_clock_behind() {
+fn many_members_with_a_clock_ahead_show_the_hub_clock_behind() {
     let t = TempDir::new("sess-clock");
     let hub = hub_at(&t.0.join("store"), Limits::default());
     let now = Instant::now();
-    let host = xk(HOST).0;
     // Keys that are not members never count, from any number of sources.
     for i in 1..=10u8 {
         hub.clock_ahead(&xk(STRANGER).0, IpAddr::from([10, 0, 1, i]), now);
     }
-    // Addresses of one IPv6 /64 are one source.
-    for i in 1..=10u16 {
-        let a = IpAddr::from([0x2001, 0xdb8, 0, 1, 0, 0, 0, i]);
-        hub.clock_ahead(&host, a, now);
+    // One member from many addresses (roaming, or a replay of its
+    // message 1) counts once.
+    for i in 1..=10u8 {
+        hub.clock_ahead(&xk(HOST).0, IpAddr::from([10, 0, 2, i]), now);
+        hub.clock_ahead(&xk(HOST).0, IpAddr::from([10, 0, 3, i]), now);
     }
     assert!(hub.status(now).problems.is_empty());
-    for i in 2..=CLOCK_AHEAD_SOURCES as u8 {
-        assert!(hub.status(now).problems.is_empty());
-        hub.clock_ahead(&host, IpAddr::from([10, 0, 0, i]), now);
-        // The same source again does not count twice.
-        hub.clock_ahead(&xk(USER).0, IpAddr::from([10, 0, 0, i]), now);
-    }
+    hub.clock_ahead(&xk(USER).0, IpAddr::from([10, 0, 0, 1]), now);
+    assert!(hub.status(now).problems.is_empty());
+    assert_eq!(CLOCK_AHEAD_MEMBERS, 3);
+    hub.clock_ahead(&xk(HOST2).0, IpAddr::from([10, 0, 0, 1]), now);
     let s = hub.status(now);
     assert_eq!(s.problems[0].kind, "HubClockBehind");
     assert_eq!(s.problems[0].severity, "Red");
+    assert!(s.problems[0].detail.starts_with("3 members"), "{s:?}");
 }
 
 #[test]
@@ -795,7 +798,7 @@ fn unknown_sources_cannot_take_the_reserved_slots() {
     let mut held = Vec::new();
     for net in 0..32u16 {
         for host in 0..l.pending_per_source as u16 {
-            let a = IpAddr::from([0x2001, 0xdb8, net, 0, 0, 0, 0, host + 1]);
+            let a = IpAddr::from([0x2a00, 0x1, net, 0, 0, 0, 0, host + 1]);
             held.extend(hub.admit(a, now));
         }
     }
@@ -817,7 +820,7 @@ fn an_unknown_network_has_its_own_cap() {
     let l = Limits::default();
     // Many /64s of one /48, and many addresses of one IPv4 /24.
     let v6: Vec<_> = (0..100u16)
-        .filter_map(|i| hub.admit(IpAddr::from([0x2001, 0xdb8, 7, i, 0, 0, 0, 1]), now))
+        .filter_map(|i| hub.admit(IpAddr::from([0x2a00, 0x1, 7, i, 0, 0, 0, 1]), now))
         .collect();
     assert_eq!(v6.len(), l.pending_per_net);
     let v4: Vec<_> = (1..=100u8)
@@ -844,21 +847,45 @@ fn unix_connections_have_their_own_table_per_uid() {
         .collect();
     assert_eq!(tcp.len(), 2);
     assert!(hub.admit(IpAddr::from([127, 0, 0, 3]), now).is_none());
-    // The full TCP table does not stop local UIs; each uid has its cap.
+    // The full TCP table does not stop local UIs; each uid has its cap,
+    // by the full 32-bit uid.
     let l = Limits::default();
-    let a: Vec<_> = (0..10).filter_map(|_| hub.admit_unix(1000)).collect();
+    let a: Vec<_> = (0..10).filter_map(|_| hub.admit_unix(1000, now)).collect();
     assert_eq!(a.len(), l.unix_pending_per_uid);
+    let high: Vec<_> = (0..10)
+        .filter_map(|_| hub.admit_unix(1000 + (1 << 24), now))
+        .collect();
+    assert_eq!(high.len(), l.unix_pending_per_uid);
+    // Many uids (a subuid range) fill only the unreserved slots.
     let mut b = Vec::new();
-    for uid in 2000..2100 {
-        b.extend(hub.admit_unix(uid));
+    for uid in 100_000..100_100 {
+        b.extend(hub.admit_unix(uid, now));
     }
-    assert_eq!(a.len() + b.len(), l.unix_pending_total);
-    // Each uid is its own source for the rate limits, never a TCP one.
-    assert_ne!(unix_source(1000), unix_source(1001));
-    assert!(is_unix_range(unix_source(1000)));
-    assert!(is_unix_range("::ffff:0.0.3.232".parse().unwrap()));
+    assert_eq!(
+        a.len() + high.len() + b.len(),
+        l.unix_pending_total - l.unix_pending_reserved
+    );
+    assert!(hub.admit_unix(4242, now).is_none());
+    // A uid whose source is confirmed still gets in.
+    hub.responder.confirmed(unix_source(1001), &xk(USER).0, now);
+    let c: Vec<_> = (0..10).filter_map(|_| hub.admit_unix(1001, now)).collect();
+    assert_eq!(c.len(), l.unix_pending_per_uid);
+    // Each uid is its own /64 for the rate limits, never a TCP source.
+    assert_ne!(source_key(unix_source(1000)), source_key(unix_source(1001)));
+    assert_ne!(
+        source_key(unix_source(1000)),
+        source_key(unix_source(1000 + (1 << 24)))
+    );
+    assert_eq!(
+        unix_source(0x0102_0304),
+        "2001:db8:102:304::".parse::<IpAddr>().unwrap()
+    );
+    assert!(is_unix_range(unix_source(u32::MAX)));
+    assert!(is_unix_range("2001:db8:ffff::1".parse().unwrap()));
+    assert!(!is_unix_range("2001:db9::1".parse().unwrap()));
+    assert!(!is_unix_range(IpAddr::from([0, 0, 3, 232])));
     assert!(!is_unix_range(IpAddr::from([127, 0, 0, 1])));
-    drop((tcp, a, b));
+    drop((tcp, a, high, b, c));
     assert_eq!(hub.status(now).total.pending, 0);
 }
 
@@ -1012,6 +1039,37 @@ fn a_host_too_big_alone_is_skipped_and_shown() {
     let s = hub.status(Instant::now());
     let laptop = s.members.iter().find(|m| m.name == "laptop").unwrap();
     assert_eq!(laptop.dropped, 1);
+    drop((host, ui));
+    stop(hub, flag);
+}
+
+/// A problem whose detail changes at every tick is due at every tick; a
+/// deferred host still goes, because deferred hosts go before problems.
+#[test]
+fn a_deferred_host_goes_before_problems_due_at_every_tick() {
+    let (hub, _t, _) = ui_with_limit("sess-ui-busy", |b| b + 40);
+    let (addr, flag) = listen(&hub);
+    let busy = Arc::new(AtomicBool::new(true));
+    let h = hub.clone();
+    let b = busy.clone();
+    let reporter = std::thread::spawn(move || {
+        let mut i = 0u64;
+        while b.load(Ordering::Relaxed) {
+            h.report_fleet_problem(ProblemKind::StoreDamaged, &format!("count {i}"));
+            i += 1;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    let (host, mut ui) = ui_session(&hub, addr, true);
+    ui.pump_until("the host as a full update", |g| {
+        ui_messages(g)
+            .iter()
+            .flatten()
+            .any(|m| matches!(m, HubToUiV1::Host { update, .. } if update.full))
+    });
+    busy.store(false, Ordering::Relaxed);
+    reporter.join().unwrap();
+    assert_eq!(hub.status(Instant::now()).total.dropped, 0);
     drop((host, ui));
     stop(hub, flag);
 }

@@ -17,9 +17,11 @@
 //! [`Limits::pending_per_net`] per IPv4 /24 or IPv6 /48. So idle
 //! connections from many unknown networks cannot lock the members out.
 //! The unix socket has its own table: [`Limits::unix_pending_total`] and
-//! [`Limits::unix_pending_per_uid`] per peer uid (`SO_PEERCRED`); its
-//! source for the transport's rate limits is [`unix_source`] of that
-//! uid. A connection over a cap is closed at once. A pending connection
+//! [`Limits::unix_pending_per_uid`] per peer uid (`SO_PEERCRED`, the
+//! full 32-bit uid), and the last [`Limits::unix_pending_reserved`] of
+//! its slots are only for uids whose [`unix_source`] is in the
+//! confirmed table. That source is the uid's own /64 for the transport's
+//! rate limits. A connection over a cap is closed at once. A pending connection
 //! must send message 1 within the accept timeout of the transport (3 s)
 //! and confirm within the handshake timeout (5 s), so a full cap frees
 //! itself. After confirmation the sessions are bounded by the members of
@@ -120,9 +122,10 @@ pub const UI_UPDATE_BYTES: usize = MAX_UPDATE - 64 * 1024;
 pub const EVICTIONS_SUSPICIOUS: usize = 3;
 pub const EVICTION_WINDOW: Duration = Duration::from_secs(600);
 
-/// Sources refused with `ClockAhead` within [`CLOCK_WINDOW`] that make
-/// the problem "hub clock behind".
-pub const CLOCK_AHEAD_SOURCES: usize = 3;
+/// Member keys refused with `ClockAhead` within [`CLOCK_WINDOW`] that
+/// make the problem "hub clock behind". One member with a fast clock (or
+/// a replay of its message 1 from many addresses) counts once.
+pub const CLOCK_AHEAD_MEMBERS: usize = 3;
 pub const CLOCK_WINDOW: Duration = Duration::from_secs(600);
 
 /// Longest problem detail the hub keeps, in bytes.
@@ -160,6 +163,9 @@ pub struct Limits {
     pub pending_per_net: usize,
     /// Unix socket connections before key confirmation, in total.
     pub unix_pending_total: usize,
+    /// Of [`Self::unix_pending_total`], the slots only a uid whose
+    /// [`unix_source`] is in the responder's confirmed table may take.
+    pub unix_pending_reserved: usize,
     /// Unix socket connections before key confirmation per peer uid.
     pub unix_pending_per_uid: usize,
     /// Snapshot updates applied per host session and tick.
@@ -176,6 +182,7 @@ impl Default for Limits {
             pending_per_source: 8,
             pending_per_net: 32,
             unix_pending_total: 32,
+            unix_pending_reserved: 8,
             unix_pending_per_uid: 4,
             updates_per_tick: 4,
             ui_update_bytes: UI_UPDATE_BYTES,
@@ -217,17 +224,30 @@ fn net_key(src: IpAddr) -> IpAddr {
 }
 
 /// The source of a unix socket connection of `uid` for the transport's
-/// rate limits and the confirmed table: an address in 0.0.0.0/8 (the
-/// low 24 bits of the uid). That network is never the source of a TCP
-/// connection; [`Hub::serve_tcp`] refuses it anyway, so a TCP peer
-/// cannot share the bucket of a local uid.
+/// rate limits and the confirmed table: `2001:db8:<uid high 16
+/// bits>:<uid low 16 bits>::`, so every uid has its own /64 (the
+/// transport counts IPv6 per /64). 2001:db8::/32 is the documentation
+/// prefix (RFC 3849) and never the source of a TCP connection;
+/// [`Hub::serve_tcp`] refuses it anyway, so a TCP peer cannot share the
+/// bucket or the confirmed entry of a local uid.
 pub fn unix_source(uid: u32) -> IpAddr {
-    IpAddr::V4(Ipv4Addr::from(uid & 0x00ff_ffff))
+    let [a, b, c, d] = uid.to_be_bytes();
+    IpAddr::V6(Ipv6Addr::new(
+        0x2001,
+        0x0db8,
+        u16::from_be_bytes([a, b]),
+        u16::from_be_bytes([c, d]),
+        0,
+        0,
+        0,
+        0,
+    ))
 }
 
-/// True for a TCP source in the range of [`unix_source`].
+/// True for a TCP source in the range of [`unix_source`]
+/// (2001:db8::/32).
 fn is_unix_range(src: IpAddr) -> bool {
-    matches!(source_key(src), IpAddr::V4(v4) if v4.octets()[0] == 0)
+    matches!(src, IpAddr::V6(v6) if v6.segments()[..2] == [0x2001, 0x0db8])
 }
 
 #[derive(Debug, Default)]
@@ -327,8 +347,8 @@ struct State {
     members: HashMap<[u8; 32], Counters>,
     total: TotalStatus,
     closed: VecDeque<String>,
-    /// Members refused with `ClockAhead`: when, and their source key.
-    clock_ahead: VecDeque<(Instant, IpAddr)>,
+    /// Members refused with `ClockAhead`: when, and their key.
+    clock_ahead: VecDeque<(Instant, [u8; 32])>,
 }
 
 /// The hub. See the module documentation.
@@ -576,12 +596,20 @@ impl Hub {
         })
     }
 
-    /// Takes a pending slot of the unix socket for the peer `uid`.
-    fn admit_unix(&self, uid: u32) -> Option<PendingSlot> {
+    /// Takes a pending slot of the unix socket for the peer `uid`. A uid
+    /// that is not in the confirmed table may not take the reserved
+    /// slots.
+    fn admit_unix(&self, uid: u32, now: Instant) -> Option<PendingSlot> {
         let key = unix_source(uid);
+        let l = &self.limits;
+        let total_cap = if self.responder.is_confirmed_source(key, now) {
+            l.unix_pending_total
+        } else {
+            l.unix_pending_total.saturating_sub(l.unix_pending_reserved)
+        };
         let mut t = lock(&self.unix_pending);
         let n = t.per.get(&key).copied().unwrap_or(0);
-        if t.total >= self.limits.unix_pending_total || n >= self.limits.unix_pending_per_uid {
+        if t.total >= total_cap || n >= l.unix_pending_per_uid {
             t.refused = t.refused.saturating_add(1);
             return None;
         }
@@ -704,7 +732,7 @@ impl Hub {
             return;
         };
         let uid = cred.uid.as_raw();
-        match self.admit_unix(uid) {
+        match self.admit_unix(uid, Instant::now()) {
             Some(slot) => self.start_connection(Conn::Unix(s), unix_source(uid), slot),
             None => {
                 let _ = s.shutdown(Shutdown::Both);
@@ -834,28 +862,31 @@ impl Hub {
     }
 
     /// A message 1 of `peer` refused with `ClockAhead` from `src`: many
-    /// sources (IPv4 addresses or IPv6 /64s) of members in a short time
-    /// show the red problem "hub clock behind". A key that is not a
-    /// member does not count.
+    /// members in a short time show the red problem "hub clock behind".
+    /// Each member key counts once, from any number of addresses; a key
+    /// that is not a member does not count.
     fn clock_ahead(&self, peer: &[u8; 32], src: IpAddr, now: Instant) {
         if !self.members.contains_key(peer) {
             return;
         }
-        let src = source_key(src);
         let mut st = lock(&self.state);
         st.clock_ahead
-            .retain(|(t, s)| now.saturating_duration_since(*t) < CLOCK_WINDOW && *s != src);
-        st.clock_ahead.push_back((now, src));
-        while st.clock_ahead.len() > 64 {
-            st.clock_ahead.pop_front();
-        }
-        if st.clock_ahead.len() >= CLOCK_AHEAD_SOURCES {
+            .retain(|(t, k)| now.saturating_duration_since(*t) < CLOCK_WINDOW && k != peer);
+        st.clock_ahead.push_back((now, *peer));
+        // At most one entry per member key.
+        if st.clock_ahead.len() >= CLOCK_AHEAD_MEMBERS {
             let n = st.clock_ahead.len();
             report(
                 &mut st,
                 ProblemKind::HubClockBehind,
                 None,
-                RawStr::from(format!("{n} sources refused with a clock ahead of the hub").as_str()),
+                RawStr::from(
+                    format!(
+                        "{n} members refused with a clock ahead of the hub, the last from {}",
+                        source_key(src)
+                    )
+                    .as_str(),
+                ),
                 Some(HUB_PROBLEM_HOLD),
                 now,
                 now,
@@ -1576,7 +1607,7 @@ impl Sess<'_> {
         now: Instant,
     ) -> Result<(), End> {
         let limit = self.hub.limits.ui_update_bytes;
-        let (problems, mut latest) = {
+        let (problems, latest) = {
             let mut st = lock(&self.hub.state);
             let problems = active_problems(&mut st, now);
             let latest: Vec<(ActorId, u64, Arc<Snapshot>, u64)> = subs
@@ -1600,10 +1631,27 @@ impl Sess<'_> {
                 .collect();
             (problems, latest)
         };
-        // Hosts that did not fit last time go first (stable sort).
-        latest.sort_by_key(|(h, ..)| !subs.get(h).is_some_and(|s| s.deferred));
+        // Hosts that did not fit last time go first, before the problems:
+        // a problem due at every tick cannot keep them out.
+        let (deferred, later): (Vec<_>, Vec<_>) = latest
+            .into_iter()
+            .partition(|(h, ..)| subs.get(h).is_some_and(|s| s.deferred));
         let mut envs = Vec::new();
         let mut size = 0usize;
+        for (h, generation, snap, age_ms) in deferred {
+            if let Some(s) = subs.get_mut(&h) {
+                self.put_host(
+                    version,
+                    (h, s),
+                    generation,
+                    &snap,
+                    age_ms,
+                    &mut envs,
+                    &mut size,
+                    now,
+                )?;
+            }
+        }
         let keys: HashSet<ProblemKey> = problems
             .iter()
             .map(|p| (p.subject.clone(), p.kind))
@@ -1621,58 +1669,87 @@ impl Sess<'_> {
             let e = HubToUiV1::Problem(p)
                 .to_envelope(version)
                 .map_err(|e| End::Bad(e.to_string()))?;
-            size = size.saturating_add(e.body.0.len() + 64);
-            if size > limit {
+            let next = size.saturating_add(e.body.0.len() + 64);
+            if next > limit {
                 break;
             }
+            size = next;
             envs.push(e);
             sent.insert(k, (now, detail));
         }
-        for (h, generation, snap, age_ms) in latest {
-            let Some(s) = subs.get_mut(&h) else { continue };
-            let update = match s.encoder.encode(&snap, age_ms, now) {
-                Ok(u) => u,
-                Err(e) => {
-                    // Over the limits of an update: skip this snapshot.
-                    s.sent = generation;
-                    s.deferred = false;
-                    self.too_big(&h, &e.to_string(), now);
-                    continue;
-                }
-            };
-            let bound = update.wire_len_bound();
-            if size.saturating_add(bound) > limit {
-                // Not sent: the next one of this host is a full update.
-                s.encoder.force_full();
-                if envs.is_empty() {
-                    // It does not fit even alone: skip this snapshot.
-                    s.sent = generation;
-                    s.deferred = false;
-                    self.too_big(
-                        &h,
-                        &format!("{bound} bytes over the update limit to a UI"),
-                        now,
-                    );
-                } else {
-                    // First in the next update; smaller ones may still fit.
-                    s.deferred = true;
-                }
-                continue;
+        for (h, generation, snap, age_ms) in later {
+            if let Some(s) = subs.get_mut(&h) {
+                self.put_host(
+                    version,
+                    (h, s),
+                    generation,
+                    &snap,
+                    age_ms,
+                    &mut envs,
+                    &mut size,
+                    now,
+                )?;
             }
-            let e = HubToUiV1::Host {
-                host: h.clone(),
-                update,
-            }
-            .to_envelope(version)
-            .map_err(|e| End::Bad(e.to_string()))?;
-            size = size.saturating_add(bound);
-            envs.push(e);
-            s.sent = generation;
-            s.deferred = false;
         }
         if !envs.is_empty() {
             self.queue(&envs)?;
         }
+        Ok(())
+    }
+
+    /// Adds the update of one subscribed host to `envs` if it fits in
+    /// `size` of the update limit. One that does not fit is not sent and
+    /// the next one of that host is a full update: it is deferred to the
+    /// front of the next update, or skipped and shown as too big when it
+    /// does not fit even alone.
+    #[allow(clippy::too_many_arguments)]
+    fn put_host(
+        &self,
+        version: u16,
+        (h, s): (ActorId, &mut Subscription),
+        generation: u64,
+        snap: &Snapshot,
+        age_ms: u64,
+        envs: &mut Vec<NetEnvelopeV1>,
+        size: &mut usize,
+        now: Instant,
+    ) -> Result<(), End> {
+        let update = match s.encoder.encode(snap, age_ms, now) {
+            Ok(u) => u,
+            Err(e) => {
+                // Over the limits of an update: skip this snapshot.
+                s.sent = generation;
+                s.deferred = false;
+                self.too_big(&h, &e.to_string(), now);
+                return Ok(());
+            }
+        };
+        let bound = update.wire_len_bound();
+        if size.saturating_add(bound) > self.hub.limits.ui_update_bytes {
+            s.encoder.force_full();
+            if envs.is_empty() {
+                // It does not fit even alone: skip this snapshot.
+                s.sent = generation;
+                s.deferred = false;
+                self.too_big(
+                    &h,
+                    &format!("{bound} bytes over the update limit to a UI"),
+                    now,
+                );
+            } else {
+                // Only deferred hosts or problems are before it: it goes
+                // first next time, and smaller ones may still fit now.
+                s.deferred = true;
+            }
+            return Ok(());
+        }
+        let e = HubToUiV1::Host { host: h, update }
+            .to_envelope(version)
+            .map_err(|e| End::Bad(e.to_string()))?;
+        *size = size.saturating_add(bound);
+        envs.push(e);
+        s.sent = generation;
+        s.deferred = false;
         Ok(())
     }
 }

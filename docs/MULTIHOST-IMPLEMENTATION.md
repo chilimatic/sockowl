@@ -1788,11 +1788,14 @@ network code. They ship together as release 2.
       counts against 32 per IPv4 /24 or IPv6 /48; so idle connections
       from many unknown networks cannot lock the members out. The unix
       socket has its own table: 32 in total and 4 per peer uid
-      (`SO_PEERCRED`). A unix connection's source for the transport's
-      rate limits is `unix_source(uid)`, an address in 0.0.0.0/8 (the
-      low 24 bits of the uid; the transport groups IPv6 by /64, so a
-      synthetic IPv6 address per uid would need the uid above bit 64);
-      the hub refuses TCP sources in 0.0.0.0/8. Over a cap the
+      (`SO_PEERCRED`, the full 32-bit uid); the last 8 are only for uids
+      whose source is in the confirmed table, so a user with a subuid
+      range cannot fill them all. A unix connection's source for the
+      transport's rate limits and the confirmed table is
+      `unix_source(uid)` = `2001:db8:<uid high 16 bits>:<uid low 16
+      bits>::`, so each uid has its own /64 (the transport counts IPv6
+      per /64). 2001:db8::/32 is the documentation prefix; the hub
+      refuses TCP sources in it. Over a cap the
       connection is closed at once and counted. Message 1 must come
       within the accept timeout (3 s) and the confirmation within the
       handshake timeout (5 s), so full caps free themselves. Only host and user members get in. A host key
@@ -1800,11 +1803,13 @@ network code. They ship together as release 2.
       session of a key closes its oldest (`MemberSessions`); 3 such
       evictions within 10 minutes show the red problem
       `KeyInTwoSessions` ("the key is probably used on two machines")
-      and count in the metric `evictions`. `ClockAhead` of member keys
-      from 3 sources (IPv4 addresses or IPv6 /64s) within 10 minutes
-      shows `HubClockBehind`; `HandshakeError::ClockAhead` now carries
-      the initiator's public key (message 1 decrypted with it), so keys
-      that are not members do not count.
+      and count in the metric `evictions`. `ClockAhead` of 3 distinct
+      member keys within 10 minutes shows `HubClockBehind` (the detail
+      names the last source); one member from many addresses, or a
+      replay of its message 1, counts once. `HandshakeError::ClockAhead`
+      now carries the initiator's public key (message 1 decrypted with
+      it), so keys that are not members do not count. A fleet with
+      fewer than 3 host and user members never shows it.
     - Host sessions: the hello first and once (10 s after confirmation),
       the hub's hello back (head `seq` 0 and the fingerprint) and the
       genesis file as `HubToHost::Manifest` when the relay's head is not
@@ -1824,12 +1829,14 @@ network code. They ship together as release 2.
       `Offline`. Settings: `Settings::default()`, as the relay.
     - UI sessions: `Subscribe` takes only host names of the manifest.
       At each tick, once the channel has sent what it had, the hub sends
-      in one update of at most 4 MiB minus 64 KiB: the active problems
-      that are new, changed or 60 s old (`PROBLEM_REPEAT`), then each
-      subscribed host whose snapshot changed, encoded with one `Encoder`
-      per host and UI (full first; `NeedSnapshot` forces a full one). A
-      host that does not fit goes first at the next tick as a full
-      update, and the hosts after it still go if they fit. A host that
+      in one update of at most 4 MiB minus 64 KiB: the hosts deferred at
+      the last tick, the active problems that are new, changed or 60 s
+      old (`PROBLEM_REPEAT`), then each other subscribed host whose
+      snapshot changed, encoded with one `Encoder` per host and UI (full
+      first; `NeedSnapshot` forces a full one). A host that does not fit
+      is deferred: it goes before the problems at the next tick, as a
+      full update, so problems due at every tick cannot keep it out; the
+      hosts after it still go if they fit. A host that
       does not fit even alone, or a snapshot over the update limits, is
       skipped, counted as dropped and shown as `SnapshotReduced` of that
       host.
@@ -1940,7 +1947,9 @@ network code. They ship together as release 2.
     `TasksMax=` in its unit. The relay offers the reset of its stored
     timestamp when the hub refuses it with `ClockAhead` (from S17, not
     built in S18). The replay test after a hub restart can use the real
-    hub of `tests/relay.rs`.
+    hub of `tests/relay.rs`. Bind `ui.sock` with mode 0660 and the group
+    `sockowl-ui` (made by the package; local users who may run a UI are
+    added to it), in place of 0666 in S18.
   - README: phase 0 (SSH) as the supported way until phase 2.
 - From the S14 review: measure the memory of a decoder at the tree
   limits (about 120 to 150 MiB, peak 300 to 400 MiB in `apply`) and of
