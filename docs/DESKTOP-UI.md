@@ -386,7 +386,7 @@ action that ends in `AddRules`.
 
 | Item | In the terminal UI | Step |
 |------|-------------------|------|
-| Fleet requests and fields of S16, S21, S24 (revision, `AcceptBaseline`, `ReplaceRules`, fleet requests) | added by those steps | not in U0-U12: the desktop shows the revision read-only once S21 lands; the requests wait for a phase 2 desktop plan |
+| Fleet requests and fields of S16, S21, S24 (revision, `AcceptBaseline`, `ReplaceRules`, fleet requests) | added by those steps | not in U0-U12: since S21 the desktop shows the ledger revision, key source and problem read-only above the guard entries of the Rules tab (`sockowl_client::rules::ledger_rows`); the requests wait for a phase 2 desktop plan |
 | Connections tab | table, filter, sort | U1b |
 | Processes tab | table, block exe, QUIC off, limit | U8 |
 | Interfaces tab | table | U8 |
@@ -2318,9 +2318,11 @@ gaps of U2, U8, U11 and U12-S4 and the capture gaps of U11.
   - A learn suggestion whose shown path has `?` is added only while the
     program runs (its exact path is in the snapshot); else Add names it
     and sends nothing, and the user unpicks it.
-  - Step S21 of the fleet track also takes local `VERSION` 21 and the
-    names `RequestV5`/`SnapshotV5`/`ToClientV6`/`ToDaemonV5`: whichever
-    merges second renumbers its types and golden files.
+  - Step S21 of the fleet track also took local `VERSION` 21 and the
+    names `RequestV5`/`SnapshotV5`/`ToClientV6`/`ToDaemonV5`. U13 merged
+    first; S21 renumbered to `VERSION` 22 (`RequestV6`, `ToDaemonV6`,
+    `SnapshotV6` with `exe_paths` and the ledger status, `ToClientV7`)
+    and left the U13 types and golden files as they are.
 
 ### U9-U12 – The rest
 

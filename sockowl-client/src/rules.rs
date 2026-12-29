@@ -1,5 +1,5 @@
 //! The Rules tab on wire types: one row per rule with its origin, the
-//! fleet guard entries above them, the diff that keeps rows by rule `id`,
+//! host ledger status and the fleet guard entries above them, the diff that keeps rows by rule `id`,
 //! and the requests `RemoveRule`, `SetRuleTimer` and `SaveRules`.
 //!
 //! The reference is the terminal UI: `draw_rules` in
@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use sockowl_proto::{
     RawStr,
     local::{
-        Action, Dir, FleetGuard, Match, Origin, Rule,
+        Action, Dir, FleetGuard, KeySource, Match, Origin, Rule,
         current::{Request, Snapshot},
         rule_hash,
     },
@@ -117,17 +117,44 @@ pub fn rows(s: &Snapshot, now: u64) -> Vec<Row> {
         .collect()
 }
 
-/// The fleet guard entries, as the terminal UI's `guard (fleet)` rows.
-/// They are not rules: no request names them, and they cannot be
-/// selected.
+/// The host ledger status (read-only, step S21) and the fleet guard
+/// entries, as the terminal UI's `guard (fleet)` rows. They are not
+/// rules: no request names them, and they cannot be selected.
 pub fn fleet_rows(s: &Snapshot) -> Vec<String> {
-    s.fleet_guard
-        .iter()
-        .map(|g| match g {
+    ledger_rows(s)
+        .into_iter()
+        .chain(s.fleet_guard.iter().map(|g| match g {
             FleetGuard::Out(ep) => format!("guard (fleet)  out tcp {ep}"),
             FleetGuard::In(port) => format!("guard (fleet)  in tcp port {port}"),
-        })
+        }))
         .collect()
+}
+
+/// The ledger of a fleet host: its revision (the counter of changes that
+/// are not automatic, and the start of the rule-set hash), where its key
+/// is sealed, and a problem if there is one. Nothing on a host without a
+/// fleet. Text fields hold the `shown()` form.
+pub fn ledger_rows(s: &Snapshot) -> Vec<String> {
+    let Some(l) = &s.ledger else {
+        return Vec::new();
+    };
+    let key = match l.key {
+        Some(KeySource::HostTpm2) => "key host+tpm2",
+        Some(KeySource::Host) => "key host (no TPM)",
+        None => "key unknown",
+    };
+    let rev = match &l.revision {
+        Some(r) => {
+            let hash = r.hash.to_string();
+            format!("revision {}  {}", r.counter, &hash[..hash.len().min(12)])
+        }
+        None => "not open".into(),
+    };
+    let mut rows = vec![format!("ledger  {rev}  {key}")];
+    if let Some(p) = &l.problem {
+        rows.push(format!("ledger  problem: {}", p.shown()));
+    }
+    rows
 }
 
 /// The Action cell: "allow", "deny tmp", "allow 59m".

@@ -15,6 +15,7 @@ pub mod delta;
 pub mod event;
 pub mod fsm;
 pub mod hello;
+pub mod ledger;
 pub mod limits;
 pub mod local;
 pub mod net;

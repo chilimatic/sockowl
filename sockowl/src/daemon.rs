@@ -80,6 +80,12 @@ const AGGREGATOR_USER: &str = "sockowl-aggregator";
 const DEFAULT_GUARD_PORT: u16 = 22;
 /// UIs connected at most; more are refused.
 const MAX_CLIENTS: usize = 16;
+/// Rule changes a user that is not root may send at once, and per second
+/// after that, over all its connections: on a fleet host each one is a
+/// ledger entry on the disk, so one user cannot fill the disk or the main
+/// loop.
+const RULE_CHANGE_BURST: f64 = 30.0;
+const RULE_CHANGES_PER_SEC: f64 = 2.0;
 /// Connections of the relay at most, and of the aggregator at most. They
 /// have slots of their own: a relay cannot take the slots of the UIs.
 const MAX_SERVICE_CONNS: usize = 2;
@@ -101,6 +107,12 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_WAIT: Duration = Duration::from_millis(500);
 
 static STOP: AtomicBool = AtomicBool::new(false);
+/// `RestartKeepRules`: stop as for a restart and exit with
+/// `RESTART_EXIT`.
+static KEEP_RULES: AtomicBool = AtomicBool::new(false);
+/// The exit code of `RestartKeepRules` (EX_TEMPFAIL): a failure, so
+/// `Restart=on-failure` starts `sockowld` again.
+const RESTART_EXIT: i32 = 75;
 static HUP: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_signal(_: libc::c_int) {
@@ -268,7 +280,19 @@ pub fn run() -> anyhow::Result<()> {
     }
     let mut warnings = warnings;
     // Before READY: the fleet guard entries are in force with the rules.
-    let mut fleet = load_fleet(&mut mon, &mut warnings);
+    // The private files of the time before the fleet; their writes use
+    // the fleet mode from the start of the fleet on.
+    let log_old = crate::connlog::rotated(&args.log);
+    let private = [
+        args.log.as_path(),
+        log_old.as_path(),
+        args.usage.as_path(),
+        &args.usage.with_file_name(crate::usage::HISTORY_FILE),
+        args.devices.as_path(),
+        Path::new(crate::monitor::COUNTRIES_PATH),
+        Path::new(crate::monitor::BLOCKED_PATH),
+    ];
+    let mut fleet = load_fleet(&mut mon, &private, &mut warnings);
     // Start messages: problems and the rules file summary.
     for w in &warnings {
         eprintln!("sockowld: {w}");
@@ -290,7 +314,8 @@ pub fn run() -> anyhow::Result<()> {
     // A clean stop: the kernel side goes with the process. A restart and a
     // crash leave the pins, and with them the rules: the next sockowld takes
     // them over when its own rules are in force, so no moment without them.
-    let restart = own_unit().is_some_and(|u| restart_pending(&u));
+    let keep = KEEP_RULES.load(Ordering::Relaxed);
+    let restart = keep || own_unit().is_some_and(|u| restart_pending(&u));
     if !restart {
         engine.mon.probe.unpin();
     }
@@ -311,6 +336,11 @@ pub fn run() -> anyhow::Result<()> {
         eprintln!("sockowld: stopped for a restart, the rules stay in force until the new sockowld takes over");
     } else {
         eprintln!("sockowld: stopped, rules removed");
+    }
+    if keep {
+        // As after a crash: `Restart=on-failure` starts sockowld again.
+        let _ = std::io::stderr().flush();
+        std::process::exit(RESTART_EXIT);
     }
     result
 }
@@ -352,6 +382,9 @@ fn serve<K: Kernel>(engine: &mut Engine<K>, rx: &Receiver<Incoming>, warnings: &
             send(&mut clients, None, &engine.snapshot());
         }
         if HUP.swap(false, Ordering::Relaxed) {
+            if let Some(msg) = fleet_reload(fleet, &mut engine.mon) {
+                eprintln!("sockowld: SIGHUP: {msg}");
+            }
             let msg = engine.mon.reload_blocklists();
             eprintln!("sockowld: SIGHUP: {msg}");
             send(&mut clients, None, &ToClient::Status(msg));
@@ -377,6 +410,13 @@ fn serve<K: Kernel>(engine: &mut Engine<K>, rx: &Receiver<Incoming>, warnings: &
                         Stream::Full => welcome(&out, stream, &hello, engine.mon.snapshot(), &engine.mon.catch_up()),
                     }
                     clients.insert(id, Client { out, stream });
+                }
+                Ok(Incoming::Request { id, req: Request::RestartKeepRules, .. }) => {
+                    // Root only (Peer::may_send). The reply goes out before
+                    // the stop; the loop ends at its next check.
+                    send(&mut clients, Some(id), &ToClient::Reply { req: Request::RestartKeepRules, msg: "restarting, the rules stay in force".into() });
+                    KEEP_RULES.store(true, Ordering::Relaxed);
+                    STOP.store(true, Ordering::Relaxed);
                 }
                 Ok(Incoming::Request { id, req, user }) => {
                     if let Some((m, fleet_changed)) = fleet_request(fleet, &req, &mut engine.mon) {
@@ -491,18 +531,27 @@ struct Fleet;
 /// Reads the pinned fleet and the verified head and puts its guard entries
 /// and the relay's addresses in force. Messages go to `warnings`.
 #[cfg(feature = "fleet")]
-fn load_fleet<K: Kernel>(mon: &mut Monitor<K>, warnings: &mut Vec<String>) -> Fleet {
+fn load_fleet<K: Kernel>(mon: &mut Monitor<K>, private: &[&Path], warnings: &mut Vec<String>) -> Fleet {
     let now = Instant::now();
-    let (mut fleet, notes) = crate::fleet::DaemonFleet::load(Default::default(), crate::fleet::RelayAllow::spawn(crate::fleet::busctl_runner()), now);
+    let paths = sockowl_fleet::host::HostPaths::default();
+    // A fleet host (a pin file, even a broken fleet config): its rules and
+    // private files are root 0600 from now on.
+    if paths.config.join(sockowl_fleet::host::PIN_FILE).exists() {
+        crate::rulefile::set_fleet_host(true);
+        warnings.extend(mon.tighten_rule_files());
+        warnings.extend(private.iter().filter_map(|p| crate::rulefile::tighten_private(p).err()));
+    }
+    let (mut fleet, notes) = crate::fleet::DaemonFleet::load(paths.clone(), crate::fleet::RelayAllow::spawn(crate::fleet::busctl_runner()), now);
     warnings.extend(notes);
     if let Some(f) = fleet.as_mut() {
         warnings.extend(f.apply(mon, now));
+        f.start_ledger(crate::ledger::LedgerHost::start(&paths.config, &paths.state));
     }
     fleet
 }
 
 #[cfg(not(feature = "fleet"))]
-fn load_fleet<K: Kernel>(_: &mut Monitor<K>, _: &mut Vec<String>) -> Fleet {
+fn load_fleet<K: Kernel>(_: &mut Monitor<K>, _: &[&Path], _: &mut Vec<String>) -> Fleet {
     Fleet
 }
 
@@ -515,7 +564,19 @@ fn fleet_round<K: Kernel>(fleet: &mut Fleet, mon: &mut Monitor<K>) -> bool {
     };
     let now = Instant::now();
     f.tick(now);
-    f.retry_kept(mon, now)
+    let ledger = f.ledger_round(mon, now);
+    f.retry_kept(mon, now) | ledger
+}
+
+/// SIGHUP: the host ledger checks the rules file for an edit.
+#[cfg(feature = "fleet")]
+fn fleet_reload<K: Kernel>(fleet: &mut Fleet, mon: &mut Monitor<K>) -> Option<String> {
+    fleet.as_mut()?.reload(mon)
+}
+
+#[cfg(not(feature = "fleet"))]
+fn fleet_reload<K: Kernel>(_: &mut Fleet, _: &mut Monitor<K>) -> Option<String> {
+    None
 }
 
 #[cfg(not(feature = "fleet"))]
@@ -536,6 +597,7 @@ fn fleet_request<K: Kernel>(fleet: &mut Fleet, req: &Request, mon: &mut Monitor<
     match req {
         Request::ReadVerifiedHead => Some((Some(ToClient::Head(None)), false)),
         Request::DeliverManifest(_) => Some((Some(ToClient::Reply { req: Request::DeliverManifest(Vec::new()), msg: why.into() }), false)),
+        Request::OpenLedger => Some((Some(ToClient::Reply { req: Request::OpenLedger, msg: why.into() }), false)),
         _ => None,
     }
 }
@@ -725,7 +787,13 @@ struct Conns {
     clients: AtomicUsize,
     relay: AtomicUsize,
     aggregator: AtomicUsize,
+    /// The rule change budget of each uid: it outlives the connections,
+    /// so a new connection gets no new burst.
+    budgets: Budgets,
 }
+
+/// One [`RuleBudget`] per peer uid.
+type Budgets = Mutex<HashMap<u32, RuleBudget>>;
 
 impl Conns {
     /// The counter and the limit of `peer`.
@@ -758,7 +826,8 @@ enum Peer {
     /// `sockowl-aggregator`: the verified head only.
     Aggregator,
     Root,
-    /// A member of the group: every request but `DeliverManifest`.
+    /// A member of the group: every request but `DeliverManifest` and the
+    /// root requests `RestartKeepRules` and `OpenLedger`.
     Group,
 }
 
@@ -768,7 +837,7 @@ impl Peer {
             Peer::Relay => matches!(req, Request::DeliverManifest(_) | Request::ReadVerifiedHead),
             Peer::Aggregator => matches!(req, Request::ReadVerifiedHead),
             Peer::Root => true,
-            Peer::Group => !matches!(req, Request::DeliverManifest(_)),
+            Peer::Group => !matches!(req, Request::DeliverManifest(_) | Request::RestartKeepRules | Request::OpenLedger),
         }
     }
 
@@ -816,17 +885,60 @@ fn client(stream: UnixStream, id: u64, access: Access, name_of: fn(u32) -> Strin
         bail!("refused: too many clients of kind {peer:?}");
     }
     let user: Arc<str> = name.into();
-    let result = session(stream, id, peer, tx, &user);
+    let result = session(stream, id, peer, tx, &user, (&conns.budgets, cred.uid));
     count.fetch_sub(1, Ordering::SeqCst);
     let _ = tx.send(Incoming::Left(id));
     result
 }
 
-fn light_may_send(req: &Request) -> bool {
-    matches!(req, Request::Answer { .. } | Request::SaveRules)
+/// A light client (the notifier) answers questions and saves the rules of
+/// an "always" answer. Root may also send its two root requests on a light
+/// session: `sockowl fleet enable` does, so it gets no snapshot stream.
+fn light_may_send(peer: Peer, req: &Request) -> bool {
+    matches!(req, Request::Answer { .. } | Request::SaveRules) || (peer == Peer::Root && matches!(req, Request::RestartKeepRules | Request::OpenLedger))
 }
 
-fn session(stream: UnixStream, id: u64, peer: Peer, tx: &SyncSender<Incoming>, user: &Arc<str>) -> anyhow::Result<()> {
+/// True for a request that can change the rules (a ledger entry on a fleet
+/// host). An answer "once" makes no rule.
+fn changes_rules(req: &Request) -> bool {
+    matches!(
+        req,
+        Request::ToggleBlock(_)
+            | Request::RemoveRule { .. }
+            | Request::SetRuleTimer { .. }
+            | Request::BlockHost { .. }
+            | Request::RemoveHost(_)
+            | Request::LoadProfile(_)
+            | Request::Answer { answer: crate::app::Answer::Rule { .. }, .. }
+            | Request::SetLimit { .. }
+            | Request::AddRules { .. }
+    )
+}
+
+/// A token bucket for the rule changes of one uid.
+struct RuleBudget {
+    tokens: f64,
+    last: Instant,
+}
+
+impl RuleBudget {
+    fn new(now: Instant) -> RuleBudget {
+        RuleBudget { tokens: RULE_CHANGE_BURST, last: now }
+    }
+
+    fn take(&mut self, now: Instant) -> bool {
+        let dt = now.saturating_duration_since(self.last).as_secs_f64();
+        self.last = self.last.max(now);
+        self.tokens = (self.tokens + dt * RULE_CHANGES_PER_SEC).min(RULE_CHANGE_BURST);
+        if self.tokens < 1.0 {
+            return false;
+        }
+        self.tokens -= 1.0;
+        true
+    }
+}
+
+fn session(stream: UnixStream, id: u64, peer: Peer, tx: &SyncSender<Incoming>, user: &Arc<str>, (budgets, uid): (&Budgets, u32)) -> anyhow::Result<()> {
     let mut lines = BufReader::new(stream.try_clone()?);
     let max = peer.max_line();
     stream.set_read_timeout(Some(HELLO_TIMEOUT))?;
@@ -845,7 +957,13 @@ fn session(stream: UnixStream, id: u64, peer: Peer, tx: &SyncSender<Incoming>, u
     writer.set_write_timeout(Some(WRITE_TIMEOUT))?;
     let queue = out.clone();
     std::thread::spawn(move || write_lines(writer, &queue));
+    let refuse = out.clone();
     tx.send(Incoming::Joined { id, out, stream: Stream::of(peer, light) })?;
+    let may_change = || {
+        let now = Instant::now();
+        let mut b = budgets.lock().unwrap_or_else(|p| p.into_inner());
+        b.entry(uid).or_insert_with(|| RuleBudget::new(now)).take(now)
+    };
     while let Some(msg) = read_request(&mut lines, max)? {
         match msg {
             // The relay and the aggregator send only their fleet requests;
@@ -854,7 +972,11 @@ fn session(stream: UnixStream, id: u64, peer: Peer, tx: &SyncSender<Incoming>, u
             ToDaemon::Request(req) if !peer.may_send(&req) => bail!("request not allowed for {peer:?}"),
             // A light client (the notifier) answers questions and saves the
             // rules of an "always" answer; nothing else.
-            ToDaemon::Request(req) if light && !light_may_send(&req) => bail!("request not allowed for a light client"),
+            ToDaemon::Request(req) if light && !light_may_send(peer, &req) => bail!("request not allowed for a light client"),
+            // Root is never limited: it must always be able to fix the rules.
+            ToDaemon::Request(req) if peer != Peer::Root && changes_rules(&req) && !may_change() => {
+                refuse.push(proto::line(&ToClient::Error("too many rule changes: wait a moment and try again".into())).into(), false);
+            }
             ToDaemon::Request(req) => tx.send(Incoming::Request { id, req, user: user.clone() })?,
             ToDaemon::Hello { .. } => bail!("second hello"),
         }
@@ -886,9 +1008,9 @@ fn read_request(r: &mut BufReader<UnixStream>, max: u64) -> anyhow::Result<Optio
     if buf.last() != Some(&b'\n') {
         bail!("line too long or cut off");
     }
-    let msg: sockowl_proto::local::ToDaemonV5 = serde_json::from_slice(&buf).context("malformed line")?;
+    let msg: sockowl_proto::local::ToDaemonV6 = serde_json::from_slice(&buf).context("malformed line")?;
     // Fail closed: no lossy exe path reaches the rules.
-    if let sockowl_proto::local::ToDaemonV5::Request(r) = &msg {
+    if let sockowl_proto::local::ToDaemonV6::Request(r) = &msg {
         proto::check_exact_exes(r).map_err(anyhow::Error::msg)?;
     }
     Ok(Some(msg.into()))
@@ -1148,11 +1270,11 @@ mod tests {
         let m = |exe| w::Match { net: None, proto: None, ports: None, exe: Some(exe), dir: None };
         let reqs = |e: fn() -> RawStr| {
             [
-                w::RequestV5::ToggleBlock(w::BlockTarget::Exe(e())),
-                w::RequestV5::ToggleBlock(w::BlockTarget::Quic(e())),
-                w::RequestV5::SetLimit { exe: e(), up_mb: Some(1.0), down_mb: Some(1.0) },
-                w::RequestV5::StartCapture { target: w::Target::Process { pid: 7, comm: "x".into(), exe: e() }, replace: None },
-                w::RequestV5::AddRules {
+                w::RequestV6::ToggleBlock(w::BlockTarget::Exe(e())),
+                w::RequestV6::ToggleBlock(w::BlockTarget::Quic(e())),
+                w::RequestV6::SetLimit { exe: e(), up_mb: Some(1.0), down_mb: Some(1.0) },
+                w::RequestV6::StartCapture { target: w::Target::Process { pid: 7, comm: "x".into(), exe: e() }, replace: None },
+                w::RequestV6::AddRules {
                     action: w::Action::Allow,
                     rules: vec![(m(good()), "".into()), (m(e()), "".into())],
                     time: w::RuleTime::Always,
@@ -1165,7 +1287,7 @@ mod tests {
             for req in reqs(e) {
                 let (a, b) = UnixStream::pair().unwrap();
                 let mut r = BufReader::new(b);
-                (&a).write_all(proto::line(&w::ToDaemonV5::Request(req.clone())).as_bytes()).unwrap();
+                (&a).write_all(proto::line(&w::ToDaemonV6::Request(req.clone())).as_bytes()).unwrap();
                 let got = read_request(&mut r, proto::MAX_REQUEST_LINE);
                 assert_eq!(got.is_ok(), ok, "{req:?}: {got:?}");
                 if !ok {
@@ -1228,11 +1350,11 @@ mod tests {
     }
 
     fn req_line(r: Request) -> String {
-        proto::line(&sockowl_proto::local::ToDaemonV5::from(ToDaemon::Request(r)))
+        proto::line(&sockowl_proto::local::ToDaemonV6::from(ToDaemon::Request(r)))
     }
 
     fn hello_line() -> String {
-        proto::line(&sockowl_proto::local::ToDaemonV5::from(ToDaemon::Hello { version: proto::VERSION, light: false }))
+        proto::line(&sockowl_proto::local::ToDaemonV6::from(ToDaemon::Hello { version: proto::VERSION, light: false }))
     }
 
     fn add_rules() -> Request {
@@ -1596,9 +1718,105 @@ mod tests {
 
     #[test]
     fn light_clients_only_answer_and_save() {
-        assert!(light_may_send(&Request::SaveRules));
-        assert!(!light_may_send(&Request::ReloadBlocklists));
-        assert!(!light_may_send(&Request::AddRules { action: crate::rules::Action::Allow, rules: vec![], time: Default::default(), place: Default::default(), source: Default::default() }));
+        for peer in [Peer::Group, Peer::Root] {
+            assert!(light_may_send(peer, &Request::SaveRules));
+            assert!(!light_may_send(peer, &Request::ReloadBlocklists));
+            assert!(!light_may_send(peer, &add_rules()));
+        }
+        // `sockowl fleet enable` (root, light hello).
+        for req in [Request::RestartKeepRules, Request::OpenLedger] {
+            assert!(light_may_send(Peer::Root, &req));
+            assert!(!light_may_send(Peer::Group, &req));
+        }
+    }
+
+    /// Review F-3: a client that is not root gets a burst of rule changes,
+    /// then two per second.
+    #[test]
+    fn rule_changes_of_a_client_are_limited() {
+        let t0 = Instant::now();
+        let mut b = RuleBudget::new(t0);
+        for _ in 0..RULE_CHANGE_BURST as usize {
+            assert!(b.take(t0));
+        }
+        assert!(!b.take(t0));
+        assert!(b.take(t0 + Duration::from_millis(500)));
+        assert!(!b.take(t0 + Duration::from_millis(500)));
+        // Never more than the burst after a long pause.
+        let later = t0 + Duration::from_secs(3600);
+        assert_eq!((0..100).filter(|_| b.take(later)).count(), RULE_CHANGE_BURST as usize);
+        assert!(changes_rules(&add_rules()) && !changes_rules(&Request::SaveRules) && !changes_rules(&Request::OpenLedger));
+        // Review R2-2: only an answer that makes a rule counts.
+        let answer = |answer| Request::Answer {
+            question: crate::ask::AskId { boot: 7, n: 3 },
+            exe: "/usr/bin/x".into(),
+            dest: proto::DestId { remote: [192, 0, 2, 1].into(), port: 443, proto: 6 },
+            scope: crate::ask::Scope::Program,
+            answer,
+        };
+        assert!(!changes_rules(&answer(crate::app::Answer::Once { allow: true })));
+        assert!(changes_rules(&answer(crate::app::Answer::Rule { allow: true, time: crate::rules::RuleTime::Session })));
+    }
+
+    /// The limit on the request path: a group session gets the burst
+    /// through and an error for the rest; root gets all through.
+    #[test]
+    fn a_group_session_is_limited_and_root_is_not() {
+        let n = RULE_CHANGE_BURST as usize + 20;
+        let budgets = Budgets::default();
+        let run = |peer: Peer, uid: u32| {
+            let (a, b) = UnixStream::pair().unwrap();
+            let (tx, rx) = mpsc::sync_channel(n + 8);
+            let input = std::iter::once(hello_line()).chain((0..n).map(|_| req_line(add_rules()))).collect::<String>();
+            (&a).write_all(input.as_bytes()).unwrap();
+            a.shutdown(std::net::Shutdown::Write).unwrap();
+            session(b, 1, peer, &tx, &Arc::from("u"), (&budgets, uid)).unwrap();
+            drop(tx);
+            rx.iter().filter(|m| matches!(m, Incoming::Request { .. })).count()
+        };
+        let group = run(Peer::Group, 1000);
+        // Two per second may come back while the test runs.
+        assert!((RULE_CHANGE_BURST as usize..RULE_CHANGE_BURST as usize + 5).contains(&group), "{group}");
+        // Review R2-1: a new connection of the same uid gets no new burst;
+        // another uid has its own budget.
+        assert!(run(Peer::Group, 1000) < 5);
+        assert!(run(Peer::Group, 1001) >= RULE_CHANGE_BURST as usize);
+        assert_eq!(run(Peer::Root, 0), n);
+        assert_eq!(run(Peer::Root, 0), n);
+    }
+
+    /// The request path of `sockowl fleet enable`: a light root session
+    /// forwards `RestartKeepRules` and `OpenLedger` to the main loop; a
+    /// light or full group session is refused before the main loop.
+    #[test]
+    fn root_requests_pass_a_light_root_session_only() {
+        let light = proto::line(&sockowl_proto::local::ToDaemonV6::from(ToDaemon::Hello { version: proto::VERSION, light: true }));
+        let run = |peer: Peer, hello: &str| {
+            let (a, b) = UnixStream::pair().unwrap();
+            let (tx, rx) = mpsc::sync_channel(REQUEST_QUEUE);
+            let input = format!("{hello}{}{}", req_line(Request::RestartKeepRules), req_line(Request::OpenLedger));
+            (&a).write_all(input.as_bytes()).unwrap();
+            a.shutdown(std::net::Shutdown::Write).unwrap();
+            let r = session(b, 1, peer, &tx, &Arc::from("root"), (&Budgets::default(), 0));
+            drop(tx);
+            let got: Vec<String> = rx
+                .iter()
+                .filter_map(|m| match m {
+                    Incoming::Request { req, .. } => Some(format!("{req:?}")),
+                    _ => None,
+                })
+                .collect();
+            (r, got)
+        };
+        let (r, got) = run(Peer::Root, &light);
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(got, ["RestartKeepRules", "OpenLedger"]);
+        let (r, got) = run(Peer::Root, &hello_line());
+        assert!(r.is_ok() && got.len() == 2, "{r:?} {got:?}");
+        for hello in [&light, &hello_line()] {
+            let (r, got) = run(Peer::Group, hello);
+            assert!(r.is_err() && got.is_empty(), "{r:?} {got:?}");
+        }
     }
 
     #[test]

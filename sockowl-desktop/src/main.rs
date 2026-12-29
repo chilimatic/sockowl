@@ -2346,6 +2346,7 @@ mod tests {
             capture: None,
             devices: Vec::new(),
             fleet_guard: Vec::new(),
+            ledger: None,
         })
     }
 
@@ -2534,6 +2535,15 @@ mod tests {
         let mut snap = snapshot(vec![f]);
         snap.rules.rules = vec![rule(1, "a\u{2028}b"), rule(2, "")];
         snap.fleet_guard = vec![FleetGuard::In(7466)];
+        // The host ledger revision, read-only above the guard entries.
+        snap.ledger = Some(sockowl_proto::local::LedgerStatusV1 {
+            revision: Some(sockowl_proto::ledger::RevisionV1 {
+                counter: 3,
+                hash: sockowl_proto::Hash([0x0f; 32]),
+            }),
+            key: Some(sockowl_proto::local::KeySource::HostTpm2),
+            problem: None,
+        });
         {
             let mut s = shared.take();
             s.phase = Phase::Connected;
@@ -2553,6 +2563,10 @@ mod tests {
         assert!(r0.deny);
         assert_eq!(
             ui.get_fleet().row_data(0).unwrap(),
+            "ledger  revision 3  0f0f0f0f0f0f  key host+tpm2"
+        );
+        assert_eq!(
+            ui.get_fleet().row_data(1).unwrap(),
             "guard (fleet)  in tcp port 7466"
         );
         // No rule selected: the buttons send nothing.

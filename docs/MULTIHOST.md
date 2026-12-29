@@ -1452,7 +1452,10 @@ order of changes. Changes use optimistic concurrency, as in MVCC:
   - `local`: a change in the local UI or on the socket, a local ask
     answer, and a rule that learn mode adds;
   - `file`: an edit of `rules.toml`;
-  - `auto`: only the end of a timed rule and a blocklist reload.
+  - `auto`: only the end of a timed rule, the end of the session rules
+    of the last run (the ledger opens after a restart), and a blocklist
+    reload. An `auto` entry may only remove timed or session rules; the
+    fold refuses any other `auto` change.
 - `auto` entries are in the hash chain and are logged. They do not raise
   the counter and do not count as drift. The end of a timed rule changes
   the rule-set hash; the next state statement shows the new hash. So the

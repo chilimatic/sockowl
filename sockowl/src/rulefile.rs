@@ -522,10 +522,99 @@ pub fn render(rules: &Rules) -> String {
     out
 }
 
+/// True on a fleet host (`/etc/sockowl/fleet/fleet.pin` at the start of
+/// `sockowld`): the rules, profile and private data files are 0600.
+#[cfg(not(test))]
+static FLEET_HOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// In tests per thread, so a fleet test does not change the modes
+    /// other tests check.
+    static FLEET_HOST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks this process as the `sockowld` of a fleet host.
+#[cfg_attr(not(feature = "fleet"), allow(dead_code))]
+pub(crate) fn set_fleet_host(on: bool) {
+    #[cfg(not(test))]
+    FLEET_HOST.store(on, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    FLEET_HOST.with(|f| f.set(on));
+}
+
+fn fleet_host() -> bool {
+    #[cfg(not(test))]
+    return FLEET_HOST.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    FLEET_HOST.with(|f| f.get())
+}
+
+/// The mode of the rules file, the profile files and the active-profile
+/// file: 0644, or 0600 on a fleet host (their rules are in the host ledger
+/// too, which nobody but root reads).
+pub(crate) fn rules_mode() -> u32 {
+    if fleet_host() { 0o600 } else { 0o644 }
+}
+
+/// The mode of the connection log and the private data files (usage,
+/// devices, host addresses, countries): 0640 for the UI group, or 0600 on
+/// a fleet host (the UIs read them over the socket).
+pub(crate) fn private_mode() -> u32 {
+    if fleet_host() { 0o600 } else { 0o640 }
+}
+
+/// Sets the mode of an existing rules or profile file to
+/// [`rules_mode`] (a fleet host tightens the files of its time before the
+/// fleet). Never through a symlink; a missing file is no error.
+#[cfg_attr(not(feature = "fleet"), allow(dead_code))]
+pub(crate) fn tighten(path: &Path) -> Result<(), String> {
+    tighten_to(path, rules_mode())
+}
+
+/// [`tighten`] for a file of the connection log or the private data
+/// files: the mode is [`private_mode`].
+#[cfg_attr(not(feature = "fleet"), allow(dead_code))]
+pub(crate) fn tighten_private(path: &Path) -> Result<(), String> {
+    tighten_to(path, private_mode())
+}
+
+#[cfg_attr(not(feature = "fleet"), allow(dead_code))]
+fn tighten_to(path: &Path, mode: u32) -> Result<(), String> {
+    let f = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let meta = f.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
+    if !meta.is_file() || meta.mode() & 0o777 == mode {
+        return Ok(());
+    }
+    f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(mode)).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The first line of a rules file that `sockowld` wrote on a fleet host:
+/// the ledger revision the file was written from.
+pub(crate) const REVISION_PREFIX: &str = "# sockowl revision ";
+
+/// The revision line for `counter` and `hash`, with its newline.
+pub(crate) fn revision_line(counter: u64, hash: &sockowl_proto::Hash) -> String {
+    format!("{REVISION_PREFIX}{counter} {hash}\n")
+}
+
+/// The revision in the first line of `text`, if it is a revision line.
+#[cfg_attr(not(feature = "fleet"), allow(dead_code))]
+pub(crate) fn read_revision(text: &str) -> Option<(u64, sockowl_proto::Hash)> {
+    let line = text.lines().next()?.strip_prefix(REVISION_PREFIX)?;
+    let (n, h) = line.split_once(' ')?;
+    Some((n.parse().ok()?, h.parse().ok()?))
+}
+
 /// Writes `text` to `path`: the directory is created (0755) if missing and
 /// must pass the same owner check as on load. The text goes to a new temp
-/// file (mode 0644, never through a symlink), is synced, then renamed over
-/// the file, so a crash leaves the old or the new file, never half of one.
+/// file (mode 0644, 0600 on a fleet host, never through a symlink), is
+/// synced, then renamed over the file and the directory synced, so a
+/// crash leaves the old or the new file, never half of one.
 pub fn save(path: &Path, text: &str) -> Result<(), String> {
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     if !dir.exists() {
@@ -545,14 +634,15 @@ fn write_atomic(dir: &Path, path: &Path, text: &str) -> Result<(), String> {
         let mut f = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(0o644)
+            .mode(rules_mode())
             .custom_flags(libc::O_NOFOLLOW)
             .open(&tmp)?;
         // The umask may have narrowed the mode.
-        f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o644))?;
+        f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(rules_mode()))?;
         f.write_all(text.as_bytes())?;
         f.sync_all()?;
-        std::fs::rename(&tmp, path)
+        std::fs::rename(&tmp, path)?;
+        std::fs::File::open(dir)?.sync_all()
     })();
     if r.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -599,6 +689,33 @@ port = "8000-8100"
 action = "deny"
 remote = "2001:db8::1"
 "#;
+
+    /// Review F-9: on a fleet host the private files of the time before
+    /// the fleet (0640) become 0600 at the start; never through a symlink.
+    #[test]
+    fn a_fleet_host_tightens_its_private_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("sockowl-private-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (log, old, link) = (dir.join("connections.log"), dir.join("connections.log.1"), dir.join("link"));
+        for f in [&log, &old] {
+            std::fs::write(f, "x").unwrap();
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        std::os::unix::fs::symlink(&old, &link).unwrap();
+        set_fleet_host(true);
+        assert!(tighten_private(&link).is_err(), "a symlink is refused");
+        assert_eq!(std::fs::metadata(&old).unwrap().permissions().mode() & 0o777, 0o640);
+        for f in [&log, &old] {
+            tighten_private(f).unwrap();
+            assert_eq!(std::fs::metadata(f).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        assert_eq!(crate::connlog::rotated(&log), old);
+        tighten_private(&dir.join("missing")).unwrap();
+        set_fleet_host(false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn limits_parse_check_and_round_trip() {

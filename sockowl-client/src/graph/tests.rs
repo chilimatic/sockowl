@@ -100,6 +100,7 @@ fn snapshot(flows: Vec<Flow>) -> Snapshot {
         capture: None,
         devices: Vec::new(),
         fleet_guard: Vec::new(),
+        ledger: None,
     }
 }
 

@@ -2559,6 +2559,284 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   the write transaction, and a file that equals the fold of the revision
   in its first line is never drift (crash between steps 5 and 6, or
   sockowld's own write seen by the file watch).
+- As built:
+  - Event types in `sockowl_proto::ledger` (new): `rule-added`,
+    `rule-removed`, `rule-changed`, `default-set`, `limit-set`,
+    `rules-replaced`, `baseline-accepted`, all v1, each a signed body
+    `EntryV1 {ctx, fleet, class, origin, rev, change}` with the context
+    `sockowl/ledger/v1`. `rev` is the revision after the entry, so every
+    entry can be checked on its own. The rule set `RuleSetV1 {rules,
+    default, limits}` uses the local wire types of a rule (action, match,
+    comment, temporary, until, origin); limits are whole bytes/s
+    (`(MB/s * 10^6).round()`), because deterministic CBOR has no floats,
+    and sorted by exe. Revision `RevisionV1 {counter, hash}`: hash =
+    BLAKE3 of the CBOR of `[type, version, set]`. `LedgerFold` checks
+    each change against the state (`before` must match) and the revision
+    it names; `diff` makes one entry per change (one rule added, removed
+    or changed, the default, one limit; anything else is
+    `rules-replaced`). Class from the origin: `controller` = control,
+    `local`/`ask`/`learn` = local, `file` = file, `auto` = auto; only
+    `auto` leaves the counter as it is, and an `auto` change may only
+    remove timed or session rules (review F-8; the spec now lists
+    "session ended" with the timer end). `baseline-accepted` raises only
+    the counter (S26 makes it).
+  - Store (`sockowl_fleet::ledger`, new): the S18 store in
+    `/var/lib/sockowl/fleet/ledger/` (0700), one partition `ledger`, key
+    = BLAKE3 of `ledger/<host>` + seq, store key = subkey
+    `sockowl host ledger v1` of the host ledger key. Each value is the
+    event as signed (host key, `sockowl/ledger/v1`). `append` is one
+    `SyncAll` commit; the caller writes the kernel only after it
+    returns. `open` reads every entry from seq 1 and refuses, as a red
+    problem and never a panic: a value whose tag fails (other key,
+    changed or moved value), another stream, a wrong `seq` or `prev`
+    (invariant 4), a gap, an unknown type or version (stops there), a
+    bad signature, another fleet, a change that does not start from the
+    state or gives another revision. New
+    `sign::verify_actor_event`: the event must be of the stream of the
+    member whose key checks it (the S05 review item); the ledger reader
+    uses it, and the readers of alive, telemetry and audit streams must
+    use it too (they come with later steps).
+  - Key (`sockowl/src/ledgerkey.rs`, new): 32 random bytes sealed with
+    `systemd-creds encrypt --name=sockowl-ledger --with-key=host+tpm2
+    --tpm2-pcrs= --tpm2-public-key= --tpm2-public-key-pcrs=` on a TPM
+    2.0 host, `--with-key=host` otherwise; never `auto`, no fallback. The
+    credential goes to `/etc/sockowl/fleet/ledger.cred` (0600, never
+    over a file, temp file + fsync + link + directory fsync), then the
+    source to `ledger.source` for the UI (after the credential: a source
+    never names a key that is not there). Made only when there is no
+    credential and the ledger directory is empty. A host whose sysfs
+    names a TPM 2.0 while `/dev/tpmrm0` is not visible to `sockowld`
+    gets no key and a red problem, never a silent `host` key (review
+    F-2). The new key and the decrypted key are in an `mlock`ed buffer
+    with `MADV_DONTDUMP` that is zeroed on drop; decrypt reads exactly
+    32 bytes from the pipe; 5 tries (waits 0, 2, 4, 8, 14 s) in a
+    thread, so the main loop never waits. `systemd-creds` runs by its
+    full path with an empty environment and `PATH=/usr/bin:/bin`.
+    systemd older than 252: no key, no ledger, a red problem.
+  - Daemon (`sockowl/src/ledger.rs`, new, cargo feature `fleet`): the
+    ledger opens when the key is there and the verified manifest names
+    this host by its host key (`HostFleet::host_named`); the stream is
+    `ledger/<that name>`. At the open: session rules of the last run
+    and timed rules that ended leave the ledger as `auto` entries; an
+    empty ledger gets the rules in force as its first entry (`file`); a
+    rules file equal to the rule set of the revision in its first line
+    is an older own write and the ledger's rules go in force; any other
+    difference is a `file` entry with the diff. "Equal" means equal to
+    the rule set of that revision without its session rules and the
+    timed rules that ended since (a save never holds session rules).
+    `Monitor::change_rules`
+    now takes the origin of each change and asks the ledger
+    (`RuleLedger`) before the kernel write: a change the ledger cannot
+    record is refused, a kernel write that fails after the entry keeps
+    the new rules and is tried again each tick. `SetRuleTimer` is a
+    `rule-changed`, the timer end `auto` (`timer`), a learned rule and
+    an ask answer `local`, a profile load `rules-replaced` (`local`, the
+    counter goes up). `--ask` sets the default before the ledger opens,
+    so the first time it is part of a `file` entry. Host blocks,
+    blocklists, alerts and the profile name are not in the rule set, so
+    a blocklist reload never makes an entry. The rules file watch reads
+    the file every 5 s and on SIGHUP; a file whose rules differ from the
+    ledger's (with or without the current revision line, review F-5) is
+    loaded again and recorded as `file`, and then saved with the new
+    revision line. A file that does not load is kept as the admin wrote
+    it, the rules and the ledger stay (review F-6); the reason shows as
+    the ledger problem in the UIs, the log gets each new reason once,
+    and the file is tried again each round until it loads or equals the
+    ledger's rules, so a reason that goes away (a full disk, a failed
+    kernel write) needs no new edit (review R2-3). With an open ledger every save
+    starts with `# sockowl revision <n> <hash>`. A kernel write that is
+    tried again does all that a rule change does after the kernel write
+    (host blocks, limits, server names, exe marks; one helper).
+  - While the ledger key is being decrypted, rule changes are refused
+    with "rule history not open yet" (review F-4, the default until the
+    owner decides); only the end of a timed rule goes through (the open
+    records it as `auto`). `OpenLedger` sets this at once, not at the
+    next round (review I-R2-1). A host with no key yet, a ledger that fails
+    for good (red problem) and a host the manifest does not name yet
+    work as a local firewall, and their changes become one `file` entry
+    at the open.
+  - Rule changes of a user that is not root: 30 at once, then 2 per
+    second, one budget per uid over all its connections, kept after a
+    connection ends (a new connection gets no new burst, review R2-1);
+    more get an error line. An ask answer counts only when it makes a
+    rule, not "once" (review R2-2). Root is never limited (review F-3). On a full disk the
+    ledger append fails and every rule change is refused, also for root:
+    the firewall keeps the rules in force, and the admin frees space.
+    The replay at the open runs in the main loop; it reads the whole
+    ledger once at the start (see Deferred).
+  - Fleet host files: with `/etc/sockowl/fleet/fleet.pin` at the start,
+    `rules.toml`, the profile files and the active-profile file are
+    written 0600 (existing ones are set to 0600 at the start), and the
+    connection log, `usage.json`, `devices.json`, `host-addrs.json` and
+    `countries.json` too (`rulefile::rules_mode`/`private_mode`);
+    existing ones of the time before the fleet (also
+    `connections.log.1` and `usage-history.json`) are set to 0600 at the
+    start, never through a symlink (review F-9). The rules file write
+    now also syncs the directory.
+  - Local protocol: `VERSION` 22 (U13 took 21 and merged first);
+    `RequestV6` (the requests of U13's `RequestV5` and `RestartKeepRules`,
+    `OpenLedger`, root only: the group may not send them), `ToDaemonV6`,
+    `SnapshotV6` (U13's `SnapshotV5` with its `exe_paths`, and `ledger:
+    Option<LedgerStatusV1 {revision, key, problem}>`), `ToClientV7` (and
+    `ReplyV5` for U13's `ToClientV6`), upcasts from the old versions with
+    no ledger, golden files `request/v6`, `snapshot/v6`, `to-client/v7`;
+    U13's files of version 21 are unchanged. The relay sends the hub the
+    snapshot as v4 (`From<SnapshotV6> for SnapshotV4`, through
+    `SnapshotV5`: no ledger, no exe paths).
+  - `RestartKeepRules`: the reply goes out, `sockowld` stops as for a
+    restart (pins and rules stay) and exits with 75, and
+    `Restart=on-failure` starts it again. `fleet enable` checks with
+    `systemctl show` that the unit has `Restart=on-failure` or
+    `always` before it asks. Root may send `RestartKeepRules` and
+    `OpenLedger` on a light session (the one `fleet enable` uses, so it
+    gets no snapshot stream); the group may not, light or full (review
+    F-1).
+  - `sockowl fleet enable` (new, root): checks the pin and systemd 252,
+    writes `/etc/systemd/system/sockowld.service.d/fleet.conf` from
+    `dist/sockowld-fleet.conf` (new: `PrivateDevices=no`,
+    `DevicePolicy=closed`, `DeviceAllow=/dev/tpmrm0 rw`,
+    `Wants=`/`After=tpm2.target`, `ExecStartPre=-+/usr/bin/systemd-creds
+    setup`, `LimitCORE=0`, plus `SupplementaryGroups=` with the group of
+    `/dev/tpmrm0` when it is not root), runs `/usr/bin/systemctl
+    daemon-reload` (full path, empty environment), sends
+    `RestartKeepRules`, waits for the new `sockowld`, then sends
+    `OpenLedger`, which makes the key inside the sandbox and opens the
+    ledger.
+  - `HostFleet::outdated` also checks the ledger types
+    (`sockowl_proto::ledger::SUPPORTED`) against the floors.
+  - Desktop: the Rules tab shows the ledger (revision counter and the
+    start of the hash, key source, problem) read-only above the guard
+    entries (`sockowl_client::rules::ledger_rows`).
+  - Fuzz target `ledger_entry` (sockowl-fleet): envelope, type check,
+    signature, entry body, fold, diff; in the CI fuzz matrix.
+  - Deviations: `fleet init` runs as the controller user on the
+    controller's machine (S15), so it cannot write a drop-in on a host;
+    the drop-in, restart and `OpenLedger` are the new root command
+    `sockowl fleet enable` on each host, after its pin is there. The
+    ledger opens only when the verified manifest names the host, not at
+    the pin alone (the stream name and the key check need the member).
+- Tests: `sockowl-proto` 7 new in `ledger` (a golden file per type,
+  the rule set and the revision, the known-answer hash of the rule set,
+  encode/decode and refusals, diff and fold, refused folds change
+  nothing, class rules, `auto` and the baseline) and the local version
+  tests for the new versions; `sockowl-fleet` 6 new in `ledger` (replay
+  gives the rule set and revision, nothing in plain in the fjall files
+  (grep for rule text, exe path, address bytes, host name, type names),
+  wrong key and changed values are damage, entries of another host key,
+  another host's stream, another stream kind, a wrong `prev` or `seq`
+  are refused, a gap, a fold that does not start from the state and an
+  unknown version stop the ledger, only an empty directory may get a
+  key) and the outdated test with a ledger floor; `sockowl` 7 in
+  `ledgerkey` (one key, TPM and host source, no key for a directory
+  with data, systemd 251 refused, 5 tries within 30 s, exactly 32
+  bytes) and 7 in `ledger` (every change recorded, timer end without
+  counter, learned rule `local`, replay after a restart gives the same
+  revision, file edit as `file` entry and own save not, the ledger wins
+  over an older own file, session rules end as `auto`, missing and
+  broken credential: rules and UI work and fleet writes are refused,
+  ledger of another key is red, kernel retry, a host the manifest does
+  not name waits), the drop-in test, `rules.toml` 0600 on a fleet host;
+  `sockowl-client` and `sockowl-desktop`: the ledger rows. Review
+  round: `auto` may only remove ending rules (proto); a hidden TPM gives
+  no key, `systemd-creds` gets a clean environment (`ledgerkey`); a
+  light root session forwards both root requests and a group session
+  does not, the client side of `fleet enable` (light hello, its reply),
+  the rule change budget and its request path (`daemon`, `fleet_cli`);
+  an edit that keeps the revision line is a `file` entry, a broken edit
+  is kept and reported once, rule changes wait while the key is
+  decrypted, an own save with session rules is older and warnings after
+  the kernel write do not fail the open, the retry reports what failed
+  after the kernel write (`ledger`); private files are tightened, never
+  through a symlink (`rulefile`); the drop-in has `LimitCORE=0` and only
+  `Restart=on-failure`/`always` pass. Review round 2: a new connection
+  of the same uid gets no new burst, another uid has its own, an answer
+  "once" does not count (`daemon`); a broken edit shows as the ledger
+  problem, a failed load is tried again without a new edit and the
+  problem goes when it loads, `OpenLedger` makes changes wait at once
+  (`ledger`).
+- Deferred:
+  - S22: the write transaction (prepared half, lock, step 6 writes the
+    file from the fold). S21 writes the file only at the open, on `s`
+    and after a `file` entry.
+  - S23: fleet writes; they must call `LedgerHost::writable` and get
+    refused while the ledger has a problem.
+  - S25: the revision and the ledger seq go to the hub with the state
+    statements (the relay sends snapshot v4 until then). The host side
+    of "store rolled back" (from S18) fits there: the hub acknowledges
+    a ledger seq below the one the host has. A separate check of the
+    Noise timestamp is not possible on the host: the relay always sends
+    a newer one, and the hub never tells it what it stored.
+  - S26: `AcceptBaseline` writes `baseline-accepted`.
+  - The terminal UI does not show the ledger rows yet (U7 left the TUI
+    view model in `sockowl`; S38 moves it).
+  - Live checks (owner, root): the TPM2 credential on Arch, Debian and
+    Fedora, the key after a reboot, a hidden TPM, a failing
+    `systemd-creds setup`, the kernel table during `RestartKeepRules`.
+  - The hello does not list the ledger types yet, so the hub cannot show
+    `ProtocolTooOld` for them; it needs a new hello version when ledger
+    events go to the hub (S25).
+  - Review I-1: a rollback of the whole ledger directory to an older
+    copy (with its key) is not found on the host alone; S25 finds it
+    with the seq the hub acknowledged.
+  - Review I-2: the TPM seal has no PCR policy (`--tpm2-pcrs=` empty):
+    the key opens on this machine whatever it boots. Owner question
+    below.
+  - Review F-3: the replay at the open runs in the main loop and the
+    ledger has no size cap. At S21 sizes (entries of one host, a few
+    hundred bytes each) the read is short; a move of the open to the
+    key thread and a cap with compaction fit S25, when the hub holds
+    the copy.
+  - Review F-7: the store key (`StoreKey`, `sockowl-fleet`, no `unsafe`
+    there) and the cipher state that `chacha20poly1305` keeps are
+    zeroed on drop but not `mlock`ed. `LimitCORE=0` in the drop-in keeps
+    them out of core dumps; swap is the remaining case (S50
+    hardening).
+  - Review I-R2-2 (not done): an `auto` entry may remove a timed rule
+    whose end time has not come. Binding it to the signed `issued_at`
+    would make a host with a clock that disagrees refuse the end of its
+    timed rules (they would stay in force), and `issued_at` is
+    information only; S25 can flag such entries on the hub.
+  - Review I-R2-3: `fleet enable` checks `Restart=` only. A unit with
+    75 in `RestartPreventExitStatus=`, or one that hit its start limit,
+    does not come back either; `fleet enable` then reports that
+    `sockowld` did not come back within 60 s (see `journalctl -u
+    sockowld`). The shipped unit has neither.
+  - `ledgerkey::make` checks only that the ledger directory is empty;
+    the spec says every fleet store must be empty. Only the ledger
+    store exists on a host at S21; S27 (join) must check all.
+- Owner questions (plain words):
+  - Setup order on a host: today the admin puts the fleet pin on a host,
+    then runs `sudo sockowl fleet enable` once. That command changes the
+    sockowld service so it may use the TPM chip, restarts sockowld
+    without dropping the firewall rules, and then makes and locks away
+    the key that encrypts the rule history. Is a separate command fine,
+    or should `fleet join` (S27) do it later as part of joining?
+  - Restart with kept rules: sockowld ends with an error code (75) on
+    purpose, so systemd starts it again and the rules never go away.
+    The journal shows this restart as a failure. Is that acceptable?
+  - On a machine without a TPM chip the key is protected only by a
+    secret file of systemd on the same disk. That is weaker: someone
+    with the disk can read the rule history. The UI shows "key host (no
+    TPM)". Is that enough, or should such hosts be refused?
+  - A profile switch to a profile with exactly the same rules makes no
+    entry, so the counter does not go up. The plan says "LoadProfile
+    raises the counter"; the counter counts real changes here. Fine?
+  - Rule changes during the start: on a fleet host, for the few seconds
+    after a start while the key is being unlocked, sockowld refuses rule
+    changes with "rule history not open yet, try again in a few
+    seconds", so no change is missing from the rule history. If the key
+    cannot be unlocked at all, the host shows a red problem and works
+    as a plain local firewall; changes made then show up later as one
+    "file" entry. Is refusing for those seconds right, or should the
+    changes be allowed and recorded later?
+  - The TPM lock has no boot check: the key opens on this machine even
+    if it boots another system (for example from a USB stick). A boot
+    check (PCR policy) would stop that, but then every firmware or
+    kernel update needs the key sealed again. Keep it without the boot
+    check?
+  - On a full disk, every rule change is refused, also for root,
+    because each change must be in the rule history first. The rules
+    in force stay. Is that the right side to fail on?
 
 ### S22 – Write transaction with the prepared half, crash tests
 

@@ -122,6 +122,8 @@ pub(crate) struct DaemonFleet {
     busy_sent: bool,
     /// The last try of the kept versions.
     kept_tried: Instant,
+    /// The host ledger; None in tests that do not need it.
+    ledger: Option<crate::ledger::LedgerHost>,
 }
 
 impl DaemonFleet {
@@ -144,11 +146,31 @@ impl DaemonFleet {
                     skipped: 0,
                     busy_sent: false,
                     kept_tried: now,
+                    ledger: None,
                 }),
                 notes,
             ),
             Err(e) => (None, vec![format!("fleet off: {e}")]),
         }
+    }
+
+    /// Starts the host ledger (the key is decrypted in a thread).
+    pub(crate) fn start_ledger(&mut self, ledger: crate::ledger::LedgerHost) {
+        self.ledger = Some(ledger);
+    }
+
+    /// Each round of the main loop for the host ledger; whether the
+    /// snapshot changed.
+    pub(crate) fn ledger_round<K: Kernel>(&mut self, mon: &mut Monitor<K>, now: Instant) -> bool {
+        match &mut self.ledger {
+            Some(l) => l.round(mon, &self.host, now),
+            None => false,
+        }
+    }
+
+    /// SIGHUP: the host ledger checks the rules file.
+    pub(crate) fn reload<K: Kernel>(&mut self, mon: &mut Monitor<K>) -> Option<String> {
+        self.ledger.as_mut()?.reload(mon)
     }
 
     /// The guard entries of the verified head: each hub address, port 7466,
@@ -257,6 +279,13 @@ impl DaemonFleet {
     pub(crate) fn request<K: Kernel>(&mut self, req: &Request, mon: &mut Monitor<K>, now: Instant) -> Option<(Option<ToClient>, bool)> {
         match req {
             Request::ReadVerifiedHead => Some((Some(ToClient::Head(self.host.verified_head())), false)),
+            Request::OpenLedger => {
+                let msg = match &mut self.ledger {
+                    Some(l) => l.open_request(mon),
+                    None => "no host ledger in this sockowld".into(),
+                };
+                Some((Some(ToClient::Reply { req: Request::OpenLedger, msg }), true))
+            }
             Request::DeliverManifest(bytes) => {
                 if !self.deliveries.take(now) {
                     self.skipped += 1;

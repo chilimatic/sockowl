@@ -577,7 +577,9 @@ impl Relay {
 
     fn on_local(&mut self, m: ToClient, now: Instant) {
         match m {
-            // The fleet snapshot has no exe paths: they stay on this host.
+            // The fleet snapshot has no exe paths (they stay on this host)
+            // and no ledger status: it goes to the hub with the state
+            // statements (S25).
             ToClient::Snapshot(s) => self.pending.snapshot(
                 Box::new(sockowl_proto::local::SnapshotV4::from(*s)),
                 now,

@@ -1,0 +1,36 @@
+{"ToggleBlock":{"Net":["192.0.2.1",32]}}
+{"RemoveRule":{"id":1,"hash":"abababababababababababababababababababababababababababababababab"}}
+{"SetRuleTimer":{"id":1,"hash":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff","secs":60}}
+{"BlockHost":{"pattern":"*.example.com","comment":"c"}}
+{"RemoveHost":2}
+"ReloadBlocklists"
+{"LoadProfile":"work"}
+"SaveRules"
+{"Answer":{"question":{"boot":7,"n":3},"exe":"/usr/bin/curl","dest":{"remote":"192.0.2.1","port":443,"proto":6},"scope":"Port","answer":{"Rule":{"allow":true,"time":"Hour"}}}}
+{"StartCapture":{"target":{"Interface":{"index":2,"name":"eth0"}},"replace":null}}
+"ScanDevices"
+{"WakeDevice":[1,2,3,4,5,6]}
+{"CheckPorts":[1,2,3,4,5,6]}
+{"SetLimit":{"exe":"/usr/bin/curl","up_mb":1.5,"down_mb":null}}
+{"AddRules":{"action":"Deny","rules":[[{"net":["192.0.2.1",32],"proto":6,"ports":[443,443],"exe":"/usr/bin/curl","dir":"Out"},"c"]],"time":"Hour","place":"Top","source":"Local"}}
+{"AddRules":{"action":"Allow","rules":[[{"net":["192.0.2.1",32],"proto":6,"ports":[443,443],"exe":"/usr/bin/curl","dir":"Out"},"c"]],"time":"Always","place":"Bottom","source":"Learn"}}
+{"ToggleBlock":{"Port":[17,65535]}}
+{"ToggleBlock":{"Exe":"/usr/bin/curl"}}
+{"ToggleBlock":{"Quic":"/usr/bin/firefox"}}
+{"ToggleBlock":{"Net":["2001:db8::",128]}}
+{"SetRuleTimer":{"id":4294967295,"hash":"0000000000000000000000000000000000000000000000000000000000000000","secs":null}}
+{"Answer":{"question":{"boot":18446744073709551615,"n":18446744073709551615},"exe":"/usr/bin/curl","dest":{"remote":"2001:db8::1","port":65535,"proto":17},"scope":"Program","answer":{"Once":{"allow":false}}}}
+{"Answer":{"question":{"boot":1,"n":4},"exe":"/usr/bin/curl","dest":{"remote":"192.0.2.1","port":53,"proto":17},"scope":"Destination","answer":{"Rule":{"allow":false,"time":"Day"}}}}
+{"StartCapture":{"target":{"Connection":{"key":{"local_addr":[192,0,2,1,0,0,0,0,0,0,0,0,0,0,0,0],"remote_addr":[255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255],"ifindex":4294967295,"local_port":40000,"remote_port":443,"proto":6,"family":4,"_pad":[0,0]},"label":"curl 192.0.2.1:443"}},"replace":null}}
+{"SetLimit":{"exe":"/usr/bin/curl","up_mb":null,"down_mb":0.25}}
+{"AddRules":{"action":"Ask","rules":[[{"net":null,"proto":null,"ports":null,"exe":null,"dir":"In"},""],[{"net":null,"proto":17,"ports":[1,65535],"exe":null,"dir":null},"ünïcode \"quoted\""]],"time":"Session","place":"Top","source":"Local"}}
+{"DeliverManifest":"pQAB/v8="}
+"ReadVerifiedHead"
+{"StartCapture":{"target":{"Process":{"pid":4294967295,"comm":"curl","exe":"/usr/bin/cu​rl"}},"replace":18446744073709551615}}
+{"StartCapture":{"target":{"Connection":{"key":{"local_addr":[192,0,2,1,0,0,0,0,0,0,0,0,0,0,0,0],"remote_addr":[255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255],"ifindex":4294967295,"local_port":40000,"remote_port":443,"proto":6,"family":4,"_pad":[0,0]},"label":"curl 192.0.2.1:443"}},"replace":null}}
+{"StopCapture":{"id":18446744073709551615}}
+{"ToggleBlock":{"Exe":"/usr/bin/cu?rl"}}
+{"ToggleBlock":{"Quic":"/usr/bin/fire﻿fox"}}
+{"SetLimit":{"exe":"/usr/bin/cu‮rl","up_mb":20.0,"down_mb":20.0}}
+"RestartKeepRules"
+"OpenLedger"

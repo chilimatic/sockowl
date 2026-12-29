@@ -45,7 +45,7 @@ pub fn client_socket(path: &std::path::Path) -> std::path::PathBuf {
 pub const MAX_REQUEST_LINE: u64 = sockowl_proto::limits::MAX_LOCAL_LINE as u64;
 
 /// One line from a UI to the daemon. The first must be `Hello`. On the
-/// socket it is a `wire::ToDaemonV5`.
+/// socket it is a `wire::ToDaemonV6`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ToDaemon {
     /// `light`: the client reads only questions and messages (the
@@ -56,7 +56,7 @@ pub enum ToDaemon {
 }
 
 /// One line from the monitor to a UI. On the socket it is a
-/// `wire::ToClientV6`.
+/// `wire::ToClientV7`.
 #[derive(Clone)]
 pub enum ToClient {
     /// First line after the client's hello.
@@ -124,7 +124,7 @@ pub fn line<T: serde::Serialize>(msg: &T) -> String {
 /// exe, rule id, question id), never by their position on the screen: the
 /// monitor's data may have changed since the UI drew it.
 ///
-/// On the wire it is a `wire::RequestV5`. An exe path in a request is the
+/// On the wire it is a `wire::RequestV6`. An exe path in a request is the
 /// exact path (`ProcDetails::path`, `Snapshot::exe_paths`), never its
 /// shown form: the monitor uses it as it is.
 #[derive(Clone, Debug, PartialEq)]
@@ -180,6 +180,13 @@ pub enum Request {
     DeliverManifest(Vec<u8>),
     /// The verified manifest head; the answer is `ToClient::Head`.
     ReadVerifiedHead,
+    /// Root only: `sockowld` exits as after a crash (exit code 75, pins
+    /// and rules stay) and systemd starts it again, so a new drop-in of
+    /// `sockowl fleet enable` takes effect without a gap in the firewall.
+    RestartKeepRules,
+    /// Root only: make the host ledger key if there is none (and the
+    /// ledger directory is empty), then open the ledger.
+    OpenLedger,
 }
 
 /// One destination of a question.
@@ -191,7 +198,7 @@ pub struct DestId {
 }
 
 /// Everything a UI shows, taken after each change. On the wire it is a
-/// `wire::SnapshotV5`.
+/// `wire::SnapshotV6`.
 #[derive(Clone)]
 pub struct Snapshot {
     pub collector: Collector,
@@ -203,7 +210,7 @@ pub struct Snapshot {
     /// Devices on the LANs, by interface and address.
     pub devices: Vec<crate::devices::Device>,
     /// The exact exe path of the owner of flows, by pid (see
-    /// `wire::SnapshotV5::exe_paths` and `exe_paths`). A UI reads a flow's
+    /// `wire::SnapshotV6::exe_paths` and `exe_paths`). A UI reads a flow's
     /// path here; the flows it gets have none.
     pub exe_paths: BTreeMap<u32, String>,
 }
@@ -255,20 +262,20 @@ impl From<&Dest> for DestId {
 // types sockowl works with. Both sides have the same fields, so no
 // direction can fail.
 
-impl From<wire::ToDaemonV5> for ToDaemon {
-    fn from(w: wire::ToDaemonV5) -> Self {
+impl From<wire::ToDaemonV6> for ToDaemon {
+    fn from(w: wire::ToDaemonV6) -> Self {
         match w {
-            wire::ToDaemonV5::Hello(h) => ToDaemon::Hello { version: h.version, light: h.light },
-            wire::ToDaemonV5::Request(r) => ToDaemon::Request(r.into()),
+            wire::ToDaemonV6::Hello(h) => ToDaemon::Hello { version: h.version, light: h.light },
+            wire::ToDaemonV6::Request(r) => ToDaemon::Request(r.into()),
         }
     }
 }
 
-impl From<ToDaemon> for wire::ToDaemonV5 {
+impl From<ToDaemon> for wire::ToDaemonV6 {
     fn from(m: ToDaemon) -> Self {
         match m {
-            ToDaemon::Hello { version, light } => wire::ToDaemonV5::Hello(wire::HelloV1 { version, light }),
-            ToDaemon::Request(r) => wire::ToDaemonV5::Request(r.into()),
+            ToDaemon::Hello { version, light } => wire::ToDaemonV6::Hello(wire::HelloV1 { version, light }),
+            ToDaemon::Request(r) => wire::ToDaemonV6::Request(r.into()),
         }
     }
 }
@@ -277,8 +284,8 @@ impl From<ToDaemon> for wire::ToDaemonV5 {
 /// request is the exact path (`exe_paths`), and only UTF-8 paths are
 /// there: the lossy conversion would name another file (U+FFFD in place
 /// of the bytes). `Answer.exe` is only compared, never stored.
-pub fn check_exact_exes(r: &wire::RequestV5) -> Result<(), &'static str> {
-    use wire::RequestV5 as W;
+pub fn check_exact_exes(r: &wire::RequestV6) -> Result<(), &'static str> {
+    use wire::RequestV6 as W;
     let utf8 = |e: &sockowl_proto::RawStr| std::str::from_utf8(e.as_bytes()).is_ok();
     let ok = match r {
         W::ToggleBlock(wire::BlockTarget::Exe(e) | wire::BlockTarget::Quic(e)) | W::SetLimit { exe: e, .. } => utf8(e),
@@ -289,9 +296,9 @@ pub fn check_exact_exes(r: &wire::RequestV5) -> Result<(), &'static str> {
     if ok { Ok(()) } else { Err("exe path is not UTF-8: no rule can name it") }
 }
 
-impl From<wire::RequestV5> for Request {
-    fn from(w: wire::RequestV5) -> Self {
-        use wire::RequestV5 as W;
+impl From<wire::RequestV6> for Request {
+    fn from(w: wire::RequestV6) -> Self {
+        use wire::RequestV6 as W;
         match w {
             W::ToggleBlock(t) => Request::ToggleBlock(t.into()),
             W::RemoveRule { id, hash } => Request::RemoveRule { id, hash },
@@ -319,13 +326,15 @@ impl From<wire::RequestV5> for Request {
             },
             W::DeliverManifest(b) => Request::DeliverManifest(b.0),
             W::ReadVerifiedHead => Request::ReadVerifiedHead,
+            W::RestartKeepRules => Request::RestartKeepRules,
+            W::OpenLedger => Request::OpenLedger,
         }
     }
 }
 
-impl From<Request> for wire::RequestV5 {
+impl From<Request> for wire::RequestV6 {
     fn from(r: Request) -> Self {
-        use wire::RequestV5 as W;
+        use wire::RequestV6 as W;
         match r {
             Request::ToggleBlock(t) => W::ToggleBlock(t.into()),
             Request::RemoveRule { id, hash } => W::RemoveRule { id, hash },
@@ -353,6 +362,8 @@ impl From<Request> for wire::RequestV5 {
             },
             Request::DeliverManifest(b) => W::DeliverManifest(wire::Bytes(b)),
             Request::ReadVerifiedHead => W::ReadVerifiedHead,
+            Request::RestartKeepRules => W::RestartKeepRules,
+            Request::OpenLedger => W::OpenLedger,
         }
     }
 }
@@ -476,9 +487,9 @@ pub(crate) fn kept(r: sockowl_proto::RawStr) -> String {
     String::from_utf8(r.into_bytes()).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
-impl From<&ToClient> for wire::ToClientV6 {
+impl From<&ToClient> for wire::ToClientV7 {
     fn from(m: &ToClient) -> Self {
-        use wire::ToClientV6 as W;
+        use wire::ToClientV7 as W;
         match m {
             ToClient::Hello { version, interval_ms, warnings } => W::Hello(wire::DaemonHello {
                 version: *version,
@@ -504,9 +515,9 @@ impl From<&ToClient> for wire::ToClientV6 {
     }
 }
 
-impl From<wire::ToClientV6> for ToClient {
-    fn from(w: wire::ToClientV6) -> Self {
-        use wire::ToClientV6 as W;
+impl From<wire::ToClientV7> for ToClient {
+    fn from(w: wire::ToClientV7) -> Self {
+        use wire::ToClientV7 as W;
         match w {
             W::Hello(h) => ToClient::Hello { version: h.version, interval_ms: h.interval_ms, warnings: h.warnings.into_iter().map(kept).collect() },
             W::Error(e) => ToClient::Error(kept(e)),
@@ -529,19 +540,19 @@ impl From<wire::ToClientV6> for ToClient {
 /// Written from a reference, like the snapshot inside it.
 impl serde::Serialize for ToClient {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        wire::ToClientV6::from(self).serialize(s)
+        wire::ToClientV7::from(self).serialize(s)
     }
 }
 
 impl<'de> serde::Deserialize<'de> for ToClient {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        wire::ToClientV6::deserialize(d).map(Into::into)
+        wire::ToClientV7::deserialize(d).map(Into::into)
     }
 }
 
-impl From<&Snapshot> for wire::SnapshotV5 {
+impl From<&Snapshot> for wire::SnapshotV6 {
     fn from(s: &Snapshot) -> Self {
-        wire::SnapshotV5 {
+        wire::SnapshotV6 {
             collector: (&s.collector).into(),
             names: (&s.names).into(),
             rules: (&s.rules).into(),
@@ -550,14 +561,16 @@ impl From<&Snapshot> for wire::SnapshotV5 {
             devices: s.devices.iter().map(Into::into).collect(),
             fleet_guard: s.rules.fleet_guard.clone(),
             exe_paths: s.exe_paths.iter().map(|(pid, p)| (*pid, p.as_str().into())).collect(),
+            ledger: s.rules.ledger.clone(),
         }
     }
 }
 
-impl From<wire::SnapshotV5> for Snapshot {
-    fn from(w: wire::SnapshotV5) -> Self {
+impl From<wire::SnapshotV6> for Snapshot {
+    fn from(w: wire::SnapshotV6) -> Self {
         let mut rules: Rules = w.rules.into();
         rules.fleet_guard = w.fleet_guard;
+        rules.ledger = w.ledger;
         let exe_paths: BTreeMap<u32, String> = w.exe_paths.into_iter().map(|(pid, p)| (pid, kept(p))).collect();
         let mut collector: Collector = w.collector.into();
         // The flows carry the shown exe; the exact path comes by pid.
@@ -578,17 +591,17 @@ impl From<wire::SnapshotV5> for Snapshot {
     }
 }
 
-/// On the wire a snapshot is a `wire::SnapshotV5`. Written from a
+/// On the wire a snapshot is a `wire::SnapshotV6`. Written from a
 /// reference: a snapshot is large and goes out after each change.
 impl serde::Serialize for Snapshot {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        wire::SnapshotV5::from(self).serialize(s)
+        wire::SnapshotV6::from(self).serialize(s)
     }
 }
 
 impl<'de> serde::Deserialize<'de> for Snapshot {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        wire::SnapshotV5::deserialize(d).map(Into::into)
+        wire::SnapshotV6::deserialize(d).map(Into::into)
     }
 }
 
@@ -666,7 +679,7 @@ mod tests {
     }
 
     /// One request of each kind, in the order of the golden file
-    /// `sockowl/local/request/v3.jsonl`. The match has no wildcard arm: a
+    /// `sockowl/local/request/v6.jsonl`. The match has no wildcard arm: a
     /// new request does not compile until it has a sample here.
     fn samples() -> Vec<Request> {
         let ip: std::net::IpAddr = "192.0.2.1".parse().unwrap();
@@ -760,6 +773,8 @@ mod tests {
             Request::ToggleBlock(BlockTarget::Exe("/usr/bin/cu?rl".into())),
             Request::ToggleBlock(BlockTarget::Quic("/usr/bin/fire\u{feff}fox".into())),
             Request::SetLimit { exe: "/usr/bin/cu\u{202e}rl".into(), up_mb: Some(20.0), down_mb: Some(20.0) },
+            Request::RestartKeepRules,
+            Request::OpenLedger,
         ];
         for r in &all {
             match r {
@@ -780,7 +795,9 @@ mod tests {
                 | Request::SetLimit { .. }
                 | Request::AddRules { .. }
                 | Request::DeliverManifest(_)
-                | Request::ReadVerifiedHead => {}
+                | Request::ReadVerifiedHead
+                | Request::RestartKeepRules
+                | Request::OpenLedger => {}
             }
         }
         all
@@ -790,13 +807,13 @@ mod tests {
     /// `ToClient::Reply` carries it with the same bytes.
     #[test]
     fn requests_keep_their_bytes() {
-        let file = golden("request", 5);
+        let file = golden("request", 6);
         let all = samples();
         assert_eq!(all.len(), file.len(), "one sample per line of the golden file");
         for (r, want) in all.into_iter().zip(&file) {
             let reply = ToClient::Reply { req: r.clone(), msg: "m".into() };
             assert_eq!(line(&reply), format!("{{\"Reply\":{{\"req\":{want},\"msg\":\"m\"}}}}\n"), "in a reply");
-            assert_eq!(line(&wire::ToDaemonV5::from(ToDaemon::Request(r))), format!("{{\"Request\":{want}}}\n"));
+            assert_eq!(line(&wire::ToDaemonV6::from(ToDaemon::Request(r))), format!("{{\"Request\":{want}}}\n"));
         }
     }
 
@@ -806,15 +823,15 @@ mod tests {
         let hellos = [ToDaemon::Hello { version: 14, light: false }, ToDaemon::Hello { version: u32::MAX, light: true }];
         assert_eq!(hellos.len(), file.len());
         for (h, want) in hellos.into_iter().zip(&file) {
-            assert_eq!(line(&wire::ToDaemonV5::from(h)), format!("{{\"Hello\":{want}}}\n"));
+            assert_eq!(line(&wire::ToDaemonV6::from(h)), format!("{{\"Hello\":{want}}}\n"));
         }
     }
 
     #[test]
     fn golden_requests_convert_both_ways() {
-        for l in golden("request", 5) {
-            let w: wire::RequestV5 = serde_json::from_str(&l).unwrap();
-            let back = wire::RequestV5::from(Request::from(w.clone()));
+        for l in golden("request", 6) {
+            let w: wire::RequestV6 = serde_json::from_str(&l).unwrap();
+            let back = wire::RequestV6::from(Request::from(w.clone()));
             assert_eq!(back, w, "{l}");
             let reply = format!("{{\"Reply\":{{\"req\":{l},\"msg\":\"m\"}}}}");
             let Ok(ToClient::Reply { req, .. }) = serde_json::from_str::<ToClient>(&reply) else { panic!("{reply}") };
@@ -827,14 +844,14 @@ mod tests {
     /// `Instant` on this side) may change.
     #[test]
     fn golden_snapshots_convert_both_ways() {
-        let norm = |mut w: wire::SnapshotV5| {
+        let norm = |mut w: wire::SnapshotV6| {
             w.collector.counted.sort_unstable();
             w.questions.iter_mut().for_each(|q| q.since = 0);
             w
         };
-        for l in golden("snapshot", 5) {
-            let w: wire::SnapshotV5 = serde_json::from_str(&l).unwrap();
-            let back = wire::SnapshotV5::from(&Snapshot::from(w.clone()));
+        for l in golden("snapshot", 6) {
+            let w: wire::SnapshotV6 = serde_json::from_str(&l).unwrap();
+            let back = wire::SnapshotV6::from(&Snapshot::from(w.clone()));
             assert_eq!(norm(back), norm(w), "{l}");
         }
     }
@@ -845,23 +862,23 @@ mod tests {
     /// its time as text (`connlog::Entry`), which ends in the year 9999.
     #[test]
     fn golden_to_client_lines_convert_both_ways() {
-        let norm = |w: wire::ToClientV6| match w {
-            wire::ToClientV6::Snapshot(mut s) => {
+        let norm = |w: wire::ToClientV7| match w {
+            wire::ToClientV7::Snapshot(mut s) => {
                 s.collector.counted.sort_unstable();
                 s.questions.iter_mut().for_each(|q| q.since = 0);
-                wire::ToClientV6::Snapshot(s)
+                wire::ToClientV7::Snapshot(s)
             }
-            wire::ToClientV6::Log(mut l) => {
+            wire::ToClientV7::Log(mut l) => {
                 l.iter_mut().filter(|e| e.time > 253_402_300_799).for_each(|e| e.time = 0);
-                wire::ToClientV6::Log(l)
+                wire::ToClientV7::Log(l)
             }
             other => other,
         };
-        let file = golden("to-client", 6);
-        assert_eq!(file.len(), 13, "one line of each kind, the head with and without a value");
+        let file = golden("to-client", 7);
+        assert_eq!(file.len(), 14, "one line of each kind, the head with and without a value, a reply to a root request");
         for l in file {
-            let w: wire::ToClientV6 = serde_json::from_str(&l).unwrap();
-            let back = wire::ToClientV6::from(&ToClient::from(w.clone()));
+            let w: wire::ToClientV7 = serde_json::from_str(&l).unwrap();
+            let back = wire::ToClientV7::from(&ToClient::from(w.clone()));
             assert_eq!(norm(back), norm(w), "{l}");
         }
     }
