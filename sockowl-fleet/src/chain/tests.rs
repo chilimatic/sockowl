@@ -33,8 +33,13 @@ pub(crate) fn change(c: &Chain, n: u8, names: &[&str], diff: Vec<Diff>) -> Chang
 
 /// The next version of `c` with `change`, signed by the controller.
 pub(crate) fn version(c: &Chain, change: &ChangeV1) -> Result<Event, ChainError> {
+    version_at(c, change, T0 + c.seq() * 1000)
+}
+
+/// [`version`] with the time `at`.
+pub(crate) fn version_at(c: &Chain, change: &ChangeV1, at: u64) -> Result<Event, ChainError> {
     let (raw, sigs) = sign_change(change, &[&ctl()]).unwrap();
-    c.build(raw, sigs, T0 + c.seq() * 1000)
+    c.build(raw, sigs, at)
 }
 
 pub(crate) fn host(name: &str, seed: u8) -> MemberV1 {
@@ -221,9 +226,10 @@ fn rollback_and_replay_are_refused() {
 #[test]
 fn a_second_chain_is_refused() {
     let c = Chain::new(genesis()).unwrap();
-    // Another genesis with the same keys: another fleet.
+    // Another genesis with the same keys: another fleet. (Earlier, so
+    // its version 1 at T0 is not before its genesis.)
     let g2 = Genesis::sign(
-        T0 + 1,
+        T0 - 1,
         edk(KeyKind::Recovery, 0x0a),
         crate::manifest::tests::members(),
         &ctl(),
@@ -584,6 +590,81 @@ fn the_envelope_is_checked() {
         bad(&|e| e.body = Bytes(cbor::to_vec(&1u8).unwrap())),
         ChainError::Cbor(_)
     ));
+}
+
+#[test]
+fn a_version_has_at_most_max_version_bytes() {
+    let c = Chain::new(genesis()).unwrap();
+    let ev = version(&c, &diffs(&c, 1)).unwrap();
+    let mut env = ev.envelope().clone();
+    env.body = Bytes(cbor::to_vec(&Bytes(vec![0; MAX_VERSION_BYTES])).unwrap());
+    let big = Event::encode(env).unwrap();
+    assert!(big.raw().len() > MAX_VERSION_BYTES);
+    assert!(matches!(
+        c.prepare(&big).unwrap_err(),
+        ChainError::Invalid { why, .. } if why.contains("at most")
+    ));
+    // Every version fits in a segment.
+    let one = vec![0u8; MAX_VERSION_BYTES];
+    assert!(SegmentV1::encode([&one[..]]).unwrap().len() <= MAX_SEGMENT_BYTES);
+}
+
+#[test]
+fn the_times_of_the_chain_only_grow() {
+    let mut c = Chain::new(genesis()).unwrap();
+    assert_eq!(c.state().issued_at(), T0, "the genesis time");
+    // Before the genesis: refused.
+    let ch = diffs(&c, 1);
+    assert!(matches!(
+        version_at(&c, &ch, T0 - 1).unwrap_err(),
+        ChainError::Invalid { why, .. } if why.contains("before the time of its parent")
+    ));
+    c.apply(&version_at(&c, &ch, T0 + 5000).unwrap()).unwrap();
+    assert_eq!(c.state().issued_at(), T0 + 5000);
+    // Before version 1: refused; the same time: accepted.
+    let ch = diffs(&c, 2);
+    assert!(version_at(&c, &ch, T0 + 4999).is_err());
+    c.apply(&version_at(&c, &ch, T0 + 5000).unwrap()).unwrap();
+    // A change that expired before the time of the head cannot come
+    // later: the next time is at least the head's.
+    let mut ch = diffs(&c, 3);
+    ch.expiry = T0 + 4000;
+    assert!(matches!(
+        version_at(&c, &ch, T0 + 5000).unwrap_err(),
+        ChainError::Invalid { why, .. } if why.contains("expired")
+    ));
+}
+
+#[test]
+fn only_a_version_checked_on_the_head_is_applied() {
+    let mut c = Chain::new(genesis()).unwrap();
+    let ev = version(&c, &diffs(&c, 1)).unwrap();
+    let stale = c.prepare(&ev).unwrap();
+    let again = c.prepare(&ev).unwrap();
+    c.commit(again).unwrap();
+    assert_eq!(
+        c.commit(stale).unwrap_err(),
+        ChainError::NotNext { head: 1, got: 1 }
+    );
+    // One checked on another chain at the same seq.
+    let mut other = Chain::new(genesis()).unwrap();
+    let alt = change(
+        &other,
+        77,
+        &["web7"],
+        vec![Diff::MemberAdded(MemberAddedV1 {
+            member: host("web7", 0x40),
+        })],
+    );
+    other.apply(&version(&other, &alt).unwrap()).unwrap();
+    let ev2 = version(&other, &diffs(&other, 2)).unwrap();
+    let p = other.prepare(&ev2).unwrap();
+    assert_eq!(c.seq(), 1);
+    assert_eq!(
+        c.commit(p).unwrap_err(),
+        ChainError::NotNext { head: 1, got: 2 }
+    );
+    assert_eq!(c.seq(), 1);
 }
 
 #[test]

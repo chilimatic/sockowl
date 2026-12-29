@@ -17,9 +17,21 @@
 //! - it extends the head: `seq` is the head's plus one and `prev` is the
 //!   head. A version at a `seq` the member has, with another hash, is
 //!   refused (a rollback, a second chain or a fork; forks are step S32);
+//! - its encoded event has at most [`MAX_VERSION_BYTES`], so every version
+//!   fits in a segment;
+//! - its time (`issued_at`) is not before the time of its parent (the
+//!   genesis time for version 1): the times of the chain only grow, so a
+//!   version cannot claim a time before what the chain already shows;
 //! - the change has the context `sockowl/manifest/v1` and the pinned
 //!   fleet, its id was never applied, its expiry is not before the time of
-//!   the envelope, and the envelope names it as its cause;
+//!   the envelope, and the envelope names it as its cause. The expiry is
+//!   compared with the envelope time only, never with a clock: the chain
+//!   is checked the same way on every member and at any later time. The
+//!   hub sets the envelope time from its clock, but never below the time
+//!   of the head ([`ManifestState::issued_at`]); so a change that expired
+//!   before the hub got it is refused, and, because times only grow, a
+//!   kept change cannot be applied after a later version showed a time
+//!   past its expiry;
 //! - it carries exactly one valid signature of each controller of the
 //!   parent that may sign ([`StateWord::may_sign`]), and no other;
 //! - the preconditions (`pre`, the hash of each member entry the diff
@@ -77,6 +89,10 @@ pub const VERSION_TYPE: &str = "sockowl/manifest/version";
 
 /// Most diff items in one change.
 pub const MAX_DIFF: usize = 256;
+
+/// Most bytes of one encoded version event: with the segment around it,
+/// one version always fits in a segment of [`MAX_SEGMENT_BYTES`].
+pub const MAX_VERSION_BYTES: usize = MAX_SEGMENT_BYTES - 64;
 
 /// Most versions in one segment.
 pub const MAX_SEGMENT: usize = 1024;
@@ -404,6 +420,8 @@ pub struct ManifestState {
     keys: BTreeSet<Key32>,
     /// The ids of the applied changes.
     applied: HashSet<Hash>,
+    /// The time of the newest version (of the genesis before any).
+    issued_at: u64,
 }
 
 impl ManifestState {
@@ -440,7 +458,14 @@ impl ManifestState {
             floor: BTreeMap::new(),
             keys,
             applied: HashSet::new(),
+            issued_at: m.issued_at,
         })
+    }
+
+    /// The time of the newest version, ms since the Unix epoch: the next
+    /// version may not have an earlier one.
+    pub fn issued_at(&self) -> u64 {
+        self.issued_at
     }
 
     /// The fleet fingerprint.
@@ -510,7 +535,10 @@ impl ManifestState {
 #[derive(Debug)]
 pub struct Prepared {
     seq: u64,
+    /// The head it was checked on.
+    parent: Hash,
     hash: Hash,
+    issued_at: u64,
     id: Hash,
     changed: BTreeMap<ActorId, Entry>,
     new_keys: BTreeSet<Key32>,
@@ -594,6 +622,11 @@ impl Chain {
             return Err(ChainError::NotNext { head, got: seq });
         }
         let invalid = |why: String| ChainError::Invalid { seq, why };
+        if ev.raw().len() > MAX_VERSION_BYTES {
+            return Err(invalid(format!(
+                "a version has at most {MAX_VERSION_BYTES} bytes"
+            )));
+        }
         if env.stream != StreamId::Manifest {
             return Err(invalid(format!("an event of stream {}", env.stream)));
         }
@@ -626,13 +659,18 @@ impl Chain {
         if self.state.applied.contains(&c.id) {
             return Err(invalid(format!("change {} is applied already", c.id)));
         }
+        if env.issued_at < self.state.issued_at {
+            return Err(invalid("its time is before the time of its parent".into()));
+        }
         if c.expiry < env.issued_at {
             return Err(invalid("the change expired before this version".into()));
         }
         self.check_sigs(seq, &v)?;
         let mut p = Prepared {
             seq,
+            parent: self.head(),
             hash: ev.hash(),
+            issued_at: env.issued_at,
             id: c.id,
             changed: BTreeMap::new(),
             new_keys: BTreeSet::new(),
@@ -659,21 +697,28 @@ impl Chain {
     }
 
     /// Applies a version that [`Chain::prepare`] checked on this head.
-    pub fn commit(&mut self, p: Prepared) {
-        debug_assert_eq!(p.seq, self.seq() + 1);
+    /// One checked on another head is refused.
+    pub fn commit(&mut self, p: Prepared) -> Result<(), ChainError> {
+        if p.seq != self.seq() + 1 || p.parent != self.head() {
+            return Err(ChainError::NotNext {
+                head: self.seq(),
+                got: p.seq,
+            });
+        }
         let s = &mut self.state;
         s.members.extend(p.changed);
         s.keys.extend(p.new_keys);
         s.floor = p.floor;
         s.applied.insert(p.id);
+        s.issued_at = p.issued_at;
         self.hashes.push(p.hash);
+        Ok(())
     }
 
     /// Checks and applies the next version.
     pub fn apply(&mut self, ev: &Event) -> Result<(), ChainError> {
         let p = self.prepare(ev)?;
-        self.commit(p);
-        Ok(())
+        self.commit(p)
     }
 
     /// The hub: makes the next version of a signed change, checked as a
@@ -955,6 +1000,9 @@ pub fn sign_change(
 /// Most bytes of the versions in one segment, with room for the segment
 /// around them.
 pub const MAX_SEGMENT_BYTES: usize = MAX_MANIFEST - 4096;
+
+// A segment is one delivery: it fits the host's limit of MAX_MANIFEST.
+const _: () = assert!(MAX_VERSION_BYTES < MAX_SEGMENT_BYTES && MAX_SEGMENT_BYTES < MAX_MANIFEST);
 
 #[cfg(test)]
 pub(crate) mod tests;

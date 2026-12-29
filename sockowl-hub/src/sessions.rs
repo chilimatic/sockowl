@@ -29,8 +29,9 @@
 //!
 //! # Members
 //!
-//! Message 1 is accepted only for a Noise key of a host or user member of
-//! the manifest whose stored timestamp is not damaged. The responder's
+//! Message 1 is accepted only for a Noise key of an active host or user
+//! member of the manifest (not invited, suspended or removed) whose
+//! stored timestamp is not damaged. The responder's
 //! rate limits and the TAI64N check of the hub store (durable before
 //! message 2) come first. When a session is confirmed, the hub tells the
 //! responder's rate limiter and stores the address, so a restart seeds
@@ -43,9 +44,16 @@
 //! relay's head is not in the hub's chain (or it has none) the genesis
 //! file goes first; then the versions the relay lacks, as segments of at
 //! most [`MAX_SEGMENT_BYTES`] and one per [`SEGMENT_EVERY`], also each new
-//! version the hub appends ([`Hub::append_change`]). A member whose types
-//! are below the floor of the head is shown as `ProtocolTooOld`. A session
-//! of a key that a new version removed ends. After it every
+//! version the hub appends ([`Hub::append_change`]). A segment that does
+//! not fit in the send queue goes again later; only a queued one counts as
+//! sent. A stored version that can never fit in a segment is a red
+//! `StoreDamaged` problem and ends the session. A relay head that is not in
+//! the hub's chain (ahead of it, or another chain at a `seq` the hub has)
+//! is a red `Fork` problem of that member: the hub may be rolled back. A
+//! member whose types are below the floor of the head is shown as
+//! `ProtocolTooOld`. A session of a key that a new version removed or
+//! suspended ends; the first check is at the start of the session, so a
+//! change during the handshake counts too. After it every
 //! update decodes only with [`net::host_to_hub`] and one
 //! [`UpdateBudget`] per session; [`net::NetError::UpdateRate`] closes it. Each
 //! session has its own [`Decoder`]: a reconnect starts with a full
@@ -77,13 +85,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use sockowl_fleet::chain::{Chain, MAX_SEGMENT, MAX_SEGMENT_BYTES, SegmentV1, SigV1};
+use sockowl_fleet::chain::{
+    Chain, ChangeV1, Diff, MAX_SEGMENT, MAX_SEGMENT_BYTES, SegmentV1, SigV1,
+};
 use sockowl_fleet::manifest::{Genesis, HubAddr, MemberKind};
 use sockowl_proto::Event;
 use sockowl_proto::Versioned;
 use sockowl_proto::cbor;
 use sockowl_proto::delta::{self, Decoder, DeltaError, Encoder, Snapshot};
 use sockowl_proto::event::ActorId;
+use sockowl_proto::fsm::Membership;
 use sockowl_proto::hello::{
     self, HOST_SESSION, HelloV1, MAX_CLOCK_SKEW_MS, ManifestHead, SUPPORTED, UI_SESSION,
 };
@@ -472,6 +483,7 @@ impl Hub {
             closed: VecDeque::new(),
             clock_ahead: VecDeque::new(),
         };
+        flag_suspended(&mut state, &chain, now);
         let name_of = |k: &[u8; 32]| members.get(k).map(|x| x.name.clone());
         for d in damage {
             let subject = d.stream.as_ref().and_then(name_of);
@@ -545,20 +557,34 @@ impl Hub {
     /// Makes the next version of a signed change (`change`, the signed
     /// map bytes, and the signatures of the controllers), checks it as a
     /// member does, stores it and makes it the head. The host sessions
-    /// send it on; sessions of keys it removed end. Returns the new `seq`.
+    /// send it on; sessions of keys it removed or suspended end. Returns
+    /// the new `seq`.
+    ///
+    /// The time of the version is the hub clock, but never before the time
+    /// of the head (times only grow in the chain). A floor above the
+    /// highest version this build knows for its type is refused here (not
+    /// a chain rule): a floor cannot be lowered, so a wrong one would make
+    /// the fleet read-only for that type for good.
     pub fn append_change(&self, change: Vec<u8>, sigs: Vec<SigV1>) -> Result<u64, String> {
+        check_floor(&change)?;
+        self.append(change, sigs)
+    }
+
+    /// [`Hub::append_change`] without the floor check (the change may come
+    /// from a newer build).
+    fn append(&self, change: Vec<u8>, sigs: Vec<SigV1>) -> Result<u64, String> {
         let mut c = lock(&self.chain);
         if let Some(d) = &c.1 {
             return Err(format!("the stored chain is damaged ({d}); no new version"));
         }
-        let ev =
-            c.0.build(change, sigs, wall_ms())
-                .map_err(|e| e.to_string())?;
-        let seq = ev.envelope().seq;
+        let at = wall_ms().max(c.0.state().issued_at());
+        let ev = c.0.build(change, sigs, at).map_err(|e| e.to_string())?;
+        let p = c.0.prepare(&ev).map_err(|e| e.to_string())?;
+        let seq = p.seq();
         lock(&self.store)
             .put_manifest(&self.genesis.fingerprint(), seq, ev.raw())
             .map_err(|e| e.to_string())?;
-        c.0.apply(&ev).map_err(|e| e.to_string())?;
+        c.0.commit(p).map_err(|e| e.to_string())?;
         let members = members_of(&c.0);
         let now = Instant::now();
         {
@@ -568,6 +594,12 @@ impl Hub {
                     .entry(*k)
                     .or_insert_with(|| Counters::new(m, now));
             }
+            for name in flag_suspended(&mut st, &c.0, now) {
+                eprintln!(
+                    "sockowl-hub: manifest v{seq} suspends {}: its sessions end and it is refused until it is resumed",
+                    name.as_str()
+                );
+            }
         }
         *lock(&self.members) = Arc::new(members);
         self.seq.store(seq, Ordering::SeqCst);
@@ -576,7 +608,9 @@ impl Hub {
 
     /// The versions from `from` on, as one segment of at most
     /// [`MAX_SEGMENT_BYTES`] and [`MAX_SEGMENT`] versions, and the `seq` of
-    /// its last version. None when the hub has nothing from `from` on.
+    /// its last version. None when the hub has nothing from `from` on. A
+    /// stored version that can never fit (the chain does not allow one,
+    /// so the store is damaged) is an error.
     fn segment(&self, from: u64) -> Result<Option<(Vec<u8>, u64)>, String> {
         let head = self.seq.load(Ordering::SeqCst);
         let fleet = self.genesis.fingerprint();
@@ -596,6 +630,11 @@ impl Hub {
             seq += 1;
         }
         if evs.is_empty() {
+            if seq <= head {
+                return Err(format!(
+                    "stored manifest v{seq} is too large for a segment of {MAX_SEGMENT_BYTES} bytes"
+                ));
+            }
             return Ok(None);
         }
         let bytes = SegmentV1::encode(evs.iter().map(|e| &e[..])).map_err(|e| e.to_string())?;
@@ -1094,13 +1133,93 @@ fn load_chain(genesis: &Genesis, store: &HubStore) -> Result<(Chain, Option<Stri
     }
 }
 
-/// The host and user members of the head that are not removed, by Noise
-/// key.
+/// Refuses a change that raises a floor above the highest version this
+/// build knows for the type, or for a type it does not know.
+fn check_floor(change: &[u8]) -> Result<(), String> {
+    let c: cbor::Signed<ChangeV1> =
+        cbor::Signed::decode(change.to_vec()).map_err(|e| e.to_string())?;
+    for item in &c.value().diff {
+        let Some(Ok(Diff::FloorRaised(f))) = item.decode() else {
+            continue;
+        };
+        for (t, v) in &f.floor {
+            let highest = SUPPORTED
+                .iter()
+                .find(|s| s.name == t.as_str())
+                .map(|s| s.highest);
+            match highest {
+                Some(h) if *v <= h => {}
+                Some(h) => {
+                    return Err(format!(
+                        "floor v{v} of {} is above v{h}, the highest this build knows",
+                        t.as_str()
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "floor of {}: a type this build does not know",
+                        t.as_str()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Shows each suspended host and user member of the head: listed with
+/// the membership `suspended` and a red `MembershipExpired` problem (no
+/// access until it is resumed). A member that is active again loses both.
+/// Returns the members newly suspended.
+fn flag_suspended(st: &mut State, chain: &Chain, now: Instant) -> Vec<ActorId> {
+    let mut new = Vec::new();
+    for e in chain.state().members() {
+        let x = e.member();
+        if !matches!(x.kind, MemberKind::Host | MemberKind::User) || e.is_removed() {
+            continue;
+        }
+        let suspended = e.word().membership() == Membership::Suspended;
+        let c = st.members.entry(x.noise.0).or_insert_with(|| {
+            Counters::new(
+                &Member {
+                    name: x.name.clone(),
+                    kind: x.kind,
+                },
+                now,
+            )
+        });
+        let was = c.status.membership == "suspended";
+        c.status.membership = if suspended { "suspended" } else { "active" }.into();
+        let key = (Some(x.name.clone()), ProblemKind::MembershipExpired);
+        if suspended {
+            if !was {
+                new.push(x.name.clone());
+            }
+            if !st.problems.contains_key(&key) {
+                report(
+                    st,
+                    ProblemKind::MembershipExpired,
+                    key.0,
+                    RawStr::from("suspended by the manifest: no access until it is resumed"),
+                    None,
+                    now,
+                    now,
+                );
+            }
+        } else {
+            st.problems.remove(&key);
+        }
+    }
+    new
+}
+
+/// The active host and user members of the head (not invited, suspended
+/// or removed), by Noise key.
 fn members_of(chain: &Chain) -> HashMap<[u8; 32], Member> {
     chain
         .state()
         .members()
-        .filter(|e| !e.is_removed())
+        .filter(|e| e.word().membership() == Membership::Active)
         .map(|e| e.member())
         .filter(|x| matches!(x.kind, MemberKind::Host | MemberKind::User))
         .map(|x| {
@@ -1464,11 +1583,16 @@ impl Sess<'_> {
     }
 
     fn queue(&mut self, envs: &[NetEnvelopeV1]) -> Result<(), End> {
+        // The peer reads too slowly: it gets this later or asks again.
+        self.try_queue(envs).map(|_| ())
+    }
+
+    /// Queues `envs`; false when the send queue is full (nothing queued).
+    fn try_queue(&mut self, envs: &[NetEnvelopeV1]) -> Result<bool, End> {
         let u = net::write_update(envs).map_err(|e| End::Bad(e.to_string()))?;
         match self.channel.queue(&u) {
-            Ok(()) => Ok(()),
-            // The peer reads too slowly: it gets this later or asks again.
-            Err(FrameError::QueueFull) => Ok(()),
+            Ok(()) => Ok(true),
+            Err(FrameError::QueueFull) => Ok(false),
             Err(e) => Err(frame_end(e)),
         }
     }
@@ -1482,11 +1606,14 @@ impl Sess<'_> {
 
     fn host_inner(&mut self) -> Result<(), End> {
         let mut version = None;
-        // The versions this relay has or was sent, and when the last
-        // segment went.
+        // The versions this relay has or was sent, whether it still needs
+        // the genesis file, and when the last segment was tried.
         let mut sent: Option<u64> = None;
+        let mut genesis_owed = false;
         let mut last_segment: Option<Instant> = None;
-        let mut seen = self.hub.seq.load(Ordering::SeqCst);
+        // Checked at once: the key may have left during the handshake.
+        let mut seen = u64::MAX;
+        self.still_member(&mut seen)?;
         let mut budget = UpdateBudget::new(Instant::now());
         let mut decoder = Decoder::new();
         let mut asked_full = false;
@@ -1511,7 +1638,9 @@ impl Sess<'_> {
                 let rest = if version.is_none() {
                     let (peer, n, rest) = self.hello(&u, &HOST_SESSION)?;
                     version = n.version(HostToHubV1::TYPE);
-                    sent = Some(self.host_head(peer.head)?);
+                    let has = self.host_head(peer.head);
+                    genesis_owed = has.is_none();
+                    sent = Some(has.unwrap_or(0));
                     rest
                 } else {
                     net::read_update(&u).map_err(|e| End::Bad(e.to_string()))?
@@ -1536,38 +1665,60 @@ impl Sess<'_> {
                 }
             }
             self.still_member(&mut seen)?;
-            if let Some(s) = &mut sent
-                && last_segment.is_none_or(|t| now.saturating_duration_since(t) >= SEGMENT_EVERY)
-                && let Some((bytes, last)) = self.hub.segment(*s + 1).map_err(End::Normal)?
-            {
-                let m = HubToHostV1::Manifest(cbor::Bytes(bytes))
+            if genesis_owed {
+                let m = HubToHostV1::Manifest(cbor::Bytes(self.hub.genesis_file.clone()))
                     .to_envelope(HubToHostV1::VERSION)
                     .map_err(|e| End::Bad(e.to_string()))?;
-                self.queue(&[m])?;
-                *s = last;
-                last_segment = Some(now);
+                genesis_owed = !self.try_queue(&[m])?;
+            }
+            if !genesis_owed
+                && let Some(s) = &mut sent
+                && last_segment.is_none_or(|t| now.saturating_duration_since(t) >= SEGMENT_EVERY)
+            {
+                let seg = self.hub.segment(*s + 1).map_err(|e| {
+                    self.hub.report_fleet_problem(ProblemKind::StoreDamaged, &e);
+                    End::Normal(e)
+                })?;
+                if let Some((bytes, last)) = seg {
+                    let m = HubToHostV1::Manifest(cbor::Bytes(bytes))
+                        .to_envelope(HubToHostV1::VERSION)
+                        .map_err(|e| End::Bad(e.to_string()))?;
+                    // Only a queued segment counts as sent; a full queue
+                    // tries again after SEGMENT_EVERY.
+                    if self.try_queue(&[m])? {
+                        *s = last;
+                    }
+                    last_segment = Some(now);
+                }
             }
             self.flush(now)?;
         }
     }
 
-    /// Ends the session when a new version removed its key.
+    /// Ends the session when a new version removed or suspended its key
+    /// (or it left before the session started: `seen` starts at
+    /// `u64::MAX`).
     fn still_member(&self, seen: &mut u64) -> Result<(), End> {
         let seq = self.hub.seq.load(Ordering::SeqCst);
         if seq != *seen {
             *seen = seq;
             if !self.hub.members().contains_key(&self.key) {
-                return Err(End::Normal("no longer a member of the manifest".into()));
+                return Err(End::Normal(
+                    "no longer an active member of the manifest".into(),
+                ));
             }
         }
         Ok(())
     }
 
-    /// The relay's head against the hub's chain. A head that is not in
-    /// the chain (or none) gets the genesis file. Returns the `seq` the
-    /// relay has, from which the versions it lacks are sent.
-    fn host_head(&mut self, head: Option<ManifestHead>) -> Result<u64, End> {
-        let (state, has) = {
+    /// The relay's head against the hub's chain: the `seq` the relay has,
+    /// from which the versions it lacks are sent, or None when it needs the
+    /// genesis file first. A head that is not in the chain although the
+    /// relay has one is a red `Fork` problem of the member (the hub may be
+    /// rolled back, or the relay follows another chain); a member cannot
+    /// stop the hub's appends with it, its head is only its word.
+    fn host_head(&mut self, head: Option<ManifestHead>) -> Option<u64> {
+        let (state, has, odd) = {
             let c = lock(&self.hub.chain);
             match head {
                 Some(h) if c.0.hash_at(h.seq) == Some(h.hash) => {
@@ -1576,23 +1727,49 @@ impl Sess<'_> {
                     } else {
                         "behind"
                     };
-                    (state, Some(h.seq))
+                    (state, Some(h.seq), None)
                 }
-                Some(_) => ("behind", None),
-                None => ("none", None),
+                Some(h) if h.seq > c.0.seq() => (
+                    "ahead",
+                    None,
+                    Some(format!(
+                        "its head v{} is ahead of the hub's v{}: the hub may be rolled back",
+                        h.seq,
+                        c.0.seq()
+                    )),
+                ),
+                Some(h) => (
+                    "other",
+                    None,
+                    Some(format!(
+                        "its head at v{} differs from the hub's: another chain",
+                        h.seq
+                    )),
+                ),
+                None => ("none", None, None),
             }
         };
-        if let Some(c) = lock(&self.hub.state).members.get_mut(&self.key) {
+        let now = Instant::now();
+        let mut st = lock(&self.hub.state);
+        if let Some(c) = st.members.get_mut(&self.key) {
             c.status.head = Some(state.into());
         }
-        if let Some(seq) = has {
-            return Ok(seq);
+        let subject = Some(self.member.name.clone());
+        match odd {
+            Some(d) => report(
+                &mut st,
+                ProblemKind::Fork,
+                subject,
+                RawStr::from(d.as_str()),
+                None,
+                now,
+                now,
+            ),
+            None => {
+                st.problems.remove(&(subject, ProblemKind::Fork));
+            }
         }
-        let m = HubToHostV1::Manifest(cbor::Bytes(self.hub.genesis_file.clone()))
-            .to_envelope(HubToHostV1::VERSION)
-            .map_err(|e| End::Bad(e.to_string()))?;
-        self.queue(&[m])?;
-        Ok(0)
+        has
     }
 
     fn host_message(
@@ -1715,7 +1892,9 @@ impl Sess<'_> {
                 .collect()
         };
         let mut hosts = host_names(self.hub);
-        let mut seen = self.hub.seq.load(Ordering::SeqCst);
+        // Checked at once: the key may have left during the handshake.
+        let mut seen = u64::MAX;
+        self.still_member(&mut seen)?;
         loop {
             self.evicted()?;
             let was = seen;

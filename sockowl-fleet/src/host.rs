@@ -14,11 +14,19 @@
 //!   version in `/var/lib/sockowl/fleet/chain/` (0700), named by its `seq`
 //!   (20 digits), 0600, the event bytes as received. A version is stored
 //!   only after it checked against the head, and before it becomes the
-//!   head; so the head never goes back, also over a restart.
+//!   head; so the head does not go back over a restart. (If a stored file
+//!   is lost or damaged, the chain stops at the last good one and the
+//!   versions after it come again from the hub; another version at that
+//!   `seq` still needs the controllers' signatures.)
 //! - The relay delivers a genesis file or a segment of versions
 //!   ([`SegmentV1`]). A version after a gap waits in memory (at most
-//!   [`MAX_PENDING`] versions and [`MAX_PENDING_BYTES`]) until the gap is
-//!   filled; nothing after a gap is applied before it.
+//!   [`MAX_PENDING`] versions, [`MAX_CANDIDATES`] per `seq`, and
+//!   [`MAX_PENDING_BYTES`]) until the gap is filled; nothing after a gap is
+//!   applied before it. A kept version that does not check when its turn
+//!   comes is dropped, and the other kept ones for its `seq` are tried.
+//! - A version whose time is more than [`MAX_FUTURE_MS`] ahead of this
+//!   clock is not applied (it would hold the chain to that time: the
+//!   times of versions only grow).
 //!
 //! Every file is read only if this process owns it (root for
 //! `sockowld`), it is a regular file and not a symlink, and the group and
@@ -39,7 +47,7 @@ use sockowl_proto::limits::MAX_MANIFEST;
 use sockowl_proto::local::{Bytes, VerifiedHeadV1};
 use sockowl_proto::{Event, Hash};
 
-use crate::chain::{Chain, ChainError, SegmentV1};
+use crate::chain::{Chain, ChainError, SegmentV1, VERSION_TYPE};
 use crate::keyfile::{self, Replace};
 use crate::keys::{self, HUB_NOISE_KEY, SYSTEM_DIR};
 use crate::manifest::{Genesis, GenesisFileV1, ManifestError, UnpinnedGenesis};
@@ -63,6 +71,13 @@ pub const CHAIN_DIR: &str = "chain";
 /// Versions after a gap kept in memory, and their bytes at most.
 pub const MAX_PENDING: usize = 64;
 pub const MAX_PENDING_BYTES: usize = 4 * MAX_MANIFEST;
+
+/// Different versions kept for one `seq` after a gap. A later one
+/// replaces the oldest, so junk cannot hold the place of the real one.
+pub const MAX_CANDIDATES: usize = 4;
+
+/// Most a version's time may be ahead of this clock when it comes.
+pub const MAX_FUTURE_MS: u64 = 3600 * 1000;
 
 /// The TCP port of the hub (and of an aggregator).
 pub const FLEET_PORT: u16 = 7466;
@@ -162,9 +177,13 @@ pub struct HostFleet {
     paths: HostPaths,
     pin: Hash,
     chain: Option<Chain>,
-    /// Versions after a gap, by `seq`, and their bytes.
-    pending: BTreeMap<u64, Event>,
+    /// Versions after a gap, by `seq` (up to [`MAX_CANDIDATES`] each),
+    /// their count and their bytes.
+    pending: BTreeMap<u64, Vec<Event>>,
+    pending_count: usize,
     pending_bytes: usize,
+    /// Why the last kept version was dropped, for the delivery reply.
+    dropped: Option<HostError>,
     /// The version this build cannot read: the chain stops there.
     stuck: Option<String>,
     hub_machine: bool,
@@ -191,7 +210,9 @@ impl HostFleet {
             pin,
             chain: None,
             pending: BTreeMap::new(),
+            pending_count: 0,
             pending_bytes: 0,
+            dropped: None,
             stuck: None,
             hub_machine,
         };
@@ -262,7 +283,8 @@ impl HostFleet {
             if self.chain.is_none() {
                 self.store_genesis(&g)?;
                 self.chain = Some(Chain::new(g)?);
-                self.drain().err()
+                self.drain();
+                None
             } else {
                 // The genesis is pinned: the same bytes as the one held.
                 None
@@ -277,6 +299,7 @@ impl HostFleet {
             }
             refused
         };
+        let refused = refused.or(self.dropped.take());
         let after = self.chain.as_ref().map(|c| (c.seq(), c.head()));
         if after != before {
             return Ok(Delivered::NewHead {
@@ -312,44 +335,82 @@ impl HostFleet {
             return Ok(());
         }
         self.append(&ev)?;
-        self.drain()
+        self.drain();
+        Ok(())
     }
 
-    /// Keeps a version after a gap, within the bounds; over them the
-    /// highest `seq` goes first.
+    /// Keeps a version after a gap, within the bounds. Only an event that
+    /// can be a version is kept; a different one for a `seq` that has
+    /// [`MAX_CANDIDATES`] replaces the oldest. Over the bounds the highest
+    /// `seq` goes first.
     fn keep(&mut self, ev: Event) {
-        let seq = ev.envelope().seq;
-        if self.pending.contains_key(&seq) {
+        let e = ev.envelope();
+        if e.stream != sockowl_proto::StreamId::Manifest
+            || e.kind != VERSION_TYPE
+            || e.sig.is_some()
+        {
             return;
         }
+        let list = self.pending.entry(e.seq).or_default();
+        if list.iter().any(|x| x.hash() == ev.hash()) {
+            return;
+        }
+        if list.len() >= MAX_CANDIDATES {
+            let old = list.remove(0);
+            self.pending_count -= 1;
+            self.pending_bytes -= old.raw().len();
+        }
+        self.pending_count += 1;
         self.pending_bytes += ev.raw().len();
-        self.pending.insert(seq, ev);
-        while self.pending.len() > MAX_PENDING || self.pending_bytes > MAX_PENDING_BYTES {
-            if let Some((_, e)) = self.pending.pop_last() {
-                self.pending_bytes -= e.raw().len();
+        list.push(ev);
+        while self.pending_count > MAX_PENDING || self.pending_bytes > MAX_PENDING_BYTES {
+            let Some(mut last) = self.pending.last_entry() else {
+                break;
+            };
+            if let Some(x) = last.get_mut().pop() {
+                self.pending_count -= 1;
+                self.pending_bytes -= x.raw().len();
+            }
+            if last.get().is_empty() {
+                last.remove();
             }
         }
     }
 
-    /// Applies the kept versions that now follow the head.
-    fn drain(&mut self) -> Result<(), HostError> {
+    /// Applies the kept versions that now follow the head. For each `seq`
+    /// the kept versions are tried in turn; the ones that do not check
+    /// are dropped (the last reason is kept for the reply), so they never
+    /// stop the delivery that filled the gap.
+    fn drain(&mut self) {
         loop {
             let Some(head) = self.chain.as_ref().map(Chain::seq) else {
-                return Ok(());
+                return;
             };
             let Some(entry) = self.pending.first_entry() else {
-                return Ok(());
+                return;
             };
             let seq = *entry.key();
             if seq > head + 1 {
-                return Ok(());
+                return;
             }
-            let ev = entry.remove();
-            self.pending_bytes -= ev.raw().len();
-            if seq == head + 1 {
-                self.append(&ev)?;
-            } else if self.chain.as_ref().and_then(|c| c.hash_at(seq)) != Some(ev.hash()) {
-                return Err(ChainError::Conflict { seq }.into());
+            let list = entry.remove();
+            self.pending_count -= list.len();
+            self.pending_bytes -= list.iter().map(|e| e.raw().len()).sum::<usize>();
+            if seq <= head {
+                // Old ones; one with another hash is a conflict.
+                if list
+                    .iter()
+                    .any(|e| self.chain.as_ref().and_then(|c| c.hash_at(seq)) != Some(e.hash()))
+                {
+                    self.dropped = Some(ChainError::Conflict { seq }.into());
+                }
+                continue;
+            }
+            for ev in list {
+                match self.append(&ev) {
+                    Ok(()) => break,
+                    Err(e) => self.dropped = Some(e),
+                }
             }
         }
     }
@@ -360,28 +421,54 @@ impl HostFleet {
         let Some(chain) = &mut self.chain else {
             return Ok(());
         };
+        let now = crate::clock::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let at = ev.envelope().issued_at;
+        if at > now.saturating_add(MAX_FUTURE_MS) {
+            return Err(ChainError::Invalid {
+                seq: ev.envelope().seq,
+                why: format!("its time is {} s ahead of this clock", (at - now) / 1000),
+            }
+            .into());
+        }
         let p = match chain.prepare(ev) {
             Ok(p) => p,
             Err(e) => {
                 if let ChainError::Undecodable { .. } = &e {
-                    self.stuck = Some(e.to_string());
+                    // Its signatures cannot be checked before it is read:
+                    // the hub says this comes next, nothing more.
+                    self.stuck = Some(format!(
+                        "{e} (not verified: its signatures are not checked)"
+                    ));
                 }
                 return Err(e.into());
             }
         };
         let dir = self.paths.state.join(CHAIN_DIR);
+        let new_dir = !dir.exists();
         keys::make_dir(&self.paths.state)
             .and_then(|()| keys::make_dir(&dir))
             .map_err(|e| HostError::Unsafe {
                 path: dir.clone(),
                 why: e.to_string(),
             })?;
+        if new_dir {
+            // The entry of the new directory is durable before a version
+            // in it counts as stored.
+            fs::File::open(&self.paths.state)
+                .and_then(|d| d.sync_all())
+                .map_err(|err| HostError::Io {
+                    path: self.paths.state.clone(),
+                    err,
+                })?;
+        }
         let path = dir.join(version_file(p.seq()));
         keyfile::write_file(&path, ev.raw(), 0o600, Replace::Yes).map_err(|e| HostError::Io {
             path,
             err: io::Error::other(e.to_string()),
         })?;
-        chain.commit(p);
+        chain.commit(p)?;
         self.stuck = None;
         Ok(())
     }
@@ -979,7 +1066,9 @@ mod tests {
             fleet.deliver(&segment(&[newer])),
             Err(HostError::Chain(ChainError::Undecodable { seq: 1, .. }))
         ));
-        assert!(fleet.stuck().unwrap().contains("cannot read manifest v1"));
+        let stuck = fleet.stuck().unwrap();
+        assert!(stuck.contains("cannot read manifest v1"), "{stuck}");
+        assert!(stuck.contains("not verified"), "{stuck}");
         assert_eq!(fleet.verified_head().unwrap().rev, 0);
         // The real version 1 (a fixed build) moves on.
         fleet.deliver(&segment(&evs[..1])).unwrap();
@@ -1001,9 +1090,101 @@ mod tests {
                 .deliver(&segment(&[Event::encode(env).unwrap()]))
                 .unwrap();
         }
-        assert_eq!(fleet.pending.len(), MAX_PENDING);
+        assert_eq!(fleet.pending_count, MAX_PENDING);
         assert_eq!(*fleet.pending.keys().next().unwrap(), 2, "the lowest stay");
         assert!(fleet.pending_bytes <= MAX_PENDING_BYTES);
+    }
+
+    #[test]
+    fn a_bad_kept_version_does_not_hold_its_place() {
+        let t = TempDir::new("host-gap-junk");
+        let p = paths(&t);
+        let g = genesis();
+        write_pin(&p, &g.fingerprint());
+        fs::write(p.config.join(SEED_FILE), g.to_file().unwrap()).unwrap();
+        let (c, evs) = chain3();
+        let mut fleet = loaded(&p);
+        // More bad versions 3 than a seq keeps, then the real one: it
+        // replaces the oldest.
+        for n in 0..=MAX_CANDIDATES as u8 {
+            let mut env = evs[2].envelope().clone();
+            env.causation = Some(Hash([n + 5; 32]));
+            let bad = Event::encode(env).unwrap();
+            assert_eq!(
+                fleet.deliver(&segment(&[bad])).unwrap(),
+                Delivered::Gap { need: 1 }
+            );
+        }
+        fleet.deliver(&segment(&evs[2..])).unwrap();
+        assert_eq!(fleet.pending[&3].len(), MAX_CANDIDATES);
+        assert_eq!(fleet.pending_count, MAX_CANDIDATES);
+        // An event of another stream is not kept.
+        let mut env = evs[2].envelope().clone();
+        env.stream = sockowl_proto::StreamId::Ledger(crate::chain::tests::id("web1"));
+        env.seq = 9;
+        fleet
+            .deliver(&segment(&[Event::encode(env).unwrap()]))
+            .unwrap();
+        assert!(!fleet.pending.contains_key(&9));
+        // Versions 1 and 2 fill the gap: the bad ones are dropped, the
+        // real one applies, and the delivery is not an error.
+        match fleet.deliver(&segment(&evs[..2])).unwrap() {
+            Delivered::NewHead { refused: Some(why) } => assert!(why.contains("v3"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(fleet.verified_head().unwrap().head, c.head());
+        assert!(fleet.pending.is_empty());
+        assert_eq!((fleet.pending_count, fleet.pending_bytes), (0, 0));
+    }
+
+    #[test]
+    fn only_a_bad_kept_version_leaves_the_head_before_it() {
+        let t = TempDir::new("host-gap-bad");
+        let p = paths(&t);
+        let g = genesis();
+        write_pin(&p, &g.fingerprint());
+        fs::write(p.config.join(SEED_FILE), g.to_file().unwrap()).unwrap();
+        let (_, evs) = chain3();
+        let mut fleet = loaded(&p);
+        let mut env = evs[2].envelope().clone();
+        env.causation = Some(Hash([5; 32]));
+        fleet
+            .deliver(&segment(&[Event::encode(env).unwrap()]))
+            .unwrap();
+        match fleet.deliver(&segment(&evs[..2])).unwrap() {
+            Delivered::NewHead { refused: Some(_) } => {}
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(fleet.verified_head().unwrap().rev, 2);
+        assert!(fleet.pending.is_empty());
+        // The real version 3 still comes.
+        fleet.deliver(&segment(&evs[2..])).unwrap();
+        assert_eq!(fleet.verified_head().unwrap().rev, 3);
+    }
+
+    #[test]
+    fn a_version_far_ahead_of_this_clock_is_not_applied() {
+        let t = TempDir::new("host-future");
+        let p = paths(&t);
+        let g = genesis();
+        write_pin(&p, &g.fingerprint());
+        fs::write(p.config.join(SEED_FILE), g.to_file().unwrap()).unwrap();
+        let c = Chain::new(genesis()).unwrap();
+        let ch = crate::chain::tests::diffs(&c, 1);
+        let now = crate::clock::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let far = crate::chain::tests::version_at(&c, &ch, now + MAX_FUTURE_MS + 60_000).unwrap();
+        let mut fleet = loaded(&p);
+        assert!(matches!(
+            fleet.deliver(&segment(&[far])),
+            Err(HostError::Chain(ChainError::Invalid { why, .. })) if why.contains("ahead")
+        ));
+        assert_eq!(fleet.verified_head().unwrap().rev, 0);
+        let near = crate::chain::tests::version_at(&c, &ch, now).unwrap();
+        fleet.deliver(&segment(&[near])).unwrap();
+        assert_eq!(fleet.verified_head().unwrap().rev, 1);
     }
 
     #[test]

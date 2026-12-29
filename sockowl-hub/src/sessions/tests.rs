@@ -1264,7 +1264,10 @@ fn a_member_below_the_floor_is_shown_outdated() {
             floor: [(TypeName::new(HostToHubV1::TYPE).unwrap(), 2)].into(),
         })],
     );
-    hub.append_change(raw, sigs).unwrap();
+    // This build refuses a floor above what it knows; a newer one wrote it.
+    let e = hub.append_change(raw.clone(), sigs.clone()).unwrap_err();
+    assert!(e.contains("above v1"), "{e}");
+    hub.append(raw, sigs).unwrap();
     let (addr, flag) = listen(&hub);
     let mut c = Client::connect(addr, HOST).unwrap();
     c.hello(None);
@@ -1278,6 +1281,116 @@ fn a_member_below_the_floor_is_shown_outdated() {
         .unwrap();
     assert_eq!(p.subject.as_deref(), Some("web1"));
     assert!(p.detail.contains(HostToHubV1::TYPE), "{p:?}");
+    drop(c);
+    stop(hub, flag);
+}
+
+fn web2_op(hub: &Hub, n: u8, op: MemberOp) -> u64 {
+    let (raw, sigs) = signed(
+        hub,
+        n,
+        &["web2"],
+        vec![Diff::MemberChanged(MemberChangedV1 {
+            name: ActorId::new("web2").unwrap(),
+            entry: None,
+            op: Some(op),
+        })],
+    );
+    hub.append_change(raw, sigs).unwrap()
+}
+
+#[test]
+fn a_suspended_member_is_refused_until_it_is_resumed() {
+    let t = TempDir::new("sess-suspend");
+    let hub = hub_at(&t.0.join("store"), Limits::default());
+    let (addr, flag) = listen(&hub);
+    let mut web2 = Client::connect(addr, HOST2).unwrap();
+    web2.hello(None);
+    web2.pump_until("web2 gets the genesis", |g| {
+        hub_messages(g)
+            .iter()
+            .any(|m| matches!(m, HubToHostV1::Manifest(_)))
+    });
+    // Suspended: its session ends and its key is refused.
+    assert_eq!(web2_op(&hub, 5, MemberOp::Suspend), 1);
+    assert!(!web2.pump_until_closed().is_empty());
+    assert!(Client::connect(addr, HOST2).is_err());
+    // It stays listed, flagged, with a red problem that says why.
+    let s = hub.status(Instant::now());
+    assert_eq!(member_status(&s, "web2").membership, "suspended");
+    assert_eq!(member_status(&s, "web1").membership, "active");
+    let p = s
+        .problems
+        .iter()
+        .find(|p| p.kind == "MembershipExpired")
+        .unwrap();
+    assert_eq!(p.subject.as_deref(), Some("web2"));
+    assert_eq!(p.severity, "Red");
+    assert!(p.detail.contains("suspended"), "{p:?}");
+    // Resumed: it may connect again, and the flag is gone.
+    assert_eq!(web2_op(&hub, 6, MemberOp::Resume), 2);
+    Client::connect(addr, HOST2).unwrap();
+    let s = hub.status(Instant::now());
+    assert_eq!(member_status(&s, "web2").membership, "active");
+    assert!(!s.problems.iter().any(|p| p.kind == "MembershipExpired"));
+    stop(hub, flag);
+}
+
+#[test]
+fn a_stored_version_too_large_for_a_segment_is_a_red_problem() {
+    let t = TempDir::new("sess-big");
+    let hub = hub_at(&t.0.join("store"), Limits::default());
+    // The chain refuses such a version; only a damaged store has one.
+    lock(&hub.store)
+        .put_manifest(
+            &genesis().fingerprint(),
+            1,
+            &cbor::to_vec(&cbor::Bytes(vec![0; MAX_SEGMENT_BYTES])).unwrap(),
+        )
+        .unwrap();
+    hub.seq.store(1, Ordering::SeqCst);
+    let e = hub.segment(1).unwrap_err();
+    assert!(e.contains("too large"), "{e}");
+    let (addr, flag) = listen(&hub);
+    let mut c = Client::connect(addr, HOST).unwrap();
+    c.hello(None);
+    assert!(!c.pump_until_closed().is_empty());
+    let s = hub.status(Instant::now());
+    assert!(
+        s.problems
+            .iter()
+            .any(|p| p.kind == "StoreDamaged" && p.detail.contains("too large")),
+        "{s:?}"
+    );
+    stop(hub, flag);
+}
+
+#[test]
+fn a_relay_ahead_of_the_hub_is_a_red_problem() {
+    let t = TempDir::new("sess-ahead");
+    let hub = hub_at(&t.0.join("store"), Limits::default());
+    let (addr, flag) = listen(&hub);
+    let mut c = Client::connect(addr, HOST).unwrap();
+    c.hello(Some(ManifestHead {
+        seq: 7,
+        hash: sockowl_proto::Hash([9; 32]),
+    }));
+    let s = c.pump_until_status(&hub, "Fork", |s| {
+        s.problems.iter().any(|p| p.kind == "Fork")
+    });
+    let p = s.problems.iter().find(|p| p.kind == "Fork").unwrap();
+    assert_eq!(p.subject.as_deref(), Some("web1"));
+    assert!(p.detail.contains("ahead"), "{p:?}");
+    assert_eq!(member_status(&s, "web1").head.as_deref(), Some("ahead"));
+    // It is only shown: the hub still appends.
+    assert_eq!(add_web3(&hub), 1);
+    drop(c);
+    // A relay whose head is in the chain clears it.
+    let mut c = Client::connect(addr, HOST).unwrap();
+    c.hello(Some(hub.head()));
+    c.pump_until_status(&hub, "no Fork", |s| {
+        !s.problems.iter().any(|p| p.kind == "Fork")
+    });
     drop(c);
     stop(hub, flag);
 }
