@@ -105,6 +105,18 @@ export struct IfaceLine {
     total: string,
 }
 
+// One host block or block list; every text through `display()`.
+export struct HostLine {
+    kind: string,
+    addrs: string,
+    hits: string,
+    name: string,
+    what: string,
+    comment: string,
+    // A list that was not read: yellow (else red).
+    error: bool,
+}
+
 // One open question; every text through `display()`.
 export struct AskRow {
     // The full exe path: the main label.
@@ -355,6 +367,21 @@ export component MainWindow inherits Window {
     in property <string> iface-history;
     callback select-iface(int);
     callback ifaces-hover(bool);
+    // The Hosts tab.
+    in property <[HostLine]> host-lines;
+    in property <int> host-selected: -1;
+    in property <string> host-detail;
+    in property <string> host-remove-text: "Remove";
+    in property <bool> host-can-remove;
+    in-out property <string> host-input;
+    in property <string> host-block-detail;
+    in property <bool> host-can-block;
+    callback select-host(int);
+    callback hosts-hover(bool);
+    callback host-input-changed();
+    callback host-block();
+    callback host-remove();
+    callback host-reload();
 
     // The throughput chart above the tabs: bars as SVG path commands in
     // the view box 120 x 200, download above the middle, upload below.
@@ -1509,6 +1536,161 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
+                Tab {
+                    title: "Hosts";
+                    VerticalBox {
+                        HorizontalBox {
+                            padding: 0;
+                            LineEdit {
+                                placeholder-text: "Hostname to block: ads.example.com or *.example.com";
+                                text: root.host-input;
+                                horizontal-stretch: 1;
+                                edited(t) => {
+                                    root.host-input = t;
+                                    root.host-input-changed();
+                                }
+                            }
+
+                            // Pointer clicks only; no key sends a request.
+                            PointerButton {
+                                text: "Block host";
+                                enabled: root.host-can-block && root.connected;
+                                clicked => {
+                                    root.host-block();
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: root.host-block-detail;
+                            wrap: word-wrap;
+                        }
+
+                        VerticalLayout {
+                            vertical-stretch: 1;
+                            opacity: root.connected ? 1.0 : 0.5;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                padding-left: 4px;
+                                padding-right: 16px;
+                                height: 24px;
+                                Head {
+                                    text: "Kind";
+                                    width: 40px;
+                                }
+                                Head {
+                                    text: "Addrs";
+                                    width: 56px;
+                                    horizontal-alignment: right;
+                                }
+                                Head {
+                                    text: "Hits";
+                                    width: 72px;
+                                    horizontal-alignment: right;
+                                }
+                                Head {
+                                    text: "Host or list";
+                                    horizontal-stretch: 1;
+                                    min-width: 120px;
+                                }
+                                Head {
+                                    text: "Addresses";
+                                    horizontal-stretch: 2;
+                                    min-width: 120px;
+                                }
+                                Head {
+                                    text: "Comment";
+                                    horizontal-stretch: 1;
+                                    min-width: 60px;
+                                }
+                            }
+
+                            TouchArea {
+                                vertical-stretch: 1;
+                                // The pointer over the list holds it.
+                                changed has-hover => {
+                                    root.hosts-hover(self.has-hover);
+                                }
+                                ListView {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    for l[i] in root.host-lines: Rectangle {
+                                        height: 22px;
+                                        background: i == root.host-selected ? Palette.selection-background : transparent;
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            padding-left: 4px;
+                                            Cell {
+                                                text: l.kind;
+                                                width: 40px;
+                                                color: l.error ? #c0a000 : #d03030;
+                                            }
+                                            Cell {
+                                                text: l.addrs;
+                                                width: 56px;
+                                                horizontal-alignment: right;
+                                            }
+                                            Cell {
+                                                text: l.hits;
+                                                width: 72px;
+                                                horizontal-alignment: right;
+                                            }
+                                            Cell {
+                                                text: l.name;
+                                                horizontal-stretch: 1;
+                                                min-width: 120px;
+                                                color: l.error ? #c0a000 : #d03030;
+                                            }
+                                            Cell {
+                                                text: l.what;
+                                                horizontal-stretch: 2;
+                                                min-width: 120px;
+                                            }
+                                            Cell {
+                                                text: l.comment;
+                                                horizontal-stretch: 1;
+                                                min-width: 60px;
+                                            }
+                                        }
+
+                                        TouchArea {
+                                            clicked => {
+                                                root.select-host(i);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        HorizontalBox {
+                            padding: 0;
+                            // Pointer clicks only; no key sends a request.
+                            PointerButton {
+                                text: root.host-remove-text;
+                                enabled: root.host-selected >= 0 && root.host-can-remove && root.connected;
+                                clicked => {
+                                    root.host-remove();
+                                }
+                            }
+
+                            PointerButton {
+                                text: "Reload block lists";
+                                enabled: root.connected;
+                                clicked => {
+                                    root.host-reload();
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: root.host-detail;
+                            wrap: word-wrap;
+                            min-height: 64px;
+                        }
+                    }
+                }
+
                 Tab {
                     title: "Log";
                     VerticalBox {

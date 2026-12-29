@@ -1610,3 +1610,95 @@ fn a_hub_session_without_state_needs_a_reconnect() {
     assert!(passes_deny_all(&m, "192.0.2.7:7466", 40000, DIR_OUT), "a client packet without state");
     assert!(passes_deny_all(&m, "192.0.2.7:7466", 40001, DIR_OUT), "a reconnect");
 }
+
+/// The Hosts tab of the desktop offers Block and Remove only when this
+/// daemon does what the button says: Block adds the pattern the window
+/// names, Remove removes the row the window shows (also with ids that two
+/// entries share). See `sockowl_client::hosts`.
+#[test]
+fn host_state_matches_the_daemon() {
+    use crate::rules::{Blocklist, HostBlock};
+    use sockowl_client::hosts::{self, BlockState, Kind, Remove};
+    use sockowl_proto::local::current::Request as Wire;
+    type Entry = (Kind, u32, Vec<u8>);
+    type Entries<'a> = &'a [(u32, &'a str)];
+    // Hosts and lists as (id, pattern or path); ids may repeat.
+    let cases: [(Entries, Entries); 4] = [
+        (&[], &[]),
+        (&[(1, "*.example.com"), (2, "ads.example.net")], &[(3, "/l/a.txt")]),
+        (&[(5, "x.com"), (5, "y.com"), (3, "z.com")], &[(3, "/l/a.txt"), (3, "/l/b.txt")]),
+        (&[(1, "a.com")], &[(1, "/l/a.txt")]),
+    ];
+    let setup = |hosts: &[(u32, &str)], lists: &[(u32, &str)]| {
+        let (mut m, _) = monitor();
+        for &(id, p) in hosts {
+            m.rules.hosts.push(HostBlock { id, pattern: p.into(), ..HostBlock::default() });
+        }
+        for &(id, p) in lists {
+            m.rules.blocklists.push(Blocklist { id, path: p.into(), ..Blocklist::default() });
+        }
+        m
+    };
+    let entries = |m: &Monitor<Fake>| -> Vec<Entry> {
+        let w = sockowl_proto::local::Rules::from(&m.rules);
+        let hosts = w.hosts.iter().map(|h| (Kind::Host, h.id, h.pattern.as_bytes().to_vec()));
+        hosts.chain(w.blocklists.iter().map(|l| (Kind::List, l.id, l.path.as_bytes().to_vec()))).collect()
+    };
+    let typed = [
+        "ads.example.org",
+        "  ADS.Example.ORG. ",
+        "*.example.com",
+        "*.EXAMPLE.com.",
+        "example.com",
+        "x.com",
+        "ads.exa\u{200b}mple.com",
+        "ads.exa?mple.com",
+        "a\u{202e}b.com",
+        "a b.com",
+        "*.",
+        "",
+    ];
+    let mut claims = 0;
+    for (hosts, lists) in cases {
+        let m = setup(hosts, lists);
+        let wire = sockowl_proto::local::Rules::from(&m.rules);
+        for text in typed {
+            let mut m = setup(hosts, lists);
+            let req = hosts::block_request(text);
+            let Wire::BlockHost { pattern, .. } = &req else { panic!() };
+            // The daemon's own conversion of the wire pattern.
+            let pattern = crate::proto::kept(pattern.clone());
+            let msg = m.request(Request::BlockHost { pattern, comment: String::new() });
+            match hosts::block_state(text, &wire) {
+                BlockState::Block(p) => {
+                    assert!(msg.starts_with(&format!("blocked host {p} ")), "{text:?}: {msg}");
+                    assert_eq!(m.rules.hosts.last().map(|h| h.pattern.as_str()), Some(p.as_str()));
+                }
+                BlockState::Refused(e) => assert!(!msg.starts_with("blocked host"), "{text:?} {e}: {msg}"),
+            }
+            claims += 1;
+        }
+        for row in hosts::rows(&wire) {
+            let mut m = setup(hosts, lists);
+            let before = entries(&m);
+            let sent = row.remove(&wire);
+            m.request(Request::RemoveHost(row.id));
+            let after = entries(&m);
+            let gone: Vec<&Entry> = before.iter().filter(|e| !after.contains(e)).collect();
+            let mine = (row.kind, row.id, row.raw.as_bytes().to_vec());
+            assert_eq!(after.len() + 1, before.len());
+            match row.remove {
+                Remove::Yes => {
+                    assert_eq!(sent, Ok(Wire::RemoveHost(row.id)));
+                    assert_eq!(gone, [&mine], "{row:?}");
+                }
+                Remove::Unknown => {
+                    assert!(sent.is_err());
+                    assert_ne!(gone, [&mine], "{row:?}");
+                }
+            }
+            claims += 1;
+        }
+    }
+    assert!(claims > 50, "{claims}");
+}
