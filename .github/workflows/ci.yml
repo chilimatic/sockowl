@@ -75,10 +75,16 @@ jobs:
       # PNGs are an artifact of the run, for the README.
       - name: Screenshots (sockowl-desktop against sockowl-demo --ask, Xvfb)
         run: sockowl-desktop/screenshots.sh target/desktop-screenshots
+      # Also when the step failed: the pictures and the window's log
+      # show why.
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ !cancelled() }}
         with:
           name: desktop-screenshots
-          path: target/desktop-screenshots/*.png
+          path: |
+            target/desktop-screenshots/*.png
+            target/desktop-screenshots/app.log
+          if-no-files-found: ignore
 
   # Both packages, built as the release builds them (Ubuntu 22.04, eBPF
   # included), then the check that the headless package has no GUI

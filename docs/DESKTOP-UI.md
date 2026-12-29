@@ -1020,13 +1020,27 @@ against `sockowl-demo --ask`.
     the demo's rates change every second, so comparing them proves
     nothing. The script takes two pictures of Connections 2 s apart
     (`00-calibration.png`, `01-connections.png`); rows that differ there
-    are noise. The tab bar band is the first run of rows (at most 48)
+    are noise. The tab bar band is the first run of rows (at most 32, the
+    height of a Fluent tab, so no tab content)
     from the top that is still in both but changes from Connections to
     Rules; no row above it may be noise (else the chart is still on or
     no tab changed). Each tab picture must differ from every earlier one
     in that band, and no quiet row above the band may differ from
     Connections (the About popup covers the status bar). Any fault
     stops the script. `screenshots.sh --check DIR` runs only this check.
+  - Second CI run (6f27472): Connections to Rules passed, then
+    `03-graph.png` showed the tab bar of `02-rules.png`. The pictures
+    were not uploaded (the upload step ran only on success). The same
+    key walk in Slint's testing backend (Tab, Space, Tab, Tab, then Right
+    and Return five times) reaches every tab, so the focus chain and the
+    keys are right; the test `keyboard_walk_of_the_screenshot_script`
+    keeps it so. Likely cause, not proven: the debug build under
+    Xvfb drew the Graph tab later than the fixed 1 s wait. Fix: after
+    the keys the script takes a picture every 0.5 s until a quiet row
+    differs from the previous picture (15 s at most), then waits 0.5 s
+    more; the check itself is unchanged. The upload step now runs also
+    after a failure (`!cancelled()`) and includes the window's log
+    (`app.log`, written on a failure).
     Tested on made-up pictures (ImageMagick, 1280 x 800): a correct walk
     passes; a popup over every picture, a walk that never leaves
     Connections, a tab that comes back, and a popup opened in the middle

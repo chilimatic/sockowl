@@ -26,8 +26,9 @@
 set -euo pipefail
 
 tabs=(connections rules graph log usage questions)
-# Rows of the tab bar band at most; Slint's tab bar is about 30 px high.
-band_max=48
+# Rows of the tab bar band at most: a Fluent tab is 32 px high
+# (TabImpl min-height in Slint 1.16), so the band holds no tab content.
+band_max=32
 
 work=$(mktemp -d)
 pids=()
@@ -39,6 +40,10 @@ trap cleanup EXIT
 
 fail() {
     echo "screenshots.sh: $*" >&2
+    # The window's output next to the pictures, for the CI artifact.
+    if [ -n "${out:-}" ] && [ -f "$work/app.log" ]; then
+        cp "$work/app.log" "$out/app.log"
+    fi
     exit 1
 }
 
@@ -168,6 +173,7 @@ alive() {
     wait "$app" || status=$?
     echo "screenshots.sh: sockowl-desktop exited with status $status; the end of its output:" >&2
     tail -n 30 "$work/app.log" >&2
+    cp "$work/app.log" "$out/app.log"
     exit 1
 }
 win=
@@ -193,12 +199,37 @@ sleep 1
 shot 00-calibration.png
 sleep 2
 shot "01-${tabs[0]}.png"
+mapfile -t quiet_noise < <(rows_changed "$out/00-calibration.png" "$out/01-${tabs[0]}.png")
 for _ in $(seq 2 "$tab_presses"); do
     xdotool key Tab
 done
+# After the keys, wait until a quiet row (no noise in the calibration)
+# differs from the previous picture: the debug build under Xvfb can take
+# more than a second to draw a tab. At most 15 s; then the picture is
+# taken as it is and the check below decides.
+settled() {
+    local prev=$1 y
+    local -a changed
+    for _ in $(seq 1 30); do
+        sleep 0.5
+        alive
+        import -window "$win" "$work/now.png"
+        mapfile -t changed < <(rows_changed "$prev" "$work/now.png")
+        for y in "${!quiet_noise[@]}"; do
+            if [ "${quiet_noise[$y]}" = 0 ] && [ "${changed[$y]}" = 1 ]; then
+                # One more moment for the rest of the frame.
+                sleep 0.5
+                return 0
+            fi
+        done
+    done
+    echo "screenshots.sh: no quiet row changed within 15 s after the keys" >&2
+}
+prev="$out/01-${tabs[0]}.png"
 for i in $(seq 1 $((${#tabs[@]} - 1))); do
     xdotool key Right Return
-    sleep 1
-    shot "$(printf '%02d-%s.png' $((i + 1)) "${tabs[$i]}")"
+    settled "$prev"
+    prev=$(printf '%s/%02d-%s.png' "$out" $((i + 1)) "${tabs[$i]}")
+    shot "$(basename "$prev")"
 done
 check_walk "$out"

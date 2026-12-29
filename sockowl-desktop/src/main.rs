@@ -2351,4 +2351,32 @@ mod tests {
             1
         );
     }
+    /// The keys of `screenshots.sh`: the first Tab reaches the Chart check
+    /// box (Space turns the chart off), two more reach the tab bar, then
+    /// Right and Return select each next tab.
+    #[test]
+    fn keyboard_walk_of_the_screenshot_script() {
+        use slint::platform::{Key, WindowEvent};
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = MainWindow::new().unwrap();
+        ui.show().unwrap();
+        let key = |k: slint::SharedString| {
+            ui.window()
+                .dispatch_event(WindowEvent::KeyPressed { text: k.clone() });
+            ui.window()
+                .dispatch_event(WindowEvent::KeyReleased { text: k });
+        };
+        key(Key::Tab.into());
+        assert!(ui.get_show_chart());
+        key(" ".into());
+        assert!(!ui.get_show_chart());
+        key(Key::Tab.into());
+        key(Key::Tab.into());
+        assert_eq!(ui.get_current_tab(), 0);
+        for want in 1..6 {
+            key(Key::RightArrow.into());
+            key(Key::Return.into());
+            assert_eq!(ui.get_current_tab(), want);
+        }
+    }
 }
