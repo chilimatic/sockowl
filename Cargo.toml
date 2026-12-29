@@ -2,7 +2,7 @@
 resolver = "3"
 members = ["sockowl", "sockowl-common", "sockowl-desktop", "sockowl-ebpf", "sockowl-fleet", "sockowl-harness", "sockowl-proto", "sockowl-transport"]
 default-members = ["sockowl", "sockowl-common", "sockowl-fleet", "sockowl-proto", "sockowl-transport"]
-exclude = ["sockowl-proto/fuzz", "sockowl-transport/fuzz"]
+exclude = ["sockowl-fleet/fuzz", "sockowl-proto/fuzz", "sockowl-transport/fuzz"]
 
 [workspace.package]
 edition = "2024"

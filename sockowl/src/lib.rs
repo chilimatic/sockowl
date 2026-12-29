@@ -17,6 +17,8 @@ mod devices;
 mod dnslog;
 mod engine;
 #[cfg(feature = "fleet")]
+mod fleet;
+#[cfg(feature = "fleet")]
 mod fleet_cli;
 mod geo;
 mod graph;

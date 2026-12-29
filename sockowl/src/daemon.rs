@@ -1,8 +1,10 @@
 //! `sockowld`: runs the monitor as root and serves UIs over a Unix socket.
 //!
 //! One JSON object per line (see proto). The socket is root:sockowl 0660;
-//! each peer is checked again with SO_PEERCRED: root or a member of the
-//! group. The main thread owns the Monitor; one thread per client reads
+//! each peer is checked again with SO_PEERCRED: the fleet relay and
+//! aggregator users first (they are in the group too, but may send only
+//! fleet requests), then root or a member of the group. The main thread
+//! owns the Monitor; one thread per client reads
 //! its requests, another writes to it from an `Outbox`. A new snapshot
 //! replaces an unsent one, so a slow client costs one snapshot of memory.
 //! A client whose other lines pile up, or that does not read for
@@ -32,7 +34,7 @@ use clap::Parser;
 use crate::{
     engine::Engine,
     monitor::{self, Monitor},
-    probe::PIN_DIR,
+    probe::{Kernel, PIN_DIR},
     proto::{self, Request, ToClient, ToDaemon},
 };
 
@@ -69,10 +71,18 @@ struct DaemonArgs {
     no_devices: bool,
 }
 
+/// The user of the fleet relay (`sockowl-relay`, step S17).
+const RELAY_USER: &str = "sockowl-relay";
+/// The user of a site aggregator (phase 3b).
+const AGGREGATOR_USER: &str = "sockowl-aggregator";
+
 /// Local TCP port sockowld never blocks unless --guard-port says otherwise.
 const DEFAULT_GUARD_PORT: u16 = 22;
 /// UIs connected at most; more are refused.
 const MAX_CLIENTS: usize = 16;
+/// Connections of the relay at most, and of the aggregator at most. They
+/// have slots of their own: a relay cannot take the slots of the UIs.
+const MAX_SERVICE_CONNS: usize = 2;
 /// Lines other than snapshots queued per client (packets every 50 ms,
 /// replies, status): a client this far behind is stuck.
 const CLIENT_QUEUE: usize = 256;
@@ -167,7 +177,9 @@ impl Outbox {
 }
 
 enum Incoming {
-    Joined { id: u64, out: Arc<Outbox>, light: bool },
+    /// `head_only`: the client gets its hello and the answers to its own
+    /// requests, nothing else (the relay and the aggregator).
+    Joined { id: u64, out: Arc<Outbox>, light: bool, head_only: bool },
     /// `user`: the user name of the client's socket peer (SO_PEERCRED).
     Request { id: u64, req: Request, user: Arc<str> },
     Left(u64),
@@ -218,6 +230,9 @@ pub fn run() -> anyhow::Result<()> {
         }
         mon.discovery = Some(d);
     }
+    let mut warnings = warnings;
+    // Before READY: the fleet guard entries are in force with the rules.
+    let mut fleet = load_fleet(&mut mon, &mut warnings);
     // Start messages: problems and the rules file summary.
     for w in &warnings {
         eprintln!("sockowld: {w}");
@@ -233,10 +248,9 @@ pub fn run() -> anyhow::Result<()> {
     // SAFETY: as above.
     unsafe { libc::signal(libc::SIGHUP, on_hup as *const () as libc::sighandler_t) };
     let (tx, rx) = mpsc::sync_channel(REQUEST_QUEUE);
-    let count = Arc::new(AtomicUsize::new(0));
-    std::thread::spawn(move || accept(listener, gid, tx, count));
+    std::thread::spawn(move || accept(listener, gid, tx, Arc::new(Conns::default())));
     let mut engine = Engine::new(mon, args.monitor.interval());
-    let result = serve(&mut engine, &rx, &warnings);
+    let result = serve(&mut engine, &rx, &warnings, &mut fleet);
     // A clean stop: the kernel side goes with the process. A restart and a
     // crash leave the pins, and with them the rules: the next sockowld takes
     // them over when its own rules are in force, so no moment without them.
@@ -295,9 +309,10 @@ fn restart_job(list: &str, unit: &str) -> bool {
     })
 }
 
-fn serve(engine: &mut Engine, rx: &Receiver<Incoming>, warnings: &[String]) -> anyhow::Result<()> {
+fn serve<K: Kernel>(engine: &mut Engine<K>, rx: &Receiver<Incoming>, warnings: &[String], fleet: &mut Fleet) -> anyhow::Result<()> {
     let mut clients: HashMap<u64, Client> = HashMap::new();
     while !STOP.load(Ordering::Relaxed) {
+        fleet_round(fleet);
         if HUP.swap(false, Ordering::Relaxed) {
             let msg = engine.mon.reload_blocklists();
             eprintln!("sockowld: SIGHUP: {msg}");
@@ -309,21 +324,32 @@ fn serve(engine: &mut Engine, rx: &Receiver<Incoming>, warnings: &[String]) -> a
         let mut changed = false;
         for _ in 0..REQUEST_BATCH {
             match next {
-                Ok(Incoming::Joined { id, out, light }) => {
+                Ok(Incoming::Joined { id, out, light, head_only }) => {
                     let hello = ToClient::Hello {
                         version: proto::VERSION,
                         interval_ms: engine.interval().as_millis() as u64,
                         warnings: warnings.to_vec(),
                     };
-                    let backlog = if light { Vec::new() } else { engine.mon.catch_up() };
-                    welcome(&out, light, &hello, engine.mon.snapshot(), &backlog);
-                    clients.insert(id, Client { out, light });
+                    if head_only {
+                        out.push(proto::line(&hello).into(), false);
+                    } else {
+                        let backlog = if light { Vec::new() } else { engine.mon.catch_up() };
+                        welcome(&out, light, &hello, engine.mon.snapshot(), &backlog);
+                    }
+                    clients.insert(id, Client { out, light, head_only });
                 }
                 Ok(Incoming::Request { id, req, user }) => {
-                    changed = true;
-                    for m in engine.request_quiet(req, &user) {
-                        let to = matches!(m, ToClient::Reply { .. }).then_some(id);
-                        send(&mut clients, to, &m);
+                    if let Some((m, fleet_changed)) = fleet_request(fleet, &req, &mut engine.mon) {
+                        changed |= fleet_changed;
+                        if let Some(m) = m {
+                            send(&mut clients, Some(id), &m);
+                        }
+                    } else {
+                        changed = true;
+                        for m in engine.request_quiet(req, &user) {
+                            let to = matches!(m, ToClient::Reply { .. }).then_some(id);
+                            send(&mut clients, to, &m);
+                        }
                     }
                 }
                 Ok(Incoming::Left(id)) => {
@@ -369,6 +395,8 @@ struct Client {
     out: Arc<Outbox>,
     /// The notifier: questions and messages only.
     light: bool,
+    /// The aggregator: only the answers to its own requests.
+    head_only: bool,
 }
 
 /// The first lines to a new client: the hello, a snapshot, then the
@@ -396,7 +424,7 @@ fn send(clients: &mut HashMap<u64, Client>, to: Option<u64>, msg: &ToClient) {
     let mut full: Option<Arc<str>> = None;
     let mut light: Option<Arc<str>> = None;
     clients.retain(|id, c| {
-        if to.is_some_and(|t| t != *id) {
+        if to.is_some_and(|t| t != *id) || (c.head_only && to.is_none()) {
             return true;
         }
         let line = match (c.light, msg) {
@@ -413,6 +441,59 @@ fn send(clients: &mut HashMap<u64, Client>, to: Option<u64>, msg: &ToClient) {
         c.out.close();
         false
     });
+}
+
+/// The fleet of this host (cargo feature `fleet`): None without a pin
+/// file, so a host in no fleet runs as before.
+#[cfg(feature = "fleet")]
+type Fleet = Option<crate::fleet::DaemonFleet>;
+/// Without the cargo feature `fleet` there is no fleet.
+#[cfg(not(feature = "fleet"))]
+struct Fleet;
+
+/// Reads the pinned fleet and the verified head and puts its guard entries
+/// and the relay's addresses in force. Messages go to `warnings`.
+#[cfg(feature = "fleet")]
+fn load_fleet<K: Kernel>(mon: &mut Monitor<K>, warnings: &mut Vec<String>) -> Fleet {
+    let now = Instant::now();
+    let (mut fleet, notes) = crate::fleet::DaemonFleet::load(Default::default(), crate::fleet::RelayAllow::spawn(crate::fleet::busctl_runner()), now);
+    warnings.extend(notes);
+    if let Some(f) = fleet.as_mut() {
+        warnings.extend(f.apply(mon, now));
+    }
+    fleet
+}
+
+#[cfg(not(feature = "fleet"))]
+fn load_fleet<K: Kernel>(_: &mut Monitor<K>, _: &mut Vec<String>) -> Fleet {
+    Fleet
+}
+
+#[cfg(feature = "fleet")]
+fn fleet_round(fleet: &mut Fleet) {
+    if let Some(f) = fleet.as_mut() {
+        f.tick(Instant::now());
+    }
+}
+
+#[cfg(not(feature = "fleet"))]
+fn fleet_round(_: &mut Fleet) {}
+
+/// Answers a fleet request (for the asking client only) and says whether
+/// the snapshot changed. None for every other request.
+fn fleet_request<K: Kernel>(fleet: &mut Fleet, req: &Request, mon: &mut Monitor<K>) -> Option<(Option<ToClient>, bool)> {
+    #[cfg(feature = "fleet")]
+    if let Some(f) = fleet.as_mut() {
+        return f.request(req, mon, Instant::now());
+    }
+    #[cfg(not(feature = "fleet"))]
+    let _ = (fleet, mon);
+    let why = if cfg!(feature = "fleet") { "this host is in no fleet" } else { "this sockowld is built without fleet support" };
+    match req {
+        Request::ReadVerifiedHead => Some((Some(ToClient::Head(None)), false)),
+        Request::DeliverManifest(_) => Some((Some(ToClient::Reply { req: Request::DeliverManifest(Vec::new()), msg: why.into() }), false)),
+        _ => None,
+    }
 }
 
 /// Binds the socket: root:group 0660, or root 0600 without the group. A
@@ -521,14 +602,66 @@ fn group_id(name: &str) -> Option<u32> {
     (!g.is_null()).then(|| unsafe { (*g).gr_gid })
 }
 
-fn accept(listener: UnixListener, gid: Option<u32>, tx: SyncSender<Incoming>, count: Arc<AtomicUsize>) {
+/// Open connections, each kind with its own limit.
+#[derive(Default)]
+struct Conns {
+    clients: AtomicUsize,
+    relay: AtomicUsize,
+    aggregator: AtomicUsize,
+}
+
+impl Conns {
+    /// The counter and the limit of `peer`.
+    fn of(&self, peer: Peer) -> (&AtomicUsize, usize) {
+        match peer {
+            Peer::Relay => (&self.relay, MAX_SERVICE_CONNS),
+            Peer::Aggregator => (&self.aggregator, MAX_SERVICE_CONNS),
+            Peer::Root | Peer::Group => (&self.clients, MAX_CLIENTS),
+        }
+    }
+}
+
+/// Who is on the other end of a connection, from SO_PEERCRED. Never from
+/// a field of a line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Peer {
+    /// `sockowl-relay`: manifest data and the verified head. Signed
+    /// writes come with step S23.
+    Relay,
+    /// `sockowl-aggregator`: the verified head only.
+    Aggregator,
+    Root,
+    /// A member of the group: every request but `DeliverManifest`.
+    Group,
+}
+
+impl Peer {
+    fn may_send(self, req: &Request) -> bool {
+        match self {
+            Peer::Relay => matches!(req, Request::DeliverManifest(_) | Request::ReadVerifiedHead),
+            Peer::Aggregator => matches!(req, Request::ReadVerifiedHead),
+            Peer::Root => true,
+            Peer::Group => !matches!(req, Request::DeliverManifest(_)),
+        }
+    }
+
+    /// Longest line: the relay and root may deliver a manifest.
+    fn max_line(self) -> u64 {
+        match self {
+            Peer::Relay | Peer::Root => sockowl_proto::limits::MAX_RELAY_LINE as u64,
+            Peer::Aggregator | Peer::Group => proto::MAX_REQUEST_LINE,
+        }
+    }
+}
+
+fn accept(listener: UnixListener, gid: Option<u32>, tx: SyncSender<Incoming>, conns: Arc<Conns>) {
     let mut next_id = 0u64;
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         next_id += 1;
-        let (id, tx, count) = (next_id, tx.clone(), count.clone());
+        let (id, tx, conns) = (next_id, tx.clone(), conns.clone());
         std::thread::spawn(move || {
-            if let Err(e) = client(stream, id, gid, &tx, &count) {
+            if let Err(e) = client(stream, id, gid, crate::procmap::user_name, &tx, &conns) {
                 eprintln!("sockowld: client {id}: {e:#}");
             }
         });
@@ -536,23 +669,27 @@ fn accept(listener: UnixListener, gid: Option<u32>, tx: SyncSender<Incoming>, co
 }
 
 /// Serves one connection: checks the peer, reads its hello, starts its
-/// writer, then forwards its requests until it leaves.
-fn client(stream: UnixStream, id: u64, gid: Option<u32>, tx: &SyncSender<Incoming>, count: &AtomicUsize) -> anyhow::Result<()> {
+/// writer, then forwards its requests until it leaves. `name_of` gives the
+/// user name of a uid now, for each connection: a service user made or
+/// made again after the start of sockowld is known all the same.
+fn client(stream: UnixStream, id: u64, gid: Option<u32>, name_of: fn(u32) -> String, tx: &SyncSender<Incoming>, conns: &Conns) -> anyhow::Result<()> {
     let refuse = |mut s: &UnixStream, why: &str| {
         let _ = s.write_all(proto::line(&ToClient::Error(why.into())).as_bytes());
     };
     let cred = peer_cred(&stream)?;
-    if !allowed(&cred, &peer_groups(&stream)?, gid) {
+    let name = name_of(cred.uid);
+    let Some(peer) = allowed(&cred, &name, &peer_groups(&stream)?, gid) else {
         refuse(&stream, "not allowed: root or group sockowl only");
-        bail!("refused uid {} pid {}", cred.uid, cred.pid);
-    }
-    if count.fetch_add(1, Ordering::SeqCst) >= MAX_CLIENTS {
+        bail!("refused uid {} ({name}) pid {}", cred.uid, cred.pid);
+    };
+    let (count, max) = conns.of(peer);
+    if count.fetch_add(1, Ordering::SeqCst) >= max {
         count.fetch_sub(1, Ordering::SeqCst);
         refuse(&stream, "too many clients");
-        bail!("refused: too many clients");
+        bail!("refused: too many clients of kind {peer:?}");
     }
-    let user: Arc<str> = crate::procmap::user_name(cred.uid).into();
-    let result = session(stream, id, tx, &user);
+    let user: Arc<str> = name.into();
+    let result = session(stream, id, peer, tx, &user);
     count.fetch_sub(1, Ordering::SeqCst);
     let _ = tx.send(Incoming::Left(id));
     result
@@ -562,10 +699,11 @@ fn light_may_send(req: &Request) -> bool {
     matches!(req, Request::Answer { .. } | Request::SaveRules)
 }
 
-fn session(stream: UnixStream, id: u64, tx: &SyncSender<Incoming>, user: &Arc<str>) -> anyhow::Result<()> {
+fn session(stream: UnixStream, id: u64, peer: Peer, tx: &SyncSender<Incoming>, user: &Arc<str>) -> anyhow::Result<()> {
     let mut lines = BufReader::new(stream.try_clone()?);
+    let max = peer.max_line();
     stream.set_read_timeout(Some(HELLO_TIMEOUT))?;
-    let light = match read_request(&mut lines)? {
+    let light = match read_request(&mut lines, max)? {
         Some(ToDaemon::Hello { version, light }) if version == proto::VERSION => light,
         Some(ToDaemon::Hello { version, .. }) => {
             let why = format!("protocol {version} not supported, sockowld speaks {}", proto::VERSION);
@@ -580,9 +718,12 @@ fn session(stream: UnixStream, id: u64, tx: &SyncSender<Incoming>, user: &Arc<st
     writer.set_write_timeout(Some(WRITE_TIMEOUT))?;
     let queue = out.clone();
     std::thread::spawn(move || write_lines(writer, &queue));
-    tx.send(Incoming::Joined { id, out, light })?;
-    while let Some(msg) = read_request(&mut lines)? {
+    tx.send(Incoming::Joined { id, out, light, head_only: matches!(peer, Peer::Relay | Peer::Aggregator) })?;
+    while let Some(msg) = read_request(&mut lines, max)? {
         match msg {
+            // The relay and the aggregator send only their fleet requests;
+            // the peer uid says who they are.
+            ToDaemon::Request(req) if !peer.may_send(&req) => bail!("request not allowed for {peer:?}"),
             // A light client (the notifier) answers questions and saves the
             // rules of an "always" answer; nothing else.
             ToDaemon::Request(req) if light && !light_may_send(&req) => bail!("request not allowed for a light client"),
@@ -607,18 +748,17 @@ fn write_lines(mut stream: UnixStream, out: &Outbox) {
 }
 
 /// The next line, parsed as a wire struct and converted. None at the end
-/// of the stream. Lines longer than MAX_REQUEST_LINE and malformed lines
-/// are errors.
-fn read_request(r: &mut BufReader<UnixStream>) -> anyhow::Result<Option<ToDaemon>> {
+/// of the stream. Lines longer than `max` and malformed lines are errors.
+fn read_request(r: &mut BufReader<UnixStream>, max: u64) -> anyhow::Result<Option<ToDaemon>> {
     let mut buf = Vec::new();
-    let n = r.by_ref().take(proto::MAX_REQUEST_LINE).read_until(b'\n', &mut buf)?;
+    let n = r.by_ref().take(max).read_until(b'\n', &mut buf)?;
     if n == 0 {
         return Ok(None);
     }
     if buf.last() != Some(&b'\n') {
         bail!("line too long or cut off");
     }
-    let msg: sockowl_proto::local::ToDaemonV3 = serde_json::from_slice(&buf).context("malformed line")?;
+    let msg: sockowl_proto::local::ToDaemonV4 = serde_json::from_slice(&buf).context("malformed line")?;
     Ok(Some(msg.into()))
 }
 
@@ -664,14 +804,26 @@ fn peer_groups(s: &UnixStream) -> anyhow::Result<Vec<u32>> {
     }
 }
 
-/// Root, or a member of the group (primary or supplementary). The
-/// socket's file mode already enforces the same; this is the second check.
-fn allowed(cred: &libc::ucred, groups: &[u32], gid: Option<u32>) -> bool {
+/// Who the peer is, from its uid and `name`, the user name of that uid at
+/// connect time: root (uid 0, whatever its name); then the fleet service
+/// users by name (they are in the group too, to open the socket); then a
+/// member of the group (primary or supplementary). A group member with
+/// another name that starts with `sockowl-` is refused: it is a service
+/// user this sockowld does not know, and must not get the rights of a UI.
+/// None: not allowed. The socket's file mode already enforces the group;
+/// this is the second check.
+fn allowed(cred: &libc::ucred, name: &str, groups: &[u32], gid: Option<u32>) -> Option<Peer> {
     if cred.uid == 0 {
-        return true;
+        return Some(Peer::Root);
     }
-    let Some(gid) = gid else { return false };
-    cred.gid == gid || groups.contains(&gid)
+    match name {
+        RELAY_USER => return Some(Peer::Relay),
+        AGGREGATOR_USER => return Some(Peer::Aggregator),
+        n if n.starts_with("sockowl-") => return None,
+        _ => {}
+    }
+    let gid = gid?;
+    (cred.gid == gid || groups.contains(&gid)).then_some(Peer::Group)
 }
 
 #[cfg(test)]
@@ -693,11 +845,11 @@ mod tests {
     #[test]
     fn supplementary_groups() {
         let me = libc::ucred { pid: std::process::id() as i32, uid: 1000, gid: 1000 };
-        assert!(!allowed(&me, &[973], None), "no group: root only");
-        assert!(allowed(&me, &[], Some(1000)), "primary group");
-        assert!(allowed(&me, &[10, 973], Some(973)), "supplementary group");
-        assert!(!allowed(&me, &[10, 973], Some(97)));
-        assert!(allowed(&libc::ucred { uid: 0, ..me }, &[], None));
+        assert_eq!(allowed(&me, "alice", &[973], None), None, "no group: root only");
+        assert_eq!(allowed(&me, "alice", &[], Some(1000)), Some(Peer::Group), "primary group");
+        assert_eq!(allowed(&me, "alice", &[10, 973], Some(973)), Some(Peer::Group), "supplementary group");
+        assert_eq!(allowed(&me, "alice", &[10, 973], Some(97)), None);
+        assert_eq!(allowed(&libc::ucred { uid: 0, ..me }, "root", &[], None), Some(Peer::Root));
         let (a, _b) = UnixStream::pair().unwrap();
         peer_groups(&a).expect("SO_PEERGROUPS works on a socket pair");
     }
@@ -705,8 +857,8 @@ mod tests {
     #[test]
     fn a_light_client_gets_questions_only() {
         let mut clients = HashMap::new();
-        clients.insert(1, Client { out: Arc::new(Outbox::default()), light: false });
-        clients.insert(2, Client { out: Arc::new(Outbox::default()), light: true });
+        clients.insert(1, Client { out: Arc::new(Outbox::default()), light: false, head_only: false });
+        clients.insert(2, Client { out: Arc::new(Outbox::default()), light: true, head_only: false });
         let mut snap = crate::proto::Snapshot {
             collector: crate::collector::Collector::new(1),
             names: Default::default(),
@@ -771,7 +923,7 @@ mod tests {
         for (id, light) in [(1, false), (2, true)] {
             let out = Arc::new(Outbox::default());
             welcome(&out, light, &hello, snap(), &backlog);
-            clients.insert(id, Client { out, light });
+            clients.insert(id, Client { out, light, head_only: false });
         }
         send(&mut clients, None, &ToClient::Log(vec![entry(2)]));
         send(&mut clients, None, &ToClient::Usage(usage));
@@ -817,16 +969,312 @@ mod tests {
         w.write_all(b"{\"Hello\":{\"version\":1}}\n").unwrap();
         w.write_all(b"{\"Request\":\"SaveRules\"}\n").unwrap();
         w.write_all(b"not json\n").unwrap();
-        assert_eq!(read_request(&mut r).unwrap(), Some(ToDaemon::Hello { version: 1, light: false }), "light is optional");
-        assert_eq!(read_request(&mut r).unwrap(), Some(ToDaemon::Request(Request::SaveRules)));
-        assert!(read_request(&mut r).is_err(), "malformed");
+        assert_eq!(read_request(&mut r, proto::MAX_REQUEST_LINE).unwrap(), Some(ToDaemon::Hello { version: 1, light: false }), "light is optional");
+        assert_eq!(read_request(&mut r, proto::MAX_REQUEST_LINE).unwrap(), Some(ToDaemon::Request(Request::SaveRules)));
+        assert!(read_request(&mut r, proto::MAX_REQUEST_LINE).is_err(), "malformed");
         let long = vec![b'x'; proto::MAX_REQUEST_LINE as usize + 10];
         let t = std::thread::spawn(move || {
             let _ = (&a).write_all(&long);
         });
-        assert!(read_request(&mut r).is_err(), "too long");
+        assert!(read_request(&mut r, proto::MAX_REQUEST_LINE).is_err(), "too long");
         drop(r);
         t.join().unwrap();
+    }
+
+    /// What a session forwarded to the main loop, and how it ended.
+    fn run_session(name_of: fn(u32) -> String, gid: Option<u32>, lines: &[String]) -> (anyhow::Result<()>, Vec<String>) {
+        run_session_with(name_of, gid, lines, &Conns::default())
+    }
+
+    fn run_session_with(name_of: fn(u32) -> String, gid: Option<u32>, lines: &[String], conns: &Conns) -> (anyhow::Result<()>, Vec<String>) {
+        let (a, b) = UnixStream::pair().unwrap();
+        let (tx, rx) = mpsc::sync_channel(REQUEST_QUEUE);
+        let input = lines.concat();
+        let w = std::thread::spawn(move || {
+            let _ = (&a).write_all(input.as_bytes());
+        });
+        let end = b.try_clone().unwrap();
+        let r = client(b, 1, gid, name_of, &tx, conns);
+        // Ends the writer above if the session stopped reading, and the
+        // session's own writer thread.
+        let _ = end.shutdown(std::net::Shutdown::Both);
+        drop(tx);
+        w.join().unwrap();
+        let got = rx
+            .iter()
+            .map(|m| match m {
+                Incoming::Joined { head_only, .. } => format!("joined head_only={head_only}"),
+                Incoming::Request { req, user, .. } => format!("{req:?} {user}").split(['(', ' ', '{']).next().unwrap_or_default().to_string(),
+                Incoming::Left(_) => "left".into(),
+            })
+            .collect();
+        (r, got)
+    }
+
+    fn req_line(r: Request) -> String {
+        proto::line(&sockowl_proto::local::ToDaemonV4::from(ToDaemon::Request(r)))
+    }
+
+    fn hello_line() -> String {
+        proto::line(&sockowl_proto::local::ToDaemonV4::from(ToDaemon::Hello { version: proto::VERSION, light: false }))
+    }
+
+    fn add_rules() -> Request {
+        Request::AddRules { action: crate::rules::Action::Allow, rules: vec![], time: Default::default(), place: Default::default(), source: Default::default() }
+    }
+
+    /// User names of this process's uid as `name_of` gives them: the
+    /// service users, a user, an unknown `sockowl-` user.
+    fn as_relay(_: u32) -> String {
+        RELAY_USER.into()
+    }
+
+    fn as_aggregator(_: u32) -> String {
+        AGGREGATOR_USER.into()
+    }
+
+    fn as_alice(_: u32) -> String {
+        "alice".into()
+    }
+
+    fn as_unknown_service(_: u32) -> String {
+        "sockowl-other".into()
+    }
+
+    /// The peer uid of the socket (SO_PEERCRED) and its user name at
+    /// connect time decide; this process plays the relay, the aggregator
+    /// and a group member. Design acceptance: the relay uid cannot send
+    /// `AddRules`.
+    #[test]
+    fn the_relay_and_the_aggregator_send_only_fleet_requests() {
+        // SAFETY: no preconditions.
+        let (me, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let manifest = || req_line(Request::DeliverManifest(vec![1, 2, 3]));
+        let head = || req_line(Request::ReadVerifiedHead);
+        if me == 0 {
+            return; // root is root, whatever its name
+        }
+        let relay = as_relay;
+        let (r, got) = run_session(relay, None, &[hello_line(), head(), manifest(), req_line(add_rules())]);
+        assert!(r.unwrap_err().to_string().contains("not allowed for Relay"));
+        assert_eq!(got, ["joined head_only=true", "ReadVerifiedHead", "DeliverManifest", "left"], "AddRules never reaches the monitor");
+        let (r, _) = run_session(relay, None, &[hello_line(), req_line(Request::SaveRules)]);
+        assert!(r.is_err(), "no other request either");
+
+        let agg = as_aggregator;
+        let (r, got) = run_session(agg, None, &[hello_line(), head(), manifest()]);
+        assert!(r.unwrap_err().to_string().contains("not allowed for Aggregator"));
+        assert_eq!(got, ["joined head_only=true", "ReadVerifiedHead", "left"]);
+
+        // The relay name wins over the group it is in.
+        let (r, _) = run_session(relay, Some(gid), &[hello_line(), req_line(add_rules())]);
+        assert!(r.is_err());
+
+        let (r, got) = run_session(as_alice, Some(gid), &[hello_line(), req_line(add_rules()), head(), manifest()]);
+        assert!(r.unwrap_err().to_string().contains("not allowed for Group"), "a group member cannot deliver manifests");
+        assert_eq!(got, ["joined head_only=false", "AddRules", "ReadVerifiedHead", "left"]);
+    }
+
+    /// The name is looked up for each connection, not once at the start:
+    /// a relay user made after the start of sockowld, or made again with
+    /// another uid, is the relay, never a group member with full rights.
+    /// A `sockowl-` user this sockowld does not know is refused.
+    #[test]
+    fn the_peer_kind_comes_from_the_name_at_connect_time() {
+        let me = libc::ucred { pid: 1, uid: 1000, gid: 1000 };
+        let other_uid = libc::ucred { uid: 1001, ..me };
+        // The same uid is first a user, then (user removed, relay made with
+        // its uid) the relay.
+        assert_eq!(allowed(&me, "alice", &[], Some(1000)), Some(Peer::Group));
+        assert_eq!(allowed(&me, RELAY_USER, &[], Some(1000)), Some(Peer::Relay));
+        // The relay made again with another uid is still the relay.
+        assert_eq!(allowed(&other_uid, RELAY_USER, &[1000], Some(1000)), Some(Peer::Relay));
+        assert_eq!(allowed(&other_uid, AGGREGATOR_USER, &[1000], Some(1000)), Some(Peer::Aggregator));
+        assert_eq!(allowed(&me, "sockowl-other", &[], Some(1000)), None, "unknown service user");
+        assert_eq!(allowed(&me, "sockowl-relayx", &[], Some(1000)), None);
+        assert_eq!(allowed(&libc::ucred { uid: 0, ..me }, RELAY_USER, &[], None), Some(Peer::Root), "uid 0 is root");
+        // SAFETY: no preconditions.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        if uid != 0 {
+            let (r, got) = run_session(as_unknown_service, Some(gid), &[hello_line(), req_line(add_rules())]);
+            assert!(r.unwrap_err().to_string().contains("refused uid"));
+            assert!(got.is_empty(), "{got:?}");
+        }
+    }
+
+    /// At most MAX_SERVICE_CONNS relay and aggregator connections, each
+    /// counted on its own; the UIs keep their slots.
+    #[test]
+    fn the_relay_cannot_take_the_slots_of_the_uis() {
+        // SAFETY: no preconditions.
+        let (me, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        if me == 0 {
+            return;
+        }
+        let conns = Conns::default();
+        conns.relay.store(MAX_SERVICE_CONNS, Ordering::SeqCst);
+        let head = req_line(Request::ReadVerifiedHead);
+        let (r, got) = run_session_with(as_relay, None, &[hello_line(), head.clone()], &conns);
+        assert!(r.unwrap_err().to_string().contains("too many clients of kind Relay"));
+        assert!(got.is_empty());
+        let (r, got) = run_session_with(as_aggregator, None, &[hello_line(), head.clone()], &conns);
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(got[1], "ReadVerifiedHead");
+        let (r, _) = run_session_with(as_alice, Some(gid), &[hello_line(), head], &conns);
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(conns.relay.load(Ordering::SeqCst), MAX_SERVICE_CONNS);
+        assert_eq!(conns.aggregator.load(Ordering::SeqCst), 0, "slot given back");
+        conns.aggregator.store(MAX_SERVICE_CONNS, Ordering::SeqCst);
+        let (r, _) = run_session_with(as_aggregator, None, &[hello_line()], &conns);
+        assert!(r.unwrap_err().to_string().contains("too many clients of kind Aggregator"));
+    }
+
+    /// Only the relay and root may send a line as long as a manifest.
+    #[test]
+    fn only_the_relay_sends_long_lines() {
+        // SAFETY: no preconditions.
+        let (me, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let big = req_line(Request::DeliverManifest(vec![7; proto::MAX_REQUEST_LINE as usize]));
+        if me == 0 {
+            return;
+        }
+        let relay = as_relay;
+        let (r, got) = run_session(relay, None, &[hello_line(), big.clone()]);
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(got[1], "DeliverManifest");
+        let (r, got) = run_session(as_alice, Some(gid), &[hello_line(), big]);
+        assert!(r.unwrap_err().to_string().contains("too long"));
+        assert_eq!(got, ["joined head_only=false", "left"]);
+        let too_big = req_line(Request::DeliverManifest(vec![7; sockowl_proto::limits::MAX_MANIFEST * 2]));
+        let (r, _) = run_session(relay, None, &[hello_line(), too_big]);
+        assert!(r.is_err(), "the relay too has a limit");
+    }
+
+    /// The relay and the aggregator get their hello and the answers to their own requests,
+    /// no snapshot and no message for every client.
+    #[test]
+    fn the_relay_and_the_aggregator_get_only_their_answers() {
+        let mut clients = HashMap::new();
+        clients.insert(1, Client { out: Arc::new(Outbox::default()), light: false, head_only: true });
+        send(&mut clients, None, &ToClient::Status("s".into()));
+        send(&mut clients, None, &ToClient::Packets(Vec::new()));
+        send(&mut clients, Some(1), &ToClient::Head(None));
+        let c = &clients[&1];
+        assert_eq!(c.out.pop().as_deref(), Some("{\"Head\":null}\n"));
+        assert!(c.out.state.lock().unwrap().lines.is_empty());
+    }
+
+    /// Without a fleet the fleet requests get a clear answer and change
+    /// nothing; other requests go to the monitor.
+    #[test]
+    fn fleet_requests_without_a_fleet() {
+        let (mut m, _) = crate::monitor::tests::monitor();
+        #[cfg(feature = "fleet")]
+        let mut fleet: Fleet = None;
+        #[cfg(not(feature = "fleet"))]
+        let mut fleet = Fleet;
+        let Some((Some(ToClient::Head(None)), false)) = fleet_request(&mut fleet, &Request::ReadVerifiedHead, &mut m) else { panic!() };
+        let Some((Some(ToClient::Reply { msg, .. }), false)) = fleet_request(&mut fleet, &Request::DeliverManifest(vec![1]), &mut m) else { panic!() };
+        assert!(msg.contains("no fleet") || msg.contains("without fleet support"), "{msg}");
+        assert!(fleet_request(&mut fleet, &Request::SaveRules, &mut m).is_none());
+        assert!(m.snapshot().rules.fleet_guard.is_empty());
+    }
+
+    /// Design: the root daemon never opens a network socket. The whole
+    /// socket server runs here (accept, a session, the main loop with a
+    /// fake kernel, the fleet with a verified head) in a child process of
+    /// its own, so no other test's socket counts; then this process must
+    /// own no listening TCP socket and no UDP socket.
+    #[test]
+    fn sockowld_opens_no_network_socket() {
+        const CHILD: &str = "SOCKOWL_NO_NET_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "daemon::tests::sockowld_opens_no_network_socket", "--test-threads=1", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && text.contains("1 passed"), "{text}");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("sockowld-nonet-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = bind(&dir.join("s.sock"), None).unwrap();
+        // SAFETY: no preconditions.
+        let gid = Some(unsafe { libc::getegid() });
+        let (m, _) = crate::monitor::tests::monitor();
+        let mut engine = Engine::new(m, Duration::from_millis(50));
+        #[cfg(feature = "fleet")]
+        let mut fleet: Fleet = {
+            let g = crate::fleet::tests::genesis(&["192.0.2.10"]);
+            let p = crate::fleet::tests::paths(&dir, &g);
+            std::fs::write(p.config.join(sockowl_fleet::host::SEED_FILE), g.to_file().unwrap()).unwrap();
+            let (f, _) = crate::fleet::DaemonFleet::load(p, crate::fleet::tests::runner(Default::default()).0, Instant::now());
+            let mut f = f.unwrap();
+            f.apply(&mut engine.mon, Instant::now());
+            Some(f)
+        };
+        #[cfg(not(feature = "fleet"))]
+        let mut fleet = Fleet;
+        let (tx, rx) = mpsc::sync_channel(REQUEST_QUEUE);
+        std::thread::spawn(move || accept(listener, gid, tx, Arc::new(Conns::default())));
+        let path = dir.join("s.sock");
+        let ui = std::thread::spawn(move || {
+            let s = UnixStream::connect(&path).unwrap();
+            (&s).write_all((hello_line() + &req_line(Request::ReadVerifiedHead)).as_bytes()).unwrap();
+            let mut head = None;
+            for line in BufReader::new(&s).lines() {
+                let line = line.unwrap();
+                if line.starts_with("{\"Head\"") {
+                    head = Some(line);
+                    break;
+                }
+            }
+            let sockets = network_sockets();
+            STOP.store(true, Ordering::Relaxed);
+            (head, sockets)
+        });
+        serve(&mut engine, &rx, &[], &mut fleet).unwrap();
+        let (head, sockets) = ui.join().unwrap();
+        let head = head.expect("an answer to ReadVerifiedHead");
+        assert_eq!(head.contains("192.0.2.10"), cfg!(feature = "fleet"), "{head}");
+        assert!(sockets.is_empty(), "network sockets of this process: {sockets:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The check above sees a listening TCP and a UDP socket.
+    #[test]
+    fn network_sockets_are_found() {
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let found = network_sockets().join("\n");
+        let port = |p: u16| format!(":{p:04X} ");
+        assert!(found.contains(&port(tcp.local_addr().unwrap().port())), "{found}");
+        assert!(found.contains(&port(udp.local_addr().unwrap().port())), "{found}");
+    }
+
+    /// The listening TCP sockets and all UDP sockets this process owns,
+    /// from /proc/self/net and the socket inodes of /proc/self/fd.
+    fn network_sockets() -> Vec<String> {
+        let own: std::collections::HashSet<String> = std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|e| std::fs::read_link(e.ok()?.path()).ok())
+            .filter_map(|l| l.to_str()?.strip_prefix("socket:[")?.strip_suffix(']').map(str::to_string))
+            .collect();
+        assert!(!own.is_empty(), "the unix sockets are there");
+        let mut found = Vec::new();
+        for (file, listen_only) in [("tcp", true), ("tcp6", true), ("udp", false), ("udp6", false)] {
+            let Ok(text) = std::fs::read_to_string(format!("/proc/self/net/{file}")) else { continue };
+            for l in text.lines().skip(1) {
+                let f: Vec<&str> = l.split_whitespace().collect();
+                if f.len() > 9 && own.contains(f[9]) && (!listen_only || f[3] == "0A") {
+                    found.push(format!("{file}: {l}"));
+                }
+            }
+        }
+        found
     }
 
     #[test]

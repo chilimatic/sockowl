@@ -60,7 +60,7 @@ enum Mode {
 }
 
 /// Kernel stand-in: counters and a packet ring set by the test.
-struct Fake {
+pub(crate) struct Fake {
     flows: Vec<(sockowl_common::FlowKey, FlowStats)>,
     ring: VecDeque<PacketEvent>,
     mode: Mode,
@@ -221,7 +221,7 @@ fn packet() -> PacketEvent {
     PacketEvent { ts_ns: 0, ifindex: 2, len: 0, cap_len: 0, ethertype: 0x0800, egress: 1, has_l2: 1, data: [0; CAPTURE_LEN] }
 }
 
-fn monitor() -> (Monitor<Fake>, Instant) {
+pub(crate) fn monitor() -> (Monitor<Fake>, Instant) {
     let fake = Fake {
         flows: Vec::new(),
         ring: VecDeque::new(),
@@ -1063,8 +1063,8 @@ fn snapshot_and_requests_survive_json() {
         Request::StartCapture(Target::Process { pid: 7, comm: "curl".into() }),
         Request::StopCapture,
     ] {
-        let json = serde_json::to_string(&sockowl_proto::local::RequestV3::from(req.clone())).unwrap();
-        let back: sockowl_proto::local::RequestV3 = serde_json::from_str(&json).unwrap();
+        let json = serde_json::to_string(&sockowl_proto::local::RequestV4::from(req.clone())).unwrap();
+        let back: sockowl_proto::local::RequestV4 = serde_json::from_str(&json).unwrap();
         assert_eq!(Request::from(back), req, "{json}");
     }
 }

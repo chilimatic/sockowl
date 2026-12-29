@@ -252,7 +252,9 @@ impl State {
             ToClient::Status(s) => self.notes.extend([Note::Status(s)]),
             ToClient::Alert(a) => self.notes.extend([Note::Alert(a)]),
             ToClient::Listener(l) => self.notes.extend([Note::Listener(l)]),
-            ToClient::Hello(_) | ToClient::Error(_) => {}
+            // The desktop never asks for the verified head (fleet requests
+            // wait for a phase 2 desktop plan, docs/DESKTOP-UI.md).
+            ToClient::Hello(_) | ToClient::Error(_) | ToClient::Head(_) => {}
         }
     }
 

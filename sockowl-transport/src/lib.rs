@@ -6,20 +6,25 @@
 //! - [`frame`]: the frame format inside a transport message and the length
 //!   prefix of every message on the TCP stream.
 //! - [`pad`]: the padding size classes.
+//! - [`filestore`]: a timestamp store in one file, shared under `flock`
+//!   by the processes that use one Noise key.
 //! - [`session`]: the message layer of one session (steady rate,
 //!   keepalive, limits, lifetime and rekey) and the sessions per member.
 //!
 //! This crate does
-//! no I/O and starts no threads: the caller reads and writes the bytes and
-//! gives the current time.
+//! no network I/O and starts no threads: the caller reads and writes the
+//! bytes and gives the current time. Only [`filestore`] reads and writes a
+//! file.
 
 #![forbid(unsafe_code)]
 
+pub mod filestore;
 pub mod frame;
 pub mod handshake;
 pub mod pad;
 pub mod session;
 
+pub use filestore::FileTimestampStore;
 pub use frame::{FrameError, StreamReader};
 pub use handshake::{
     Admission, HandshakeError, Incoming, Initiator, MemoryTimestampStore, RateLimiter, Responder,
