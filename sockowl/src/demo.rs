@@ -768,8 +768,8 @@ fn serve(stream: UnixStream, state: Arc<Mutex<State>>, head: Option<Arc<str>>) -
     std::thread::spawn(move || {
         let mut l = String::new();
         while r.read_line(&mut l).unwrap_or(0) > 0 {
-            let req = serde_json::from_str::<sockowl_proto::local::ToDaemonV4>(&l);
-            if let Ok(sockowl_proto::local::ToDaemonV4::Request(sockowl_proto::local::RequestV4::ReadVerifiedHead)) = req {
+            let req = serde_json::from_str::<sockowl_proto::local::ToDaemonV5>(&l);
+            if let Ok(sockowl_proto::local::ToDaemonV5::Request(sockowl_proto::local::RequestV5::ReadVerifiedHead)) = req {
                 let answer = format!("{{\"Head\":{}}}\n", head.as_deref().unwrap_or("null"));
                 if answers.lock().unwrap().write_all(answer.as_bytes()).is_err() {
                     break;

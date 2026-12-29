@@ -101,6 +101,12 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_WAIT: Duration = Duration::from_millis(500);
 
 static STOP: AtomicBool = AtomicBool::new(false);
+/// `RestartKeepRules`: stop as for a restart and exit with
+/// `RESTART_EXIT`.
+static KEEP_RULES: AtomicBool = AtomicBool::new(false);
+/// The exit code of `RestartKeepRules` (EX_TEMPFAIL): a failure, so
+/// `Restart=on-failure` starts `sockowld` again.
+const RESTART_EXIT: i32 = 75;
 static HUP: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_signal(_: libc::c_int) {
@@ -290,7 +296,8 @@ pub fn run() -> anyhow::Result<()> {
     // A clean stop: the kernel side goes with the process. A restart and a
     // crash leave the pins, and with them the rules: the next sockowld takes
     // them over when its own rules are in force, so no moment without them.
-    let restart = own_unit().is_some_and(|u| restart_pending(&u));
+    let keep = KEEP_RULES.load(Ordering::Relaxed);
+    let restart = keep || own_unit().is_some_and(|u| restart_pending(&u));
     if !restart {
         engine.mon.probe.unpin();
     }
@@ -311,6 +318,11 @@ pub fn run() -> anyhow::Result<()> {
         eprintln!("sockowld: stopped for a restart, the rules stay in force until the new sockowld takes over");
     } else {
         eprintln!("sockowld: stopped, rules removed");
+    }
+    if keep {
+        // As after a crash: `Restart=on-failure` starts sockowld again.
+        let _ = std::io::stderr().flush();
+        std::process::exit(RESTART_EXIT);
     }
     result
 }
@@ -352,6 +364,9 @@ fn serve<K: Kernel>(engine: &mut Engine<K>, rx: &Receiver<Incoming>, warnings: &
             send(&mut clients, None, &engine.snapshot());
         }
         if HUP.swap(false, Ordering::Relaxed) {
+            if let Some(msg) = fleet_reload(fleet, &mut engine.mon) {
+                eprintln!("sockowld: SIGHUP: {msg}");
+            }
             let msg = engine.mon.reload_blocklists();
             eprintln!("sockowld: SIGHUP: {msg}");
             send(&mut clients, None, &ToClient::Status(msg));
@@ -377,6 +392,13 @@ fn serve<K: Kernel>(engine: &mut Engine<K>, rx: &Receiver<Incoming>, warnings: &
                         Stream::Full => welcome(&out, stream, &hello, engine.mon.snapshot(), &engine.mon.catch_up()),
                     }
                     clients.insert(id, Client { out, stream });
+                }
+                Ok(Incoming::Request { id, req: Request::RestartKeepRules, .. }) => {
+                    // Root only (Peer::may_send). The reply goes out before
+                    // the stop; the loop ends at its next check.
+                    send(&mut clients, Some(id), &ToClient::Reply { req: Request::RestartKeepRules, msg: "restarting, the rules stay in force".into() });
+                    KEEP_RULES.store(true, Ordering::Relaxed);
+                    STOP.store(true, Ordering::Relaxed);
                 }
                 Ok(Incoming::Request { id, req, user }) => {
                     if let Some((m, fleet_changed)) = fleet_request(fleet, &req, &mut engine.mon) {
@@ -493,10 +515,18 @@ struct Fleet;
 #[cfg(feature = "fleet")]
 fn load_fleet<K: Kernel>(mon: &mut Monitor<K>, warnings: &mut Vec<String>) -> Fleet {
     let now = Instant::now();
-    let (mut fleet, notes) = crate::fleet::DaemonFleet::load(Default::default(), crate::fleet::RelayAllow::spawn(crate::fleet::busctl_runner()), now);
+    let paths = sockowl_fleet::host::HostPaths::default();
+    // A fleet host (a pin file, even a broken fleet config): its rules and
+    // private files are root 0600 from now on.
+    if paths.config.join(sockowl_fleet::host::PIN_FILE).exists() {
+        crate::rulefile::set_fleet_host(true);
+        warnings.extend(mon.tighten_rule_files());
+    }
+    let (mut fleet, notes) = crate::fleet::DaemonFleet::load(paths.clone(), crate::fleet::RelayAllow::spawn(crate::fleet::busctl_runner()), now);
     warnings.extend(notes);
     if let Some(f) = fleet.as_mut() {
         warnings.extend(f.apply(mon, now));
+        f.start_ledger(crate::ledger::LedgerHost::start(&paths.config, &paths.state));
     }
     fleet
 }
@@ -515,7 +545,19 @@ fn fleet_round<K: Kernel>(fleet: &mut Fleet, mon: &mut Monitor<K>) -> bool {
     };
     let now = Instant::now();
     f.tick(now);
-    f.retry_kept(mon, now)
+    let ledger = f.ledger_round(mon, now);
+    f.retry_kept(mon, now) | ledger
+}
+
+/// SIGHUP: the host ledger checks the rules file for an edit.
+#[cfg(feature = "fleet")]
+fn fleet_reload<K: Kernel>(fleet: &mut Fleet, mon: &mut Monitor<K>) -> Option<String> {
+    fleet.as_mut()?.reload(mon)
+}
+
+#[cfg(not(feature = "fleet"))]
+fn fleet_reload<K: Kernel>(_: &mut Fleet, _: &mut Monitor<K>) -> Option<String> {
+    None
 }
 
 #[cfg(not(feature = "fleet"))]
@@ -536,6 +578,7 @@ fn fleet_request<K: Kernel>(fleet: &mut Fleet, req: &Request, mon: &mut Monitor<
     match req {
         Request::ReadVerifiedHead => Some((Some(ToClient::Head(None)), false)),
         Request::DeliverManifest(_) => Some((Some(ToClient::Reply { req: Request::DeliverManifest(Vec::new()), msg: why.into() }), false)),
+        Request::OpenLedger => Some((Some(ToClient::Reply { req: Request::OpenLedger, msg: why.into() }), false)),
         _ => None,
     }
 }
@@ -758,7 +801,8 @@ enum Peer {
     /// `sockowl-aggregator`: the verified head only.
     Aggregator,
     Root,
-    /// A member of the group: every request but `DeliverManifest`.
+    /// A member of the group: every request but `DeliverManifest` and the
+    /// root requests `RestartKeepRules` and `OpenLedger`.
     Group,
 }
 
@@ -768,7 +812,7 @@ impl Peer {
             Peer::Relay => matches!(req, Request::DeliverManifest(_) | Request::ReadVerifiedHead),
             Peer::Aggregator => matches!(req, Request::ReadVerifiedHead),
             Peer::Root => true,
-            Peer::Group => !matches!(req, Request::DeliverManifest(_)),
+            Peer::Group => !matches!(req, Request::DeliverManifest(_) | Request::RestartKeepRules | Request::OpenLedger),
         }
     }
 
@@ -886,7 +930,7 @@ fn read_request(r: &mut BufReader<UnixStream>, max: u64) -> anyhow::Result<Optio
     if buf.last() != Some(&b'\n') {
         bail!("line too long or cut off");
     }
-    let msg: sockowl_proto::local::ToDaemonV4 = serde_json::from_slice(&buf).context("malformed line")?;
+    let msg: sockowl_proto::local::ToDaemonV5 = serde_json::from_slice(&buf).context("malformed line")?;
     Ok(Some(msg.into()))
 }
 
@@ -1185,11 +1229,11 @@ mod tests {
     }
 
     fn req_line(r: Request) -> String {
-        proto::line(&sockowl_proto::local::ToDaemonV4::from(ToDaemon::Request(r)))
+        proto::line(&sockowl_proto::local::ToDaemonV5::from(ToDaemon::Request(r)))
     }
 
     fn hello_line() -> String {
-        proto::line(&sockowl_proto::local::ToDaemonV4::from(ToDaemon::Hello { version: proto::VERSION, light: false }))
+        proto::line(&sockowl_proto::local::ToDaemonV5::from(ToDaemon::Hello { version: proto::VERSION, light: false }))
     }
 
     fn add_rules() -> Request {

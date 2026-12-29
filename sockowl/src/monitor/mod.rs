@@ -137,6 +137,17 @@ pub(crate) const MAX_QUEUED_PACKETS: usize = capture::MAX_PACKETS;
 
 /// The main loop's state. Generic over the kernel side so tests can run it
 /// with a fake.
+/// The record of rule changes: the host ledger on a fleet host
+/// (`crate::ledger`). `change_rules` asks it before each kernel write.
+pub(crate) trait RuleLedger: Send {
+    /// Records that `by` changed the rules to `rules`. Ok(true): an entry
+    /// is durable; Ok(false): nothing in the ledger changed. Err: the
+    /// change is refused.
+    fn record(&mut self, by: &rules::Origin, rules: &Rules) -> Result<bool, String>;
+    /// The revision of the ledger.
+    fn revision(&self) -> sockowl_proto::ledger::RevisionV1;
+}
+
 pub(crate) struct Monitor<K: Kernel = Probe> {
     pub(crate) probe: K,
     pub(crate) collector: Collector,
@@ -226,6 +237,14 @@ pub(crate) struct Monitor<K: Kernel = Probe> {
     pub(crate) tcp_dns_seen: HashSet<sockowl_common::FlowKey>,
     /// `Rules::sni_signature` of the server names in the kernel.
     pub(crate) sni_sig: Option<u64>,
+    /// The host ledger, once it is open (fleet hosts only).
+    pub(crate) ledger: Option<Box<dyn RuleLedger>>,
+    /// The ledger status for the snapshot (key source, problem); None on
+    /// a host without a fleet. The revision comes from `ledger`.
+    pub(crate) ledger_status: Option<sockowl_proto::local::LedgerStatusV1>,
+    /// The ledger recorded a change the kernel table did not take:
+    /// `retry_kernel` writes it again.
+    pub(crate) kernel_stale: bool,
 }
 
 impl Monitor {
@@ -273,7 +292,7 @@ impl Monitor {
             Err(e) => errors.push(e),
         }
         if args.ask {
-            let msg = mon.change_rules(|r| {
+            let msg = mon.change_rules(&rules::Origin::Local { user: "root".into() }, |r| {
                 r.default = rules::Action::Ask;
                 Ok(String::new())
             });
@@ -326,7 +345,7 @@ impl<K: Kernel> Monitor<K> {
             Err(e) => return Err((probe, anyhow::anyhow!("no random boot nonce for questions: {e}"))),
         };
         let (containers_tx, containers_rx) = container_reader();
-        let mon = Monitor { probe, collector, names, last: Instant::now(), ticks: 0, capture: None, packets: Vec::new(), owners: OwnerCache::default(), procs: ProcCache::default(), rules: Rules::default(), links: None, rules_path: rulefile::DEFAULT_PATH.into(), base_rules_path: rulefile::DEFAULT_PATH.into(), hosts: Default::default(), asks: ask::Asks::new(boot), containers: Vec::new(), containers_asked: None, containers_tx, containers_rx, sni: HashMap::new(), hello_parts: HashMap::new(), prof: crate::profile::Profile::from_env(), containers_tried: HashSet::new(), asks_tried: HashSet::new(), exe_scan_every: 1, guard: Guard::default(), blocked: HashMap::new(), kernel_blocked: HashSet::new(), trusted_hosts: Default::default(), tcp_dns_seen: HashSet::new(), sni_sig: None, listen_watch: Default::default(), new_listeners: Vec::new(), conn_log: None, usage: None, discovery: None, devices: Vec::new(), dns_log: Default::default(), new_dns: Vec::new(), dns_pending: Vec::new(), alerts: Default::default(), new_alerts: Vec::new(), log_done: HashMap::new(), log_pending: HashSet::new(), log_recent: Default::default(), new_log: Vec::new(), log_dropped: (0, None), new_usage: None };
+        let mon = Monitor { probe, collector, names, last: Instant::now(), ticks: 0, capture: None, packets: Vec::new(), owners: OwnerCache::default(), procs: ProcCache::default(), rules: Rules::default(), links: None, rules_path: rulefile::DEFAULT_PATH.into(), base_rules_path: rulefile::DEFAULT_PATH.into(), hosts: Default::default(), asks: ask::Asks::new(boot), containers: Vec::new(), containers_asked: None, containers_tx, containers_rx, sni: HashMap::new(), hello_parts: HashMap::new(), prof: crate::profile::Profile::from_env(), containers_tried: HashSet::new(), asks_tried: HashSet::new(), exe_scan_every: 1, guard: Guard::default(), blocked: HashMap::new(), kernel_blocked: HashSet::new(), trusted_hosts: Default::default(), tcp_dns_seen: HashSet::new(), sni_sig: None, ledger: None, ledger_status: None, kernel_stale: false, listen_watch: Default::default(), new_listeners: Vec::new(), conn_log: None, usage: None, discovery: None, devices: Vec::new(), dns_log: Default::default(), new_dns: Vec::new(), dns_pending: Vec::new(), alerts: Default::default(), new_alerts: Vec::new(), log_done: HashMap::new(), log_pending: HashSet::new(), log_recent: Default::default(), new_log: Vec::new(), log_dropped: (0, None), new_usage: None };
         Ok((mon, errors))
     }
 
@@ -334,6 +353,10 @@ impl<K: Kernel> Monitor<K> {
     pub(crate) fn snapshot(&self) -> Snapshot {
         let mut rules = self.rules.clone();
         rules.fleet_guard = self.guard.fleet();
+        rules.ledger = self.ledger_status.clone().map(|mut st| {
+            st.revision = self.ledger.as_ref().map(|l| l.revision());
+            st
+        });
         Snapshot {
             collector: self.collector.clone(),
             names: self.names.clone(),
@@ -377,20 +400,20 @@ impl<K: Kernel> Monitor<K> {
         match self.real_exes(req) {
             Request::ToggleBlock(target) => self.toggle_block(target, user),
             Request::RemoveRule { id, hash } => match self.check_rule_hash(id, hash) {
-                Ok(()) => self.remove_rule(id),
+                Ok(()) => self.remove_rule(id, user),
                 Err(e) => e,
             },
             Request::SetRuleTimer { id, hash, secs } => match self.check_rule_hash(id, hash) {
-                Ok(()) => self.set_rule_timer(id, secs),
+                Ok(()) => self.set_rule_timer(id, secs, user),
                 Err(e) => e,
             },
             Request::BlockHost { pattern, comment } => self.block_host(&pattern, &comment),
             Request::RemoveHost(id) => self.remove_host(id),
             Request::ReloadBlocklists => self.reload_blocklists(),
-            Request::LoadProfile(name) => self.load_profile(&name),
+            Request::LoadProfile(name) => self.load_profile(&name, user),
             Request::SaveRules => {
                 let path = &self.rules_path;
-                match rulefile::save(path, &rulefile::render(&self.rules)) {
+                match rulefile::save(path, &self.rules_text()) {
                     Ok(()) => format!(
                         "saved {} rules and {} blocked hosts to {}",
                         self.rules.rules.iter().filter(|r| !r.temporary).count(),
@@ -407,7 +430,7 @@ impl<K: Kernel> Monitor<K> {
             },
             Request::StopCapture => self.stop_capture(),
             Request::AddRules { action, rules, time, place, source } => self.add_rules(action, rules, time, place, source.origin(user)),
-            Request::SetLimit { exe, up_mb, down_mb } => self.change_rules(|r| r.set_limit(&exe, up_mb, down_mb, "")),
+            Request::SetLimit { exe, up_mb, down_mb } => self.change_rules(&rules::Origin::Local { user: user.to_string() }, |r| r.set_limit(&exe, up_mb, down_mb, "")),
             Request::WakeDevice(mac) => match &self.discovery {
                 Some(d) => d.wake(mac),
                 None => "device discovery is off (sockowld --no-devices)".into(),
@@ -422,7 +445,9 @@ impl<K: Kernel> Monitor<K> {
             },
             // `sockowld` answers these itself (daemon.rs) and never passes
             // them here; local mode and the demo have no fleet.
-            Request::DeliverManifest(_) | Request::ReadVerifiedHead => "no fleet here: fleet requests go to sockowld".into(),
+            Request::DeliverManifest(_) | Request::ReadVerifiedHead | Request::RestartKeepRules | Request::OpenLedger => {
+                "no fleet here: fleet requests go to sockowld".into()
+            }
         }
     }
 
@@ -441,7 +466,7 @@ impl<K: Kernel> Monitor<K> {
             return "no rule to add".into();
         }
         let now = rules::unix_now();
-        self.change_rules(|r| {
+        self.change_rules(&origin.clone(), |r| {
             let names: Vec<String> = list.iter().map(|(_, c)| c.clone()).filter(|c| !c.is_empty()).collect();
             let (mut added, mut kept) = (0usize, 0usize);
             // On top: inserted from the last one, so the first ends on top.
@@ -580,6 +605,9 @@ impl<K: Kernel> Monitor<K> {
         }
         self.prof.add("hostnames", t);
         if let Some(m) = self.expire_rules(rules::unix_now()) {
+            errors.push(m);
+        }
+        if let Some(m) = self.retry_kernel() {
             errors.push(m);
         }
         let t = Instant::now();

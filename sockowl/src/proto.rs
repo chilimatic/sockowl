@@ -43,7 +43,7 @@ pub fn client_socket(path: &std::path::Path) -> std::path::PathBuf {
 pub const MAX_REQUEST_LINE: u64 = sockowl_proto::limits::MAX_LOCAL_LINE as u64;
 
 /// One line from a UI to the daemon. The first must be `Hello`. On the
-/// socket it is a `wire::ToDaemonV4`.
+/// socket it is a `wire::ToDaemonV5`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ToDaemon {
     /// `light`: the client reads only questions and messages (the
@@ -54,7 +54,7 @@ pub enum ToDaemon {
 }
 
 /// One line from the monitor to a UI. On the socket it is a
-/// `wire::ToClientV5`.
+/// `wire::ToClientV6`.
 #[derive(Clone)]
 pub enum ToClient {
     /// First line after the client's hello.
@@ -121,7 +121,7 @@ pub fn line<T: serde::Serialize>(msg: &T) -> String {
 /// exe, rule id, question id), never by their position on the screen: the
 /// monitor's data may have changed since the UI drew it.
 ///
-/// On the wire it is a `wire::RequestV4`.
+/// On the wire it is a `wire::RequestV5`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Request {
     /// Block, or remove the block rule if it exists.
@@ -172,6 +172,13 @@ pub enum Request {
     DeliverManifest(Vec<u8>),
     /// The verified manifest head; the answer is `ToClient::Head`.
     ReadVerifiedHead,
+    /// Root only: `sockowld` exits as after a crash (exit code 75, pins
+    /// and rules stay) and systemd starts it again, so a new drop-in of
+    /// `sockowl fleet enable` takes effect without a gap in the firewall.
+    RestartKeepRules,
+    /// Root only: make the host ledger key if there is none (and the
+    /// ledger directory is empty), then open the ledger.
+    OpenLedger,
 }
 
 /// One destination of a question.
@@ -183,7 +190,7 @@ pub struct DestId {
 }
 
 /// Everything a UI shows, taken after each change. On the wire it is a
-/// `wire::SnapshotV4`.
+/// `wire::SnapshotV5`.
 #[derive(Clone)]
 pub struct Snapshot {
     pub collector: Collector,
@@ -220,27 +227,27 @@ impl From<&Dest> for DestId {
 // types sockowl works with. Both sides have the same fields, so no
 // direction can fail.
 
-impl From<wire::ToDaemonV4> for ToDaemon {
-    fn from(w: wire::ToDaemonV4) -> Self {
+impl From<wire::ToDaemonV5> for ToDaemon {
+    fn from(w: wire::ToDaemonV5) -> Self {
         match w {
-            wire::ToDaemonV4::Hello(h) => ToDaemon::Hello { version: h.version, light: h.light },
-            wire::ToDaemonV4::Request(r) => ToDaemon::Request(r.into()),
+            wire::ToDaemonV5::Hello(h) => ToDaemon::Hello { version: h.version, light: h.light },
+            wire::ToDaemonV5::Request(r) => ToDaemon::Request(r.into()),
         }
     }
 }
 
-impl From<ToDaemon> for wire::ToDaemonV4 {
+impl From<ToDaemon> for wire::ToDaemonV5 {
     fn from(m: ToDaemon) -> Self {
         match m {
-            ToDaemon::Hello { version, light } => wire::ToDaemonV4::Hello(wire::HelloV1 { version, light }),
-            ToDaemon::Request(r) => wire::ToDaemonV4::Request(r.into()),
+            ToDaemon::Hello { version, light } => wire::ToDaemonV5::Hello(wire::HelloV1 { version, light }),
+            ToDaemon::Request(r) => wire::ToDaemonV5::Request(r.into()),
         }
     }
 }
 
-impl From<wire::RequestV4> for Request {
-    fn from(w: wire::RequestV4) -> Self {
-        use wire::RequestV4 as W;
+impl From<wire::RequestV5> for Request {
+    fn from(w: wire::RequestV5) -> Self {
+        use wire::RequestV5 as W;
         match w {
             W::ToggleBlock(t) => Request::ToggleBlock(t.into()),
             W::RemoveRule { id, hash } => Request::RemoveRule { id, hash },
@@ -268,13 +275,15 @@ impl From<wire::RequestV4> for Request {
             },
             W::DeliverManifest(b) => Request::DeliverManifest(b.0),
             W::ReadVerifiedHead => Request::ReadVerifiedHead,
+            W::RestartKeepRules => Request::RestartKeepRules,
+            W::OpenLedger => Request::OpenLedger,
         }
     }
 }
 
-impl From<Request> for wire::RequestV4 {
+impl From<Request> for wire::RequestV5 {
     fn from(r: Request) -> Self {
-        use wire::RequestV4 as W;
+        use wire::RequestV5 as W;
         match r {
             Request::ToggleBlock(t) => W::ToggleBlock(t.into()),
             Request::RemoveRule { id, hash } => W::RemoveRule { id, hash },
@@ -302,6 +311,8 @@ impl From<Request> for wire::RequestV4 {
             },
             Request::DeliverManifest(b) => W::DeliverManifest(wire::Bytes(b)),
             Request::ReadVerifiedHead => W::ReadVerifiedHead,
+            Request::RestartKeepRules => W::RestartKeepRules,
+            Request::OpenLedger => W::OpenLedger,
         }
     }
 }
@@ -425,9 +436,9 @@ pub(crate) fn kept(r: sockowl_proto::RawStr) -> String {
     String::from_utf8(r.into_bytes()).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
-impl From<&ToClient> for wire::ToClientV5 {
+impl From<&ToClient> for wire::ToClientV6 {
     fn from(m: &ToClient) -> Self {
-        use wire::ToClientV5 as W;
+        use wire::ToClientV6 as W;
         match m {
             ToClient::Hello { version, interval_ms, warnings } => W::Hello(wire::DaemonHello {
                 version: *version,
@@ -453,9 +464,9 @@ impl From<&ToClient> for wire::ToClientV5 {
     }
 }
 
-impl From<wire::ToClientV5> for ToClient {
-    fn from(w: wire::ToClientV5) -> Self {
-        use wire::ToClientV5 as W;
+impl From<wire::ToClientV6> for ToClient {
+    fn from(w: wire::ToClientV6) -> Self {
+        use wire::ToClientV6 as W;
         match w {
             W::Hello(h) => ToClient::Hello { version: h.version, interval_ms: h.interval_ms, warnings: h.warnings.into_iter().map(kept).collect() },
             W::Error(e) => ToClient::Error(kept(e)),
@@ -478,19 +489,19 @@ impl From<wire::ToClientV5> for ToClient {
 /// Written from a reference, like the snapshot inside it.
 impl serde::Serialize for ToClient {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        wire::ToClientV5::from(self).serialize(s)
+        wire::ToClientV6::from(self).serialize(s)
     }
 }
 
 impl<'de> serde::Deserialize<'de> for ToClient {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        wire::ToClientV5::deserialize(d).map(Into::into)
+        wire::ToClientV6::deserialize(d).map(Into::into)
     }
 }
 
-impl From<&Snapshot> for wire::SnapshotV4 {
+impl From<&Snapshot> for wire::SnapshotV5 {
     fn from(s: &Snapshot) -> Self {
-        wire::SnapshotV4 {
+        wire::SnapshotV5 {
             collector: (&s.collector).into(),
             names: (&s.names).into(),
             rules: (&s.rules).into(),
@@ -498,14 +509,16 @@ impl From<&Snapshot> for wire::SnapshotV4 {
             capture: s.capture.as_ref().map(|c| wire::CaptureInfo { id: c.id, target: c.target.clone().into(), running: c.running, dropped: c.dropped }),
             devices: s.devices.iter().map(Into::into).collect(),
             fleet_guard: s.rules.fleet_guard.clone(),
+            ledger: s.rules.ledger.clone(),
         }
     }
 }
 
-impl From<wire::SnapshotV4> for Snapshot {
-    fn from(w: wire::SnapshotV4) -> Self {
+impl From<wire::SnapshotV5> for Snapshot {
+    fn from(w: wire::SnapshotV5) -> Self {
         let mut rules: Rules = w.rules.into();
         rules.fleet_guard = w.fleet_guard;
+        rules.ledger = w.ledger;
         Snapshot {
             collector: w.collector.into(),
             names: w.names.into(),
@@ -517,17 +530,17 @@ impl From<wire::SnapshotV4> for Snapshot {
     }
 }
 
-/// On the wire a snapshot is a `wire::SnapshotV4`. Written from a
+/// On the wire a snapshot is a `wire::SnapshotV5`. Written from a
 /// reference: a snapshot is large and goes out after each change.
 impl serde::Serialize for Snapshot {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        wire::SnapshotV4::from(self).serialize(s)
+        wire::SnapshotV5::from(self).serialize(s)
     }
 }
 
 impl<'de> serde::Deserialize<'de> for Snapshot {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        wire::SnapshotV4::deserialize(d).map(Into::into)
+        wire::SnapshotV5::deserialize(d).map(Into::into)
     }
 }
 
@@ -605,7 +618,7 @@ mod tests {
     }
 
     /// One request of each kind, in the order of the golden file
-    /// `sockowl/local/request/v3.jsonl`. The match has no wildcard arm: a
+    /// `sockowl/local/request/v5.jsonl`. The match has no wildcard arm: a
     /// new request does not compile until it has a sample here.
     fn samples() -> Vec<Request> {
         let ip: std::net::IpAddr = "192.0.2.1".parse().unwrap();
@@ -692,6 +705,8 @@ mod tests {
             },
             Request::DeliverManifest(vec![0xa5, 0, 1, 0xfe, 0xff]),
             Request::ReadVerifiedHead,
+            Request::RestartKeepRules,
+            Request::OpenLedger,
         ];
         for r in &all {
             match r {
@@ -712,7 +727,9 @@ mod tests {
                 | Request::SetLimit { .. }
                 | Request::AddRules { .. }
                 | Request::DeliverManifest(_)
-                | Request::ReadVerifiedHead => {}
+                | Request::ReadVerifiedHead
+                | Request::RestartKeepRules
+                | Request::OpenLedger => {}
             }
         }
         all
@@ -722,13 +739,13 @@ mod tests {
     /// `ToClient::Reply` carries it with the same bytes.
     #[test]
     fn requests_keep_their_bytes() {
-        let file = golden("request", 4);
+        let file = golden("request", 5);
         let all = samples();
         assert_eq!(all.len(), file.len(), "one sample per line of the golden file");
         for (r, want) in all.into_iter().zip(&file) {
             let reply = ToClient::Reply { req: r.clone(), msg: "m".into() };
             assert_eq!(line(&reply), format!("{{\"Reply\":{{\"req\":{want},\"msg\":\"m\"}}}}\n"), "in a reply");
-            assert_eq!(line(&wire::ToDaemonV4::from(ToDaemon::Request(r))), format!("{{\"Request\":{want}}}\n"));
+            assert_eq!(line(&wire::ToDaemonV5::from(ToDaemon::Request(r))), format!("{{\"Request\":{want}}}\n"));
         }
     }
 
@@ -738,15 +755,15 @@ mod tests {
         let hellos = [ToDaemon::Hello { version: 14, light: false }, ToDaemon::Hello { version: u32::MAX, light: true }];
         assert_eq!(hellos.len(), file.len());
         for (h, want) in hellos.into_iter().zip(&file) {
-            assert_eq!(line(&wire::ToDaemonV4::from(h)), format!("{{\"Hello\":{want}}}\n"));
+            assert_eq!(line(&wire::ToDaemonV5::from(h)), format!("{{\"Hello\":{want}}}\n"));
         }
     }
 
     #[test]
     fn golden_requests_convert_both_ways() {
-        for l in golden("request", 4) {
-            let w: wire::RequestV4 = serde_json::from_str(&l).unwrap();
-            let back = wire::RequestV4::from(Request::from(w.clone()));
+        for l in golden("request", 5) {
+            let w: wire::RequestV5 = serde_json::from_str(&l).unwrap();
+            let back = wire::RequestV5::from(Request::from(w.clone()));
             assert_eq!(back, w, "{l}");
             let reply = format!("{{\"Reply\":{{\"req\":{l},\"msg\":\"m\"}}}}");
             let Ok(ToClient::Reply { req, .. }) = serde_json::from_str::<ToClient>(&reply) else { panic!("{reply}") };
@@ -759,14 +776,14 @@ mod tests {
     /// `Instant` on this side) may change.
     #[test]
     fn golden_snapshots_convert_both_ways() {
-        let norm = |mut w: wire::SnapshotV4| {
+        let norm = |mut w: wire::SnapshotV5| {
             w.collector.counted.sort_unstable();
             w.questions.iter_mut().for_each(|q| q.since = 0);
             w
         };
-        for l in golden("snapshot", 4) {
-            let w: wire::SnapshotV4 = serde_json::from_str(&l).unwrap();
-            let back = wire::SnapshotV4::from(&Snapshot::from(w.clone()));
+        for l in golden("snapshot", 5) {
+            let w: wire::SnapshotV5 = serde_json::from_str(&l).unwrap();
+            let back = wire::SnapshotV5::from(&Snapshot::from(w.clone()));
             assert_eq!(norm(back), norm(w), "{l}");
         }
     }
@@ -777,23 +794,23 @@ mod tests {
     /// its time as text (`connlog::Entry`), which ends in the year 9999.
     #[test]
     fn golden_to_client_lines_convert_both_ways() {
-        let norm = |w: wire::ToClientV5| match w {
-            wire::ToClientV5::Snapshot(mut s) => {
+        let norm = |w: wire::ToClientV6| match w {
+            wire::ToClientV6::Snapshot(mut s) => {
                 s.collector.counted.sort_unstable();
                 s.questions.iter_mut().for_each(|q| q.since = 0);
-                wire::ToClientV5::Snapshot(s)
+                wire::ToClientV6::Snapshot(s)
             }
-            wire::ToClientV5::Log(mut l) => {
+            wire::ToClientV6::Log(mut l) => {
                 l.iter_mut().filter(|e| e.time > 253_402_300_799).for_each(|e| e.time = 0);
-                wire::ToClientV5::Log(l)
+                wire::ToClientV6::Log(l)
             }
             other => other,
         };
-        let file = golden("to-client", 5);
-        assert_eq!(file.len(), 13, "one line of each kind, the head with and without a value");
+        let file = golden("to-client", 6);
+        assert_eq!(file.len(), 14, "one line of each kind, the head with and without a value, a reply to a root request");
         for l in file {
-            let w: wire::ToClientV5 = serde_json::from_str(&l).unwrap();
-            let back = wire::ToClientV5::from(&ToClient::from(w.clone()));
+            let w: wire::ToClientV6 = serde_json::from_str(&l).unwrap();
+            let back = wire::ToClientV6::from(&ToClient::from(w.clone()));
             assert_eq!(norm(back), norm(w), "{l}");
         }
     }

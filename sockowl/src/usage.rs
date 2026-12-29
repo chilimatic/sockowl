@@ -404,8 +404,8 @@ impl From<sockowl_proto::local::UsageV1> for UsageUpdate {
     }
 }
 
-/// Writes `data` to `path` through a temporary file and rename, mode 0640,
-/// group `gid`: readers never see half a file.
+/// Writes `data` to `path` through a temporary file and rename, mode 0640
+/// (0600 on a fleet host), group `gid`: readers never see half a file.
 pub(crate) fn write_private(path: &Path, data: &[u8], gid: Option<u32>) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
@@ -413,11 +413,11 @@ pub(crate) fn write_private(path: &Path, data: &[u8], gid: Option<u32>) -> std::
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
     let _ = std::fs::remove_file(&tmp);
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o640).custom_flags(libc::O_NOFOLLOW).open(&tmp)?;
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(crate::rulefile::private_mode()).custom_flags(libc::O_NOFOLLOW).open(&tmp)?;
     if let Some(gid) = gid {
         std::os::unix::fs::fchown(&f, None, Some(gid))?;
     }
-    f.set_permissions(std::fs::Permissions::from_mode(0o640))?;
+    f.set_permissions(std::fs::Permissions::from_mode(crate::rulefile::private_mode()))?;
     f.write_all(data)?;
     f.sync_all()?;
     std::fs::rename(&tmp, path)

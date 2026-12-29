@@ -576,7 +576,12 @@ impl HostFleet {
             return Vec::new();
         };
         c.state()
-            .outdated(SUPPORTED.iter().map(|s| (s.name, s.highest)))
+            .outdated(
+                SUPPORTED
+                    .iter()
+                    .map(|s| (s.name, s.highest))
+                    .chain(sockowl_proto::ledger::SUPPORTED),
+            )
             .into_iter()
             .map(|(t, floor, have)| {
                 format!(
@@ -585,6 +590,26 @@ impl HostFleet {
                 )
             })
             .collect()
+    }
+
+    /// The member name of the host whose host key is `key`, in the
+    /// verified head: only a host member that is not removed. None before
+    /// the first verified manifest.
+    pub fn host_named(&self, key: &[u8; 32]) -> Option<sockowl_proto::event::ActorId> {
+        let c = self.chain.as_ref()?;
+        c.state()
+            .members()
+            .find(|e| {
+                !e.is_removed()
+                    && e.member().kind == crate::manifest::MemberKind::Host
+                    && e.member().host_key.is_some_and(|k| &k.0 == key)
+            })
+            .map(|e| e.member().name.clone())
+    }
+
+    /// The paths of this host's fleet files.
+    pub fn paths(&self) -> &HostPaths {
+        &self.paths
     }
 
     /// The verified head, as the relay reads it. None before the first
@@ -682,7 +707,7 @@ fn parse_pin(bytes: &[u8]) -> Result<Hash, HostError> {
 /// symlink, a regular file, owned by the effective user, not writable by
 /// the group or others; its directory owned by the effective user and
 /// not writable by the group or others.
-fn read_own(path: &Path, max: usize) -> Result<Vec<u8>, HostError> {
+pub fn read_own(path: &Path, max: usize) -> Result<Vec<u8>, HostError> {
     let io_err = |err| HostError::Io {
         path: path.to_owned(),
         err,
@@ -1334,10 +1359,18 @@ mod tests {
             &[],
             vec![crate::chain::Diff::FloorRaised(
                 crate::chain::FloorRaisedV1 {
-                    floor: [(
-                        sockowl_proto::hello::TypeName::new("sockowl/net/host-to-hub").unwrap(),
-                        u16::MAX,
-                    )]
+                    floor: [
+                        (
+                            sockowl_proto::hello::TypeName::new("sockowl/net/host-to-hub").unwrap(),
+                            u16::MAX,
+                        ),
+                        // The ledger types count too (S21).
+                        (
+                            sockowl_proto::hello::TypeName::new("sockowl/ledger/rule-added")
+                                .unwrap(),
+                            2,
+                        ),
+                    ]
                     .into(),
                 },
             )],
@@ -1346,8 +1379,16 @@ mod tests {
         c.apply(&v4).unwrap();
         fleet.deliver(&segment(&[v4])).unwrap();
         let out = fleet.outdated();
-        assert_eq!(out.len(), 1, "{out:?}");
-        assert!(out[0].contains("sockowl/net/host-to-hub"), "{out:?}");
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert!(
+            out.iter().any(|o| o.contains("sockowl/net/host-to-hub")),
+            "{out:?}"
+        );
+        assert!(
+            out.iter()
+                .any(|o| o.contains("sockowl/ledger/rule-added (floor v2, it writes v1)")),
+            "{out:?}"
+        );
         let (_, notes) = HostFleet::load(p).unwrap().unwrap();
         assert!(notes.iter().any(|n| n.contains("outdated")), "{notes:?}");
     }

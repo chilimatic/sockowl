@@ -175,13 +175,13 @@ impl ConnLog {
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let f = OpenOptions::new().create(true).append(true).mode(0o640).custom_flags(libc::O_NOFOLLOW).open(&self.path)?;
+        let f = OpenOptions::new().create(true).append(true).mode(crate::rulefile::private_mode()).custom_flags(libc::O_NOFOLLOW).open(&self.path)?;
         let meta = f.metadata()?;
         // The group may read; nobody else. Also for a file made by hand.
         if let Some(gid) = self.gid {
             std::os::unix::fs::fchown(&f, None, Some(gid))?;
         }
-        f.set_permissions(std::fs::Permissions::from_mode(0o640))?;
+        f.set_permissions(std::fs::Permissions::from_mode(crate::rulefile::private_mode()))?;
         self.size = meta.len();
         self.file = Some(f);
         Ok(())

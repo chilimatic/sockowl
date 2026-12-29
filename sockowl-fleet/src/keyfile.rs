@@ -64,6 +64,12 @@ impl Secret {
     pub fn expose(&self) -> &[u8; 32] {
         &self.0
     }
+
+    /// The bytes to fill in place, for a secret read into locked memory
+    /// (the host ledger key).
+    pub fn expose_mut(&mut self) -> &mut [u8; 32] {
+        &mut self.0
+    }
 }
 
 impl fmt::Debug for Secret {
@@ -223,7 +229,7 @@ fn needs_passphrase(kind: KeyKind) -> bool {
 
 /// Whether a write may replace an existing file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Replace {
+pub enum Replace {
     Yes,
     No,
 }
@@ -532,7 +538,7 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<(), KeyFileError> {
 
 /// Writes `data` to `path` atomically with `mode` (before the umask). With
 /// [`Replace::No`] an existing `path` is never replaced.
-pub(crate) fn write_file(
+pub fn write_file(
     path: &Path,
     data: &[u8],
     mode: u32,

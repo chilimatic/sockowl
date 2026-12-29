@@ -331,13 +331,14 @@ pub enum Origin {
     Ask { user: String },
     /// The user who added suggestions of learning mode.
     Learn { user: String },
-    /// An edit of the rules file outside sockowl. Nothing sets it yet: the
-    /// ledger will.
+    /// An edit of the rules file outside sockowl, as the host ledger of a
+    /// fleet host records it.
     File,
     /// A controller, by its name. Set by the fleet steps.
     Controller { name: String },
-    /// sockowl itself, for example the end of a timed rule. Set by the
-    /// ledger steps.
+    /// sockowl itself: the end of a timed rule (`timer`), the end of the
+    /// session rules of the last run (`session ended`). Never raises the
+    /// revision counter of the host ledger.
     Auto { cause: String },
 }
 
@@ -500,6 +501,72 @@ impl From<&Rules> for wire::Rules {
     }
 }
 
+/// Bytes per second of a limit in the ledger: the ledger keeps no floats
+/// (deterministic CBOR), so MB/s go in as whole bytes per second.
+fn ledger_bps(mb: f64) -> u64 {
+    (mb * 1e6).round() as u64
+}
+
+impl Rules {
+    /// The part of the rules the host ledger records and the revision
+    /// hashes: the rules in table order, the default and the limits (sorted
+    /// by exe). Hosts, blocklists, alerts and the profile are not in it.
+    pub fn ledger_set(&self) -> sockowl_proto::ledger::RuleSetV1 {
+        use sockowl_proto::ledger::{LedgerLimitV1, LedgerRuleV1, RuleSetV1};
+        let mut limits: Vec<LedgerLimitV1> = self
+            .limits
+            .iter()
+            .map(|l| LedgerLimitV1 { exe: l.exe.as_str().into(), up_bps: l.up_mb.map(ledger_bps), down_bps: l.down_mb.map(ledger_bps), comment: l.comment.as_str().into() })
+            .collect();
+        RuleSetV1::sort_limits(&mut limits);
+        RuleSetV1 {
+            rules: self
+                .rules
+                .iter()
+                .map(|r| LedgerRuleV1 {
+                    action: r.action.into(),
+                    m: r.m.clone().into(),
+                    comment: r.comment.as_str().into(),
+                    temporary: r.temporary,
+                    until: r.until,
+                    origin: (&r.origin).into(),
+                })
+                .collect(),
+            default: self.default.into(),
+            limits,
+        }
+    }
+
+    /// Puts the rules, default and limits of `set` in place of the current
+    /// ones (the fold of the host ledger wins). Every rule and limit is
+    /// checked as from a UI; on an error the rules are half changed, so
+    /// the caller runs this in `change_rules`, which then keeps the old.
+    pub fn set_ledger_set(&mut self, set: &sockowl_proto::ledger::RuleSetV1) -> Result<(), String> {
+        let ids: Vec<u32> = self.rules.iter().map(|r| r.id).collect();
+        for id in ids {
+            self.remove(id);
+        }
+        let exes: Vec<String> = self.limits.iter().map(|l| l.exe.clone()).collect();
+        for e in exes {
+            self.set_limit(&e, None, None, "")?;
+        }
+        self.default = set.default.clone().into();
+        for r in &set.rules {
+            let id = self.insert(usize::MAX, r.action.clone().into(), r.m.clone().into(), &kept(r.comment.clone()))?;
+            self.set_origin(id, r.origin.clone().into());
+            if r.temporary {
+                self.set_temporary(id);
+            }
+            self.set_until(id, r.until);
+        }
+        for l in &set.limits {
+            let mb = |b: Option<u64>| b.map(|b| b as f64 / 1e6);
+            self.set_limit(&kept(l.exe.clone()), mb(l.up_bps), mb(l.down_bps), &kept(l.comment.clone()))?;
+        }
+        Ok(())
+    }
+}
+
 impl From<wire::Rules> for Rules {
     fn from(w: wire::Rules) -> Self {
         let size = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
@@ -560,6 +627,7 @@ impl From<wire::Rules> for Rules {
             profiles_dir: kept(w.profiles_dir),
             // In the snapshot, next to the rules.
             fleet_guard: Vec::new(),
+            ledger: None,
         }
     }
 }
@@ -621,6 +689,9 @@ pub struct Rules {
     /// The fleet entries of the lockout guard, for the Rules tab. Not
     /// rules: they use no slot of MAX_RULES. Only the snapshot sets them.
     pub fleet_guard: Vec<wire::FleetGuard>,
+    /// The host ledger: revision, key source, problem. None on a host
+    /// without a fleet. Only the snapshot sets it.
+    pub ledger: Option<wire::LedgerStatusV1>,
 }
 
 /// A bandwidth limit for every process of one exe. The kernel drops the

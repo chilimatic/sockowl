@@ -38,6 +38,15 @@ enum Cmd {
     /// members file of the controller.
     #[command(subcommand)]
     Keygen(Keygen),
+    /// Turn on the fleet part of sockowld on this host (run as root, after
+    /// the pin is in /etc/sockowl/fleet): writes the systemd drop-in for
+    /// the TPM and the ledger key, restarts sockowld with its rules kept,
+    /// and has it make the host ledger key and open the ledger.
+    Enable {
+        /// The socket of sockowld.
+        #[arg(long, value_name = "PATH", default_value = crate::proto::DEFAULT_SOCKET)]
+        socket: PathBuf,
+    },
     /// Print the fleet metrics of the hub on this machine: sessions,
     /// handshakes, updates, bytes per member, and the active problems
     /// (run as root or as the hub user).
@@ -108,6 +117,7 @@ pub fn run() -> anyhow::Result<()> {
             Ok(())
         }
         Cmd::Status { socket, json } => run_status(&socket, json),
+        Cmd::Enable { socket } => run_enable(&socket),
         Cmd::Keygen(Keygen::User { name, dir }) => {
             let dir = user_dir(dir)?;
             let p = keys::user_keys(&dir)?;
@@ -221,6 +231,111 @@ fn run_status(socket: &Path, json: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The drop-in of `sockowld` on a fleet host.
+const FLEET_DROP_IN: &str = include_str!("../../dist/sockowld-fleet.conf");
+/// Where `fleet enable` writes it.
+const DROP_IN_PATH: &str = "/etc/systemd/system/sockowld.service.d/fleet.conf";
+/// The TPM resource manager node.
+const TPM_DEV: &str = "/dev/tpmrm0";
+
+/// The drop-in, with `SupplementaryGroups=` for the TPM node's group when
+/// it is not root (Arch: `tss`; Debian and Fedora differ).
+fn drop_in(tpm_group: Option<&str>) -> String {
+    match tpm_group {
+        Some(g) if g != "root" && g != "0" => format!("{FLEET_DROP_IN}# The group of {TPM_DEV}.\nSupplementaryGroups={g}\n"),
+        _ => FLEET_DROP_IN.to_string(),
+    }
+}
+
+/// The name of group `gid` in an /etc/group text.
+fn group_name(etc_group: &str, gid: u32) -> Option<String> {
+    etc_group.lines().find_map(|l| {
+        let mut f = l.split(':');
+        let name = f.next()?;
+        let id: u32 = f.nth(1)?.parse().ok()?;
+        (id == gid && !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c))).then(|| name.to_string())
+    })
+}
+
+/// `sockowl fleet enable`: the drop-in, `daemon-reload`, a restart with
+/// the rules kept (never a plain `systemctl restart`, whose clean stop
+/// would remove the rules), then `OpenLedger`, so the key is made inside
+/// the sandbox of the drop-in.
+fn run_enable(socket: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        bail!("run as root: sudo sockowl fleet enable");
+    }
+    let pin = Path::new(keys::SYSTEM_DIR).join(sockowl_fleet::host::PIN_FILE);
+    if !pin.exists() {
+        bail!("{} is missing: this host is in no fleet yet", pin.display());
+    }
+    crate::ledgerkey::check_systemd(&crate::ledgerkey::SystemdCreds::default()).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let group = std::fs::metadata(TPM_DEV).ok().map(|m| {
+        let names = std::fs::read_to_string("/etc/group").unwrap_or_default();
+        group_name(&names, m.gid()).unwrap_or_else(|| m.gid().to_string())
+    });
+    let path = Path::new(DROP_IN_PATH);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    }
+    sockowl_fleet::keyfile::write_file(path, drop_in(group.as_deref()).as_bytes(), 0o644, sockowl_fleet::keyfile::Replace::Yes)
+        .with_context(|| format!("write {}", path.display()))?;
+    println!("Wrote {}.", path.display());
+    let st = std::process::Command::new("systemctl").arg("daemon-reload").status().context("systemctl daemon-reload")?;
+    if !st.success() {
+        bail!("systemctl daemon-reload: {st}");
+    }
+    println!("Restarting sockowld with its rules kept ...");
+    let r = local_request(socket, crate::proto::Request::RestartKeepRules, std::time::Duration::from_secs(10))?;
+    println!("sockowld: {r}");
+    // The old sockowld ends; systemd starts the new one after RestartSec.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let mut seen_gone = false;
+    loop {
+        if std::time::Instant::now() > deadline {
+            bail!("sockowld did not come back within 60 s: see journalctl -u sockowld");
+        }
+        let up = std::os::unix::net::UnixStream::connect(socket).is_ok();
+        seen_gone |= !up;
+        if up && seen_gone {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    let r = local_request(socket, crate::proto::Request::OpenLedger, std::time::Duration::from_secs(60))?;
+    println!("sockowld: {r}");
+    println!("The ledger status shows in the Rules tab of the UIs.");
+    Ok(())
+}
+
+/// Sends one request to sockowld and returns its reply.
+fn local_request(socket: &Path, req: crate::proto::Request, timeout: std::time::Duration) -> anyhow::Result<String> {
+    use crate::proto::{ToClient, ToDaemon};
+    use std::io::{BufRead, BufReader, Read, Write};
+    let mut s = std::os::unix::net::UnixStream::connect(socket).with_context(|| format!("connect {} (is sockowld running?)", socket.display()))?;
+    s.set_read_timeout(Some(timeout))?;
+    s.set_write_timeout(Some(timeout))?;
+    let hello = sockowl_proto::local::ToDaemonV5::from(ToDaemon::Hello { version: crate::proto::VERSION, light: true });
+    let line = sockowl_proto::local::ToDaemonV5::from(ToDaemon::Request(req.clone()));
+    s.write_all(crate::proto::line(&hello).as_bytes())?;
+    s.write_all(crate::proto::line(&line).as_bytes())?;
+    let mut r = BufReader::new(s.take(sockowl_proto::limits::MAX_REPLY_LINE as u64 * 4));
+    let want = std::mem::discriminant(&req);
+    loop {
+        let mut l = String::new();
+        if r.read_line(&mut l)? == 0 {
+            bail!("sockowld closed the connection without a reply");
+        }
+        match serde_json::from_str::<ToClient>(&l) {
+            Ok(ToClient::Reply { req, msg }) if std::mem::discriminant(&req) == want => return Ok(sockowl_proto::rawstr::sanitize(&msg)),
+            Ok(ToClient::Error(e)) => bail!("sockowld: {}", sockowl_proto::rawstr::sanitize(&e)),
+            _ => {}
+        }
+    }
+}
+
 /// A JSON value as one line of text, with control characters replaced.
 fn show(v: &serde_json::Value) -> String {
     let s = match v {
@@ -258,6 +373,21 @@ fn status_text(st: &serde_json::Value) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_drop_in_adds_the_tpm_group_only_when_not_root() {
+        let plain = super::drop_in(None);
+        for line in ["PrivateDevices=no", "DevicePolicy=closed", "DeviceAllow=/dev/tpmrm0 rw", "Wants=tpm2.target", "After=tpm2.target", "ExecStartPre=-+/usr/bin/systemd-creds setup"] {
+            assert!(plain.lines().any(|l| l == line), "{line}");
+        }
+        assert!(!plain.contains("LoadCredentialEncrypted"), "a bad credential must never stop sockowld");
+        assert_eq!(super::drop_in(Some("root")), plain);
+        assert!(super::drop_in(Some("tss")).ends_with("SupplementaryGroups=tss\n"));
+        let groups = "root:x:0:\ntss:x:59:\nbad name:x:60:\n";
+        assert_eq!(super::group_name(groups, 59).as_deref(), Some("tss"));
+        assert_eq!(super::group_name(groups, 60), None);
+        assert_eq!(super::group_name(groups, 61), None);
+    }
+
     use super::*;
 
     #[test]

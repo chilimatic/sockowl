@@ -157,8 +157,8 @@ impl<K: Kernel> Monitor<K> {
                 };
                 let action = if allow { rules::Action::Allow } else { rules::Action::Deny };
                 let label = format!("{action} {m}");
-                let msg = self.change_rules(|r| {
-                    let origin = rules::Origin::Ask { user: user.to_string() };
+                let origin = rules::Origin::Ask { user: user.to_string() };
+                let msg = self.change_rules(&origin.clone(), |r| {
                     let done = r.upsert(action, m, "asked", time, rules::Place::Top, rules::unix_now(), origin)?;
                     let how = match time {
                         rules::RuleTime::Always => "always; s in Rules saves it".to_string(),

@@ -196,6 +196,8 @@ pub enum SignError {
     Cbor(CborError),
     /// A public key that is not a valid point, or one of small order.
     WeakKey,
+    /// An event of another actor's stream than the key's.
+    WrongActor,
 }
 
 impl fmt::Display for SignError {
@@ -208,6 +210,9 @@ impl fmt::Display for SignError {
             SignError::MissingSignature => f.write_str("no signature"),
             SignError::Cbor(e) => write!(f, "signed structure: {e}"),
             SignError::WeakKey => f.write_str("invalid or weak public key"),
+            SignError::WrongActor => {
+                f.write_str("the event is not of the stream of the key's member")
+            }
         }
     }
 }
@@ -423,6 +428,31 @@ pub fn sign_event(key: &SecretKey, mut env: EnvelopeV1) -> Result<Event, SignErr
     let sig = key.sign_for(ctx, &unsigned_envelope(&env)?)?;
     env.sig = Some(Bytes(sig.to_vec()));
     Ok(Event::encode(env)?)
+}
+
+/// [`verify_event`] for a stream of one actor (`ledger/<host>`,
+/// `alive/<controller>`, `telemetry/<host>`, `audit/<member>`): the
+/// event must also be of that actor's stream. `key` must be the key of
+/// `actor` in the manifest; [`verify_event`] alone does not tie the key
+/// to the actor of the stream, so every reader of such a stream calls
+/// this one. Error [`SignError::WrongActor`] for an event of another
+/// stream or of a stream without an actor.
+pub fn verify_actor_event(
+    key: &PublicKey,
+    ctx: Context,
+    fleet: &Hash,
+    actor: &sockowl_proto::event::ActorId,
+    event: &Event,
+) -> Result<(), SignError> {
+    use sockowl_proto::StreamId;
+    let owner = match &event.envelope().stream {
+        StreamId::Ledger(a) | StreamId::Alive(a) | StreamId::Telemetry(a) | StreamId::Audit(a) => a,
+        StreamId::Manifest | StreamId::Findings => return Err(SignError::WrongActor),
+    };
+    if owner != actor {
+        return Err(SignError::WrongActor);
+    }
+    verify_event(key, ctx, fleet, event)
 }
 
 /// Checks the `sig` of an event: the body must be a signed structure with

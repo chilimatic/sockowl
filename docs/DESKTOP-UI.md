@@ -383,7 +383,7 @@ action that ends in `AddRules`.
 
 | Item | In the terminal UI | Step |
 |------|-------------------|------|
-| Fleet requests and fields of S16, S21, S24 (revision, `AcceptBaseline`, `ReplaceRules`, fleet requests) | added by those steps | not in U0-U12: the desktop shows the revision read-only once S21 lands; the requests wait for a phase 2 desktop plan |
+| Fleet requests and fields of S16, S21, S24 (revision, `AcceptBaseline`, `ReplaceRules`, fleet requests) | added by those steps | not in U0-U12: since S21 the desktop shows the ledger revision, key source and problem read-only above the guard entries of the Rules tab (`sockowl_client::rules::ledger_rows`); the requests wait for a phase 2 desktop plan |
 | Connections tab | table, filter, sort | U1b |
 | Processes tab | table, block exe, QUIC off, limit | U8 |
 | Interfaces tab | table | U8 |

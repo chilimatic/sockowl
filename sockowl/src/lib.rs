@@ -24,6 +24,10 @@ mod geo;
 mod graph;
 mod ifaces;
 mod learn;
+#[cfg(feature = "fleet")]
+mod ledger;
+#[cfg(feature = "fleet")]
+mod ledgerkey;
 mod linkwatch;
 mod listupdate;
 mod monitor;

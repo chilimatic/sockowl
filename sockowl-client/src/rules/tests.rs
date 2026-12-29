@@ -38,6 +38,7 @@ pub(crate) fn snapshot(rules: Vec<Rule>, fleet_guard: Vec<FleetGuard>) -> Snapsh
         capture: None,
         devices: Vec::new(),
         fleet_guard,
+        ledger: None,
     }
 }
 
@@ -211,6 +212,47 @@ fn fleet_guard_entries_are_listed_and_never_selected() {
     assert!(t.selected_row().is_none());
     // The same entries again: no change to show.
     assert!(!t.update(&s, 2, 0, |_| {}));
+}
+
+/// The host ledger shows read-only above the guard entries: revision,
+/// key source, problem; nothing on a host without a fleet.
+#[test]
+fn the_ledger_revision_is_shown_read_only() {
+    use sockowl_proto::ledger::RevisionV1;
+    use sockowl_proto::local::{KeySource, LedgerStatusV1};
+    let mut s = snapshot(Vec::new(), vec![FleetGuard::In(7466)]);
+    assert!(super::ledger_rows(&s).is_empty());
+    s.ledger = Some(LedgerStatusV1 {
+        revision: Some(RevisionV1 {
+            counter: 12,
+            hash: sockowl_proto::Hash([0xab; 32]),
+        }),
+        key: Some(KeySource::HostTpm2),
+        problem: None,
+    });
+    let mut t = Table::default();
+    assert!(t.update(&s, 1, 0, |_| {}));
+    assert_eq!(
+        t.fleet(),
+        [
+            "ledger  revision 12  abababababab  key host+tpm2",
+            "guard (fleet)  in tcp port 7466"
+        ]
+    );
+    s.ledger = Some(LedgerStatusV1 {
+        revision: None,
+        key: Some(KeySource::Host),
+        problem: Some("no ledger key\u{1b}[31m".into()),
+    });
+    assert!(t.update(&s, 2, 0, |_| {}), "a new status is a change");
+    assert_eq!(
+        t.fleet()[..2],
+        [
+            "ledger  not open  key host (no TPM)",
+            "ledger  problem: no ledger key?[31m"
+        ]
+    );
+    assert!(t.rows().is_empty() && t.selected().is_none());
 }
 
 #[test]

@@ -73,7 +73,7 @@ pub(crate) struct Fake {
     asks: VecDeque<sockowl_common::AskEvent>,
     denies: VecDeque<sockowl_common::DenyEvent>,
     verdicts: Vec<(sockowl_common::ConnKey, u8)>,
-    fail_block: bool,
+    pub(crate) fail_block: bool,
     fail_capture: bool,
     marked: Vec<(u32, u32)>,
     blocked: HashSet<std::net::IpAddr>,
@@ -1063,8 +1063,8 @@ fn snapshot_and_requests_survive_json() {
         Request::StartCapture(Target::Process { pid: 7, comm: "curl".into() }),
         Request::StopCapture,
     ] {
-        let json = serde_json::to_string(&sockowl_proto::local::RequestV4::from(req.clone())).unwrap();
-        let back: sockowl_proto::local::RequestV4 = serde_json::from_str(&json).unwrap();
+        let json = serde_json::to_string(&sockowl_proto::local::RequestV5::from(req.clone())).unwrap();
+        let back: sockowl_proto::local::RequestV5 = serde_json::from_str(&json).unwrap();
         assert_eq!(Request::from(back), req, "{json}");
     }
 }
@@ -1137,7 +1137,7 @@ fn asks_without_process_read_container_tables_once_per_connection() {
 #[test]
 fn failed_rule_edit_leaves_nothing_behind() {
     let (mut m, _) = monitor();
-    let msg = m.change_rules(|r| {
+    let msg = m.change_rules(&rules::Origin::default(), |r| {
         r.default = rules::Action::Deny;
         r.insert(usize::MAX, rules::Action::Deny, BlockTarget::Port(6, 25).into(), "")?;
         r.insert(usize::MAX, rules::Action::Deny, BlockTarget::Port(6, 25).into(), "").map(|_| String::new())
@@ -1155,7 +1155,7 @@ fn failed_rule_edit_leaves_nothing_behind() {
 fn rule_the_kernel_could_not_match_yet_decides_without_a_question() {
     let (mut m, t0) = monitor();
     let me = std::fs::read_link("/proc/self/exe").unwrap().to_string_lossy().into_owned();
-    m.change_rules(|r| {
+    m.change_rules(&rules::Origin::default(), |r| {
         let m = rules::Match { exe: Some(me.clone()), dir: Some(rules::Dir::Out), ..Default::default() };
         r.insert(0, rules::Action::Allow, m, "").map(|_| String::new())
     });
