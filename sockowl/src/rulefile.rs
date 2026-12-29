@@ -627,6 +627,36 @@ pub fn save(path: &Path, text: &str) -> Result<(), String> {
     write_atomic(dir, path, text)
 }
 
+/// [`save`] of a text with revision `counter` (step 6 of the write
+/// transaction), under a lock of the directory (`flock`, the small file
+/// lock of the design): a file whose first line names a higher revision
+/// that `known` accepts (a newer save of the same ledger) stays, and
+/// Ok(false) says so. A higher revision the ledger does not know is no
+/// save of it and is written over.
+#[cfg_attr(not(feature = "fleet"), allow(dead_code))]
+pub(crate) fn save_newer(path: &Path, text: &str, counter: u64, known: impl FnOnce(u64, sockowl_proto::Hash) -> bool) -> Result<bool, String> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let lock = std::fs::File::open(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    // SAFETY: a valid open descriptor; the lock goes with `lock`.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(format!("lock {}: {}", dir.display(), io::Error::last_os_error()));
+    }
+    // The first line only, never through a symlink.
+    let mut head = Vec::new();
+    if let Ok(f) = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path) {
+        let _ = f.take(256).read_to_end(&mut head);
+    }
+    if let Some((c, h)) = read_revision(&String::from_utf8_lossy(&head))
+        && c > counter
+        && known(c, h)
+    {
+        return Ok(false);
+    }
+    save(path, text).map(|()| true)
+}
+
 fn write_atomic(dir: &Path, path: &Path, text: &str) -> Result<(), String> {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));

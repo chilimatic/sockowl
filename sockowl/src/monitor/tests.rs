@@ -65,15 +65,21 @@ pub(crate) struct Fake {
     ring: VecDeque<PacketEvent>,
     mode: Mode,
     drops: u64,
-    table: Vec<RuleEntry>,
+    pub(crate) table: Vec<RuleEntry>,
     exe_ids: std::collections::BTreeMap<String, u32>,
-    default: u8,
+    pub(crate) default: u8,
     conns: HashMap<sockowl_common::ConnKey, sockowl_common::ConnState>,
     names: VecDeque<sockowl_common::NameEvent>,
     asks: VecDeque<sockowl_common::AskEvent>,
     denies: VecDeque<sockowl_common::DenyEvent>,
     verdicts: Vec<(sockowl_common::ConnKey, u8)>,
     pub(crate) fail_block: bool,
+    /// The flip (`CFG_ACTIVE`) fails after the inactive half is written.
+    pub(crate) fail_flip: bool,
+    /// The inactive half, as `write_inactive` left it.
+    pub(crate) inactive: Option<crate::probe::Table>,
+    /// Flips so far.
+    pub(crate) flips: usize,
     /// `set_limits` fails: a warning after the rule table is written.
     pub(crate) fail_limits: bool,
     fail_capture: bool,
@@ -152,18 +158,24 @@ impl Kernel for Fake {
     fn listeners(&self) -> Vec<(u8, std::net::SocketAddr, sockowl_common::SockOwner)> {
         Vec::new()
     }
-    fn set_rules(
-        &mut self,
-        rules: &[RuleEntry],
-        exe_ids: &std::collections::BTreeMap<String, u32>,
-        default: u8,
-    ) -> anyhow::Result<()> {
+    fn write_inactive(&mut self, table: &crate::probe::Table) -> anyhow::Result<()> {
+        self.inactive = None;
         if self.fail_block {
             anyhow::bail!("map full");
         }
-        self.table = rules.to_vec();
-        self.exe_ids = exe_ids.clone();
-        self.default = default;
+        self.inactive = Some(table.clone());
+        Ok(())
+    }
+    fn flip(&mut self, table: &crate::probe::Table) -> anyhow::Result<()> {
+        if self.fail_flip {
+            anyhow::bail!("flip failed");
+        }
+        let Some(t) = self.inactive.take() else { anyhow::bail!("the inactive half is not written") };
+        assert_eq!(&t, table, "flip of another table than the one written");
+        self.flips += 1;
+        self.table = t.rules;
+        self.exe_ids = t.exe_ids;
+        self.default = t.default;
         Ok(())
     }
     fn conn(&self, key: &sockowl_common::ConnKey) -> Option<sockowl_common::ConnState> {
@@ -243,6 +255,9 @@ pub(crate) fn monitor() -> (Monitor<Fake>, Instant) {
         denies: VecDeque::new(),
         verdicts: Vec::new(),
         fail_block: false,
+        fail_flip: false,
+        inactive: None,
+        flips: 0,
         fail_limits: false,
         fail_capture: false,
         marked: Vec::new(),

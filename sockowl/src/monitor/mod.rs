@@ -32,6 +32,7 @@ mod alerts;
 pub(crate) mod listen;
 mod logging;
 mod ruleset;
+pub(crate) mod write;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -42,6 +43,8 @@ pub(crate) use alerts::COUNTRIES_PATH;
 /// Blocked addresses kept over a restart.
 pub(crate) const BLOCKED_PATH: &str = "/var/lib/sockowl/host-addrs.json";
 pub(crate) use ruleset::{PROFILES_DIR, check_profile_name};
+#[cfg(all(test, feature = "fleet"))]
+pub(crate) use ruleset::profile_path;
 
 /// Options of the monitor itself: in `sockowl` local mode and in `sockowld`.
 pub(crate) const DEFAULT_INTERVAL_MS: u64 = 1000;
@@ -146,6 +149,8 @@ pub(crate) trait RuleLedger: Send {
     fn record(&mut self, by: &rules::Origin, rules: &Rules) -> Result<bool, String>;
     /// The revision of the ledger.
     fn revision(&self) -> sockowl_proto::ledger::RevisionV1;
+    /// Whether `rev` is a revision of this ledger.
+    fn knows(&self, rev: &sockowl_proto::ledger::RevisionV1) -> bool;
 }
 
 pub(crate) struct Monitor<K: Kernel = Probe> {
@@ -248,9 +253,19 @@ pub(crate) struct Monitor<K: Kernel = Probe> {
     /// A fleet host whose ledger key is being decrypted: rule changes
     /// wait (`record_change`).
     pub(crate) ledger_pending: bool,
-    /// The ledger recorded a change the kernel table did not take:
-    /// `retry_kernel` writes it again.
+    /// Stuck: the ledger recorded a change the kernel table did not take;
+    /// `retry_kernel` writes it again, and rule changes are refused.
     pub(crate) kernel_stale: bool,
+    /// When the Stuck table was last written (`write::STUCK_RETRY`).
+    pub(crate) stuck_tried: Option<Instant>,
+    /// The one lock of every rule change (`write.rs`).
+    pub(crate) rule_lock: write::RuleLock,
+    /// Goes up with every committed rule change: a prepared change of an
+    /// older count is a conflict.
+    pub(crate) rules_seq: u64,
+    /// Test hook: the write transaction stops there, as in a crash.
+    #[cfg(test)]
+    pub(crate) crash_at: Option<write::CrashAt>,
 }
 
 impl Monitor {
@@ -351,7 +366,7 @@ impl<K: Kernel> Monitor<K> {
             Err(e) => return Err((probe, anyhow::anyhow!("no random boot nonce for questions: {e}"))),
         };
         let (containers_tx, containers_rx) = container_reader();
-        let mon = Monitor { probe, collector, names, last: Instant::now(), ticks: 0, capture: None, packets: Vec::new(), owners: OwnerCache::default(), procs: ProcCache::default(), start_of: procmap::start_time, rules: Rules::default(), links: None, rules_path: rulefile::DEFAULT_PATH.into(), base_rules_path: rulefile::DEFAULT_PATH.into(), hosts: Default::default(), asks: ask::Asks::new(boot), containers: Vec::new(), containers_asked: None, containers_tx, containers_rx, sni: HashMap::new(), hello_parts: HashMap::new(), prof: crate::profile::Profile::from_env(), containers_tried: HashSet::new(), asks_tried: HashSet::new(), exe_scan_every: 1, guard: Guard::default(), blocked: HashMap::new(), kernel_blocked: HashSet::new(), trusted_hosts: Default::default(), tcp_dns_seen: HashSet::new(), sni_sig: None, ledger: None, ledger_status: None, ledger_pending: false, kernel_stale: false, listen_watch: Default::default(), new_listeners: Vec::new(), conn_log: None, usage: None, discovery: None, devices: Vec::new(), dns_log: Default::default(), new_dns: Vec::new(), dns_pending: Vec::new(), alerts: Default::default(), new_alerts: Vec::new(), log_done: HashMap::new(), log_pending: HashSet::new(), log_recent: Default::default(), new_log: Vec::new(), log_dropped: (0, None), new_usage: None };
+        let mon = Monitor { probe, collector, names, last: Instant::now(), ticks: 0, capture: None, packets: Vec::new(), owners: OwnerCache::default(), procs: ProcCache::default(), start_of: procmap::start_time, rules: Rules::default(), links: None, rules_path: rulefile::DEFAULT_PATH.into(), base_rules_path: rulefile::DEFAULT_PATH.into(), hosts: Default::default(), asks: ask::Asks::new(boot), containers: Vec::new(), containers_asked: None, containers_tx, containers_rx, sni: HashMap::new(), hello_parts: HashMap::new(), prof: crate::profile::Profile::from_env(), containers_tried: HashSet::new(), asks_tried: HashSet::new(), exe_scan_every: 1, guard: Guard::default(), blocked: HashMap::new(), kernel_blocked: HashSet::new(), trusted_hosts: Default::default(), tcp_dns_seen: HashSet::new(), sni_sig: None, ledger: None, ledger_status: None, ledger_pending: false, kernel_stale: false, stuck_tried: None, rule_lock: Default::default(), rules_seq: 0, #[cfg(test)] crash_at: None, listen_watch: Default::default(), new_listeners: Vec::new(), conn_log: None, usage: None, discovery: None, devices: Vec::new(), dns_log: Default::default(), new_dns: Vec::new(), dns_pending: Vec::new(), alerts: Default::default(), new_alerts: Vec::new(), log_done: HashMap::new(), log_pending: HashSet::new(), log_recent: Default::default(), new_log: Vec::new(), log_dropped: (0, None), new_usage: None };
         Ok((mon, errors))
     }
 
@@ -589,7 +604,7 @@ impl<K: Kernel> Monitor<K> {
         if let Some(m) = self.expire_rules(rules::unix_now()) {
             errors.push(m);
         }
-        if let Some(m) = self.retry_kernel() {
+        if let Some(m) = self.retry_kernel(now) {
             errors.push(m);
         }
         let t = Instant::now();

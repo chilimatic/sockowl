@@ -74,6 +74,8 @@ pub struct Probe {
     active: u32,
     /// When the live half last changed.
     flipped: Option<std::time::Instant>,
+    /// `write_inactive` filled the inactive half since the last flip.
+    written: bool,
     /// Ids of tc_ingress and tc_egress, to find them on an interface.
     tc_ids: Option<(u32, u32)>,
     generation: u32,
@@ -118,6 +120,28 @@ pub const PIN_DIR: &str = "/sys/fs/bpf/sockowl";
 
 /// Time after a table flip before the old half is written again.
 const FLIP_GRACE: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// A rule table built and checked in memory (step 3, Prepared, of the
+/// write transaction): at most MAX_RULES rules, every exe path fits the
+/// exe id map. Nothing in the kernel changes until `write_inactive`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Table {
+    pub(crate) rules: Vec<RuleEntry>,
+    pub(crate) exe_ids: BTreeMap<String, u32>,
+    pub(crate) default: u8,
+}
+
+impl Table {
+    pub(crate) fn build(rules: Vec<RuleEntry>, exe_ids: &BTreeMap<String, u32>, default: u8) -> anyhow::Result<Table> {
+        if rules.len() > MAX_RULES as usize {
+            bail!("{} rules, the limit is {MAX_RULES}", rules.len());
+        }
+        for path in exe_ids.keys() {
+            exe_key(path)?;
+        }
+        Ok(Table { rules, exe_ids: exe_ids.clone(), default })
+    }
+}
 
 /// Magic number of the BPF file system (statfs f_type).
 const BPF_FS_MAGIC: i64 = 0xcafe_4a11;
@@ -260,6 +284,7 @@ impl Probe {
             rule_cfg,
             active: 0,
             flipped: None,
+            written: false,
             tc_ids,
             generation: 0,
             conns,
@@ -596,11 +621,15 @@ pub trait Kernel {
     fn sock_owner(&self, cookie: u64) -> Option<SockOwner>;
     /// Bound sockets recorded by the post_bind hooks: proto, address, owner.
     fn listeners(&self) -> Vec<(u8, SocketAddr, SockOwner)>;
-    /// Replaces the rule table and the default action (ACTION_*). Hit
-    /// counters of the new table start at 0 and every connection is
-    /// decided again. On error the old table stays live.
-    fn set_rules(&mut self, rules: &[RuleEntry], exe_ids: &BTreeMap<String, u32>, default: u8)
-    -> anyhow::Result<()>;
+    /// Writes the table into the inactive half of the rule map (step 5 of
+    /// the write transaction, under its lock), after the flip grace time.
+    /// The live half does not change: on error the old table stays live.
+    fn write_inactive(&mut self, table: &Table) -> anyhow::Result<()>;
+    /// Makes the half that `write_inactive` wrote the live one (one word,
+    /// `CFG_ACTIVE`). Hit counters of the new table start at 0 and every
+    /// connection is decided again. Fails without a `write_inactive`
+    /// since the last flip; on error the old table stays live.
+    fn flip(&mut self, table: &Table) -> anyhow::Result<()>;
     /// Replaces the blocked server names (hash -> SNI_* flags). Returns how
     /// many did not fit into the map.
     fn set_sni_blocks(&mut self, _names: &std::collections::HashMap<u64, u8>) -> anyhow::Result<usize> {
@@ -937,10 +966,8 @@ impl Kernel for Probe {
         }
     }
 
-    fn set_rules(&mut self, rules: &[RuleEntry], exe_ids: &BTreeMap<String, u32>, default: u8) -> anyhow::Result<()> {
-        if rules.len() > MAX_RULES as usize {
-            bail!("{} rules, the limit is {MAX_RULES}", rules.len());
-        }
+    fn write_inactive(&mut self, table: &Table) -> anyhow::Result<()> {
+        let Table { rules, exe_ids, default } = table;
         // New exe ids first: the new table may name them. Ids are stable
         // while a rule names the exe, so the old table never sees a changed
         // id.
@@ -957,13 +984,24 @@ impl Kernel for Probe {
         }
         let half = 1 - self.active;
         let base = half * MAX_RULES;
+        self.written = false;
         for (i, r) in rules.iter().enumerate() {
             self.rule_table.set(base + i as u32, r, 0)?;
             self.rule_hits.set(base + i as u32, PerCpuValues::try_from(vec![0u64; self.cpus])?, 0)?;
         }
         self.rule_cfg.set(CFG_COUNT + half, rules.len() as u32, 0)?;
-        self.rule_cfg.set(CFG_DEFAULT + half, default as u32, 0)?;
+        self.rule_cfg.set(CFG_DEFAULT + half, *default as u32, 0)?;
+        self.written = true;
+        Ok(())
+    }
+
+    fn flip(&mut self, table: &Table) -> anyhow::Result<()> {
+        if !self.written {
+            bail!("the inactive half of the rule table is not written");
+        }
+        let half = 1 - self.active;
         self.rule_cfg.set(CFG_ACTIVE, half, 0)?;
+        self.written = false;
         self.active = half;
         self.flipped = Some(std::time::Instant::now());
         // Cached verdicts are stale now. Bumped last, so no packet caches a
@@ -971,6 +1009,7 @@ impl Kernel for Probe {
         self.generation = self.generation.wrapping_add(1);
         self.rule_cfg.set(CFG_GEN, self.generation, 0)?;
         // Then drop exe ids no rule names any more, with their marks.
+        let exe_ids = &table.exe_ids;
         for (path, id) in &self.exe_ids {
             if !exe_ids.contains_key(path) {
                 let _ = self.exe_id_map.remove(&exe_key(path)?);
