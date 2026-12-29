@@ -5,6 +5,7 @@
 //! two directly.
 
 use super::*;
+use crate::rules::match_label;
 use sockowl_proto::local::{Origin, Rule};
 
 fn c(exe: &str, dir: &str, proto: &str, remote: &str, port: u16, host: &str) -> Conn {
@@ -134,7 +135,18 @@ fn suggestions_as_the_terminal_ui() {
         ]
     );
     assert!(got.iter().all(|s| s.picked));
-    assert_eq!(got[2].label(), "allow out exe /usr/bin/curl tcp port 443");
+    // The scope first, with "any" where the rule has no limit.
+    let shown: Vec<String> = got.iter().map(|s| s.label()).collect();
+    assert_eq!(
+        shown,
+        [
+            "allow out udp port 19302 to any address: exe /usr/bin/call",
+            "allow out tcp port 80 to any address: exe /usr/bin/curl",
+            "allow out tcp port 443 to any address: exe /usr/bin/curl",
+            "allow out udp any port to any address: exe /usr/bin/torrent",
+            "allow in tcp any port from any address: exe /usr/sbin/sshd",
+        ]
+    );
     assert_eq!(got[2].dests(), "2 dest: 1.1.1.1, example.com");
 }
 
@@ -237,8 +249,8 @@ fn reads_the_log_and_its_rotated_part() {
     assert!(read_log(&dir.join("link.log")).is_err());
     // A file over the limit is not read.
     std::fs::write(dir.join("big"), "x".repeat(100)).unwrap();
-    assert!(read_text(&dir.join("big"), 99).is_err());
-    assert!(read_text(&dir.join("big"), 100).is_ok());
+    assert!(read_text(&dir.join("big"), 99, false).is_err());
+    assert!(read_text(&dir.join("big"), 100, false).is_ok());
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -384,4 +396,59 @@ fn untrusted_text_is_displayed() {
         .unwrap();
     assert!(!row.label().contains('\u{202e}') && row.label().contains("/usr/bin/e?vil"));
     assert!(!row.dests().contains('\u{202e}'));
+}
+
+#[test]
+fn resolvers_follow_a_link_and_stay_bounded() {
+    let dir = temp_dir("learn-resolv");
+    let want: HashSet<IpAddr> = ["100.95.0.251".parse().unwrap()].into();
+    std::fs::write(dir.join("real.conf"), "# x\nnameserver 100.95.0.251\n").unwrap();
+    assert_eq!(read_resolvers_at(&dir.join("real.conf")), want);
+    // resolv.conf is often a link (systemd-resolved, NetworkManager).
+    std::os::unix::fs::symlink(dir.join("real.conf"), dir.join("resolv.conf")).unwrap();
+    assert_eq!(read_resolvers_at(&dir.join("resolv.conf")), want);
+    // Larger than 64 KiB, a directory, or missing: none.
+    let big = format!(
+        "{}nameserver 1.1.1.1\n",
+        "#".repeat(MAX_RESOLV_BYTES as usize)
+    );
+    std::fs::write(dir.join("big.conf"), big).unwrap();
+    assert!(read_resolvers_at(&dir.join("big.conf")).is_empty());
+    assert!(read_resolvers_at(&dir).is_empty());
+    assert!(read_resolvers_at(&dir.join("missing")).is_empty());
+    // With the resolver known, DNS to it is no suggestion; without it, it
+    // would be a rule for DNS to any address.
+    let log = [c("/usr/bin/b", "out", "udp", "100.95.0.251", 53, "")];
+    let none = rules(Vec::new());
+    let m = Matcher::new(&none);
+    assert!(
+        suggest(
+            &log,
+            |c| m.allows(c),
+            &read_resolvers_at(&dir.join("resolv.conf"))
+        )
+        .is_empty()
+    );
+    assert_eq!(suggest(&log, |c| m.allows(c), &HashSet::new()).len(), 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn comments_fit_the_daemon_limit() {
+    let host = |c: char, n: usize| format!("{}.example", c.to_string().repeat(n));
+    // Three 253-byte names: none fits after the count.
+    let long = [host('a', 245), host('b', 245), host('c', 245)];
+    assert_eq!(comment(3, &long), "learned: 3 destinations");
+    // The first fits, the second would not.
+    let mid = [host('a', 200), host('b', 200)];
+    let c = comment(2, &mid);
+    assert!(c.len() <= MAX_COMMENT);
+    assert_eq!(c, format!("learned: 2 destinations, e.g. {}", mid[0]));
+    assert_eq!(
+        comment(1, &["1.1.1.1".into()]),
+        "learned: 1 destination, e.g. 1.1.1.1"
+    );
+    // Exactly at the limit is kept.
+    let fill = "x".repeat(MAX_COMMENT - "learned: 1 destination, e.g. ".len());
+    assert_eq!(comment(1, std::slice::from_ref(&fill)).len(), MAX_COMMENT);
 }

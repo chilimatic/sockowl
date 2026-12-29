@@ -1923,8 +1923,11 @@ against `sockowl-demo --ask`.
     are read, never a file, so a symbolic link among them is listed by
     name and never followed. The directory is the snapshot's
     `profiles_dir` (`/etc/sockowl/profiles` when empty); it must be an
-    absolute path and not a symbolic link, else only "default" shows and
-    the dialog says why (the terminal UI follows the link). At most 4096
+    absolute path whose last component is not a symbolic link, else only
+    "default" shows and the dialog says why (the terminal UI follows the
+    link). Links in the components above it are followed, as the daemon
+    follows them when it loads a profile (review fix: the claim was
+    narrowed to the last component, which is what the code checks). At most 4096
     entries are looked at and 256 names listed (`MAX_ENTRIES`,
     `MAX_NAMES`); the dialog says when not all are listed.
     `check_name` is the daemon's `check_profile_name`, with its text.
@@ -1949,17 +1952,31 @@ against `sockowl-demo --ask`.
     SSH), the new connections among the events sockowld sent (the ring of
     5000) are used, with their `shown()` text, as the terminal UI's
     fallback; the dialog names the source. `/etc/resolv.conf` is read
-    (up to 64 KiB) when the dialog opens. The read runs on the UI thread
+    (up to 64 KiB of a regular file) when the dialog opens; a symbolic
+    link there is followed, as the terminal UI and the daemon's lockout
+    guard read it (review fix: with `O_NOFOLLOW` a linked resolv.conf, the
+    default with systemd-resolved, NetworkManager or resolvconf, gave no
+    nameservers, and DNS to them became "allow out udp port 53" rules for
+    any address). The read runs on the UI thread
     at the click, as in the terminal UI.
   - The profile picker: the active profile is selected, as in the
     terminal UI. "Load profile home" names exactly what it loads
     ("Load profile default (the rules file sockowld started with)" for
-    default); the dialog says what a load replaces.
-  - The suggestions: one row per suggestion, "[x] allow out exe
-    /usr/bin/curl tcp port 443   2 dest: example.com, 1.1.1.1", all
-    picked at the start; a click on a row picks or unpicks it (Space in
-    the terminal UI) and shows it in full under the list, "All / none" is
-    `a`. "Add 2 allow rules at the end" names the count. Every text goes
+    default); the dialog says what a load replaces. For the active
+    profile the button reads "Load profile work again: unsaved rule
+    changes are lost", as a reload drops rules not saved since (learned
+    rules too).
+  - The suggestions: one row per suggestion, "[x] allow out tcp port 443
+    to any address: exe /usr/bin/curl   2 dest: example.com, 1.1.1.1",
+    all picked at the start. The scope comes before the path, so a cut
+    row still shows it, and a rule without a limit says "any": "allow out
+    udp any port to any address: exe ...", "allow in tcp any port from
+    any address: exe ..." (review fix; the terminal UI's text, "out exe
+    /usr/bin/curl tcp port 443", put the port after the path, and a long
+    path cut it off). A click on the `[x]` box picks or unpicks a row
+    (Space in the terminal UI); a click elsewhere on the row only selects
+    it and shows it in full with its comment under the list, so reading
+    a row does not change the pick. "All / none" is `a`. "Add 2 allow rules at the end" names the count. Every text goes
     through `display()`; the request carries the `shown()` form, as the
     terminal UI's.
   - Load and Add change the firewall, so they work as Allow of a
@@ -1978,7 +1995,8 @@ against `sockowl-demo --ask`.
       made").
     After a sent request the dialog closes; after a refused one it stays
     open.
-  - Tests: `sockowl-client` `learn::tests` (6): the terminal UI's sample
+  - Tests: `sockowl-client` `learn::tests` (8, with the two of the
+    review fixes below): the terminal UI's sample
     log gives its suggestions; `Matcher` against the kernel's logic (rule
     order, net, mapped IPv4, port range, direction, a `?` path); the file
     and its `.1`, a broken line, a "denied" line, a symbolic link not
@@ -2014,9 +2032,53 @@ against `sockowl-demo --ask`.
     none, the events fallback with `shown()` text.
     `questions_tab_answers_only_by_pointer_and_only_the_shown_question`
     now counts 5 `PointerButton`s in the Rules tab (3 before).
-  - Counts (`cargo test --locked`): `sockowl-client` 149 (140 before);
-    `sockowl` lib 277 (275), with `--features fleet,demo` 286 (284);
-    `sockowl-desktop` 25 (10 lib, 15 `main.rs`; 24 before).
+  - Review fixes, PR #50 round 1 (security report U12-S1 to S7 and the
+    code review):
+    - S1: resolv.conf follows a link (above); `read_resolvers_at` takes
+      the path, and `learn::tests::resolvers_follow_a_link_and_stay_bounded`
+      reads a plain file, a link to it, a file over 64 KiB, a directory
+      and a missing file, and shows that DNS to the resolver is no
+      suggestion with it and is one without.
+    - S2: the comment of a learned rule stays within the daemon's
+      `MAX_COMMENT` (256 bytes; a longer one made sockowld refuse the
+      whole `AddRules`). `learn::comment`, shared by both UIs (the
+      terminal UI's `Suggestion::comment` calls it), keeps only the
+      examples that fit, whole, and always the count ("learned: 3
+      destinations" when no example fits). An example is never cut, so
+      the comment stays valid UTF-8 on a character boundary. Tests: `comments_fit_the_daemon_limit`
+      in `sockowl-client` (three 253-byte names, one that fits, exactly
+      256 bytes) and in `sockowl` (`MAX_COMMENT` equals
+      `rules::MAX_COMMENT`, `check_comment` accepts the result).
+    - S3, S5: the row text puts the scope first and says "any" (above).
+    - S4: the `?` form of an exe path (a path with zero-width or bidi
+      characters) is the open owner question of U2, U8 and U11 (match the
+      exe by raw bytes or an exe id). `Matcher` uses it as `same_exe` does,
+      and only to leave a suggestion out; the daemon maps the `shown()`
+      form of an added rule back to the last path it saw for it, as for
+      the terminal UI's suggestions.
+    - S6: Add does not pin the profile: rows unchanged against a profile
+      loaded since are added to it, exactly as shown. The reload warning
+      on Load is above.
+    - S7: `window_suggestions_equal_the_terminal_ui` compared the shared
+      grouping with itself. It now also compares the terminal UI's
+      suggestions with `old_suggest`, a frozen copy of the grouping
+      before U12 (count, examples and match of each), and the new
+      `learn::tests::edge_cases_give_fixed_suggestions` checks fixed
+      expected suggestions for synthetic lines: an IPv4-mapped address
+      under an IPv4 net rule, a `?` path under its rule, no direction,
+      another protocol, DNS to a resolver and to another server, inbound
+      from a port below 1024 and from a server the program connected
+      to, three and four ports. Each of these changes to the shared
+      grouping makes it fail: `MAX_PORTS` 2, the client-port bound 100,
+      the outbound-reply check taken out.
+    - Code review: the doc of `profiles::list` and the module now claim
+      only what the code checks (above).
+    - In `main.rs` `profiles_and_suggestions`: a click on a row shows its
+      text and comment and keeps the pick and the Add count; the box
+      unpicks; the Load text for the active profile.
+  - Counts (`cargo test --locked`): `sockowl-client` 151 (140 before
+    U12); `sockowl` lib 279 (275), with `--features fleet,demo` 288
+    (284); `sockowl-desktop` 25 (10 lib, 15 `main.rs`; 24 before).
 - Not verified:
   - How the dialogs look on a real screen (no Xvfb on this machine); the
     screenshot walk is unchanged (no new tab), so CI takes no picture of
@@ -2041,7 +2103,7 @@ is in the window, except the fleet requests and fields (phase 2). The
 gaps that are left, each listed under "Deferred" of its step:
 
 - Fleet requests and fields of S16, S21, S24: a phase 2 desktop plan.
-- Owner question (U2, U8, U11): match the exe by raw bytes or an exe id;
+- Owner question (U2, U8, U11, U12-S4): match the exe by raw bytes or an exe id;
   until then a path that shows `?` cannot always be blocked, limited or
   captured from the window (the terminal UI has the same gap).
 - Keyboard selection of rows in the tables (U8, U9, U10, U11); request

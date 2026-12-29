@@ -1040,6 +1040,7 @@ fn connect_profiles(ui: &MainWindow, shared: &Arc<Shared>, view: &Rc<View>, clie
                 v.learn_model
                     .set_vec(p.rows().iter().map(slint_learn).collect::<Vec<_>>());
                 ui.set_learn_detail(Default::default());
+                ui.set_learn_selected(-1);
                 *v.learn.borrow_mut() = Some(p);
                 v.show_pickers(&ui, now);
                 true
@@ -1048,6 +1049,22 @@ fn connect_profiles(ui: &MainWindow, shared: &Arc<Shared>, view: &Rc<View>, clie
                 ui.set_reply(rawstr::display(&e).into());
                 false
             }
+        }
+    });
+    // The detail of a row: the rule and its comment in full, so a cut row
+    // can be read without unpicking it.
+    let show_learn = |ui: &MainWindow, v: &View, i: usize| {
+        if let Some(s) = v.learn.borrow().as_ref().and_then(|p| p.rows().get(i)) {
+            ui.set_learn_selected(i as i32);
+            ui.set_learn_detail(
+                rawstr::display(&format!("{} ({})", s.label(), s.comment())).into(),
+            );
+        }
+    };
+    let (weak, v) = (ui.as_weak(), view.clone());
+    ui.on_show_learn(move |i| {
+        if let Some(ui) = weak.upgrade() {
+            show_learn(&ui, &v, i.max(0) as usize);
         }
     });
     let (weak, v) = (ui.as_weak(), view.clone());
@@ -1059,11 +1076,9 @@ fn connect_profiles(ui: &MainWindow, shared: &Arc<Shared>, view: &Rc<View>, clie
             p.toggle(i, now);
             if let Some(s) = p.rows().get(i) {
                 v.learn_model.set_row_data(i, slint_learn(s));
-                ui.set_learn_detail(
-                    rawstr::display(&format!("{}: {}", s.label(), s.comment())).into(),
-                );
             }
         }
+        show_learn(&ui, &v, i);
         v.show_pickers(&ui, now);
     });
     let (weak, v) = (ui.as_weak(), view.clone());
@@ -3844,7 +3859,10 @@ mod tests {
             .collect();
         assert_eq!(names, ["default", "home", "work"]);
         assert_eq!(ui.get_profile_selected(), 2);
-        assert_eq!(ui.get_profile_load_text(), "Load profile work");
+        assert_eq!(
+            ui.get_profile_load_text(),
+            "Load profile work again: unsaved rule changes are lost"
+        );
         assert!(!ui.get_profile_can_load());
         assert!(!ui.invoke_load_profile());
         assert!(
@@ -3896,7 +3914,10 @@ mod tests {
         assert_eq!(rows.row_count(), 3);
         let r0 = rows.row_data(0).unwrap();
         assert!(r0.picked);
-        assert_eq!(r0.rule, "allow out exe /usr/bin/curl tcp port 80");
+        assert_eq!(
+            r0.rule,
+            "allow out tcp port 80 to any address: exe /usr/bin/curl"
+        );
         assert_eq!(r0.dests, "1 dest: 1.1.1.1");
         assert_eq!(ui.get_learn_add_text(), "Add 3 allow rules at the end");
         assert_eq!(
@@ -3906,14 +3927,22 @@ mod tests {
         assert!(!ui.get_learn_can_add());
         assert!(!ui.invoke_learn_add());
         none_sent("Add during the delay");
-        // A click unpicks a row; Add waits again.
+        // A click on a row shows it in full and picks nothing.
+        ui.invoke_show_learn(2);
+        assert_eq!(ui.get_learn_selected(), 2);
+        assert_eq!(
+            ui.get_learn_detail(),
+            "allow out tcp port 22 to any address: exe /usr/bin/git (learned: 1 destination, e.g. 1.1.1.1)"
+        );
+        assert!(ui.get_learn_rows().row_data(2).unwrap().picked);
+        assert_eq!(ui.get_learn_add_text(), "Add 3 allow rules at the end");
+        // A click on the box unpicks a row; Add waits again.
         wait();
         ui.invoke_toggle_learn(0);
         assert!(!ui.get_learn_rows().row_data(0).unwrap().picked);
-        assert!(
-            ui.get_learn_detail()
-                .starts_with("allow out exe /usr/bin/curl tcp port 80: learned: 1 destination")
-        );
+        assert!(ui.get_learn_detail().starts_with(
+            "allow out tcp port 80 to any address: exe /usr/bin/curl (learned: 1 destination"
+        ));
         assert_eq!(ui.get_learn_add_text(), "Add 2 allow rules at the end");
         assert!(!ui.invoke_learn_add());
         none_sent("Add after a change");
@@ -4007,7 +4036,10 @@ mod tests {
         }]);
         assert!(ui.invoke_open_learn());
         let r = ui.get_learn_rows().row_data(0).unwrap();
-        assert_eq!(r.rule, "allow out exe /usr/bin/res?olved tcp port 853");
+        assert_eq!(
+            r.rule,
+            "allow out tcp port 853 to any address: exe /usr/bin/res?olved"
+        );
         assert_eq!(r.dests, "1 dest: dns?.example");
         assert!(
             ui.get_learn_summary()

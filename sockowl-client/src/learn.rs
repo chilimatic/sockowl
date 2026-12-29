@@ -32,7 +32,7 @@ use sockowl_proto::{
     rawstr,
 };
 
-use crate::{asks::ARM_DELAY, rules::match_label};
+use crate::asks::ARM_DELAY;
 
 /// More ports than this for one program and protocol: one rule without a
 /// port.
@@ -115,13 +115,18 @@ struct FileLine {
     bytes: [u64; 2],
 }
 
-/// Reads at most `max` bytes of a regular file, without following a
-/// symbolic link.
-fn read_text(p: &Path, max: u64) -> std::io::Result<String> {
+/// Reads at most `max` bytes of a regular file. `follow`: a symbolic
+/// link at `p` is followed, else it is refused.
+fn read_text(p: &Path, max: u64, follow: bool) -> std::io::Result<String> {
     use std::io::{Error, ErrorKind};
+    let flags = if follow {
+        libc::O_NONBLOCK
+    } else {
+        libc::O_NOFOLLOW | libc::O_NONBLOCK
+    };
     let f = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .custom_flags(flags)
         .open(p)?;
     if !f.metadata()?.is_file() {
         return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
@@ -146,7 +151,7 @@ pub fn read_log(path: &Path) -> Result<Vec<Conn>, String> {
     let mut out = Vec::new();
     let old = path.with_extension("log.1");
     for p in [old.as_path(), path] {
-        match read_text(p, MAX_LOG_BYTES) {
+        match read_text(p, MAX_LOG_BYTES, false) {
             Ok(text) => out.extend(
                 text.lines()
                     .filter_map(|l| serde_json::from_str::<FileLine>(l).ok())
@@ -197,7 +202,38 @@ pub fn resolvers(resolv_conf: &str) -> HashSet<IpAddr> {
 /// The nameservers of this host's [`RESOLV_CONF`]; none if it cannot be
 /// read.
 pub fn read_resolvers() -> HashSet<IpAddr> {
-    resolvers(&read_text(Path::new(RESOLV_CONF), MAX_RESOLV_BYTES).unwrap_or_default())
+    read_resolvers_at(Path::new(RESOLV_CONF))
+}
+
+/// The nameservers of the resolver configuration at `p`, up to 64 KiB of
+/// a regular file. A symbolic link is followed, as the terminal UI and
+/// the daemon's lockout guard read the file: resolv.conf is often one
+/// (systemd-resolved, NetworkManager, resolvconf), and without its
+/// nameservers DNS to them would be suggested as a rule for any address.
+pub fn read_resolvers_at(p: &Path) -> HashSet<IpAddr> {
+    resolvers(&read_text(p, MAX_RESOLV_BYTES, true).unwrap_or_default())
+}
+
+/// The daemon's limit for a rule comment (`rules::MAX_COMMENT`): a longer
+/// one makes it refuse the whole `AddRules`.
+pub const MAX_COMMENT: usize = 256;
+
+/// The comment of a learned rule: "learned: 2 destinations, e.g.
+/// example.com, 1.1.1.1", with only the examples that fit in
+/// [`MAX_COMMENT`] bytes. Both UIs use it.
+pub fn comment(count: usize, examples: &[String]) -> String {
+    let s = if count == 1 { "" } else { "s" };
+    let mut out = format!("learned: {count} destination{s}");
+    let mut sep = ", e.g. ";
+    for ex in examples {
+        if out.len() + sep.len() + ex.len() > MAX_COMMENT {
+            break;
+        }
+        out.push_str(sep);
+        out.push_str(ex);
+        sep = ", ";
+    }
+    out
 }
 
 /// One suggested allow rule.
@@ -215,17 +251,34 @@ pub struct Suggestion {
 impl Suggestion {
     /// The rule's comment, as the terminal UI's.
     pub fn comment(&self) -> String {
-        let s = if self.count == 1 { "" } else { "s" };
-        format!(
-            "learned: {} destination{s}, e.g. {}",
-            self.count,
-            self.examples.join(", ")
-        )
+        comment(self.count, &self.examples)
     }
 
-    /// "allow out exe /usr/bin/curl tcp port 443", for the screen.
+    /// What the rule allows, the scope first so that a cut row still
+    /// shows it: "allow out tcp port 443 to any address: exe
+    /// /usr/bin/curl", "allow in tcp any port from any address: exe
+    /// /usr/sbin/sshd". For the screen.
     pub fn label(&self) -> String {
-        rawstr::display(&format!("allow {}", match_label(&self.m)))
+        let m = &self.m;
+        let (dir, addr) = match m.dir {
+            Some(Dir::In) => ("in", "from any address"),
+            _ => ("out", "to any address"),
+        };
+        let proto = match m.proto {
+            Some(IPPROTO_TCP) => "tcp",
+            Some(IPPROTO_UDP) => "udp",
+            _ => "any protocol",
+        };
+        let port = match m.ports {
+            Some((lo, hi)) if lo == hi => format!("port {lo}"),
+            Some((lo, hi)) => format!("ports {lo}-{hi}"),
+            None => "any port".into(),
+        };
+        let exe = m
+            .exe
+            .as_ref()
+            .map_or("any program".into(), |e| format!("exe {}", e.shown()));
+        rawstr::display(&format!("allow {dir} {proto} {port} {addr}: {exe}"))
     }
 
     /// "2 dest: example.com, 1.1.1.1", for the screen.

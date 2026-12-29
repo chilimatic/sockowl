@@ -92,7 +92,10 @@ fn picker_loads_the_picked_name_after_the_delay() {
     let mut p = Picker::open(&r, t0);
     assert_eq!(p.names(), ["default", "home", "work"]);
     assert_eq!(p.selected(), Some(2), "the active profile");
-    assert_eq!(p.button(), "Load profile work");
+    assert_eq!(
+        p.button(),
+        "Load profile work again: unsaved rule changes are lost"
+    );
     assert!(p.summary().ends_with("Active: work."));
     assert!(p.request(Some(&r), t0).is_err(), "before the delay");
     p.select(1, t0 + ARM_DELAY);

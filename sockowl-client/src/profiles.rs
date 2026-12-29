@@ -5,8 +5,10 @@
 //! `sockowl/src/client.rs`, and `check_profile_name` and `load_profile`
 //! in `sockowl/src/monitor/ruleset.rs`, which the cross-checks in
 //! `sockowl` compare with [`list`] and [`check_name`]. Only names are
-//! read: never a file, never through a symbolic link, and only the
-//! directory the snapshot names. Nothing here knows Slint.
+//! read, never a file, and only from the directory the snapshot names;
+//! that directory itself (its last path component) must not be a
+//! symbolic link, while links higher up in its path are followed, as the
+//! daemon follows them when it loads a profile. Nothing here knows Slint.
 
 use std::{
     ffi::OsStr,
@@ -62,7 +64,8 @@ pub fn dir_of(r: &Rules) -> PathBuf {
 /// "default", then the names of the `<name>.toml` entries of `dir` with a
 /// valid name, sorted, as `list_profiles` of the terminal UI. The entries
 /// are not opened, so a symbolic link among them is never followed; `dir`
-/// itself must be an absolute path to a directory, not a symbolic link.
+/// must be an absolute path to a directory whose last component is not a
+/// symbolic link (links in the components above it are followed).
 /// With a note when not all of the directory was listed.
 pub fn list(dir: &Path) -> (Vec<String>, Option<String>) {
     let shown = rawstr::display(&dir.to_string_lossy());
@@ -194,12 +197,19 @@ impl Picker {
         s
     }
 
-    /// The Load button, naming exactly what it loads.
+    /// The Load button, naming exactly what it loads. Loading the active
+    /// profile again reads its file again: rule changes not saved since
+    /// (learned rules too) are lost, and the button says so.
     pub fn button(&self) -> String {
-        match self.selected_name() {
+        let name = match self.selected_name() {
             Some(DEFAULT) => "Load profile default (the rules file sockowld started with)".into(),
             Some(n) => format!("Load profile {n}"),
-            None => "Load profile".into(),
+            None => return "Load profile".into(),
+        };
+        if self.selected_name() == Some(self.active.as_str()) {
+            format!("{name} again: unsaved rule changes are lost")
+        } else {
+            name
         }
     }
 

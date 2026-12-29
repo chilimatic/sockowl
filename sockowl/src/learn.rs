@@ -22,9 +22,10 @@ pub struct Suggestion {
 }
 
 impl Suggestion {
+    /// "learned: 2 destinations, e.g. ...", with only the examples that
+    /// fit in the daemon's comment limit (`sockowl_client::learn::comment`).
     pub fn comment(&self) -> String {
-        let s = if self.count == 1 { "" } else { "s" };
-        format!("learned: {} destination{s}, e.g. {}", self.count, self.examples.join(", "))
+        sockowl_client::learn::comment(self.count, &self.examples)
     }
 }
 
@@ -137,9 +138,133 @@ mod tests {
         );
     }
 
+    /// The grouping as it was before U12 moved it to `sockowl_client::learn`
+    /// (a frozen copy, the oracle of the next test).
+    fn old_suggest(log: &[Entry], rules: &Rules, resolvers: &HashSet<IpAddr>) -> Vec<Suggestion> {
+        use std::collections::{BTreeMap, BTreeSet};
+        type Dests = BTreeMap<u16, BTreeSet<(IpAddr, String)>>;
+        let mut groups: BTreeMap<(String, Dir, u8), Dests> = BTreeMap::new();
+        let mut strict = rules.clone();
+        strict.default = Action::Deny;
+        let outbound: HashSet<(&str, IpAddr)> =
+            log.iter().filter(|e| e.event == "new" && e.dir == "out").map(|e| (e.exe.as_str(), e.remote)).collect();
+        for e in log.iter().filter(|e| e.event == "new" && !e.exe.is_empty()) {
+            let dir = match e.dir.as_str() {
+                "out" => Dir::Out,
+                "in" => Dir::In,
+                _ => continue,
+            };
+            let proto = match e.proto.as_str() {
+                "tcp" => sockowl_common::IPPROTO_TCP,
+                "udp" => sockowl_common::IPPROTO_UDP,
+                _ => continue,
+            };
+            if e.remote.is_loopback() || (dir == Dir::Out && e.port == 53 && resolvers.contains(&e.remote)) {
+                continue;
+            }
+            if dir == Dir::In && (e.port < 1024 || outbound.contains(&(e.exe.as_str(), e.remote))) {
+                continue;
+            }
+            let remote = std::net::SocketAddr::new(e.remote, e.port);
+            if strict.first_match(proto, remote, &e.exe, dir).is_some_and(|r| r.action == Action::Allow) {
+                continue;
+            }
+            let port = if dir == Dir::Out { e.port } else { 0 };
+            groups.entry((e.exe.clone(), dir, proto)).or_default().entry(port).or_default().insert((e.remote, e.host.clone()));
+        }
+        let mut out = Vec::new();
+        for ((exe, dir, proto), ports) in groups {
+            let base = Match { exe: Some(exe), dir: Some(dir), proto: Some(proto), ..Match::default() };
+            let make = |m: Match, dests: Vec<&(IpAddr, String)>| {
+                let mut examples: Vec<String> = Vec::new();
+                for (ip, host) in &dests {
+                    let label = if host.is_empty() { ip.to_string() } else { host.clone() };
+                    if !examples.contains(&label) && examples.len() < 3 {
+                        examples.push(label);
+                    }
+                }
+                Suggestion { m, count: dests.len(), examples, picked: true }
+            };
+            if dir == Dir::Out && ports.len() <= 3 {
+                for (port, dests) in &ports {
+                    let m = Match { ports: Some((*port, *port)), ..base.clone() };
+                    out.push(make(m, dests.iter().collect()));
+                }
+            } else {
+                out.push(make(base, ports.values().flatten().collect()));
+            }
+        }
+        out
+    }
+
+    /// Edge cases with fixed expected suggestions: an IPv4-mapped address
+    /// under an IPv4 net rule, a path shown with `?` under its rule, a line
+    /// without direction, another protocol, DNS to a resolver and to
+    /// another server, inbound lines that are no clients, three and four
+    /// ports.
+    #[test]
+    fn edge_cases_give_fixed_suggestions() {
+        let log = vec![
+            e("/usr/bin/a", "out", "tcp", "::ffff:10.0.0.7", 443, ""),
+            e("/usr/bin/a", "out", "tcp", "11.0.0.1", 443, ""),
+            e("/usr/bin/z?w", "out", "udp", "1.1.1.1", 5353, ""),
+            e("/usr/bin/b", "", "tcp", "1.1.1.1", 443, ""),
+            e("/usr/bin/b", "out", "ip", "1.1.1.1", 0, ""),
+            e("/usr/bin/b", "out", "udp", "100.95.0.251", 53, ""),
+            e("/usr/bin/b", "out", "udp", "9.9.9.9", 53, "dns.quad9.net"),
+            e("/usr/bin/b", "in", "tcp", "1.2.3.4", 443, ""),
+            e("/usr/bin/b", "in", "tcp", "1.2.3.4", 40000, ""),
+            // From a client port below 1024, and a reply from a server the
+            // program connected out to: no inbound rule.
+            e("/usr/bin/b", "in", "tcp", "5.5.5.5", 1023, ""),
+            e("/usr/bin/b", "in", "udp", "9.9.9.9", 40000, ""),
+            // Three ports: a rule per port; four: one rule for any port.
+            e("/usr/bin/three", "out", "tcp", "1.1.1.1", 1, ""),
+            e("/usr/bin/three", "out", "tcp", "1.1.1.2", 2, ""),
+            e("/usr/bin/three", "out", "tcp", "1.1.1.3", 3, ""),
+            e("/usr/bin/four", "out", "udp", "1.1.1.1", 1, ""),
+            e("/usr/bin/four", "out", "udp", "1.1.1.2", 2, ""),
+            e("/usr/bin/four", "out", "udp", "1.1.1.3", 3, ""),
+            e("/usr/bin/four", "out", "udp", "1.1.1.4", 4, ""),
+        ];
+        let mut rules = Rules::default();
+        let a = Match { exe: Some("/usr/bin/a".into()), net: Some(("10.0.0.0".parse().unwrap(), 8)), ..Match::default() };
+        rules.insert(0, Action::Allow, a, "").unwrap();
+        rules.insert(1, Action::Allow, Match { exe: Some("/usr/bin/z\u{200b}w".into()), ..Match::default() }, "").unwrap();
+        let got: Vec<(String, String)> =
+            suggest(&log, &rules, &resolvers("nameserver 100.95.0.251\n")).iter().map(|s| (s.m.to_string(), s.comment())).collect();
+        assert_eq!(
+            got,
+            vec![
+                ("out exe /usr/bin/a tcp port 443".into(), "learned: 1 destination, e.g. 11.0.0.1".into()),
+                ("out exe /usr/bin/b udp port 53".into(), "learned: 1 destination, e.g. dns.quad9.net".into()),
+                ("in exe /usr/bin/b tcp".into(), "learned: 1 destination, e.g. 1.2.3.4".into()),
+                ("out exe /usr/bin/four udp".into(), "learned: 4 destinations, e.g. 1.1.1.1, 1.1.1.2, 1.1.1.3".into()),
+                ("out exe /usr/bin/three tcp port 1".into(), "learned: 1 destination, e.g. 1.1.1.1".into()),
+                ("out exe /usr/bin/three tcp port 2".into(), "learned: 1 destination, e.g. 1.1.1.2".into()),
+                ("out exe /usr/bin/three tcp port 3".into(), "learned: 1 destination, e.g. 1.1.1.3".into()),
+            ]
+        );
+    }
+
+    /// The comment stays within the daemon's limit with long hostnames.
+    #[test]
+    fn comments_fit_the_daemon_limit() {
+        assert_eq!(sockowl_client::learn::MAX_COMMENT, crate::rules::MAX_COMMENT);
+        let long = |c: char| format!("{}.example", c.to_string().repeat(200));
+        let s = Suggestion { m: Match::default(), count: 3, examples: vec![long('a'), long('b'), long('c')], picked: true };
+        let c = s.comment();
+        assert!(c.len() <= crate::rules::MAX_COMMENT, "{}", c.len());
+        assert!(crate::rules::check_comment(&c).is_ok());
+        assert_eq!(c, format!("learned: 3 destinations, e.g. {}", long('a')));
+        let short = Suggestion { examples: vec!["a.com".into(), "b.com".into()], ..s };
+        assert_eq!(short.comment(), "learned: 3 destinations, e.g. a.com, b.com");
+    }
+
     /// The desktop window's suggestions (`sockowl_client::learn`, its rule
     /// match on the wire rules of the snapshot) equal these for the same log
-    /// and rules, and its file reader keeps the same lines.
+    /// and rules, and these equal the grouping before U12; the window's
+    /// file reader keeps the same lines.
     #[test]
     fn window_suggestions_equal_the_terminal_ui() {
         use sockowl_client::learn as window;
@@ -210,11 +335,19 @@ mod tests {
                     .is_some_and(|r| r.action == Action::Allow);
                 assert_eq!(matcher.allows(c), tui, "{c:?}");
             }
-            let tui: Vec<(String, String)> =
-                suggest(&log, &rules, &resolvers).iter().map(|s| (format!("allow {}", s.m), s.comment())).collect();
-            let win: Vec<(String, String)> =
-                window::suggest(&conns, |c| matcher.allows(c), &resolvers).iter().map(|s| (s.label(), s.comment())).collect();
+            let key = |m: String, count: usize, examples: &[String]| (m, count, examples.to_vec());
+            // The terminal UI against its grouping before U12 (a frozen
+            // copy, independent of the shared code).
+            let tui: Vec<_> = suggest(&log, &rules, &resolvers).iter().map(|s| key(s.m.to_string(), s.count, &s.examples)).collect();
+            let old: Vec<_> =
+                old_suggest(&log, &rules, &resolvers).iter().map(|s| key(s.m.to_string(), s.count, &s.examples)).collect();
             assert!(!tui.is_empty());
+            assert_eq!(tui, old);
+            // The window with its own rule match on the wire rules.
+            let win: Vec<_> = window::suggest(&conns, |c| matcher.allows(c), &resolvers)
+                .iter()
+                .map(|s| key(sockowl_client::rules::match_label(&s.m), s.count, &s.examples))
+                .collect();
             assert_eq!(win, tui);
             compared += tui.len();
         }

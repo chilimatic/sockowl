@@ -306,6 +306,10 @@ export component MainWindow inherits Window {
     in property <string> learn-summary;
     // The last clicked suggestion in full.
     in property <string> learn-detail;
+    // The row whose detail shows, -1 for none.
+    in property <int> learn-selected: -1;
+    // A click on a row: its detail, nothing picked or sent.
+    callback show-learn(int);
     in property <string> learn-add-text;
     in property <bool> learn-can-add;
     callback open-learn() -> bool;
@@ -770,6 +774,7 @@ export component MainWindow inherits Window {
                     height: min(root.learn-rows.length * 24px, max(96px, root.height - 300px));
                     for row[i] in root.learn-rows: Rectangle {
                         height: 24px;
+                        background: i == root.learn-selected ? Palette.selection-background : transparent;
                         HorizontalLayout {
                             spacing: 6px;
                             padding-left: 6px;
@@ -792,8 +797,17 @@ export component MainWindow inherits Window {
                             }
                         }
 
-                        // A click picks or unpicks; it sends nothing.
+                        // A click on the row shows it in full; only the
+                        // [x] box picks or unpicks. Neither sends anything.
                         TouchArea {
+                            clicked => {
+                                root.show-learn(i);
+                            }
+                        }
+
+                        TouchArea {
+                            x: 0;
+                            width: 36px;
                             clicked => {
                                 root.toggle-learn(i);
                             }

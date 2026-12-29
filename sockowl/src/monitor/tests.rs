@@ -1858,7 +1858,9 @@ fn profiles_and_suggestions_match_the_daemon() {
     let wire = sockowl_proto::local::Rules::from(&m.rules);
     let before = m.rules.rules.len();
     let mut p = learn::Picker::open(log.clone(), "the log".into(), &wire, Default::default(), t0).unwrap();
-    let want: Vec<String> = p.rows().iter().map(|s| s.label()).collect();
+    // The daemon's text of a rule's match, for comparing with its table.
+    let lab = |s: &learn::Suggestion| format!("allow {}", sockowl_client::rules::match_label(&s.m));
+    let want: Vec<String> = p.rows().iter().map(lab).collect();
     assert_eq!(
         want,
         ["allow out exe /usr/bin/curl tcp port 80", "allow out exe /usr/bin/curl tcp port 443", "allow out exe /usr/bin/git tcp port 22", "allow out exe /usr/bin/smtp tcp port 25"]
@@ -1870,11 +1872,11 @@ fn profiles_and_suggestions_match_the_daemon() {
     let added: Vec<(String, String, String)> =
         m.rules.rules[before..].iter().map(|r| (format!("allow {}", r.m), r.comment.clone(), r.origin.to_string())).collect();
     let picked: Vec<(String, String, String)> =
-        p.rows().iter().filter(|s| s.picked).map(|s| (s.label(), s.comment(), "learn:alice".to_string())).collect();
+        p.rows().iter().filter(|s| s.picked).map(|s| (lab(s), s.comment(), "learn:alice".to_string())).collect();
     assert_eq!(added, picked, "{msg}");
     // The deny of port 25 comes first: the smtp suggestion stays.
     let wire = sockowl_proto::local::Rules::from(&m.rules);
     let p = learn::Picker::open(log, "the log".into(), &wire, Default::default(), t0).unwrap();
-    let left: Vec<String> = p.rows().iter().map(|s| s.label()).collect();
+    let left: Vec<String> = p.rows().iter().map(lab).collect();
     assert_eq!(left, ["allow out exe /usr/bin/git tcp port 22", "allow out exe /usr/bin/smtp tcp port 25"]);
 }
