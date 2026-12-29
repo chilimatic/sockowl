@@ -10,14 +10,16 @@
 //!   one: session rules and timed rules that ended while `sockowld` was
 //!   down leave the ledger as `auto` entries; an empty ledger gets the
 //!   rules in force as its first entry (`file`); a rules file that equals
-//!   the rule set of the revision in its first line is `sockowld`'s own
-//!   (older) write, and the ledger wins; any other difference is an edit
+//!   the rule set of the revision in its first line (without its session
+//!   rules and ended timed rules) is `sockowld`'s own (older) write, and
+//!   the ledger wins; any other difference is an edit
 //!   outside sockowl and becomes a `file` entry with the diff.
 //! - From then on every rule change goes through `Monitor::change_rules`,
-//!   which records it here before the kernel write ([`Recorder`]).
+//!   which records it here before the kernel write ([`Recorder`]). While
+//!   the key is decrypted, rule changes are refused (`ledger_pending`).
 //! - The rules file is watched (every `WATCH_EVERY` and on SIGHUP): a file
-//!   that does not name the current revision in its first line is read
-//!   again and recorded as `file`.
+//!   whose rules differ from the ledger's is read again and recorded as
+//!   `file`; one that does not load is kept and reported once.
 //! - Any problem (no key, a damaged ledger, systemd too old) is shown red
 //!   in the UIs; `sockowld` runs on as a local firewall and
 //!   [`LedgerHost::writable`] refuses fleet writes.
@@ -186,6 +188,10 @@ impl LedgerHost {
         if self.ledger.is_none() && self.key.is_some() && !self.failed {
             self.open(mon, host);
         }
+        // While the key is decrypted, rule changes wait (`record_change`):
+        // none may go unrecorded. A ledger that fails for good is a red
+        // problem, and the host runs on as a local firewall.
+        mon.ledger_pending = self.key_rx.is_some();
         if self.ledger.is_some() && self.checked.is_none_or(|t| now.saturating_duration_since(t) >= WATCH_EVERY) {
             self.checked = Some(now);
             if let Some(msg) = self.check_file(mon) {
@@ -263,20 +269,33 @@ impl LedgerHost {
             }
             _ => {}
         }
+        // A new stamp is checked once: a file that does not load is
+        // reported once, not every round.
         self.watched = Some((path.clone(), now));
         now?;
         let rev = mon.ledger.as_ref()?.revision();
         let text = rulefile::read(&path, false).ok()??;
+        // sockowld's own save: the current revision line and the rules of
+        // the ledger. The line alone is not enough: an edit may keep it.
         if rulefile::read_revision(&text) == Some((rev.counter, rev.hash)) {
-            return None;
+            let fold = self.ledger.as_ref()?.lock().ok()?.fold().set.clone();
+            if file_rule_set(&text, rules::unix_now()).as_ref() == Ok(&settled(fold, rules::unix_now())) {
+                return None;
+            }
         }
-        let msg = mon.reload_rules_file(&rules::Origin::File);
-        // The file now names the revision it was recorded as.
-        if let Err(e) = rulefile::save(&path, &mon.rules_text()) {
-            return Some(format!("{msg}; rules file {}: {e}", path.display()));
+        match mon.reload_rules_file(&rules::Origin::File) {
+            Ok(msg) => {
+                // The file now names the revision it was recorded as.
+                if let Err(e) = rulefile::save(&path, &mon.rules_text()) {
+                    return Some(format!("{msg}; rules file {}: {e}", path.display()));
+                }
+                self.watched = Some((path.clone(), stamp(&path)));
+                Some(format!("rules file {} changed outside sockowl: {msg}", path.display()))
+            }
+            // The admin's file stays as it is: the rules in force and the
+            // ledger did not change.
+            Err(e) => Some(format!("rules file {} changed outside sockowl and was not loaded, the file is kept: {e}", path.display())),
         }
-        self.watched = Some((path.clone(), stamp(&path)));
-        Some(format!("rules file {} changed outside sockowl: {msg}", path.display()))
     }
 
     /// `OpenLedger` (root): makes the key if there is none and the ledger
@@ -330,17 +349,25 @@ pub(crate) fn reconcile<K: Kernel>(mon: &mut Monitor<K>, ledger: &mut HostLedger
         return Ok(msgs);
     }
     let text = rulefile::read(&mon.rules_path, false).ok().flatten().unwrap_or_default();
+    // The file is an older save of sockowld if it equals the rules of the
+    // revision in its first line as a load puts them in force: without the
+    // session rules (never saved) and the timed rules that ended since.
     let own = match rulefile::read_revision(&text) {
-        Some((counter, hash)) => ledger.set_at(&RevisionV1 { counter, hash }).map_err(e)? == Some(mine.clone()),
+        Some((counter, hash)) => match (ledger.set_at(&RevisionV1 { counter, hash }).map_err(e)?, file_rule_set(&text, now)) {
+            (Some(at), Ok(file)) => settled(at, now) == file,
+            _ => false,
+        },
         None => false,
     };
     if own {
         // An older write of sockowld (a crash before the file was
         // written): the ledger wins.
         let fold = ledger.fold().set.clone();
-        let msg = mon.change_rules(&rules::Origin::Auto { cause: "ledger".into() }, |r| r.set_ledger_set(&fold).map(|()| String::new()));
-        if !msg.is_empty() {
-            return Err(format!("rules of the ledger not put in force: {msg}"));
+        match mon.change_rules_checked(&rules::Origin::Auto { cause: "ledger".into() }, |r| r.set_ledger_set(&fold).map(|()| String::new())) {
+            Ok(m) if m.is_empty() => {}
+            // Warnings of the sync after the kernel write: the rules are in force.
+            Ok(m) => msgs.push(format!("after the ledger's rules: {}", m.trim_start_matches("; "))),
+            Err(m) => return Err(format!("rules of the ledger not put in force: {m}")),
         }
         msgs.push("rules file was older than the ledger: the ledger's rules are in force".into());
     } else {
@@ -348,6 +375,30 @@ pub(crate) fn reconcile<K: Kernel>(mon: &mut Monitor<K>, ledger: &mut HostLedger
         msgs.push("rules file changed outside sockowl: recorded as a file entry".into());
     }
     Ok(msgs)
+}
+
+/// `set` without session rules and without the timed rules that ended
+/// at `now`: what a load of a saved file of `set` puts in force.
+fn settled(mut set: sockowl_proto::ledger::RuleSetV1, now: u64) -> sockowl_proto::ledger::RuleSetV1 {
+    set.rules.retain(|r| !r.temporary && r.until.is_none_or(|u| u > now));
+    set
+}
+
+/// The rule set a load of the rules file `text` puts in force (the part
+/// the ledger records), without changing anything. Err: it does not load.
+pub(crate) fn file_rule_set(text: &str, now: u64) -> Result<sockowl_proto::ledger::RuleSetV1, String> {
+    let parsed = rulefile::parse(text)?;
+    let mut r = Rules::default();
+    r.default = parsed.default.unwrap_or(rules::Action::Allow);
+    for x in parsed.rules.into_iter().filter(|x| x.until.is_none_or(|u| u > now)) {
+        let id = r.insert(usize::MAX, x.action, x.m, &x.comment)?;
+        r.set_until(id, x.until);
+        r.set_origin(id, x.origin);
+    }
+    for l in parsed.limits {
+        r.set_limit(&l.exe, l.up_mb, l.down_mb, &l.comment)?;
+    }
+    Ok(r.ledger_set())
 }
 
 #[cfg(test)]

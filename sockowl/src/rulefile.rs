@@ -569,16 +569,28 @@ pub(crate) fn private_mode() -> u32 {
 /// fleet). Never through a symlink; a missing file is no error.
 #[cfg_attr(not(feature = "fleet"), allow(dead_code))]
 pub(crate) fn tighten(path: &Path) -> Result<(), String> {
+    tighten_to(path, rules_mode())
+}
+
+/// [`tighten`] for a file of the connection log or the private data
+/// files: the mode is [`private_mode`].
+#[cfg_attr(not(feature = "fleet"), allow(dead_code))]
+pub(crate) fn tighten_private(path: &Path) -> Result<(), String> {
+    tighten_to(path, private_mode())
+}
+
+#[cfg_attr(not(feature = "fleet"), allow(dead_code))]
+fn tighten_to(path: &Path, mode: u32) -> Result<(), String> {
     let f = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
     let meta = f.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
-    if !meta.is_file() || meta.mode() & 0o777 == rules_mode() {
+    if !meta.is_file() || meta.mode() & 0o777 == mode {
         return Ok(());
     }
-    f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(rules_mode())).map_err(|e| format!("{}: {e}", path.display()))
+    f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(mode)).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// The first line of a rules file that `sockowld` wrote on a fleet host:
@@ -677,6 +689,33 @@ port = "8000-8100"
 action = "deny"
 remote = "2001:db8::1"
 "#;
+
+    /// Review F-9: on a fleet host the private files of the time before
+    /// the fleet (0640) become 0600 at the start; never through a symlink.
+    #[test]
+    fn a_fleet_host_tightens_its_private_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("sockowl-private-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (log, old, link) = (dir.join("connections.log"), dir.join("connections.log.1"), dir.join("link"));
+        for f in [&log, &old] {
+            std::fs::write(f, "x").unwrap();
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        std::os::unix::fs::symlink(&old, &link).unwrap();
+        set_fleet_host(true);
+        assert!(tighten_private(&link).is_err(), "a symlink is refused");
+        assert_eq!(std::fs::metadata(&old).unwrap().permissions().mode() & 0o777, 0o640);
+        for f in [&log, &old] {
+            tighten_private(f).unwrap();
+            assert_eq!(std::fs::metadata(f).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        assert_eq!(crate::connlog::rotated(&log), old);
+        tighten_private(&dir.join("missing")).unwrap();
+        set_fleet_host(false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn limits_parse_check_and_round_trip() {

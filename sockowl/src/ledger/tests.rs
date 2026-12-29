@@ -40,7 +40,7 @@ impl Host {
         let (mut m, _) = crate::monitor::tests::monitor();
         m.rules_path = self.rules.clone();
         m.base_rules_path = self.rules.clone();
-        m.reload_rules_file(&rules::Origin::File);
+        m.reload_rules_file(&rules::Origin::File).unwrap();
         let fleet = HostFleet::load(self.paths.clone()).unwrap().unwrap().0;
         let l = LedgerHost::with(self.keys.clone(), self.paths.state.join(LEDGER_DIR), self.creds.clone(), no_wait);
         (m, l, fleet)
@@ -145,6 +145,61 @@ fn an_edit_of_the_rules_file_is_a_file_entry() {
     let text = std::fs::read_to_string(&h.rules).unwrap();
     assert_eq!(crate::rulefile::read_revision(&text), Some((2, rev(&m).hash)));
     assert_eq!(l.reload(&mut m), None);
+
+    // Review F-5: an edit that keeps the revision line is an edit too.
+    std::fs::write(&h.rules, format!("{}default = \"allow\"\n", crate::rulefile::revision_line(2, &rev(&m).hash))).unwrap();
+    let msg = l.reload(&mut m).unwrap();
+    assert!(msg.contains("changed outside sockowl"), "{msg}");
+    assert_eq!(m.rules.default, rules::Action::Allow);
+    assert_eq!(rev(&m).counter, 3);
+    assert_eq!(entries(&l).pop().unwrap().class, Class::File);
+    assert_eq!(l.reload(&mut m), None);
+}
+
+/// Review F-6: a file that does not load stays as the admin wrote it; the
+/// rules and the ledger stay; it is reported once per change of the file.
+#[test]
+fn a_broken_edit_of_the_rules_file_is_kept_and_reported_once() {
+    let d = Dir::new("ledger-broken");
+    let h = host(&d);
+    enabled(&h);
+    let (mut m, mut l, _f) = h.running();
+    let before = (rev(&m), m.rules.ledger_set(), entries(&l).len());
+    let broken = "default = \"allow\"\n[[rule]]\naction = \"nope\"\n";
+    std::fs::write(&h.rules, broken).unwrap();
+    let msg = l.reload(&mut m).unwrap();
+    assert!(msg.contains("not loaded, the file is kept"), "{msg}");
+    assert_eq!(std::fs::read_to_string(&h.rules).unwrap(), broken);
+    assert_eq!((rev(&m), m.rules.ledger_set(), entries(&l).len()), before);
+    // The watch round does not report the same file again.
+    l.checked = None;
+    l.round(&mut m, &_f, Instant::now());
+    assert_eq!(l.check_file(&mut m), None);
+    assert_eq!(std::fs::read_to_string(&h.rules).unwrap(), broken);
+}
+
+/// Review F-4: while the ledger key is decrypted a rule change is
+/// refused, so none goes unrecorded; an ending timed rule (`auto`) is not.
+/// A ledger that fails for good is a red problem and local changes work.
+#[test]
+fn rule_changes_wait_for_the_ledger_to_open() {
+    let d = Dir::new("ledger-pending");
+    let h = host(&d);
+    enabled(&h);
+    let (mut m, mut l, f) = h.start();
+    // A key thread that has not answered yet.
+    let (tx, rx) = mpsc::channel();
+    l.key_rx = Some(rx);
+    l.round(&mut m, &f, Instant::now());
+    assert!(m.ledger_pending);
+    let msg = m.toggle_block(BlockTarget::Port(17, 53), "j");
+    assert!(msg.contains("rule history not open yet"), "{msg}");
+    assert!(m.rules.find_block(&BlockTarget::Port(17, 53)).is_none());
+    assert!(m.record_change(&rules::Origin::Auto { cause: "timer".into() }).is_ok());
+    drop(tx);
+    l.round(&mut m, &f, Instant::now());
+    assert!(!m.ledger_pending && l.failed);
+    assert!(m.toggle_block(BlockTarget::Port(17, 53), "j").starts_with("blocked"));
 }
 
 /// A file that equals the rules of the revision in its first line is an
@@ -178,6 +233,39 @@ fn the_ledger_wins_over_an_older_own_file() {
     assert_eq!(rev(&m).counter, 3, "the end of a session rule raises no counter");
     assert!(m.rules.find_block(&BlockTarget::Port(17, 53)).is_some(), "the ledger's rule is in force");
     assert!(m.rules.rules.iter().all(|r| !r.temporary));
+    assert_eq!(m.rules.ledger_set(), l.ledger.as_ref().unwrap().lock().unwrap().fold().set);
+}
+
+/// Review item 3: a file saved while a session rule was in force is an
+/// own save too (session rules are never saved); review item 4: warnings
+/// after the kernel write do not make the open fail.
+#[test]
+fn an_own_save_with_session_rules_is_older_and_warnings_do_not_fail() {
+    let d = Dir::new("ledger-session-save");
+    let h = host(&d);
+    enabled(&h);
+    {
+        let (mut m, _l, _f) = h.running();
+        let session = Request::AddRules {
+            action: rules::Action::Allow,
+            rules: vec![(rules::Match { ports: Some((80, 80)), proto: Some(6), ..Default::default() }, String::new())],
+            time: RuleTime::Session,
+            place: Place::Top,
+            source: RuleSource::Local,
+        };
+        m.request_as(session, "j");
+        m.request_as(Request::SaveRules, "root");
+        m.toggle_block(BlockTarget::Port(17, 53), "j");
+        assert_eq!(rev(&m).counter, 3);
+    }
+    let (mut m, _l, f) = h.start();
+    m.probe.fail_limits = true;
+    let mut l = LedgerHost::with(h.keys.clone(), h.paths.state.join(LEDGER_DIR), h.creds.clone(), no_wait);
+    settle(&mut m, &mut l, &f);
+    assert!(l.problem.is_none() && !l.failed, "{:?}", l.problem);
+    let es = entries(&l);
+    assert_eq!(es.iter().filter(|e| e.class == Class::File).count(), 1, "only the first entry: the ledger won");
+    assert!(m.rules.find_block(&BlockTarget::Port(17, 53)).is_some(), "the ledger's rule is in force");
     assert_eq!(m.rules.ledger_set(), l.ledger.as_ref().unwrap().lock().unwrap().fold().set);
 }
 
@@ -248,7 +336,11 @@ fn a_failed_kernel_write_after_the_entry_is_retried() {
     assert!(m.kernel_stale);
     assert_eq!(m.retry_kernel(), None, "still failing");
     m.probe.fail_block = false;
-    assert!(m.retry_kernel().is_some());
+    // Review item 5: the retry does what a change does after the kernel
+    // write, and says what failed there.
+    m.probe.fail_limits = true;
+    let msg = m.retry_kernel().unwrap();
+    assert!(msg.contains("bandwidth limits not set"), "{msg}");
     assert!(!m.kernel_stale);
 }
 

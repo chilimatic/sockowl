@@ -385,6 +385,60 @@ fn auto_changes_the_hash_and_not_the_counter() {
     );
 }
 
+/// An `auto` entry may only take timed or session rules away (review
+/// F-8): a reader can check that the counter was not dodged.
+#[test]
+fn auto_may_only_remove_ending_rules() {
+    let mut plain = rule(3);
+    plain.temporary = false;
+    plain.until = None;
+    let mut start = set();
+    start.rules.push(plain.clone());
+    let f = LedgerFold {
+        set: start.clone(),
+        counter: 1,
+    };
+    let refused = |c: &Change| {
+        assert!(
+            matches!(f.after(Class::Auto, c), Err(FoldError::Malformed(_))),
+            "{c:?}"
+        );
+        assert!(f.after(Class::Local, c).is_ok(), "{c:?}");
+    };
+    refused(&Change::RuleRemoved(RuleRemovedV1 {
+        at: 2,
+        before: plain.clone(),
+    }));
+    refused(&Change::RuleAdded(RuleAddedV1 {
+        at: 0,
+        after: plain.clone(),
+    }));
+    refused(&Change::DefaultSet(DefaultSetV1 {
+        before: Action::Ask,
+        after: Action::Allow,
+    }));
+    let mut fewer_limits = start.clone();
+    fewer_limits.limits.clear();
+    fewer_limits.rules.remove(0);
+    refused(&Change::RulesReplaced(RulesReplacedV1 {
+        before: start.clone(),
+        after: fewer_limits,
+    }));
+    // Two ending rules at once, the plain one kept: allowed.
+    let mut ended = start.clone();
+    ended.rules = vec![plain];
+    assert!(
+        f.after(
+            Class::Auto,
+            &Change::RulesReplaced(RulesReplacedV1 {
+                before: start,
+                after: ended
+            })
+        )
+        .is_ok()
+    );
+}
+
 #[test]
 fn classes_follow_the_origin() {
     assert_eq!(Class::of(&Origin::Ask { user: "j".into() }), Class::Local);

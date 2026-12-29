@@ -332,6 +332,15 @@ impl<K: Kernel> Monitor<K> {
     /// fails after the entry, the new rules stay (the ledger is the truth)
     /// and the kernel is tried again (`retry_kernel`).
     pub(crate) fn change_rules(&mut self, by: &rules::Origin, edit: impl FnOnce(&mut Rules) -> Result<String, String>) -> String {
+        match self.change_rules_checked(by, edit) {
+            Ok(m) | Err(m) => m,
+        }
+    }
+
+    /// [`Self::change_rules`] with the outcome: Ok (the message may end in
+    /// warnings of the sync after the kernel write) when the new rules
+    /// are in force or recorded, Err when the old rules stay.
+    pub(crate) fn change_rules_checked(&mut self, by: &rules::Origin, edit: impl FnOnce(&mut Rules) -> Result<String, String>) -> Result<String, String> {
         // Positions change below: keep the hits counted so far.
         self.refresh_hits();
         for r in &mut self.rules.rules {
@@ -344,39 +353,44 @@ impl<K: Kernel> Monitor<K> {
             // file that fails at its third rule): none of it stays.
             Err(e) => {
                 self.rules = old;
-                return e;
+                return Err(e);
             }
         };
         let recorded = match self.record_change(by) {
             Ok(r) => r,
             Err(e) => {
                 self.rules = old;
-                return format!("rule change refused: {e}");
+                return Err(format!("rule change refused: {e}"));
             }
         };
         match self.probe.set_rules(&self.rules.entries(), self.rules.exe_ids(), self.rules.default.kernel()) {
-            Ok(()) => {
-                let mut host_error = self.sync_host_blocks(Instant::now());
-                if let Err(e) = self.probe.set_limits(&self.rules.kernel_limits()) {
-                    host_error = Some(format!("bandwidth limits not set: {e:#}"));
-                }
-                if let Some(e) = self.sync_sni() {
-                    host_error = Some(e);
-                }
-                if let Some(e) = self.sync_exe_blocks().or(host_error) {
-                    return format!("{msg}; {e}");
-                }
-                msg
-            }
+            Ok(()) => Ok(match self.after_kernel_write() {
+                Some(e) => format!("{msg}; {e}"),
+                None => msg,
+            }),
             Err(e) if recorded => {
                 self.kernel_stale = true;
-                format!("{msg}; the kernel table was not written ({e:#}): it differs from the ledger until a retry works")
+                Ok(format!("{msg}; the kernel table was not written ({e:#}): it differs from the ledger until a retry works"))
             }
             Err(e) => {
                 self.rules = old;
-                format!("rule update failed: {e:#}")
+                Err(format!("rule update failed: {e:#}"))
             }
         }
+    }
+
+    /// After the rule table is in the kernel: the host blocks, the limits,
+    /// the server names and the exe marks follow the rules. The last
+    /// error, if any.
+    fn after_kernel_write(&mut self) -> Option<String> {
+        let mut host_error = self.sync_host_blocks(Instant::now());
+        if let Err(e) = self.probe.set_limits(&self.rules.kernel_limits()) {
+            host_error = Some(format!("bandwidth limits not set: {e:#}"));
+        }
+        if let Some(e) = self.sync_sni() {
+            host_error = Some(e);
+        }
+        self.sync_exe_blocks().or(host_error)
     }
 
     /// The rules file text of the current rules. With an open ledger it
@@ -395,9 +409,16 @@ impl<K: Kernel> Monitor<K> {
 
     /// Records the current rules as changed by `by` in the ledger, if
     /// there is one. Ok(true): an entry is on the disk.
+    /// While the ledger of a fleet host is still being opened (the key is
+    /// being decrypted), changes are refused, so none goes unrecorded;
+    /// only `auto` changes (a timed rule that ends) pass: the open removes
+    /// them from the ledger as `auto` entries too.
     pub(crate) fn record_change(&mut self, by: &rules::Origin) -> Result<bool, String> {
         match &mut self.ledger {
             Some(l) => l.record(by, &self.rules),
+            None if self.ledger_pending && !matches!(by, rules::Origin::Auto { .. }) => {
+                Err("rule history not open yet: try again in a few seconds".into())
+            }
             None => Ok(false),
         }
     }
@@ -411,8 +432,10 @@ impl<K: Kernel> Monitor<K> {
         match self.probe.set_rules(&self.rules.entries(), self.rules.exe_ids(), self.rules.default.kernel()) {
             Ok(()) => {
                 self.kernel_stale = false;
-                let _ = self.probe.set_limits(&self.rules.kernel_limits());
-                Some("kernel table written again: it equals the ledger".into())
+                Some(match self.after_kernel_write() {
+                    Some(e) => format!("kernel table written again: it equals the ledger; {e}"),
+                    None => "kernel table written again: it equals the ledger".into(),
+                })
             }
             Err(_) => None,
         }
@@ -487,12 +510,12 @@ impl<K: Kernel> Monitor<K> {
     /// Reads the current rules file again in place of the rules (session
     /// rules stay), as made by `by`: the host ledger's file watch.
     #[cfg_attr(not(feature = "fleet"), allow(dead_code))]
-    pub(crate) fn reload_rules_file(&mut self, by: &rules::Origin) -> String {
+    pub(crate) fn reload_rules_file(&mut self, by: &rules::Origin) -> Result<String, String> {
         let path = self.rules_path.clone();
         match self.load_rules_path(&path, true, true, by) {
-            Ok(Some(m)) => m,
-            Ok(None) => format!("rules file {} is gone", path.display()),
-            Err(e) => e,
+            Ok(Some(m)) => Ok(m),
+            Ok(None) => Err(format!("rules file {} is gone", path.display())),
+            Err(e) => Err(e),
         }
     }
 
@@ -530,7 +553,7 @@ impl<K: Kernel> Monitor<K> {
             .collect();
         let mut failed = false;
         let (mut timed_dropped, mut session_dropped) = (0usize, 0usize);
-        let msg = self.change_rules(by, |rules| {
+        let msg = self.change_rules_checked(by, |rules| {
             if replace {
                 // Session rules stay. Timed and unsaved rules go with the
                 // old rules: the reply counts the timed ones.
@@ -608,9 +631,10 @@ impl<K: Kernel> Monitor<K> {
             }
             Ok(format!("{n} rules from {}{d}{h}{e}", path.display()))
         });
-        if failed || msg.starts_with("rule update failed") {
-            return fail(msg);
-        }
+        let msg = match msg {
+            Ok(m) if !failed => m,
+            Ok(m) | Err(m) => return fail(m),
+        };
         self.rules_path = path.clone();
         Ok(Some(msg))
     }

@@ -544,6 +544,14 @@ impl LedgerFold {
                 "too many rules or limits, or limits out of order",
             ));
         }
+        // `auto` is sockowl's own change: the end of a timed rule or of
+        // the session rules of the last run. It may only take such rules
+        // away; anything else must raise the counter.
+        if class == Class::Auto && !only_ending_rules_removed(&self.set, &next.set) {
+            return Err(FoldError::Malformed(
+                "an auto entry may only remove timed or session rules",
+            ));
+        }
         if class.counts() {
             next.counter = next
                 .counter
@@ -569,6 +577,23 @@ impl LedgerFold {
         *self = next;
         Ok(())
     }
+}
+
+/// True if `after` is `before` with only timed or session rules taken
+/// away (in order), the default and the limits unchanged.
+fn only_ending_rules_removed(before: &RuleSetV1, after: &RuleSetV1) -> bool {
+    if before.default != after.default || before.limits != after.limits {
+        return false;
+    }
+    let mut kept = after.rules.iter().peekable();
+    for r in &before.rules {
+        if kept.peek() == Some(&r) {
+            kept.next();
+        } else if !(r.temporary || r.until.is_some()) {
+            return false;
+        }
+    }
+    kept.next().is_none()
 }
 
 /// The one change that turns `before` into `after`, or None if they are

@@ -74,6 +74,8 @@ pub(crate) struct Fake {
     denies: VecDeque<sockowl_common::DenyEvent>,
     verdicts: Vec<(sockowl_common::ConnKey, u8)>,
     pub(crate) fail_block: bool,
+    /// `set_limits` fails: a warning after the rule table is written.
+    pub(crate) fail_limits: bool,
     fail_capture: bool,
     marked: Vec<(u32, u32)>,
     blocked: HashSet<std::net::IpAddr>,
@@ -91,6 +93,9 @@ impl Kernel for Fake {
         Ok(0)
     }
     fn set_limits(&mut self, limits: &[(u32, u64, u64)]) -> anyhow::Result<()> {
+        if self.fail_limits {
+            anyhow::bail!("limits map full");
+        }
         self.limits = limits.to_vec();
         Ok(())
     }
@@ -238,6 +243,7 @@ pub(crate) fn monitor() -> (Monitor<Fake>, Instant) {
         denies: VecDeque::new(),
         verdicts: Vec::new(),
         fail_block: false,
+        fail_limits: false,
         fail_capture: false,
         marked: Vec::new(),
         blocked: HashSet::new(),

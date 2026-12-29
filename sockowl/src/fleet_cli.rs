@@ -234,6 +234,15 @@ fn run_status(socket: &Path, json: bool) -> anyhow::Result<()> {
 /// The drop-in of `sockowld` on a fleet host.
 const FLEET_DROP_IN: &str = include_str!("../../dist/sockowld-fleet.conf");
 /// Where `fleet enable` writes it.
+/// systemctl by its full path: never one of the caller's PATH.
+const SYSTEMCTL: &str = "/usr/bin/systemctl";
+
+/// Whether a unit with `Restart=<value>` starts again after sockowld ends
+/// with exit code 75.
+fn restarts_after_exit_75(value: &str) -> bool {
+    matches!(value, "on-failure" | "always")
+}
+
 const DROP_IN_PATH: &str = "/etc/systemd/system/sockowld.service.d/fleet.conf";
 /// The TPM resource manager node.
 const TPM_DEV: &str = "/dev/tpmrm0";
@@ -283,9 +292,17 @@ fn run_enable(socket: &Path) -> anyhow::Result<()> {
     sockowl_fleet::keyfile::write_file(path, drop_in(group.as_deref()).as_bytes(), 0o644, sockowl_fleet::keyfile::Replace::Yes)
         .with_context(|| format!("write {}", path.display()))?;
     println!("Wrote {}.", path.display());
-    let st = std::process::Command::new("systemctl").arg("daemon-reload").status().context("systemctl daemon-reload")?;
+    let systemctl = Path::new(SYSTEMCTL);
+    let st = crate::ledgerkey::clean(systemctl).arg("daemon-reload").status().context("systemctl daemon-reload")?;
     if !st.success() {
         bail!("systemctl daemon-reload: {st}");
+    }
+    // sockowld ends with exit code 75 to restart: only a unit that
+    // restarts on a failure starts it again.
+    let out = crate::ledgerkey::clean(systemctl).args(["show", "--property=Restart", "--value", "sockowld"]).output().context("systemctl show sockowld")?;
+    let restart = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !restarts_after_exit_75(&restart) {
+        bail!("sockowld.service has Restart={restart}: it needs Restart=on-failure (as in the shipped unit), else sockowld would not come back");
     }
     println!("Restarting sockowld with its rules kept ...");
     let r = local_request(socket, crate::proto::Request::RestartKeepRules, std::time::Duration::from_secs(10))?;
@@ -312,9 +329,16 @@ fn run_enable(socket: &Path) -> anyhow::Result<()> {
 
 /// Sends one request to sockowld and returns its reply.
 fn local_request(socket: &Path, req: crate::proto::Request, timeout: std::time::Duration) -> anyhow::Result<String> {
+    let s = std::os::unix::net::UnixStream::connect(socket).with_context(|| format!("connect {} (is sockowld running?)", socket.display()))?;
+    request_on(s, req, timeout)
+}
+
+/// [`local_request`] on a connected socket. A light hello: sockowld lets
+/// root send its root requests on a light session, and a light session
+/// gets no full snapshot ahead of the reply.
+fn request_on(mut s: std::os::unix::net::UnixStream, req: crate::proto::Request, timeout: std::time::Duration) -> anyhow::Result<String> {
     use crate::proto::{ToClient, ToDaemon};
     use std::io::{BufRead, BufReader, Read, Write};
-    let mut s = std::os::unix::net::UnixStream::connect(socket).with_context(|| format!("connect {} (is sockowld running?)", socket.display()))?;
     s.set_read_timeout(Some(timeout))?;
     s.set_write_timeout(Some(timeout))?;
     let hello = sockowl_proto::local::ToDaemonV5::from(ToDaemon::Hello { version: crate::proto::VERSION, light: true });
@@ -373,6 +397,29 @@ fn status_text(st: &serde_json::Value) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// The client side of `fleet enable`: a light hello, the request, and
+    /// the reply to this request picked out of the other lines.
+    #[test]
+    fn enable_sends_a_light_hello_and_reads_its_reply() {
+        use std::io::{BufRead, BufReader, Write};
+        let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut r = BufReader::new(b.try_clone().unwrap());
+            let (mut hello, mut req) = (String::new(), String::new());
+            r.read_line(&mut hello).unwrap();
+            r.read_line(&mut req).unwrap();
+            let mut w = &b;
+            w.write_all(b"{\"Status\":\"x\"}\n{\"Reply\":{\"req\":\"SaveRules\",\"msg\":\"other\"}}\n").unwrap();
+            w.write_all(b"{\"Reply\":{\"req\":\"OpenLedger\",\"msg\":\"ledger key made\\u001b\"}}\n").unwrap();
+            (hello, req)
+        });
+        let got = super::request_on(a, crate::proto::Request::OpenLedger, std::time::Duration::from_secs(10)).unwrap();
+        assert_eq!(got, "ledger key made?");
+        let (hello, req) = server.join().unwrap();
+        assert_eq!(hello, format!("{{\"Hello\":{{\"version\":{},\"light\":true}}}}\n", crate::proto::VERSION));
+        assert_eq!(req, "{\"Request\":\"OpenLedger\"}\n");
+    }
+
     #[test]
     fn the_drop_in_adds_the_tpm_group_only_when_not_root() {
         let plain = super::drop_in(None);
@@ -380,6 +427,11 @@ mod tests {
             assert!(plain.lines().any(|l| l == line), "{line}");
         }
         assert!(!plain.contains("LoadCredentialEncrypted"), "a bad credential must never stop sockowld");
+        assert!(plain.lines().any(|l| l == "LimitCORE=0"), "keys never in a core dump");
+        assert!(super::restarts_after_exit_75("on-failure") && super::restarts_after_exit_75("always"));
+        for no in ["no", "on-success", "on-abnormal", "on-abort", "on-watchdog", ""] {
+            assert!(!super::restarts_after_exit_75(no), "{no}");
+        }
         assert_eq!(super::drop_in(Some("root")), plain);
         assert!(super::drop_in(Some("tss")).ends_with("SupplementaryGroups=tss\n"));
         let groups = "root:x:0:\ntss:x:59:\nbad name:x:60:\n";

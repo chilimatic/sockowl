@@ -16,6 +16,13 @@ use std::{
 };
 
 pub const DEFAULT_PATH: &str = "/var/log/sockowl/connections.log";
+
+/// The log before the last rotation: `<path>.1`.
+pub(crate) fn rotated(path: &Path) -> PathBuf {
+    let mut old = path.as_os_str().to_owned();
+    old.push(".1");
+    old.into()
+}
 /// At this size the file moves to `<path>.1` (the old `.1` goes).
 const MAX_BYTES: u64 = 10 * 1024 * 1024;
 /// Remembered (program, destination) pairs at most; then the set starts
@@ -158,9 +165,7 @@ impl ConnLog {
     fn append(&mut self, line: &[u8]) -> std::io::Result<()> {
         if self.file.is_some() && self.size + line.len() as u64 > MAX_BYTES {
             self.file = None;
-            let mut old = self.path.clone().into_os_string();
-            old.push(".1");
-            std::fs::rename(&self.path, old)?;
+            std::fs::rename(&self.path, rotated(&self.path))?;
         }
         if self.file.is_none() {
             self.open()?;

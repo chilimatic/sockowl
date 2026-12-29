@@ -89,7 +89,7 @@ impl Default for SystemdCreds {
 
 impl Creds for SystemdCreds {
     fn version(&self) -> Result<u32, String> {
-        let out = Command::new(&self.bin).arg("--version").stdin(Stdio::null()).stderr(Stdio::null()).output().map_err(|e| format!("{}: {e}", self.bin.display()))?;
+        let out = clean(&self.bin).arg("--version").stdin(Stdio::null()).stderr(Stdio::null()).output().map_err(|e| format!("{}: {e}", self.bin.display()))?;
         if !out.status.success() {
             return Err(format!("{} --version: {}", self.bin.display(), out.status));
         }
@@ -97,7 +97,7 @@ impl Creds for SystemdCreds {
     }
 
     fn encrypt(&self, src: KeySource, plain: &Secret) -> Result<Vec<u8>, String> {
-        let mut cmd = Command::new(&self.bin);
+        let mut cmd = clean(&self.bin);
         cmd.arg("encrypt").arg(format!("--name={CRED_NAME}")).arg(format!("--with-key={}", with_key(src)));
         if src == KeySource::HostTpm2 {
             // No PCR policy: a firmware or kernel update must not lock the
@@ -120,7 +120,7 @@ impl Creds for SystemdCreds {
     }
 
     fn decrypt(&self, cred: &Path, out: &mut [u8; 32]) -> Result<(), String> {
-        let mut child = Command::new(&self.bin)
+        let mut child = clean(&self.bin)
             .arg("decrypt")
             .arg(format!("--name={CRED_NAME}"))
             .arg(cred)
@@ -145,6 +145,15 @@ impl Creds for SystemdCreds {
             None => Err("systemd-creds decrypt: no output".into()),
         }
     }
+}
+
+/// `bin` with an empty environment and a fixed `PATH`: nothing of the
+/// caller's environment (`SYSTEMD_CREDENTIAL_SECRET`, `SYSTEMD_LOG_*`, a
+/// `PATH` of sudo) changes what `systemd-creds` does.
+pub(crate) fn clean(bin: &Path) -> Command {
+    let mut c = Command::new(bin);
+    c.env_clear().env("PATH", "/usr/bin:/bin");
+    c
 }
 
 /// Reads exactly 32 bytes into `out` and checks that nothing follows.
@@ -174,6 +183,16 @@ impl LedgerKey {
         // SAFETY: `p` points to 32 bytes owned by `secret`, which lives at
         // this heap address until `drop` unlocks it.
         let locked = unsafe { libc::mlock(p.cast(), 32) } == 0;
+        // Never in a core dump (the drop-in also sets LimitCORE=0). The
+        // advice covers the whole page of the key.
+        // SAFETY: sysconf has no preconditions; madvise gets the start of
+        // the page that holds `p` and one page, all mapped heap memory.
+        unsafe {
+            let page = usize::try_from(libc::sysconf(libc::_SC_PAGESIZE)).unwrap_or(4096).max(1);
+            let start = (p as usize) & !(page - 1);
+            let end = (p as usize + 32).div_ceil(page) * page;
+            libc::madvise(start as *mut libc::c_void, end - start, libc::MADV_DONTDUMP);
+        }
         LedgerKey { secret, locked }
     }
 
@@ -218,10 +237,20 @@ impl KeyPaths {
         self.config.join(SOURCE_FILE)
     }
 
-    /// `host+tpm2` on a host with a TPM 2.0, else `host`.
-    pub(crate) fn tpm_source(&self) -> KeySource {
+    /// `host+tpm2` on a host with a TPM 2.0, `host` on one without. A TPM
+    /// 2.0 whose node `sockowld` cannot see (the fleet drop-in is missing,
+    /// so `PrivateDevices=yes` hides it) is an error: a key sealed without
+    /// the TPM would stay weaker for good.
+    pub(crate) fn tpm_source(&self) -> Result<KeySource, KeyError> {
         let v2 = std::fs::read_to_string(&self.tpm_version).is_ok_and(|v| v.trim() == "2");
-        if v2 && self.tpm_dev.exists() { KeySource::HostTpm2 } else { KeySource::Host }
+        match (v2, self.tpm_dev.exists()) {
+            (true, true) => Ok(KeySource::HostTpm2),
+            (true, false) => Err(KeyError::Failed(format!(
+                "this host has a TPM 2.0, but {} is not visible to sockowld: no key is made (run `sudo sockowl fleet enable`)",
+                self.tpm_dev.display()
+            ))),
+            (false, _) => Ok(KeySource::Host),
+        }
     }
 
     /// What the key is sealed with, from `ledger.source`.
@@ -274,12 +303,17 @@ pub(crate) fn make(creds: &dyn Creds, paths: &KeyPaths, ledger_dir: &Path) -> Re
         return Err(KeyError::NoKeyForData);
     }
     check_systemd(creds)?;
-    let src = paths.tpm_source();
-    let key = Secret::random().map_err(|e| KeyError::Failed(format!("random key: {e}")))?;
-    let sealed = creds.encrypt(src, &key).map_err(KeyError::Failed)?;
-    // The source first: a credential without it shows "unknown".
-    keyfile::write_file(&paths.source(), with_key(src).as_bytes(), 0o600, Replace::Yes).map_err(|e| KeyError::Failed(format!("{}: {e}", paths.source().display())))?;
+    let src = paths.tpm_source()?;
+    // The new key is made in locked memory too.
+    let mut key = LedgerKey::new();
+    getrandom::fill(key.bytes_mut()).map_err(|e| KeyError::Failed(format!("random key: {e}")))?;
+    let sealed = creds.encrypt(src, key.secret()).map_err(KeyError::Failed)?;
+    drop(key);
     keyfile::write_file(&cred, &sealed, 0o600, Replace::No).map_err(|e| KeyError::Failed(format!("{}: {e}", cred.display())))?;
+    // After the credential: a source without a credential would name a
+    // key that does not exist. A credential without its source shows
+    // "key unknown"; the label is for the UI only.
+    keyfile::write_file(&paths.source(), with_key(src).as_bytes(), 0o600, Replace::Yes).map_err(|e| KeyError::Failed(format!("{}: {e}", paths.source().display())))?;
     Ok(true)
 }
 
@@ -394,7 +428,29 @@ pub(crate) mod tests {
         // TPM version 1 is no TPM 2.0.
         std::fs::write(&p.tpm_version, "1").unwrap();
         std::fs::write(&p.tpm_dev, "").unwrap();
-        assert_eq!(p.tpm_source(), KeySource::Host);
+        assert_eq!(p.tpm_source(), Ok(KeySource::Host));
+    }
+
+    /// Live check "TPM hidden" (review F-2): sysfs names a TPM 2.0 but
+    /// the node is not visible: no key, no fallback to `host`.
+    #[test]
+    fn a_hidden_tpm_gives_no_key() {
+        let t = tmp("hidden");
+        let p = paths(&t.0, true);
+        std::fs::remove_file(&p.tpm_dev).unwrap();
+        let fake = Fake { version: 255, ..Fake::default() };
+        let e = make(&fake, &p, &t.0.join("ledger")).unwrap_err();
+        assert!(e.to_string().contains("not visible to sockowld"), "{e}");
+        assert!(!p.cred().exists() && p.read_source().is_none());
+        assert!(fake.calls.lock().unwrap().is_empty(), "nothing sealed");
+    }
+
+    /// systemd-creds runs with an empty environment and a fixed PATH.
+    #[test]
+    fn systemd_creds_gets_a_clean_environment() {
+        let c = clean(Path::new("/usr/bin/systemd-creds"));
+        let envs: Vec<_> = c.get_envs().map(|(k, v)| (k.to_owned(), v.map(|v| v.to_owned()))).collect();
+        assert_eq!(envs, [("PATH".into(), Some("/usr/bin:/bin".into()))]);
     }
 
     /// Acceptance: a ledger directory with data and no key never gets a
