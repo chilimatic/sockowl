@@ -13,9 +13,10 @@ use std::{
 };
 
 use sockowl_proto::{
+    RawStr,
     local::{
         BlockTarget, Dir, DnsEntry, LogKind,
-        current::{LogEvent, Request},
+        current::{LogEvent, Request, Snapshot},
     },
     rawstr,
 };
@@ -306,9 +307,12 @@ pub enum Block {
 
 /// The request that blocks one part of a log line, as `log_block` of the
 /// terminal UI. Address, port and program toggle: a second click lifts
-/// the block. Built from the line's address and port and the `shown()`
-/// form of its host and exe, never from the cut text.
-pub fn block(r: &LogRow, part: Block) -> Result<Request, String> {
+/// the block. Built from the line's address and port, the `shown()` form
+/// of its host, and the exact path of its exe, never from the cut text.
+/// The line has only the `shown()` form of the exe: its exact path comes
+/// from the newest snapshot's `exe_paths` ([`crate::procs::exact_exe`]),
+/// and without one nothing is sent.
+pub fn block(r: &LogRow, part: Block, s: Option<&Snapshot>) -> Result<Request, String> {
     match part {
         Block::Addr => {
             let ip = r.remote.to_canonical();
@@ -335,9 +339,16 @@ pub fn block(r: &LogRow, part: Block) -> Result<Request, String> {
         Block::Exe if r.exe.is_empty() => {
             Err("exe unknown for this line: block its address".into())
         }
-        Block::Exe => Ok(Request::ToggleBlock(BlockTarget::Exe(
-            r.exe.as_str().into(),
-        ))),
+        Block::Exe => {
+            let paths = s.into_iter().flat_map(|s| s.exe_paths.values());
+            match crate::procs::exact_exe(&r.exe, paths.map(RawStr::as_bytes)) {
+                Some(p) => Ok(Request::ToggleBlock(BlockTarget::Exe(p))),
+                None => Err(
+                    "the exact path of this exe is not known now (characters shown as ?, and no running program, or two, show like it): nothing sent"
+                        .into(),
+                ),
+            }
+        }
     }
 }
 

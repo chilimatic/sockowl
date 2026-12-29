@@ -1,8 +1,8 @@
 //! Lines between a UI and `sockowld` on the local socket.
 //!
-//! Each line is one JSON object. A UI sends first a [`ToDaemonV4::Hello`],
-//! then [`ToDaemonV4::Request`]s. The daemon sends snapshots ([`SnapshotV4`])
-//! and the other messages to the UI ([`ToClientV5`]). These structs are only the wire
+//! Each line is one JSON object. A UI sends first a [`ToDaemonV5::Hello`],
+//! then [`ToDaemonV5::Request`]s. The daemon sends snapshots ([`SnapshotV5`])
+//! and the other messages to the UI ([`ToClientV6`]). These structs are only the wire
 //! format; each side converts them to its own types after it reads a line.
 //!
 //! Every string in these structs is a [`RawStr`]: it can come from a
@@ -20,7 +20,7 @@ use crate::{Hash, RawStr, cbor};
 /// Version of this protocol. Client and daemon must have the same. The
 /// lines a UI sends and the snapshots it gets are the wire structs of this
 /// module; their golden files fail when one changes without a new version.
-pub const VERSION: u32 = 20;
+pub const VERSION: u32 = 21;
 
 /// Where `sockowld` listens: in its own runtime directory, so the unit
 /// needs no write access to all of /run.
@@ -30,10 +30,10 @@ pub const DEFAULT_SOCKET: &str = "/run/sockowl/sockowl.sock";
 /// that names only these types fails to compile, not to decode, when a
 /// type gets a new version.
 pub mod current {
-    pub type ToDaemon = super::ToDaemonV4;
-    pub type Request = super::RequestV4;
-    pub type ToClient = super::ToClientV5;
-    pub type Snapshot = super::SnapshotV4;
+    pub type ToDaemon = super::ToDaemonV5;
+    pub type Request = super::RequestV5;
+    pub type ToClient = super::ToClientV6;
+    pub type Snapshot = super::SnapshotV5;
     pub type Hello = super::HelloV1;
     pub type LogEvent = super::LogEventV1;
     pub type Usage = super::UsageV1;
@@ -54,6 +54,14 @@ pub enum ToDaemonV3 {
 pub enum ToDaemonV4 {
     Hello(HelloV1),
     Request(RequestV4),
+}
+
+/// One line from a UI to the daemon. The first must be `Hello`.
+/// Version 5: the request is a [`RequestV5`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ToDaemonV5 {
+    Hello(HelloV1),
+    Request(RequestV5),
 }
 
 /// The first line of a client.
@@ -110,7 +118,7 @@ pub enum RequestV1 {
         scope: Scope,
         answer: Answer,
     },
-    StartCapture(Target),
+    StartCapture(TargetV1),
     StopCapture,
     /// Send ARP requests to every address of the LANs now.
     ScanDevices,
@@ -170,7 +178,7 @@ pub enum RequestV2 {
         scope: Scope,
         answer: Answer,
     },
-    StartCapture(Target),
+    StartCapture(TargetV1),
     StopCapture,
     /// Send ARP requests to every address of the LANs now.
     ScanDevices,
@@ -310,7 +318,7 @@ pub enum RequestV3 {
         scope: Scope,
         answer: Answer,
     },
-    StartCapture(Target),
+    StartCapture(TargetV1),
     StopCapture,
     /// Send ARP requests to every address of the LANs now.
     ScanDevices,
@@ -388,7 +396,7 @@ impl Upcast for RequestV2 {
         })
     }
 }
-crate::versions!(RequestV1 => RequestV2 => RequestV3 => RequestV4);
+crate::versions!(RequestV1 => RequestV2 => RequestV3 => RequestV4 => RequestV5);
 
 /// A change or a read the UI or a fleet process asks for. Version 4: the
 /// fleet requests. `DeliverManifest` and `ReadVerifiedHead` come from the
@@ -434,7 +442,7 @@ pub enum RequestV4 {
         scope: Scope,
         answer: Answer,
     },
-    StartCapture(Target),
+    StartCapture(TargetV1),
     StopCapture,
     /// Send ARP requests to every address of the LANs now.
     ScanDevices,
@@ -528,6 +536,202 @@ impl Upcast for RequestV3 {
         })
     }
 }
+
+/// A change or a read the UI or a fleet process asks for. Version 5: exact
+/// exe paths and capture ids.
+///
+/// - An exe path (`ToggleBlock` `Exe` and `Quic`, `SetLimit`, the `exe` of
+///   an `AddRules` match, a process `Target`) is the exact path, as
+///   [`SnapshotV5::exe_paths`] carries it, never its `shown()` form.
+///   `sockowld` uses it as it is; it no longer maps a `shown()` form with
+///   `?` back to a path it saw.
+/// - `StartCapture` and `StopCapture` name the capture they end by its id
+///   ([`CaptureInfo::id`]), so a click never ends a capture the UI did
+///   not show.
+///
+/// The other requests are those of [`RequestV4`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum RequestV5 {
+    /// Block, or remove the block rule if it exists.
+    ToggleBlock(BlockTarget),
+    /// Remove rule `id` if its hash is `hash`.
+    RemoveRule {
+        id: u32,
+        hash: Hash,
+    },
+    /// Rule `id`, if its hash is `hash`, ends `secs` from now; None: it
+    /// never ends.
+    SetRuleTimer {
+        id: u32,
+        hash: Hash,
+        secs: Option<u64>,
+    },
+    /// Block a hostname pattern (`name` or `*.domain`).
+    BlockHost {
+        pattern: RawStr,
+        comment: RawStr,
+    },
+    /// Remove a host block or a host block list.
+    RemoveHost(u32),
+    /// Read the host block lists again.
+    ReloadBlocklists,
+    /// Switch to a rule profile ("default": the rules file).
+    LoadProfile(RawStr),
+    SaveRules,
+    /// Answer a question for one of its destinations. `exe` and `dest`
+    /// must be the program path and a destination of the open question
+    /// `question`.
+    Answer {
+        question: AskId,
+        exe: RawStr,
+        dest: DestId,
+        scope: Scope,
+        answer: Answer,
+    },
+    /// Start a capture of `target`. `replace` is the id of the running
+    /// capture that this one ends, as the UI showed it; None: no capture
+    /// may run. `sockowld` refuses the start when another capture runs.
+    StartCapture {
+        target: Target,
+        replace: Option<u64>,
+    },
+    /// Stop the running capture if its id is `id`; else refused.
+    StopCapture {
+        id: u64,
+    },
+    /// Send ARP requests to every address of the LANs now.
+    ScanDevices,
+    /// Send a Wake-on-LAN packet to a device, by MAC address.
+    WakeDevice([u8; 6]),
+    /// Check common TCP ports of a device.
+    CheckPorts([u8; 6]),
+    /// Sets or (both None) removes the bandwidth limit of an exe, in MB/s.
+    SetLimit {
+        exe: RawStr,
+        up_mb: Option<f64>,
+        down_mb: Option<f64>,
+    },
+    /// Adds rules with their comments, on top of the table or at its end.
+    AddRules {
+        action: Action,
+        rules: Vec<(Match, RawStr)>,
+        time: RuleTime,
+        place: Place,
+        /// Where the rules come from. The daemon adds the user.
+        source: RuleSource,
+    },
+    /// Manifest data as received from the hub: the bytes of a genesis
+    /// file (`sockowl/manifest/genesis-file` v1), at most
+    /// [`crate::limits::MAX_MANIFEST`] bytes. `sockowld` checks the
+    /// signature and the pinned fleet itself before it stores anything.
+    DeliverManifest(Bytes),
+    /// The verified manifest head; the answer is [`ToClientV6::Head`].
+    ReadVerifiedHead,
+}
+
+impl Versioned for RequestV5 {
+    const TYPE: &'static str = "sockowl/local/request";
+    const VERSION: u16 = 5;
+}
+
+/// Version 4 sent the `shown()` form of an exe path, and `sockowld` mapped
+/// a `?` in it back to a path it saw. An exe with `?` (or a character
+/// that is not valid UTF-8) may stand for another file, so such a request
+/// is refused; an exe without them is its exact path. A process capture
+/// names no exe and a stop no capture id: refused. A start replaced any
+/// capture: it now needs that no capture runs.
+impl Upcast for RequestV4 {
+    type Next = RequestV5;
+    fn upcast(self) -> Result<RequestV5, Refused> {
+        use RequestV5 as N;
+        Ok(match self {
+            RequestV4::ToggleBlock(t) => N::ToggleBlock(match t {
+                BlockTarget::Exe(e) => BlockTarget::Exe(exact_v4(e)?),
+                BlockTarget::Quic(e) => BlockTarget::Quic(exact_v4(e)?),
+                other => other,
+            }),
+            RequestV4::RemoveRule { id, hash } => N::RemoveRule { id, hash },
+            RequestV4::SetRuleTimer { id, hash, secs } => N::SetRuleTimer { id, hash, secs },
+            RequestV4::BlockHost { pattern, comment } => N::BlockHost { pattern, comment },
+            RequestV4::RemoveHost(id) => N::RemoveHost(id),
+            RequestV4::ReloadBlocklists => N::ReloadBlocklists,
+            RequestV4::LoadProfile(p) => N::LoadProfile(p),
+            RequestV4::SaveRules => N::SaveRules,
+            RequestV4::Answer {
+                question,
+                exe,
+                dest,
+                scope,
+                answer,
+            } => N::Answer {
+                question,
+                exe,
+                dest,
+                scope,
+                answer,
+            },
+            RequestV4::StartCapture(TargetV1::Process { .. }) => {
+                return Err(Refused(UNBOUND_PROCESS_CAPTURE));
+            }
+            RequestV4::StartCapture(t) => N::StartCapture {
+                target: t.into(),
+                replace: None,
+            },
+            RequestV4::StopCapture => return Err(Refused(UNBOUND_STOP)),
+            RequestV4::ScanDevices => N::ScanDevices,
+            RequestV4::WakeDevice(m) => N::WakeDevice(m),
+            RequestV4::CheckPorts(m) => N::CheckPorts(m),
+            RequestV4::SetLimit {
+                exe,
+                up_mb,
+                down_mb,
+            } => N::SetLimit {
+                exe: exact_v4(exe)?,
+                up_mb,
+                down_mb,
+            },
+            RequestV4::AddRules {
+                action,
+                rules,
+                time,
+                place,
+                source,
+            } => N::AddRules {
+                action,
+                rules: rules
+                    .into_iter()
+                    .map(|(mut m, c)| {
+                        m.exe = m.exe.map(exact_v4).transpose()?;
+                        Ok((m, c))
+                    })
+                    .collect::<Result<_, Refused>>()?,
+                time,
+                place,
+                source,
+            },
+            RequestV4::DeliverManifest(b) => N::DeliverManifest(b),
+            RequestV4::ReadVerifiedHead => N::ReadVerifiedHead,
+        })
+    }
+}
+
+/// The exe of a version 4 request, if it is its exact path: valid UTF-8
+/// without `?` or U+FFFD, the characters that `shown()` puts in place of
+/// others.
+fn exact_v4(exe: RawStr) -> Result<RawStr, Refused> {
+    match std::str::from_utf8(exe.as_bytes()) {
+        Ok(t) if !t.contains(['?', '\u{FFFD}']) => Ok(exe),
+        _ => Err(Refused(SHOWN_EXE)),
+    }
+}
+
+/// Why an old process capture is refused.
+pub const UNBOUND_PROCESS_CAPTURE: &str = "process capture without the exe path";
+/// Why an old `StopCapture` is refused.
+pub const UNBOUND_STOP: &str = "StopCapture without a capture id";
+/// Why an old request with an exe path that holds `?` is refused.
+pub const SHOWN_EXE: &str = "exe path in its shown form: not the exact path";
 
 /// Why an old `RemoveRule` is refused.
 pub const UNBOUND_REMOVE: &str = "RemoveRule without a rule hash";
@@ -634,13 +838,56 @@ pub enum Place {
     Bottom,
 }
 
-/// What a capture records.
+/// What a capture records, in [`RequestV1`] to [`RequestV4`] and in the
+/// [`CaptureInfoV1`] of snapshots version 1 to 4: a process only by its
+/// pid.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum TargetV1 {
+    Interface { index: u32, name: RawStr },
+    Process { pid: u32, comm: RawStr },
+    Connection { key: FlowKey, label: RawStr },
+}
+
+/// What a capture records. Version 2: a process capture also names the
+/// exact exe path of the process (an entry of [`SnapshotV5::exe_paths`]).
+/// `sockowld` starts it only while the pid runs that exe, and captures
+/// only the flows whose owner still runs it: a pid that is reused by
+/// another program is not captured.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Target {
     Interface { index: u32, name: RawStr },
-    Process { pid: u32, comm: RawStr },
+    Process { pid: u32, comm: RawStr, exe: RawStr },
     Connection { key: FlowKey, label: RawStr },
+}
+
+/// A process target of version 1 has no exe path: its capture shows with
+/// an empty one. Requests refuse it instead (see [`RequestV4`]'s upcast).
+impl From<TargetV1> for Target {
+    fn from(t: TargetV1) -> Self {
+        match t {
+            TargetV1::Interface { index, name } => Target::Interface { index, name },
+            TargetV1::Process { pid, comm } => Target::Process {
+                pid,
+                comm,
+                exe: RawStr::default(),
+            },
+            TargetV1::Connection { key, label } => Target::Connection { key, label },
+        }
+    }
+}
+
+/// For the fleet, which carries snapshots of version 4: the exe path stays
+/// on the host.
+impl From<Target> for TargetV1 {
+    fn from(t: Target) -> Self {
+        match t {
+            Target::Interface { index, name } => TargetV1::Interface { index, name },
+            Target::Process { pid, comm, .. } => TargetV1::Process { pid, comm },
+            Target::Connection { key, label } => TargetV1::Connection { key, label },
+        }
+    }
 }
 
 /// One flow as seen on one interface. IPv4 addresses use the first 4
@@ -849,7 +1096,7 @@ impl Upcast for ToClientV3 {
         })
     }
 }
-crate::versions!(ToClientV1 => ToClientV2 => ToClientV3 => ToClientV4 => ToClientV5);
+crate::versions!(ToClientV1 => ToClientV2 => ToClientV3 => ToClientV4 => ToClientV5 => ToClientV6);
 
 /// One line from the daemon to a UI. Version 5: the reply carries a
 /// [`RequestV4`], and [`ToClientV5::Head`] answers `ReadVerifiedHead`.
@@ -862,7 +1109,7 @@ pub enum ToClientV5 {
     Snapshot(Box<SnapshotV4>),
     Packets(Vec<RawPacket>),
     /// Result of this client's request.
-    Reply(Reply),
+    Reply(ReplyV4),
     /// A problem while running, for every client.
     Status(RawStr),
     /// A program bound a port that other hosts can reach.
@@ -894,7 +1141,7 @@ impl Upcast for ToClientV4 {
             ToClientV4::Error(e) => N::Error(e),
             ToClientV4::Snapshot(s) => N::Snapshot(s),
             ToClientV4::Packets(p) => N::Packets(p),
-            ToClientV4::Reply(r) => N::Reply(Reply {
+            ToClientV4::Reply(r) => N::Reply(ReplyV4 {
                 req: r.req.upcast()?,
                 msg: r.msg,
             }),
@@ -904,6 +1151,65 @@ impl Upcast for ToClientV4 {
             ToClientV4::Dns(d) => N::Dns(d),
             ToClientV4::Log(l) => N::Log(l),
             ToClientV4::Usage(u) => N::Usage(u),
+        })
+    }
+}
+
+/// One line from the daemon to a UI. Version 6: the snapshot is a
+/// [`SnapshotV5`] and the reply carries a [`RequestV5`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ToClientV6 {
+    /// First line after the client's hello.
+    Hello(DaemonHello),
+    /// The connection ends: wrong version or not allowed.
+    Error(RawStr),
+    Snapshot(Box<SnapshotV5>),
+    Packets(Vec<RawPacket>),
+    /// Result of this client's request.
+    Reply(Reply),
+    /// A problem while running, for every client.
+    Status(RawStr),
+    /// A program bound a port that other hosts can reach.
+    Listener(NewListener),
+    /// A rate, new-country or new-device alert.
+    Alert(RawStr),
+    /// New DNS log entries, oldest first.
+    Dns(Vec<DnsEntry>),
+    /// New connection log events, oldest first.
+    Log(Vec<LogEventV1>),
+    /// Traffic per program and destination for some days.
+    Usage(UsageV1),
+    /// The answer to `ReadVerifiedHead`, for this client only. None: this
+    /// host is in no fleet, or it has no verified manifest yet.
+    Head(Option<VerifiedHeadV1>),
+}
+
+impl Versioned for ToClientV6 {
+    const TYPE: &'static str = "sockowl/local/to-client";
+    const VERSION: u16 = 6;
+}
+
+/// The snapshot and the request of a reply upcast as their own types.
+impl Upcast for ToClientV5 {
+    type Next = ToClientV6;
+    fn upcast(self) -> Result<ToClientV6, Refused> {
+        use ToClientV6 as N;
+        Ok(match self {
+            ToClientV5::Hello(h) => N::Hello(h),
+            ToClientV5::Error(e) => N::Error(e),
+            ToClientV5::Snapshot(s) => N::Snapshot(Box::new(s.upcast()?)),
+            ToClientV5::Packets(p) => N::Packets(p),
+            ToClientV5::Reply(r) => N::Reply(Reply {
+                req: r.req.upcast()?,
+                msg: r.msg,
+            }),
+            ToClientV5::Status(s) => N::Status(s),
+            ToClientV5::Listener(l) => N::Listener(l),
+            ToClientV5::Alert(a) => N::Alert(a),
+            ToClientV5::Dns(d) => N::Dns(d),
+            ToClientV5::Log(l) => N::Log(l),
+            ToClientV5::Usage(u) => N::Usage(u),
+            ToClientV5::Head(h) => N::Head(h),
         })
     }
 }
@@ -954,6 +1260,14 @@ pub struct DaemonHello {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Reply {
+    pub req: RequestV5,
+    pub msg: RawStr,
+}
+
+/// The reply of [`ToClientV5`], to a [`RequestV4`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplyV4 {
     pub req: RequestV4,
     pub msg: RawStr,
 }
@@ -1214,7 +1528,7 @@ pub struct SnapshotV1 {
     pub rules: RulesV1,
     /// Open questions, oldest first.
     pub questions: Vec<PromptV1>,
-    pub capture: Option<CaptureInfo>,
+    pub capture: Option<CaptureInfoV1>,
     /// Devices on the LANs, by interface and address.
     pub devices: Vec<Device>,
 }
@@ -1234,7 +1548,7 @@ pub struct SnapshotV2 {
     pub rules: Rules,
     /// Open questions, oldest first.
     pub questions: Vec<PromptV1>,
-    pub capture: Option<CaptureInfo>,
+    pub capture: Option<CaptureInfoV1>,
     /// Devices on the LANs, by interface and address.
     pub devices: Vec<Device>,
 }
@@ -1269,7 +1583,7 @@ pub struct SnapshotV3 {
     pub rules: Rules,
     /// Open questions, oldest first.
     pub questions: Vec<Prompt>,
-    pub capture: Option<CaptureInfo>,
+    pub capture: Option<CaptureInfoV1>,
     /// Devices on the LANs, by interface and address.
     pub devices: Vec<Device>,
 }
@@ -1305,7 +1619,7 @@ pub struct SnapshotV4 {
     pub rules: Rules,
     /// Open questions, oldest first.
     pub questions: Vec<Prompt>,
-    pub capture: Option<CaptureInfo>,
+    pub capture: Option<CaptureInfoV1>,
     /// Devices on the LANs, by interface and address.
     pub devices: Vec<Device>,
     /// Fleet entries of the lockout guard. They are not rules.
@@ -1332,7 +1646,71 @@ impl Upcast for SnapshotV3 {
         })
     }
 }
-crate::versions!(SnapshotV1 => SnapshotV2 => SnapshotV3 => SnapshotV4);
+crate::versions!(SnapshotV1 => SnapshotV2 => SnapshotV3 => SnapshotV4 => SnapshotV5);
+
+/// Everything a UI shows, taken after each change. Version 5: the exact
+/// exe path of each process, and a process capture with its exe path.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotV5 {
+    pub collector: Collector,
+    pub names: Names,
+    pub rules: Rules,
+    /// Open questions, oldest first.
+    pub questions: Vec<Prompt>,
+    pub capture: Option<CaptureInfo>,
+    /// Devices on the LANs, by interface and address.
+    pub devices: Vec<Device>,
+    /// Fleet entries of the lockout guard. They are not rules.
+    pub fleet_guard: Vec<FleetGuard>,
+    /// The exact exe path of the owner of flows, by pid: the bytes that
+    /// `sockowld` puts in a rule or limit and that requests name (the
+    /// flow's [`ProcDetails::exe`] is its `shown()` form). Only paths that
+    /// a rule can name: a path that is not valid UTF-8 or has a control
+    /// character is left out, and so is a pid whose flows name different
+    /// paths. A missing pid has no exact path: a UI sends no exe request
+    /// for it.
+    pub exe_paths: BTreeMap<u32, RawStr>,
+}
+
+impl Versioned for SnapshotV5 {
+    const TYPE: &'static str = "sockowl/local/snapshot";
+    const VERSION: u16 = 5;
+}
+
+/// A snapshot of version 4 has no exact exe paths, and its process
+/// capture no exe.
+impl Upcast for SnapshotV4 {
+    type Next = SnapshotV5;
+    fn upcast(self) -> Result<SnapshotV5, Refused> {
+        Ok(SnapshotV5 {
+            collector: self.collector,
+            names: self.names,
+            rules: self.rules,
+            questions: self.questions,
+            capture: self.capture.map(Into::into),
+            devices: self.devices,
+            fleet_guard: self.fleet_guard,
+            exe_paths: BTreeMap::new(),
+        })
+    }
+}
+
+/// For the fleet, whose updates carry snapshots of version 4
+/// ([`crate::delta::Snapshot`]): the exe paths stay on the host.
+impl From<SnapshotV5> for SnapshotV4 {
+    fn from(s: SnapshotV5) -> Self {
+        SnapshotV4 {
+            collector: s.collector,
+            names: s.names,
+            rules: s.rules,
+            questions: s.questions,
+            capture: s.capture.map(Into::into),
+            devices: s.devices,
+            fleet_guard: s.fleet_guard,
+        }
+    }
+}
 
 /// A fleet entry of the lockout guard: TCP, with an explicit direction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1780,12 +2158,48 @@ pub struct Dest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CaptureInfo {
-    /// Counts up with each start.
+    /// Counts up with each start. `StopCapture` and `StartCapture` name
+    /// the running capture by it.
     pub id: u64,
     pub target: Target,
     pub running: bool,
     /// Packets lost because the kernel ring buffer was full.
     pub dropped: u64,
+}
+
+/// The capture of snapshots version 1 to 4: [`CaptureInfo`] with a
+/// [`TargetV1`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaptureInfoV1 {
+    /// Counts up with each start.
+    pub id: u64,
+    pub target: TargetV1,
+    pub running: bool,
+    /// Packets lost because the kernel ring buffer was full.
+    pub dropped: u64,
+}
+
+impl From<CaptureInfoV1> for CaptureInfo {
+    fn from(c: CaptureInfoV1) -> Self {
+        CaptureInfo {
+            id: c.id,
+            target: c.target.into(),
+            running: c.running,
+            dropped: c.dropped,
+        }
+    }
+}
+
+impl From<CaptureInfo> for CaptureInfoV1 {
+    fn from(c: CaptureInfo) -> Self {
+        CaptureInfoV1 {
+            id: c.id,
+            target: c.target.into(),
+            running: c.running,
+            dropped: c.dropped,
+        }
+    }
 }
 
 /// A device on a LAN.
@@ -1884,7 +2298,7 @@ mod tests {
         );
         assert_eq!(
             now,
-            (20, 4, 1, 4, 5, 1, 1, 1),
+            (21, 5, 1, 5, 6, 1, 1, 1),
             "a wire type version changed: raise VERSION, then update this table"
         );
     }
@@ -1894,7 +2308,7 @@ mod tests {
     #[test]
     fn golden_lines_are_far_below_the_reply_cap() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/sockowl/local");
-        for name in ["snapshot/v4.jsonl", "to-client/v5.jsonl"] {
+        for name in ["snapshot/v5.jsonl", "to-client/v6.jsonl"] {
             let file = std::fs::read_to_string(format!("{dir}/{name}")).unwrap();
             for line in file.lines() {
                 assert!(line.len() * 1024 < crate::limits::MAX_REPLY_LINE, "{name}");
@@ -1959,7 +2373,7 @@ mod tests {
                     time: RuleTime::Hour,
                 },
             },
-            RequestV2::StartCapture(Target::Interface {
+            RequestV2::StartCapture(TargetV1::Interface {
                 index: 2,
                 name: "eth0".into(),
             }),
@@ -2018,11 +2432,11 @@ mod tests {
                     time: RuleTime::Day,
                 },
             },
-            RequestV2::StartCapture(Target::Process {
+            RequestV2::StartCapture(TargetV1::Process {
                 pid: u32::MAX,
                 comm: "curl".into(),
             }),
-            RequestV2::StartCapture(Target::Connection {
+            RequestV2::StartCapture(TargetV1::Connection {
                 key: FlowKey {
                     local_addr: addr,
                     remote_addr: [255; 16],
@@ -2115,14 +2529,34 @@ mod tests {
     }
 
     /// What the samples of version 1 or 2 become in the current version:
-    /// answers and rule changes are refused, the rest stays.
-    fn upcast_requests(old: Vec<RequestV2>) -> Vec<Result<RequestV4, Refused>> {
+    /// answers and rule changes are refused, and so are process captures
+    /// and stops (version 5); the rest stays.
+    fn upcast_requests(old: Vec<RequestV2>) -> Vec<Result<RequestV5, Refused>> {
         old.into_iter()
             .map(|r| match r {
                 RequestV2::RemoveRule(_) => Err(Refused(UNBOUND_REMOVE)),
                 RequestV2::SetRuleTimer { .. } => Err(Refused(UNBOUND_TIMER)),
                 RequestV2::Answer { .. } => Err(Refused(UNBOUND_ANSWER)),
+                RequestV2::StartCapture(TargetV1::Process { .. }) => {
+                    Err(Refused(UNBOUND_PROCESS_CAPTURE))
+                }
+                RequestV2::StopCapture => Err(Refused(UNBOUND_STOP)),
                 other => Ok(other.to_current().unwrap()),
+            })
+            .collect()
+    }
+
+    /// What the samples of version 3 or 4 become in the current version:
+    /// process captures and stops are refused, the rest stays (their exe
+    /// paths have no `?`).
+    fn upcast_v4(old: Vec<RequestV4>) -> Vec<Result<RequestV5, Refused>> {
+        old.into_iter()
+            .map(|r| match r {
+                RequestV4::StartCapture(TargetV1::Process { .. }) => {
+                    Err(Refused(UNBOUND_PROCESS_CAPTURE))
+                }
+                RequestV4::StopCapture => Err(Refused(UNBOUND_STOP)),
+                other => Ok(other.upcast().unwrap()),
             })
             .collect()
     }
@@ -2187,11 +2621,11 @@ mod tests {
         all
     }
 
-    /// The samples of the current version: those of version 3, then the
-    /// fleet requests. Synthetic bytes, not a real manifest. The match has
-    /// no wildcard arm: a new request does not compile until it has a
-    /// sample here.
-    fn requests() -> Vec<RequestV4> {
+    /// The samples of version 4: those of version 3, then the fleet
+    /// requests. Synthetic bytes, not a real manifest. The match has no
+    /// wildcard arm: a new request does not compile until it has a sample
+    /// here.
+    fn requests_v4() -> Vec<RequestV4> {
         let mut all: Vec<RequestV4> = requests_v3()
             .into_iter()
             .map(|r| r.upcast().unwrap())
@@ -2220,6 +2654,78 @@ mod tests {
                 | RequestV4::AddRules { .. }
                 | RequestV4::DeliverManifest(_)
                 | RequestV4::ReadVerifiedHead => {}
+            }
+        }
+        all
+    }
+
+    /// The samples of the current version: those of version 4 that upcast,
+    /// a process capture with its exe path, starts that replace a capture
+    /// or none, stops with an id, and exact exe paths that `shown()` would
+    /// change: a zero-width space, a literal `?`, a byte order mark and a
+    /// bidi override. The match has no wildcard arm: a new request does not compile
+    /// until it has a sample here.
+    fn requests() -> Vec<RequestV5> {
+        let mut all: Vec<RequestV5> = upcast_v4(requests_v4())
+            .into_iter()
+            .filter_map(Result::ok)
+            .collect();
+        let mut addr = [0; 16];
+        addr[..4].copy_from_slice(&[192, 0, 2, 1]);
+        all.extend([
+            RequestV5::StartCapture {
+                target: Target::Process {
+                    pid: u32::MAX,
+                    comm: "curl".into(),
+                    exe: "/usr/bin/cu\u{200b}rl".into(),
+                },
+                replace: Some(u64::MAX),
+            },
+            RequestV5::StartCapture {
+                target: Target::Connection {
+                    key: FlowKey {
+                        local_addr: addr,
+                        remote_addr: [255; 16],
+                        ifindex: u32::MAX,
+                        local_port: 40000,
+                        remote_port: 443,
+                        proto: 6,
+                        family: 4,
+                        _pad: [0, 0],
+                    },
+                    label: "curl 192.0.2.1:443".into(),
+                },
+                replace: None,
+            },
+            RequestV5::StopCapture { id: u64::MAX },
+            RequestV5::ToggleBlock(BlockTarget::Exe("/usr/bin/cu?rl".into())),
+            RequestV5::ToggleBlock(BlockTarget::Quic("/usr/bin/fire\u{feff}fox".into())),
+            RequestV5::SetLimit {
+                exe: "/usr/bin/cu\u{202e}rl".into(),
+                up_mb: Some(20.0),
+                down_mb: Some(20.0),
+            },
+        ]);
+        for r in &all {
+            match r {
+                RequestV5::ToggleBlock(_)
+                | RequestV5::RemoveRule { .. }
+                | RequestV5::SetRuleTimer { .. }
+                | RequestV5::BlockHost { .. }
+                | RequestV5::RemoveHost(_)
+                | RequestV5::ReloadBlocklists
+                | RequestV5::LoadProfile(_)
+                | RequestV5::SaveRules
+                | RequestV5::Answer { .. }
+                | RequestV5::StartCapture { .. }
+                | RequestV5::StopCapture { .. }
+                | RequestV5::ScanDevices
+                | RequestV5::WakeDevice(_)
+                | RequestV5::CheckPorts(_)
+                | RequestV5::SetLimit { .. }
+                | RequestV5::AddRules { .. }
+                | RequestV5::DeliverManifest(_)
+                | RequestV5::ReadVerifiedHead => {}
             }
         }
         all
@@ -2419,9 +2925,9 @@ mod tests {
                 selected: u64::MAX,
                 scope: Scope::Destination,
             }],
-            capture: Some(CaptureInfo {
+            capture: Some(CaptureInfoV1 {
                 id: u64::MAX,
-                target: Target::Process {
+                target: TargetV1::Process {
                     pid: u32::MAX,
                     comm: "curl".into(),
                 },
@@ -2593,10 +3099,10 @@ mod tests {
         }
     }
 
-    /// The samples of the current version: those of version 3, the first
-    /// with one fleet entry of each kind, IPv4 and IPv6. The match has no
-    /// wildcard arm: a new kind does not compile until it has a sample.
-    fn snapshots() -> Vec<SnapshotV4> {
+    /// The samples of version 4: those of version 3, the first with one
+    /// fleet entry of each kind, IPv4 and IPv6. The match has no wildcard
+    /// arm: a new kind does not compile until it has a sample.
+    fn snapshots_v4() -> Vec<SnapshotV4> {
         let mut all: Vec<SnapshotV4> = snapshots_v3().into_iter().map(without_fleet).collect();
         let entries = [
             FleetGuard::Out("192.0.2.7:7466".parse().unwrap()),
@@ -2612,47 +3118,82 @@ mod tests {
         all
     }
 
+    /// A snapshot of version 4 or older as the current version: no exe
+    /// paths, a process capture without its exe.
+    fn v5(s: SnapshotV4) -> SnapshotV5 {
+        s.upcast().unwrap()
+    }
+
+    /// The samples of the current version: those of version 4, the first
+    /// with exact exe paths (a zero-width space, a pid with the largest
+    /// number) and the exe of its process capture.
+    fn snapshots() -> Vec<SnapshotV5> {
+        let mut all: Vec<SnapshotV5> = snapshots_v4().into_iter().map(v5).collect();
+        all[0].exe_paths = BTreeMap::from([
+            (1, "/usr/bin/curl".into()),
+            (u32::MAX, "/usr/bin/cu\u{200b}rl".into()),
+        ]);
+        if let Some(CaptureInfo {
+            target: Target::Process { exe, .. },
+            ..
+        }) = &mut all[0].capture
+        {
+            *exe = "/usr/bin/cu\u{200b}rl".into();
+        }
+        assert!(
+            matches!(&all[0].capture, Some(CaptureInfo { target: Target::Process { exe, .. }, .. }) if !exe.is_empty()),
+            "the sample has a process capture"
+        );
+        all
+    }
+
     /// One line of each kind, in the order of the golden file. The match
     /// has no wildcard arm: a new kind does not compile until it has a
     /// sample here.
-    fn to_clients() -> Vec<ToClientV5> {
-        let mut all = to_clients_with(snapshots().remove(0));
-        all.push(ToClientV5::Head(Some(verified_heads().remove(0))));
-        all.push(ToClientV5::Head(None));
+    fn to_clients() -> Vec<ToClientV6> {
+        with_heads(snapshots().remove(0))
+    }
+
+    /// The lines of [`to_clients_with`] and both heads, as in the files of
+    /// version 5 and 6.
+    fn with_heads(snapshot: SnapshotV5) -> Vec<ToClientV6> {
+        let mut all = to_clients_with(snapshot);
+        all.push(ToClientV6::Head(Some(verified_heads().remove(0))));
+        all.push(ToClientV6::Head(None));
         all
     }
 
     /// The lines of [`to_clients`] with this snapshot.
-    fn to_clients_with(snapshot: SnapshotV4) -> Vec<ToClientV5> {
+    fn to_clients_with(snapshot: SnapshotV5) -> Vec<ToClientV6> {
         let all = vec![
-            ToClientV5::Hello(DaemonHello {
+            ToClientV6::Hello(DaemonHello {
                 version: u32::MAX,
                 interval_ms: u64::MAX,
                 warnings: vec!["rules file: line 3".into()],
             }),
-            ToClientV5::Error("protocol 14 not supported".into()),
-            ToClientV5::Snapshot(Box::new(snapshot)),
-            ToClientV5::Packets(vec![RawPacket {
+            ToClientV6::Error("protocol 14 not supported".into()),
+            ToClientV6::Snapshot(Box::new(snapshot)),
+            ToClientV6::Packets(vec![RawPacket {
                 time: SystemTime::UNIX_EPOCH + std::time::Duration::new(1_700_000_000, 999_999_999),
                 ifindex: u32::MAX,
                 egress: true,
                 orig_len: u32::MAX,
                 data: Bytes(vec![0, 1, 2, 0xfe, 0xff]),
             }]),
-            ToClientV5::Reply(Reply {
-                req: requests_v3().pop().unwrap().upcast().unwrap(),
+            ToClientV6::Reply(Reply {
+                req: requests_v3().pop().unwrap().to_current().unwrap(),
                 msg: "added 2 rules".into(),
             }),
-            ToClientV5::Status("capture stopped".into()),
-            ToClientV5::Listener(NewListener {
+            ToClientV6::Status("capture stopped".into()),
+            ToClientV6::Listener(NewListener {
                 proto: 6,
                 addr: "[2001:db8::1]:65535".parse().unwrap(),
                 pid: u32::MAX,
                 comm: "python3".into(),
                 exe: "/usr/bin/python3.14".into(),
             }),
-            ToClientV5::Alert("curl sends 12.5 MB/s".into()),
-            ToClientV5::Dns(vec![DnsEntry {
+            ToClientV6::Alert("curl sends 12.5 MB/s".into()),
+            ToClientV6::Dns(vec![DnsEntry {
                 time: u64::MAX,
                 program: "firefox".into(),
                 pid: Some(u32::MAX),
@@ -2663,23 +3204,23 @@ mod tests {
                 answers: vec!["2001:db8::1".into(), "cdn.example.net".into()],
                 blocked: true,
             }]),
-            ToClientV5::Log(vec![log_events().remove(0)]),
-            ToClientV5::Usage(usages().remove(0)),
+            ToClientV6::Log(vec![log_events().remove(0)]),
+            ToClientV6::Usage(usages().remove(0)),
         ];
         for m in &all {
             match m {
-                ToClientV5::Hello(_)
-                | ToClientV5::Error(_)
-                | ToClientV5::Snapshot(_)
-                | ToClientV5::Packets(_)
-                | ToClientV5::Reply(_)
-                | ToClientV5::Status(_)
-                | ToClientV5::Listener(_)
-                | ToClientV5::Alert(_)
-                | ToClientV5::Dns(_)
-                | ToClientV5::Log(_)
-                | ToClientV5::Usage(_)
-                | ToClientV5::Head(_) => {}
+                ToClientV6::Hello(_)
+                | ToClientV6::Error(_)
+                | ToClientV6::Snapshot(_)
+                | ToClientV6::Packets(_)
+                | ToClientV6::Reply(_)
+                | ToClientV6::Status(_)
+                | ToClientV6::Listener(_)
+                | ToClientV6::Alert(_)
+                | ToClientV6::Dns(_)
+                | ToClientV6::Log(_)
+                | ToClientV6::Usage(_)
+                | ToClientV6::Head(_) => {}
             }
         }
         all
@@ -2780,9 +3321,9 @@ mod tests {
     #[test]
     fn every_local_version_has_a_file() {
         every_version_has_a_file::<Json>(HelloV1::TYPE, HelloV1::VERSION).unwrap();
-        every_version_has_a_file::<Json>(RequestV4::TYPE, RequestV4::VERSION).unwrap();
-        every_version_has_a_file::<Json>(SnapshotV4::TYPE, SnapshotV4::VERSION).unwrap();
-        every_version_has_a_file::<Json>(ToClientV5::TYPE, ToClientV5::VERSION).unwrap();
+        every_version_has_a_file::<Json>(RequestV5::TYPE, RequestV5::VERSION).unwrap();
+        every_version_has_a_file::<Json>(SnapshotV5::TYPE, SnapshotV5::VERSION).unwrap();
+        every_version_has_a_file::<Json>(ToClientV6::TYPE, ToClientV6::VERSION).unwrap();
         every_version_has_a_file::<Json>(VerifiedHeadV1::TYPE, VerifiedHeadV1::VERSION).unwrap();
         every_version_has_a_file::<Json>(LogEventV1::TYPE, LogEventV1::VERSION).unwrap();
         every_version_has_a_file::<Json>(UsageV1::TYPE, UsageV1::VERSION).unwrap();
@@ -2797,31 +3338,30 @@ mod tests {
             .into_iter()
             .map(|r| r.upcast().unwrap())
             .collect();
-        decodes::<Json, RequestV3, _>(&v3).unwrap();
-        decodes::<Json, RequestV4, _>(&requests()).unwrap();
+        decodes_or_refused::<Json, RequestV3, _>(&upcast_v4(v3)).unwrap();
+        decodes_or_refused::<Json, RequestV4, _>(&upcast_v4(requests_v4())).unwrap();
+        decodes::<Json, RequestV5, _>(&requests()).unwrap();
         let old = |s: Vec<SnapshotV2>| {
             s.into_iter()
-                .map(|s| without_fleet(with_boot(s, 0)))
+                .map(|s| v5(without_fleet(with_boot(s, 0))))
                 .collect::<Vec<_>>()
         };
         decodes::<Json, SnapshotV1, _>(&old(snapshots_v1())).unwrap();
         decodes::<Json, SnapshotV2, _>(&old(snapshots_v2())).unwrap();
-        let v3: Vec<SnapshotV4> = snapshots_v3().into_iter().map(without_fleet).collect();
+        let v3: Vec<SnapshotV5> = snapshots_v3()
+            .into_iter()
+            .map(|s| v5(without_fleet(s)))
+            .collect();
         decodes::<Json, SnapshotV3, _>(&v3).unwrap();
-        decodes::<Json, SnapshotV4, _>(&snapshots()).unwrap();
-        decodes::<Json, ToClientV1, _>(&to_clients_with(without_fleet(with_boot(
-            snapshots_v1().remove(0),
-            0,
-        ))))
-        .unwrap();
-        decodes::<Json, ToClientV2, _>(&to_clients_with(without_fleet(with_boot(
-            snapshots_v2().remove(0),
-            0,
-        ))))
-        .unwrap();
+        let v4: Vec<SnapshotV5> = snapshots_v4().into_iter().map(v5).collect();
+        decodes::<Json, SnapshotV4, _>(&v4).unwrap();
+        decodes::<Json, SnapshotV5, _>(&snapshots()).unwrap();
+        decodes::<Json, ToClientV1, _>(&to_clients_with(old(snapshots_v1()).remove(0))).unwrap();
+        decodes::<Json, ToClientV2, _>(&to_clients_with(old(snapshots_v2()).remove(0))).unwrap();
         decodes::<Json, ToClientV3, _>(&to_clients_with(v3[0].clone())).unwrap();
-        decodes::<Json, ToClientV4, _>(&to_clients_with(snapshots().remove(0))).unwrap();
-        decodes::<Json, ToClientV5, _>(&to_clients()).unwrap();
+        decodes::<Json, ToClientV4, _>(&to_clients_with(v4[0].clone())).unwrap();
+        decodes::<Json, ToClientV5, _>(&with_heads(v4[0].clone())).unwrap();
+        decodes::<Json, ToClientV6, _>(&to_clients()).unwrap();
         decodes::<Json, VerifiedHeadV1, _>(&verified_heads()).unwrap();
         decodes::<Json, LogEventV1, _>(&log_events()).unwrap();
         decodes::<Json, UsageV1, _>(&usages()).unwrap();
@@ -2960,7 +3500,7 @@ mod tests {
         let old: RequestV1 = serde_json::from_str(v1).unwrap();
         assert!(matches!(
             old.to_current(),
-            Ok(RequestV4::AddRules {
+            Ok(RequestV5::AddRules {
                 place: Place::Bottom,
                 source: RuleSource::Local,
                 ..
@@ -3060,6 +3600,96 @@ mod tests {
         let reply = format!(r#"{{"Reply":{{"req":{},"msg":"m"}}}}"#, v1[2].0);
         let old: ToClientV2 = serde_json::from_str(&reply).unwrap();
         assert_eq!(old.to_current().err(), Some(Refused(UNBOUND_ANSWER)));
+    }
+
+    /// Version 4 named a process capture only by its pid, a stop no
+    /// capture, and an exe by its `shown()` form, which `sockowld` mapped
+    /// back. Each such request is refused, not guessed; an exe without `?`
+    /// is its exact path and stays.
+    #[test]
+    fn old_captures_and_shown_exes_are_refused() {
+        let v4 = [
+            (
+                r#"{"StartCapture":{"Process":{"pid":7,"comm":"curl"}}}"#,
+                Err(UNBOUND_PROCESS_CAPTURE),
+            ),
+            (r#""StopCapture""#, Err(UNBOUND_STOP)),
+            (
+                r#"{"ToggleBlock":{"Exe":"/usr/bin/cu?rl"}}"#,
+                Err(SHOWN_EXE),
+            ),
+            (r#"{"ToggleBlock":{"Quic":"/tmp/\ufffd"}}"#, Err(SHOWN_EXE)),
+            (r#"{"ToggleBlock":{"Exe":[47,116,255]}}"#, Err(SHOWN_EXE)),
+            (
+                r#"{"SetLimit":{"exe":"/a?b","up_mb":1.0,"down_mb":1.0}}"#,
+                Err(SHOWN_EXE),
+            ),
+            (
+                r#"{"AddRules":{"action":"Allow","rules":[[{"net":null,"proto":null,"ports":null,"exe":"/usr/bin/curl","dir":null},""],[{"net":null,"proto":null,"ports":null,"exe":"/x?","dir":null},""]],"time":"Always","place":"Top","source":"Local"}}"#,
+                Err(SHOWN_EXE),
+            ),
+            (
+                r#"{"ToggleBlock":{"Exe":"/usr/bin/curl"}}"#,
+                Ok(RequestV5::ToggleBlock(BlockTarget::Exe(
+                    "/usr/bin/curl".into(),
+                ))),
+            ),
+            (
+                r#"{"StartCapture":{"Interface":{"index":2,"name":"eth0"}}}"#,
+                Ok(RequestV5::StartCapture {
+                    target: Target::Interface {
+                        index: 2,
+                        name: "eth0".into(),
+                    },
+                    replace: None,
+                }),
+            ),
+        ];
+        for (line, want) in v4 {
+            let old: RequestV4 = serde_json::from_str(line).unwrap();
+            assert_eq!(old.to_current(), want.clone().map_err(Refused), "v4 {line}");
+            let old: RequestV2 = serde_json::from_str(line).unwrap();
+            assert_eq!(
+                old.to_current().is_ok(),
+                want.is_ok(),
+                "v2 {line} is refused the same way"
+            );
+        }
+        // A reply to an old stop is refused with it.
+        let old: ToClientV5 =
+            serde_json::from_str(r#"{"Reply":{"req":"StopCapture","msg":""}}"#).unwrap();
+        assert_eq!(old.to_current().err(), Some(Refused(UNBOUND_STOP)));
+        // Version 5 reads neither old form.
+        for line in [
+            r#""StopCapture""#,
+            r#"{"StartCapture":{"Process":{"pid":7,"comm":"curl"}}}"#,
+        ] {
+            assert!(serde_json::from_str::<RequestV5>(line).is_err(), "{line}");
+        }
+    }
+
+    /// The fleet carries snapshots of version 4: the exe paths and the
+    /// exe of a process capture stay on the host, the rest is the same.
+    #[test]
+    fn a_fleet_snapshot_has_no_exe_paths() {
+        let now = snapshots().remove(0);
+        assert!(!now.exe_paths.is_empty());
+        let fleet = SnapshotV4::from(now.clone());
+        assert_eq!(fleet, snapshots_v4().remove(0));
+        let back = v5(fleet);
+        assert!(back.exe_paths.is_empty());
+        assert!(matches!(
+            back.capture,
+            Some(CaptureInfo { target: Target::Process { ref exe, .. }, .. }) if exe.is_empty()
+        ));
+        assert_eq!(
+            SnapshotV5 {
+                exe_paths: now.exe_paths.clone(),
+                capture: now.capture.clone(),
+                ..back
+            },
+            now
+        );
     }
 
     #[test]

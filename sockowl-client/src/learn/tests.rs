@@ -304,7 +304,10 @@ fn picker_waits_rechecks_and_adds_at_the_end() {
     assert_eq!(p.picked(), n);
     assert_eq!(p.button(), format!("Add {n} allow rules at the end"));
     assert!(!p.ready(t0) && p.wait(t0) == Some(ARM_DELAY));
-    assert!(p.request(Some(&r), t0).is_err(), "before the delay");
+    assert!(
+        p.request(Some(&r), &BTreeMap::new(), t0).is_err(),
+        "before the delay"
+    );
     let t1 = t0 + ARM_DELAY;
     assert!(p.ready(t1));
     // A change makes Add wait again.
@@ -317,7 +320,7 @@ fn picker_waits_rechecks_and_adds_at_the_end() {
         time,
         place,
         source,
-    } = p.request(Some(&r), t2).unwrap()
+    } = p.request(Some(&r), &BTreeMap::new(), t2).unwrap()
     else {
         panic!("not AddRules")
     };
@@ -339,13 +342,17 @@ fn picker_waits_rechecks_and_adds_at_the_end() {
     p.toggle_all(t2);
     assert_eq!(p.picked(), 0, "a again: none");
     assert_eq!(
-        p.request(Some(&r), t2 + ARM_DELAY).unwrap_err(),
+        p.request(Some(&r), &BTreeMap::new(), t2 + ARM_DELAY)
+            .unwrap_err(),
         "no suggestion picked"
     );
     p.toggle(1, t2);
     assert_eq!(p.button(), "Add 1 allow rule at the end");
     let t3 = t2 + ARM_DELAY;
-    assert!(p.request(None, t3).is_err(), "no snapshot");
+    assert!(
+        p.request(None, &BTreeMap::new(), t3).is_err(),
+        "no snapshot"
+    );
     // A rule added since covers part of the picked row: nothing sent.
     let curl = rules(vec![(
         Action::Allow,
@@ -354,13 +361,16 @@ fn picker_waits_rechecks_and_adds_at_the_end() {
             ..exe("/usr/bin/curl")
         },
     )]);
-    let e = p.request(Some(&curl), t3).unwrap_err();
+    let e = p.request(Some(&curl), &BTreeMap::new(), t3).unwrap_err();
     assert!(e.starts_with("the rules changed"), "{e}");
     // An unrelated rule does not matter.
     let other = rules(vec![(Action::Allow, exe("/usr/bin/other"))]);
-    assert!(p.request(Some(&other), t3).is_ok());
+    assert!(p.request(Some(&other), &BTreeMap::new(), t3).is_ok());
     p.rearm(t3);
-    assert!(p.request(Some(&r), t3).is_err(), "the window showed again");
+    assert!(
+        p.request(Some(&r), &BTreeMap::new(), t3).is_err(),
+        "the window showed again"
+    );
     // Nothing to suggest: no dialog.
     let all = rules(vec![(
         Action::Allow,
@@ -451,4 +461,32 @@ fn comments_fit_the_daemon_limit() {
     // Exactly at the limit is kept.
     let fill = "x".repeat(MAX_COMMENT - "learned: 1 destination, e.g. ".len());
     assert_eq!(comment(1, std::slice::from_ref(&fill)).len(), MAX_COMMENT);
+}
+
+/// The log has the `shown()` exe; the line may be of an exited program.
+/// Add names the text itself only when that file runs and no other file
+/// shows like it (`procs::exact_exe`), else it sends nothing.
+#[test]
+fn add_names_the_exact_path() {
+    let t0 = Instant::now();
+    let later = t0 + ARM_DELAY;
+    let r = rules(Vec::new());
+    let log = vec![c("/usr/bin/cu?rl", "out", "tcp", "1.1.1.1", 443, "")];
+    let p = Picker::open(log, "the log".into(), &r, HashSet::new(), t0).unwrap();
+    let literal = "/usr/bin/cu?rl";
+    let zw = "/usr/bin/cu\u{200b}rl";
+    let paths = BTreeMap::from([(7, RawStr::from(literal))]);
+    let Ok(Request::AddRules { rules: list, .. }) = p.request(Some(&r), &paths, later) else {
+        panic!()
+    };
+    assert_eq!(list[0].0.exe, Some(literal.into()));
+    // Nothing runs, the zero-width file runs, or both: nothing sent.
+    for paths in [
+        BTreeMap::new(),
+        BTreeMap::from([(7, RawStr::from(zw))]),
+        BTreeMap::from([(7, RawStr::from(literal)), (8, RawStr::from(zw))]),
+    ] {
+        let e = p.request(Some(&r), &paths, later).unwrap_err();
+        assert!(e.contains("is not known now"), "{e}");
+    }
 }

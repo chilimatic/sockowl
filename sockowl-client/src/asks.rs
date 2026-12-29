@@ -209,10 +209,10 @@ fn next_scope(s: &Scope) -> Scope {
 pub fn reply_text(r: &Reply) -> String {
     let msg = r.msg.shown();
     match r.req {
-        Request::StartCapture(_) if msg.is_empty() => {
+        Request::StartCapture { .. } if msg.is_empty() => {
             return "capture started: see the Capture tab".into();
         }
-        Request::StopCapture if msg.is_empty() => return "capture stopped".into(),
+        Request::StopCapture { .. } if msg.is_empty() => return "capture stopped".into(),
         _ => {}
     }
     if matches!(r.req, Request::Answer { .. })

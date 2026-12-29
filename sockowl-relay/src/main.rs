@@ -577,7 +577,12 @@ impl Relay {
 
     fn on_local(&mut self, m: ToClient, now: Instant) {
         match m {
-            ToClient::Snapshot(s) => self.pending.snapshot(s, now, wall_secs()),
+            // The fleet snapshot has no exe paths: they stay on this host.
+            ToClient::Snapshot(s) => self.pending.snapshot(
+                Box::new(sockowl_proto::local::SnapshotV4::from(*s)),
+                now,
+                wall_secs(),
+            ),
             ToClient::Log(events) => self.pending.log(events, now),
             ToClient::Alert(text) => self.pending.alert(text, now),
             ToClient::Listener(l) => self.pending.listener(l, now),

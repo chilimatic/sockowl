@@ -307,6 +307,10 @@ struct View {
     /// The id of the capture the Capture tab showed at its last refresh;
     /// Stop acts only on it.
     capture_shown: Cell<Option<u64>>,
+    /// The running capture of the snapshot of the last refresh (None:
+    /// none ran). Each "Capture packets" names it as the capture it
+    /// replaces, and sends nothing when the newest snapshot has another.
+    capture_seen: Cell<Option<u64>>,
     stream_model: Rc<VecModel<StreamLine>>,
     /// The snapshot count the chart shows; None: draw it at the next
     /// refresh.
@@ -408,6 +412,7 @@ impl View {
             packet_model,
             capture_filter: RefCell::new(None),
             capture_shown: Cell::new(None),
+            capture_seen: Cell::new(None),
             stream_model,
             chart_applied: Cell::new(None),
             arm_timer: slint::Timer::default(),
@@ -1101,8 +1106,15 @@ fn connect_profiles(ui: &MainWindow, shared: &Arc<Shared>, view: &Rc<View>, clie
             return false;
         }
         let rules = newest_rules(&s);
+        // The exact exe paths of the newest snapshot: a rule names one.
+        let paths = s
+            .take()
+            .snapshot
+            .as_ref()
+            .map(|snap| snap.exe_paths.clone())
+            .unwrap_or_default();
         let req = match v.learn.borrow().as_ref() {
-            Some(p) => p.request(rules.as_ref(), Instant::now()),
+            Some(p) => p.request(rules.as_ref(), &paths, Instant::now()),
             None => Err("the suggestions are closed".into()),
         };
         let ok = req.is_ok();
@@ -1401,7 +1413,7 @@ fn connect_logs(ui: &MainWindow, shared: &Arc<Shared>, view: &Rc<View>, client: 
             refresh(&ui, &s, &v);
         }
     });
-    let (weak, v, c) = (ui.as_weak(), view.clone(), client.clone());
+    let (weak, v, c, s) = (ui.as_weak(), view.clone(), client.clone(), shared.clone());
     ui.on_log_block(move |part| {
         let Some(ui) = weak.upgrade() else { return };
         let part = match part {
@@ -1410,8 +1422,10 @@ fn connect_logs(ui: &MainWindow, shared: &Arc<Shared>, view: &Rc<View>, client: 
             2 => logs::Block::Host,
             _ => logs::Block::Exe,
         };
+        // The line has the shown exe: the newest snapshot's exact paths
+        // give the one a block names.
         let req = match v.log.borrow().selected_row() {
-            Some(r) if !ui.get_show_dns() => logs::block(r, part),
+            Some(r) if !ui.get_show_dns() => logs::block(r, part, s.take().snapshot.as_deref()),
             _ => Err("no log line selected".into()),
         };
         send(&ui, &c, req);
@@ -1510,9 +1524,9 @@ fn connect_graph(ui: &MainWindow, shared: &Arc<Shared>, view: &Rc<View>, client:
     ui.on_graph_block(move || {
         let Some(ui) = weak.upgrade() else { return };
         // Checked against the newest snapshot's rules: what the button
-        // said must still be true.
+        // said must still be true. Its exact paths name the exe.
         let req = match &s.take().snapshot {
-            Some(snap) => v.graph.borrow().block(&snap.rules),
+            Some(snap) => v.graph.borrow().block(snap),
             None => Err("no snapshot".into()),
         };
         send(&ui, &c, req);
@@ -1887,19 +1901,19 @@ fn connect_capture(ui: &MainWindow, shared: &Arc<Shared>, view: &Rc<View>, clien
                     .borrow()
                     .selected_row()
                     .ok_or_else(|| "no process selected".to_string())
-                    .and_then(|r| capture::process_target(r, snap)),
+                    .and_then(|r| capture::process_target(r, snap, v.capture_seen.get())),
                 IFACES_TAB => v
                     .ifaces
                     .borrow()
                     .selected_row()
                     .ok_or_else(|| "no interface selected".to_string())
-                    .and_then(|r| capture::iface_target(r, snap)),
+                    .and_then(|r| capture::iface_target(r, snap, v.capture_seen.get())),
                 _ => v
                     .table
                     .borrow()
                     .selected_row()
                     .ok_or_else(|| "no connection selected".to_string())
-                    .and_then(|r| capture::conn_target(r, snap)),
+                    .and_then(|r| capture::conn_target(r, snap, v.capture_seen.get())),
             };
             drop(st);
             send(&ui, &c, req);
@@ -1928,6 +1942,13 @@ fn options(ui: &MainWindow) -> Options {
 /// Copies the state into the window's properties.
 fn refresh(ui: &MainWindow, shared: &Arc<Shared>, view: &View) {
     let mut s = shared.take();
+    view.capture_seen.set(
+        s.snapshot
+            .as_ref()
+            .and_then(|x| x.capture.as_ref())
+            .filter(|c| c.running)
+            .map(|c| c.id),
+    );
     let (text, connected, fatal) = match &s.phase {
         Phase::Connecting => ("connecting".to_string(), false, false),
         Phase::Connected => ("connected".to_string(), true, false),
@@ -2293,6 +2314,7 @@ mod tests {
 
     fn snapshot(flows: Vec<Flow>) -> Box<Snapshot> {
         Box::new(Snapshot {
+            exe_paths: BTreeMap::new(),
             collector: Collector {
                 flows,
                 ifaces: BTreeMap::new(),
@@ -3586,6 +3608,16 @@ mod tests {
                 with_exe(1, 1.0, evil, "/usr/bin/cu\u{200b}rl"),
                 with_exe(2, 9.0, "wget", "/usr/bin/wget"),
             ]);
+            // The exact paths sockowld sends with the flows.
+            snap.exe_paths = snap
+                .collector
+                .flows
+                .iter()
+                .filter_map(|f| {
+                    let o = f.owner.as_ref()?;
+                    Some((o.pid, o.details.as_ref()?.exe.clone()))
+                })
+                .collect();
             snap.names = Names(BTreeMap::from([(2, ("eth0".into(), Kind::Physical))]));
             snap.collector.ifaces = BTreeMap::from([(
                 2,
@@ -3640,7 +3672,8 @@ mod tests {
             "/usr/bin/cu?rl"
         );
         assert_eq!(ui.get_proc_selected(), 0);
-        // Pointer clicks send the shown() form of the exe.
+        // Pointer clicks send the exact path of the exe, never its shown() form.
+        let raw = "/usr/bin/cu\u{200b}rl";
         let click = |label: &str| {
             ElementHandle::find_by_accessible_label(&ui, label)
                 .next()
@@ -3650,18 +3683,18 @@ mod tests {
         click("Block program");
         assert_eq!(
             sent(&client_shared),
-            Request::ToggleBlock(BlockTarget::Exe("/usr/bin/cu?rl".into()))
+            Request::ToggleBlock(BlockTarget::Exe(raw.into()))
         );
         click("Block QUIC");
         assert_eq!(
             sent(&client_shared),
-            Request::ToggleBlock(BlockTarget::Quic("/usr/bin/cu?rl".into()))
+            Request::ToggleBlock(BlockTarget::Quic(raw.into()))
         );
         click("Limit to 1 MB/s");
         assert_eq!(
             sent(&client_shared),
             Request::SetLimit {
-                exe: "/usr/bin/cu?rl".into(),
+                exe: raw.into(),
                 up_mb: Some(1.0),
                 down_mb: Some(1.0)
             }
@@ -3679,15 +3712,26 @@ mod tests {
             s.snapshots = 3;
         }
         refresh(&ui, &shared, &view);
-        // The limit names the real path, which only shows like the exe:
-        // the window cannot tell what sockowld would change, so the
-        // button is off and sends nothing. The cell still shows it.
+        // The limit names the exact path: the window knows it is this
+        // program's.
+        assert_eq!(ui.get_proc_limit_text(), "Limit to 5 MB/s");
+        assert!(ui.get_proc_lines().row_data(0).unwrap().limited);
+        // Without the exact path the window cannot name the program: the
+        // button is off and sends nothing. The cell still shows the limit.
+        let paths = std::mem::take(&mut shared.take().snapshot.as_mut().unwrap().exe_paths);
+        shared.take().snapshots = 31;
+        refresh(&ui, &shared, &view);
         assert_eq!(ui.get_proc_limit_text(), "Limit: unknown");
-        assert!(!ui.get_proc_can_limit() && ui.get_proc_can_block());
+        assert!(!ui.get_proc_can_limit() && !ui.get_proc_can_block());
         assert!(ui.get_proc_lines().row_data(0).unwrap().limited);
         ui.invoke_proc_limit();
-        assert!(ui.get_reply().contains("cannot tell"), "{}", ui.get_reply());
-        none_sent("a limit the window cannot tell");
+        assert!(
+            ui.get_reply().contains("no exact path"),
+            "{}",
+            ui.get_reply()
+        );
+        none_sent("a program without an exact path");
+        shared.take().snapshot.as_mut().unwrap().exe_paths = paths;
         // It goes again: the first step again.
         shared
             .take()
@@ -4436,6 +4480,16 @@ mod tests {
                 },
             )]);
             snap.capture = capture;
+            // The exact path of each pid, as sockowld sends it.
+            snap.exe_paths = snap
+                .collector
+                .flows
+                .iter()
+                .filter_map(|f| {
+                    let o = f.owner.as_ref()?;
+                    Some((o.pid, o.details.as_ref()?.exe.clone()))
+                })
+                .collect();
             s.snapshot = Some(snap);
             s.snapshots = n;
         };
@@ -4534,7 +4588,7 @@ mod tests {
         );
         // Stop: the shown capture only.
         click("Stop capture");
-        assert_eq!(sent(&client_shared), Request::StopCapture);
+        assert_eq!(sent(&client_shared), Request::StopCapture { id: 1 });
         set(vec![curl("curl", "/usr/bin/curl")], Some(info(2)), 2);
         click("Stop capture");
         none_sent("another client's capture");
@@ -4549,10 +4603,27 @@ mod tests {
         none_sent("Clear");
         assert_eq!(ui.get_packet_lines().row_count(), 0);
         assert!(shared.take().packets.items.is_empty());
+        // A capture another client started after the last refresh: the
+        // window did not show it, so "Capture packets" sends nothing.
+        set(vec![curl("curl", "/usr/bin/curl")], Some(info(3)), 3);
+        ui.invoke_select(0);
+        ui.invoke_capture_conn();
+        none_sent("a capture the window did not show");
+        assert!(
+            ui.get_reply().contains("another capture started"),
+            "{}",
+            ui.get_reply()
+        );
+        set(vec![curl("curl", "/usr/bin/curl")], Some(info(2)), 2);
         // "Capture packets" of a connection, a process, an interface.
         ui.invoke_select(0);
         ui.invoke_capture_conn();
-        let Request::StartCapture(Target::Connection { label, .. }) = sent(&client_shared) else {
+        // Each start names the running capture of the newest snapshot.
+        let Request::StartCapture {
+            target: Target::Connection { label, .. },
+            replace: Some(2),
+        } = sent(&client_shared)
+        else {
             panic!()
         };
         assert_eq!(label.shown(), "tcp 10.0.0.2:40001 → 1.1.1.1:443 on eth0");
@@ -4562,10 +4633,14 @@ mod tests {
         ui.invoke_capture_proc();
         assert_eq!(
             sent(&client_shared),
-            Request::StartCapture(Target::Process {
-                pid: 40001,
-                comm: "curl".into()
-            })
+            Request::StartCapture {
+                target: Target::Process {
+                    pid: 40001,
+                    comm: "curl".into(),
+                    exe: "/usr/bin/curl".into(),
+                },
+                replace: Some(2),
+            }
         );
         // A flow of a thread with another name: the same program.
         set(
@@ -4580,7 +4655,10 @@ mod tests {
         ui.invoke_capture_proc();
         assert!(matches!(
             sent(&client_shared),
-            Request::StartCapture(Target::Process { pid: 40001, .. })
+            Request::StartCapture {
+                target: Target::Process { pid: 40001, .. },
+                ..
+            }
         ));
         // The pid now belongs to another program in the newest snapshot.
         set(vec![curl("curl", "/usr/bin/other")], Some(info(2)), 2);
@@ -4597,17 +4675,23 @@ mod tests {
         ui.invoke_capture_iface();
         assert_eq!(
             sent(&client_shared),
-            Request::StartCapture(Target::Interface {
-                index: 2,
-                name: "eth0".into()
-            })
+            Request::StartCapture {
+                target: Target::Interface {
+                    index: 2,
+                    name: "eth0".into()
+                },
+                replace: Some(2),
+            }
         );
         // sockowld's empty answer to a start says where to look.
         shared.take().replies.push(Reply {
-            req: Request::StartCapture(Target::Interface {
-                index: 2,
-                name: "eth0".into(),
-            }),
+            req: Request::StartCapture {
+                target: Target::Interface {
+                    index: 2,
+                    name: "eth0".into(),
+                },
+                replace: None,
+            },
             msg: "".into(),
         });
         refresh(&ui, &shared, &view);

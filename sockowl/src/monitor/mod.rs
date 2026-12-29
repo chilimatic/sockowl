@@ -148,6 +148,9 @@ pub(crate) struct Monitor<K: Kernel = Probe> {
     pub(crate) packets: Vec<RawPacket>,
     pub(crate) owners: OwnerCache,
     pub(crate) procs: ProcCache,
+    /// The start time of the process with a pid (`procmap::start_time`):
+    /// with the pid it names one process. Tests set their own.
+    pub(crate) start_of: fn(u32) -> Option<u64>,
     pub(crate) rules: Rules,
     /// Interface events. None: fall back to a rescan every 2 ticks.
     pub(crate) links: Option<LinkWatch>,
@@ -326,7 +329,7 @@ impl<K: Kernel> Monitor<K> {
             Err(e) => return Err((probe, anyhow::anyhow!("no random boot nonce for questions: {e}"))),
         };
         let (containers_tx, containers_rx) = container_reader();
-        let mon = Monitor { probe, collector, names, last: Instant::now(), ticks: 0, capture: None, packets: Vec::new(), owners: OwnerCache::default(), procs: ProcCache::default(), rules: Rules::default(), links: None, rules_path: rulefile::DEFAULT_PATH.into(), base_rules_path: rulefile::DEFAULT_PATH.into(), hosts: Default::default(), asks: ask::Asks::new(boot), containers: Vec::new(), containers_asked: None, containers_tx, containers_rx, sni: HashMap::new(), hello_parts: HashMap::new(), prof: crate::profile::Profile::from_env(), containers_tried: HashSet::new(), asks_tried: HashSet::new(), exe_scan_every: 1, guard: Guard::default(), blocked: HashMap::new(), kernel_blocked: HashSet::new(), trusted_hosts: Default::default(), tcp_dns_seen: HashSet::new(), sni_sig: None, listen_watch: Default::default(), new_listeners: Vec::new(), conn_log: None, usage: None, discovery: None, devices: Vec::new(), dns_log: Default::default(), new_dns: Vec::new(), dns_pending: Vec::new(), alerts: Default::default(), new_alerts: Vec::new(), log_done: HashMap::new(), log_pending: HashSet::new(), log_recent: Default::default(), new_log: Vec::new(), log_dropped: (0, None), new_usage: None };
+        let mon = Monitor { probe, collector, names, last: Instant::now(), ticks: 0, capture: None, packets: Vec::new(), owners: OwnerCache::default(), procs: ProcCache::default(), start_of: procmap::start_time, rules: Rules::default(), links: None, rules_path: rulefile::DEFAULT_PATH.into(), base_rules_path: rulefile::DEFAULT_PATH.into(), hosts: Default::default(), asks: ask::Asks::new(boot), containers: Vec::new(), containers_asked: None, containers_tx, containers_rx, sni: HashMap::new(), hello_parts: HashMap::new(), prof: crate::profile::Profile::from_env(), containers_tried: HashSet::new(), asks_tried: HashSet::new(), exe_scan_every: 1, guard: Guard::default(), blocked: HashMap::new(), kernel_blocked: HashSet::new(), trusted_hosts: Default::default(), tcp_dns_seen: HashSet::new(), sni_sig: None, listen_watch: Default::default(), new_listeners: Vec::new(), conn_log: None, usage: None, discovery: None, devices: Vec::new(), dns_log: Default::default(), new_dns: Vec::new(), dns_pending: Vec::new(), alerts: Default::default(), new_alerts: Vec::new(), log_done: HashMap::new(), log_pending: HashSet::new(), log_recent: Default::default(), new_log: Vec::new(), log_dropped: (0, None), new_usage: None };
         Ok((mon, errors))
     }
 
@@ -341,40 +344,16 @@ impl<K: Kernel> Monitor<K> {
             questions: self.asks.pending.iter().cloned().collect(),
             capture: self.capture.as_ref().map(|c| c.info.clone()),
             devices: self.devices.clone(),
-        }
-    }
-
-    /// The match with the real exe path: UIs show (and send back) paths
-    /// whose zero-width and bidi characters are `?`.
-    pub(crate) fn real_exe(&self, mut m: rules::Match) -> rules::Match {
-        if let Some(e) = &m.exe {
-            m.exe = Some(self.procs.raw_exe(e));
-        }
-        m
-    }
-
-    /// Request with the real exe paths; see `real_exe`.
-    fn real_exes(&self, req: Request) -> Request {
-        match req {
-            Request::ToggleBlock(BlockTarget::Exe(e)) => Request::ToggleBlock(BlockTarget::Exe(self.procs.raw_exe(&e))),
-            Request::ToggleBlock(BlockTarget::Quic(e)) => Request::ToggleBlock(BlockTarget::Quic(self.procs.raw_exe(&e))),
-            Request::SetLimit { exe, up_mb, down_mb } => Request::SetLimit { exe: self.procs.raw_exe(&exe), up_mb, down_mb },
-            Request::AddRules { action, rules, time, place, source } => Request::AddRules {
-                action,
-                rules: rules.into_iter().map(|(m, c)| (self.real_exe(m), c)).collect(),
-                time,
-                place,
-                source,
-            },
-            other => other,
+            exe_paths: crate::proto::exe_paths(&self.collector),
         }
     }
 
     /// Carries out a request of a UI. `user` sent it (the user name of the
     /// socket peer, or of local mode): new rules get it in their origin.
-    /// Returns a status message.
+    /// Exe paths are exact (`ProcDetails::path`): no shown form is mapped
+    /// back to a path. Returns a status message.
     pub(crate) fn request_as(&mut self, req: Request, user: &str) -> String {
-        match self.real_exes(req) {
+        match req {
             Request::ToggleBlock(target) => self.toggle_block(target, user),
             Request::RemoveRule { id, hash } => match self.check_rule_hash(id, hash) {
                 Ok(()) => self.remove_rule(id),
@@ -401,11 +380,11 @@ impl<K: Kernel> Monitor<K> {
                 }
             }
             Request::Answer { question, exe, dest, scope, answer } => self.answer(question, &exe, dest, scope, answer, user),
-            Request::StartCapture(target) => match self.start_capture(target) {
+            Request::StartCapture { target, replace } => match self.start_capture(target, replace) {
                 Ok(()) => String::new(),
                 Err(e) => format!("capture failed: {e:#}"),
             },
-            Request::StopCapture => self.stop_capture(),
+            Request::StopCapture { id } => self.stop_capture(id),
             Request::AddRules { action, rules, time, place, source } => self.add_rules(action, rules, time, place, source.origin(user)),
             Request::SetLimit { exe, up_mb, down_mb } => self.change_rules(|r| r.set_limit(&exe, up_mb, down_mb, "")),
             Request::WakeDevice(mac) => match &self.discovery {
@@ -554,7 +533,7 @@ impl<K: Kernel> Monitor<K> {
         self.collector.resolve(&table, &self.containers, &listeners, kernel);
         self.prof.add("resolve owners", t);
         let t = Instant::now();
-        self.procs.prune(|pid| std::path::Path::new(&format!("/proc/{pid}")).exists());
+        self.procs.prune(self.start_of);
         for o in self.collector.flows.values_mut().filter_map(|f| f.owner.as_mut()) {
             self.procs.fill(o, read_details);
         }

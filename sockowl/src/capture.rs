@@ -21,7 +21,10 @@ pub const MAX_PACKETS: usize = 20_000;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
     Interface { index: u32, name: String },
-    Process { pid: u32, comm: String },
+    /// `exe` is the exact path (`ProcDetails::path`) the pid ran when the
+    /// capture started: flows of another program under the same pid are
+    /// not captured.
+    Process { pid: u32, comm: String, exe: String },
     Connection { key: FlowKey, label: String },
 }
 
@@ -29,7 +32,7 @@ impl Target {
     pub fn label(&self) -> String {
         match self {
             Target::Interface { name, .. } => format!("interface {name}"),
-            Target::Process { pid, comm } => format!("process {comm} ({pid})"),
+            Target::Process { pid, comm, .. } => format!("process {comm} ({pid})"),
             Target::Connection { label, .. } => format!("connection {label}"),
         }
     }

@@ -215,6 +215,7 @@ mod tests {
             details: Some(ProcDetails {
                 name: String::new(),
                 exe: "/usr/bin/curl".into(),
+                path: None,
                 user: "j".into(),
                 unit: "app-foo.scope".into(),
                 cgroup: "/user.slice/app-foo.scope".into(),

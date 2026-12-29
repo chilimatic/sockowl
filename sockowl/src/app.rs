@@ -1153,7 +1153,7 @@ pub(crate) fn no_owner(f: &Flow) -> &'static str {
 }
 
 static NO_DETAILS: ProcDetails =
-    ProcDetails { name: String::new(), exe: String::new(), user: String::new(), unit: String::new(), cgroup: String::new() };
+    ProcDetails { name: String::new(), exe: String::new(), path: None, user: String::new(), unit: String::new(), cgroup: String::new() };
 
 /// Row ids of the Hosts tab: the host blocks, then the lists.
 pub fn host_row_ids(rules: &crate::rules::Rules) -> Vec<RowId> {
@@ -1415,6 +1415,7 @@ mod tests {
             pid: 1,
             comm: "x".into(),
             exe: String::new(),
+            path: None,
             user: String::new(),
             dests: Vec::new(),
             since: std::time::Instant::now(),
@@ -1489,6 +1490,7 @@ mod tests {
             pid: 1,
             comm: "x".into(),
             exe: String::new(),
+            path: None,
             user: String::new(),
             dests: Vec::new(),
             since: std::time::Instant::now(),

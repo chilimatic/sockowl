@@ -25,20 +25,16 @@ use crate::{
 const UDP: u8 = 17;
 const QUIC_PORT: u16 = 443;
 
-/// What the daemon's exact lookup finds for a request that names an exe,
-/// as far as the window can tell.
+/// What the daemon's exact lookup finds for a request that names an exe.
 ///
-/// The window has only the `shown()` form S of the exe (the flows carry
-/// it). `sockowld` turns S back into the real path R of a running
-/// process (`ProcMap::raw_exe`: only when R has characters that S shows
-/// as `?`) and then looks for an entry whose exe is exactly that path
-/// (`Rules::find_block`, `Rules::set_limit`). So:
-/// - no entry whose exe shows as S: the daemon finds none ([`Found::Absent`]);
-/// - S has no `?`: the daemon looks for S itself, so an entry whose exe is
-///   exactly S is the one it finds ([`Found::Exact`]);
-/// - else an entry shows as S, but the window cannot tell whether the
-///   daemon's path is that entry's ([`Found::Unknown`]): another path
-///   (`/usr/bin/cu?rl` against `/usr/bin/cu<U+200B>rl`) shows the same.
+/// A request names the exact path P of the process, as the snapshot
+/// carries it ([`exe_path`]), and `sockowld` looks for an entry whose exe
+/// is exactly P (`Rules::find_block`, `Rules::set_limit`). The window does
+/// the same lookup on the same bytes, so it knows the answer:
+/// [`Found::Exact`] or [`Found::Absent`]. Only without P
+/// ([`Found::Unknown`]: the daemon sent no exact path, because the path
+/// is not UTF-8, has a control character, or the pid's flows name
+/// different files) does the window send nothing.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Found<T> {
     Absent,
@@ -46,18 +42,81 @@ pub enum Found<T> {
     Unknown,
 }
 
-/// [`Found`] for `exe` (the `shown()` form) among entries with their exe.
-pub fn exact<'a, T>(entries: impl IntoIterator<Item = (&'a RawStr, T)>, exe: &str) -> Found<T> {
-    let mut found = Found::Absent;
+/// [`Found`] for the exact path `path` among entries with their exe.
+pub fn exact<'a, T>(
+    entries: impl IntoIterator<Item = (&'a RawStr, T)>,
+    path: Option<&RawStr>,
+) -> Found<T> {
+    let Some(path) = path else {
+        return Found::Unknown;
+    };
     for (e, t) in entries {
-        if !exe.contains('?') && e.as_bytes() == exe.as_bytes() {
+        if e == path {
             return Found::Exact(t);
         }
-        if e.shown() == exe {
-            found = Found::Unknown;
+    }
+    Found::Absent
+}
+
+/// The exact exe path of process `pid`, as sockowld sent it
+/// (`SnapshotV5::exe_paths`): the bytes a request names. None: none sent.
+pub fn exe_path(s: &Snapshot, pid: u32) -> Option<&RawStr> {
+    s.exe_paths.get(&pid)
+}
+
+/// The exact exe path of a program known only by the `shown()` form
+/// `exe` of its path, from a source that may be old (a log line, a learn
+/// suggestion): `exe` itself when `shown()` changed nothing in it (no `?`
+/// and no U+FFFD, the only characters it puts in place of others).
+/// Else the text may be the shown form of another file
+/// (`/usr/bin/cu<U+200B>rl`) or a file really named so (`/usr/bin/cu?rl`),
+/// running or exited: the text itself is a candidate, and so is each
+/// running path (`paths`) that shows as `exe`. It is sent only when a
+/// running path is the text itself and no other running path shows like
+/// it; else None, nothing is sent.
+pub fn exact_exe<'a>(exe: &str, paths: impl IntoIterator<Item = &'a [u8]>) -> Option<RawStr> {
+    if exe.is_empty() {
+        return None;
+    }
+    if !exe.contains(['?', '\u{FFFD}']) {
+        return Some(exe.into());
+    }
+    let mut running = false;
+    for p in paths {
+        if rawstr::sanitize(&String::from_utf8_lossy(p)) == exe {
+            if p != exe.as_bytes() {
+                return None;
+            }
+            running = true;
         }
     }
-    found
+    running.then(|| exe.into())
+}
+
+/// The exact path of the running program whose flows in `s` show the
+/// exe `exe` (a graph node of this snapshot): `exe` itself when `shown()`
+/// changed nothing in it, else the one path of `exe_paths` that every
+/// pid with such a flow has. None when a pid has none, or two files show
+/// as `exe`.
+pub fn running_exe(s: &Snapshot, exe: &str) -> Option<RawStr> {
+    if exe.is_empty() {
+        return None;
+    }
+    if !exe.contains(['?', '\u{FFFD}']) {
+        return Some(exe.into());
+    }
+    let mut found: Option<&RawStr> = None;
+    for o in s.collector.flows.iter().filter_map(|f| f.owner.as_ref()) {
+        if o.details.as_ref().is_none_or(|d| d.exe.shown() != exe) {
+            continue;
+        }
+        let p = exe_path(s, o.pid).filter(|p| p.shown() == exe)?;
+        match found {
+            Some(f) if f != p => return None,
+            _ => found = Some(p),
+        }
+    }
+    found.cloned()
 }
 
 /// What a toggle button does to the exe of a row, by the rules of the
@@ -70,16 +129,15 @@ pub enum Toggle {
     None,
     Block,
     Unblock,
-    /// A deny rule names a path that shows like the exe, but the window
-    /// cannot tell whether the daemon would lift it (see [`Found`]):
-    /// nothing to send.
+    /// The exe is known, but sockowld sent no exact path for it (see
+    /// [`Found`]): nothing to send.
     Unknown,
 }
 
-/// The toggle state of the `ToggleBlock` target of `exe` (the exe alone,
-/// or its QUIC), with the daemon's exact match.
-pub fn exe_toggle(rules: &Rules, exe: &str, quic: bool) -> Toggle {
-    let m = target_match(exe, quic);
+/// The toggle state of the `ToggleBlock` target of the exact path `path`
+/// (the exe alone, or its QUIC), with the daemon's exact match.
+pub fn exe_toggle(rules: &Rules, path: Option<&RawStr>, quic: bool) -> Toggle {
+    let m = target_match(quic);
     let same = |r: &&sockowl_proto::local::Rule| {
         r.action == Action::Deny
             && r.m.net == m.net
@@ -92,7 +150,7 @@ pub fn exe_toggle(rules: &Rules, exe: &str, quic: bool) -> Toggle {
         .iter()
         .filter(same)
         .filter_map(|r| Some((r.m.exe.as_ref()?, ())));
-    match exact(rules, exe) {
+    match exact(rules, path) {
         Found::Absent => Toggle::Block,
         Found::Exact(()) => Toggle::Unblock,
         Found::Unknown => Toggle::Unknown,
@@ -100,17 +158,18 @@ pub fn exe_toggle(rules: &Rules, exe: &str, quic: bool) -> Toggle {
 }
 
 /// Why a button with an unknown state sends nothing.
-const UNKNOWN: &str = "a rule names a path that shows like this exe (characters shown as ?): \
-the window cannot tell which one sockowld would change, so nothing is sent";
+pub const UNKNOWN: &str = "sockowld sent no exact path for this program (not UTF-8, a control \
+character, or its flows name different files), so nothing is sent";
 
-/// The match of a `ToggleBlock` target, as `Match::from(BlockTarget)` of
-/// the terminal UI: the exe alone, or its outbound UDP 443.
-fn target_match(exe: &str, quic: bool) -> Match {
+/// The match of a `ToggleBlock` target without its exe, as
+/// `Match::from(BlockTarget)` of the terminal UI: the exe alone, or its
+/// outbound UDP 443.
+fn target_match(quic: bool) -> Match {
     Match {
         net: None,
         proto: quic.then_some(UDP),
         ports: quic.then_some((QUIC_PORT, QUIC_PORT)),
-        exe: Some(exe.into()),
+        exe: None,
         dir: quic.then_some(Dir::Out),
     }
 }
@@ -172,12 +231,12 @@ pub fn limit_step(limit: Option<Limit>) -> Option<f64> {
     limit.and_then(|(up, down)| if up == down { down } else { Some(f64::NAN) })
 }
 
-/// The limit `Rules::set_limit` changes for a `SetLimit` of `exe`, with
-/// the daemon's exact match (see [`Found`]).
-pub fn limit_found(rules: &Rules, exe: &str) -> Found<Limit> {
+/// The limit `Rules::set_limit` changes for a `SetLimit` of the exact
+/// path `path`, with the daemon's exact match (see [`Found`]).
+pub fn limit_found(rules: &Rules, path: Option<&RawStr>) -> Found<Limit> {
     exact(
         rules.limits.iter().map(|l| (&l.exe, (l.up_mb, l.down_mb))),
-        exe,
+        path,
     )
 }
 
@@ -216,6 +275,9 @@ pub struct ProcRow {
     pub user: String,
     /// Empty: unknown, so nothing can be blocked or limited.
     pub exe: String,
+    /// The exact path of `exe` ([`exe_path`]): requests name it. None:
+    /// sockowld sent none, so nothing is sent.
+    pub path: Option<RawStr>,
     pub conns: usize,
     pub tx_rate: f64,
     pub rx_rate: f64,
@@ -341,6 +403,7 @@ pub fn proc_rows(s: &Snapshot, o: &Options) -> Vec<ProcRow> {
         let r = by
             .entry((c.process.clone(), c.pid.clone()))
             .or_insert_with(|| ProcRow {
+                path: c.pid.parse().ok().and_then(|pid| exe_path(s, pid)).cloned(),
                 process: c.process,
                 pid: c.pid,
                 user: c.user,
@@ -373,10 +436,10 @@ pub fn proc_rows(s: &Snapshot, o: &Options) -> Vec<ProcRow> {
             let rules = &s.rules;
             r.denied = denies_exe(rules, &r.exe);
             if !r.exe.is_empty() {
-                r.block = exe_toggle(rules, &r.exe, false);
-                r.quic = exe_toggle(rules, &r.exe, true);
+                r.block = exe_toggle(rules, r.path.as_ref(), false);
+                r.quic = exe_toggle(rules, r.path.as_ref(), true);
                 r.limit = limit_of(rules, &r.exe);
-                r.limit_set = limit_found(rules, &r.exe);
+                r.limit_set = limit_found(rules, r.path.as_ref());
             }
             r
         })
@@ -402,13 +465,12 @@ pub fn toggle(r: &ProcRow, rules: &Rules, quic: bool) -> Result<Request, String>
         return Err("exe unknown for this process: block its remote address instead".into());
     }
     let shown = if quic { r.quic } else { r.block };
-    if exe_toggle(rules, &r.exe, quic) != shown {
+    if exe_toggle(rules, r.path.as_ref(), quic) != shown {
         return Err("the block state changed since the window showed it: nothing sent".into());
     }
-    if shown == Toggle::Unknown {
+    let (Some(exe), Toggle::Block | Toggle::Unblock) = (r.path.clone(), shown) else {
         return Err(UNKNOWN.into());
-    }
-    let exe: RawStr = r.exe.as_str().into();
+    };
     Ok(Request::ToggleBlock(if quic {
         BlockTarget::Quic(exe)
     } else {
@@ -423,14 +485,14 @@ pub fn set_limit(r: &ProcRow, rules: &Rules) -> Result<Request, String> {
     if r.exe.is_empty() {
         return Err("exe unknown for this process: no limit possible".into());
     }
-    if limit_found(rules, &r.exe) != r.limit_set {
+    if limit_found(rules, r.path.as_ref()) != r.limit_set {
         return Err("the limit changed since the window showed it: nothing sent".into());
     }
-    let Some(next) = next_of(r.limit_set) else {
+    let (Some(exe), Some(next)) = (r.path.clone(), next_of(r.limit_set)) else {
         return Err(UNKNOWN.into());
     };
     Ok(Request::SetLimit {
-        exe: r.exe.as_str().into(),
+        exe,
         up_mb: next,
         down_mb: next,
     })
