@@ -6,8 +6,8 @@
 # relay's Noise key exist in /etc/sockowl/fleet. Enable it then:
 #   sudo systemctl enable --now sockowl-relay
 # The user sockowl-relay comes with the package (sysusers.d). It is in no
-# group: sockowld gives it an ACL entry on its socket, so it cannot read
-# the connection log, the usage and device files or /etc/sockowl.
+# group: sockowld gives its uid an ACL entry on its socket, so it cannot
+# read the files of group sockowl (the connection log, usage and devices).
 
 [Unit]
 Description=sockowl fleet relay (host to hub)
@@ -32,6 +32,11 @@ User=sockowl-relay
 # mode 0400 with an ACL for the service user; read with the checks of a
 # credential).
 LoadCredential=relay-noise.key:/etc/sockowl/fleet/relay-noise.key
+# Files that others may read (rules.toml and the block lists are 0644,
+# /var/lib/sockowl is 0755) are not for the relay either. /run/sockowl
+# stays: the socket is there. PID 1 reads the credential, so
+# LoadCredential still works.
+InaccessiblePaths=-/var/log/sockowl -/var/lib/sockowl -/etc/sockowl
 # The last sent handshake timestamp per hub key:
 # /var/lib/sockowl-relay/timestamps.
 StateDirectory=sockowl-relay

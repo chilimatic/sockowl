@@ -11,7 +11,14 @@ NOTE
     fi
 }
 
+# The relay is in no group (an ACL entry on the socket of sockowld); an
+# older manual setup may have put it in group sockowl.
+relay_leaves_group() {
+    gpasswd -d sockowl-relay sockowl >/dev/null 2>&1 || true
+}
+
 post_install() {
+    relay_leaves_group
     cat <<'EOF2'
 sockowl is installed. To start the firewall daemon and use the UI without sudo:
   sudo usermod -aG sockowl "$USER"      (then log out and log in again)
@@ -29,9 +36,11 @@ post_upgrade() {
     # sockowld takes over the pinned programs.
     systemctl daemon-reload >/dev/null 2>&1 || true
     systemctl try-restart sockowld.service >/dev/null 2>&1 || true
+    relay_leaves_group
     netmon_note
 }
 
 pre_remove() {
+    systemctl disable --now sockowl-relay.service sockowl-hub.service sockowl-hub-passphrase.socket >/dev/null 2>&1 || true
     systemctl disable --now sockowld.service >/dev/null 2>&1 || true
 }

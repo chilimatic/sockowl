@@ -2008,10 +2008,19 @@ network code. They ship together as release 2.
     service user that exists (`sockowl-relay`, `sockowl-aggregator`) an
     ACL entry (rw) on its socket after it set root:sockowl 0660
     (`grant_users`, the xattr `system.posix_acl_access`; the mode stays
-    0660, the ACL mask is the group's rw). The relay is in no group: the
-    unit lost `SupplementaryGroups=sockowl` and `InaccessiblePaths=`. A
-    file system without ACLs logs a warning (the relay then needs the
-    group again). No new group: an ACL entry for the uid is narrower
+    0660, the ACL mask is the group's rw). Only the relay: no package
+    makes `sockowl-aggregator` yet. The uid comes from `/etc/passwd` (a
+    local user, never a directory account through NSS) and must be a
+    system uid (1 to `SYS_UID_MAX` of `/etc/login.defs`, default 999);
+    `sockowld` keeps the uids of both service users from its start
+    (`Access`), and `allowed()` gives the relay or aggregator role only
+    to that name with that uid (a user made again with another uid needs
+    a restart of `sockowld`). The relay is in no group: the unit lost
+    `SupplementaryGroups=sockowl`; `InaccessiblePaths=` stays, because
+    `rules.toml`, the block lists and `/var/lib/sockowl` are readable by
+    others. The packages remove `sockowl-relay` from group `sockowl`
+    (`gpasswd -d`, errors ignored). A file system without ACLs logs a
+    warning (the relay then needs the group again). No new group: an ACL entry for the uid is narrower
     than a group `sockowl-socket`, and users of the UI keep their one
     group.
   - Relay: `reset-timestamp`. When a handshake whose timestamp is more
@@ -2023,29 +2032,39 @@ network code. They ship together as release 2.
     (`FileTimestampStore::reset`; it must run as the user that owns the
     file). The next dial uses this clock.
   - Start check of the sandbox (`sockowl_fleet::sandbox`): under systemd
-    (`INVOCATION_ID`) the relay tries a TCP connect to 127.0.0.1:47466
-    (`IPAddressDeny=any` refuses it with `EPERM`) and a bind on it
-    (`SocketBindDeny=any`); the hub tries the bind. Anything but `EPERM`
+    (`INVOCATION_ID`) the relay sends one UDP datagram to
+    127.0.0.1:47466 (the egress filter of `IPAddressDeny=any` refuses it
+    with `EPERM`; a TCP connect would only time out) and tries a bind on
+    it (`SocketBindDeny=any`); the hub tries the bind. A hub address of
+    127.0.0.1 lets the datagram through: the warning says so. Anything but `EPERM`
     logs a warning that the filter is not in effect (or could not be
     checked). The start goes on: the filters are a second line.
   - Hub: `ui.sock` is mode 0660 with the group `--ui-group` (default
     `sockowl-ui`), made with umask 0177 so nobody connects before the
-    mode is set. Without the group it is 0600 and the hub logs it. The
+    mode is set. Without the group, or when the group cannot be set (the
+    hub is not in it, or the gid is not mapped in a user namespace), it is
+    0600 and the hub logs it. Both unix sockets are bound before the store
+    opens and before any thread starts (the umask is process-wide). The
     unit has `SupplementaryGroups=sockowl-ui` (to set the group).
-  - Hub passphrase at boot: `dist/sockowl-hub-passphrase.service`
-    (oneshot, root, `systemd-ask-password`, the answer in
-    `/run/sockowl-hub-passphrase/pass`, 0600, while the unit is active)
-    and the drop-in `dist/sockowl-hub-passphrase.conf` (`Requires=`, the
-    answer as the credential `hub-disk.pass`, `--disk-passphrase-file`).
-    Off by default; the hub unit says how to turn it on.
+  - Hub passphrase: no file holds it. `dist/sockowl-hub-passphrase.socket`
+    (`/run/sockowl-hub-passphrase.sock`, 0600, `Accept=yes`) starts
+    `sockowl-hub-passphrase@.service` per connection, which runs
+    `systemd-ask-password` with `StandardOutput=socket`
+    (`ReadWritePaths=/run/systemd/ask-password` under
+    `ProtectSystem=strict`). The drop-in
+    `dist/sockowl-hub-passphrase.conf` makes the hub require the socket
+    and read `LoadCredential=hub-disk.pass:` from it, with
+    `--disk-passphrase-file`. So each start of the hub asks once; there is
+    no cache (a cached wrong passphrase would stick). Off by default.
   - Units: relay `MemoryMax=128M` and `CPUQuota=10%` stay (not lowered):
     a normal host is far below, but the largest snapshot that encodes
     needs about 62 MiB for its encoder and 90 ms per update. Hub
-    `TasksMax=1024` (was 4096: 288 pending connections, 2 sessions per
-    member, about 350 members) and `MemoryMax=2G`.
+    `TasksMax=4096` stays (288 pending connections and 2 sessions per
+    member of `MAX_MEMBERS` 1 024: about 2 400) and `MemoryMax=2G`.
   - Packaging (optional part of the `sockowl` package, no new package):
     `sockowl-relay` and `sockowl-hub` in `/usr/bin`, their units and
-    `sockowl-hub-passphrase.service` (none enabled),
+    `sockowl-hub-passphrase.socket` and `@.service` (none enabled; the
+    packages stop and disable the fleet units on remove),
     `sysusers.d/sockowl-fleet.conf` (users `sockowl-relay`, `sockowl-hub`,
     group `sockowl-ui` with `sockowl-hub` in it), `tmpfiles.d/sockowl-fleet.conf`
     (`/etc/sockowl/fleet` and `/var/lib/sockowl/fleet`, root 0700), the
@@ -2072,7 +2091,8 @@ network code. They ship together as release 2.
      sockowl-relay sockowl-hub` and `getent group sockowl-ui` exist;
      `id sockowl-relay` shows no group `sockowl`; `/etc/sockowl/fleet`
      and `/var/lib/sockowl/fleet` are root 0700; `systemctl is-enabled
-     sockowl-relay sockowl-hub sockowl-hub-passphrase` says disabled.
+     sockowl-relay sockowl-hub sockowl-hub-passphrase.socket` says
+     disabled.
   2. Socket ACL: after a restart of `sockowld`, `getfacl
      /run/sockowl/sockowl.sock` shows `user:sockowl-relay:rw-`. As the
      relay user, `sudo -u sockowl-relay cat /var/log/sockowl/connections.log`
@@ -2103,9 +2123,9 @@ network code. They ship together as release 2.
      13, Ubuntu 22.04 and 24.04, Arch); `systemd-analyze security
      sockowl-relay` for the record.
   9. Passphrase: a disk key with a passphrase, the drop-in installed; at
-     boot the console asks; the hub starts. A wrong passphrase: the hub
-     fails, `systemctl restart sockowl-hub-passphrase sockowl-hub` asks
-     again.
+     boot the console asks; the hub starts; nothing below `/run` holds
+     the passphrase. A wrong passphrase: the hub fails, and
+     `systemctl restart sockowl-hub` asks again.
   10. Clock: set the host clock two hours ahead, let the relay dial,
      set it back: the hub refuses the relay, its log offers
      `reset-timestamp`; the command ends it at once.

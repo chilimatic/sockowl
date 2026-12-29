@@ -21,7 +21,7 @@ install -Dm0755 "$src/dist/sockowl-geoip-update" "$dest/usr/bin/sockowl-geoip-up
 
 # The units in dist/ name /usr/local/bin (a manual install).
 for unit in sockowld.service sockowl-geoip.service sockowl-geoip.timer sockowl-blocklists.service sockowl-blocklists.timer \
-    sockowl-relay.service sockowl-hub.service sockowl-hub-passphrase.service; do
+    sockowl-relay.service sockowl-hub.service sockowl-hub-passphrase.socket sockowl-hub-passphrase@.service; do
     sed 's|/usr/local/bin/|/usr/bin/|g' "$src/dist/$unit" > "$dest/tmp-unit"
     install -Dm0644 "$dest/tmp-unit" "$dest/usr/lib/systemd/system/$unit"
 done

@@ -428,8 +428,10 @@ they start only when the fleet files are in `/etc/sockowl/fleet`), the
 users `sockowl-relay` and `sockowl-hub`, the group `sockowl-ui` (local
 users who may connect to the hub's `ui.sock`), the directories
 `/etc/sockowl/fleet` and `/var/lib/sockowl/fleet` (root, 0700), and
-`sockowl-hub-passphrase.service`, the prompt at boot for a hub disk key
-with a passphrase (see `/usr/share/doc/sockowl/sockowl-hub-passphrase.conf`).
+`sockowl-hub-passphrase.socket`, the prompt at each start of the hub for a
+disk key with a passphrase (see
+`/usr/share/doc/sockowl/sockowl-hub-passphrase.conf`); no file holds the
+passphrase.
 The release build of `sockowld` has no fleet support yet (cargo feature
 `fleet`), so the relay has nothing to read.
 
@@ -565,8 +567,10 @@ and `ReadVerifiedHead`, for the fleet relay of a later release.
 `sockowld` knows the relay (user `sockowl-relay`) and a site aggregator
 (user `sockowl-aggregator`) by the user id of the socket peer: these
 users may send only fleet requests. They are not in group `sockowl`:
-`sockowld` gives each an ACL entry on its socket, so they cannot read the
-connection log, the usage files or `/etc/sockowl`. The relay reads the snapshots, the connection log, alerts,
+`sockowld` gives the relay (a local system user) an ACL entry on its
+socket, so it cannot read the connection log or the usage files; its unit
+also hides `/etc/sockowl` and `/var/lib/sockowl`. The package removes
+`sockowl-relay` from group `sockowl` if an older setup added it. The relay reads the snapshots, the connection log, alerts,
 listeners and usage as they happen (no packets, no DNS log); the
 aggregator gets only its answers. A member of the group cannot send
 manifest data. Without the

@@ -14,7 +14,7 @@
 #   sudo usermod -aG sockowl-ui USER
 #
 # A disk key with a passphrase: the prompt at boot is
-# sockowl-hub-passphrase.service. Turn it on with the drop-in
+# sockowl-hub-passphrase.socket. Turn it on with the drop-in
 #   /usr/share/doc/sockowl/sockowl-hub-passphrase.conf
 # copied to /etc/systemd/system/sockowl-hub.service.d/.
 
@@ -92,8 +92,8 @@ UMask=0077
 LimitCORE=0
 # One thread per connection: the listeners, the admin socket, the fjall
 # workers, up to 256 + 32 connections before the handshake and up to 2
-# sessions per member. 1024 is enough for about 350 members.
-TasksMax=1024
+# sessions per member (MAX_MEMBERS is 1024): about 2 400 at most.
+TasksMax=4096
 # One decoder per host session and one encoder per host and UI: each
 # keeps about 6 MiB for a host with 1 000 flows and up to about 65 MiB for
 # the largest snapshot that encodes (S19, docs/MULTIHOST-IMPLEMENTATION.md).

@@ -236,9 +236,10 @@ pub fn run() -> anyhow::Result<()> {
     if gid.is_none() {
         eprintln!("warning: group {} does not exist: only root can connect", args.group);
     }
+    let access = Access { gid, relay: service_uid(RELAY_USER), aggregator: service_uid(AGGREGATOR_USER) };
     // First the socket: it also makes sure no other sockowld runs, whose
     // pins the load below would remove.
-    let listener = bind(&args.socket, gid)?;
+    let listener = bind(&args.socket, gid, access.relay)?;
     let (mut mon, warnings) = match Monitor::new(&args.monitor, Some(Path::new(PIN_DIR))) {
         Ok(m) => m,
         Err(e) => {
@@ -283,7 +284,7 @@ pub fn run() -> anyhow::Result<()> {
     // SAFETY: as above.
     unsafe { libc::signal(libc::SIGHUP, on_hup as *const () as libc::sighandler_t) };
     let (tx, rx) = mpsc::sync_channel(REQUEST_QUEUE);
-    std::thread::spawn(move || accept(listener, gid, tx, Arc::new(Conns::default())));
+    std::thread::spawn(move || accept(listener, access, tx, Arc::new(Conns::default())));
     let mut engine = Engine::new(mon, args.monitor.interval());
     let result = serve(&mut engine, &rx, &warnings, &mut fleet);
     // A clean stop: the kernel side goes with the process. A restart and a
@@ -556,7 +557,7 @@ fn send_notify(path: &std::ffi::OsStr, msg: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn bind(path: &Path, gid: Option<u32>) -> anyhow::Result<UnixListener> {
+fn bind(path: &Path, gid: Option<u32>, relay: Option<u32>) -> anyhow::Result<UnixListener> {
     match std::fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_socket() => {
             if UnixStream::connect(path).is_ok() {
@@ -575,7 +576,7 @@ fn bind(path: &Path, gid: Option<u32>) -> anyhow::Result<UnixListener> {
     unsafe { libc::umask(old) };
     let listener = bound.with_context(|| format!("bind {}", path.display()))?;
     if let Some(gid) = gid {
-        open_group(path, gid)?;
+        open_group(path, gid, relay)?;
     }
     Ok(listener)
 }
@@ -598,7 +599,7 @@ fn create_socket_dir(path: &Path) -> anyhow::Result<()> {
 /// the file itself, never through a symlink: with --socket in a directory
 /// others can write, a swapped path must not hand some other file to the
 /// group.
-fn open_group(path: &Path, gid: u32) -> anyhow::Result<()> {
+fn open_group(path: &Path, gid: u32, relay: Option<u32>) -> anyhow::Result<()> {
     let c = CString::new(path.as_os_str().as_encoded_bytes())?;
     // SAFETY: valid C string. O_PATH opens without reading or following.
     let fd = unsafe { libc::open(c.as_ptr(), libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
@@ -623,12 +624,12 @@ fn open_group(path: &Path, gid: u32) -> anyhow::Result<()> {
     // chmod through the descriptor: /proc/self/fd/N names this inode.
     std::fs::set_permissions(format!("/proc/self/fd/{}", fd.as_raw_fd()), std::fs::Permissions::from_mode(0o660))
         .with_context(|| format!("chmod {}", path.display()))?;
-    // The fleet service users open the socket through ACL entries of their
-    // own: they are not in the group, so they cannot read the connection
-    // log, the usage and device files or /etc/sockowl (step S19).
-    let users: Vec<u32> = [RELAY_USER, AGGREGATOR_USER].into_iter().filter_map(user_id).collect();
-    if !users.is_empty()
-        && let Err(e) = grant_users(&fd, &users)
+    // The relay opens the socket through an ACL entry of its own: it is
+    // not in the group, so it cannot read the connection log or the usage
+    // and device files (step S19). Only the relay: no package makes the
+    // aggregator user yet.
+    if let Some(uid) = relay
+        && let Err(e) = grant_users(&fd, &[uid])
     {
         eprintln!(
             "warning: no ACL on {} for {RELAY_USER}: {e}; the relay cannot connect unless it is in group sockowl",
@@ -677,13 +678,26 @@ fn socket_acl(uids: &[u32]) -> Vec<u8> {
     b
 }
 
-fn user_id(name: &str) -> Option<u32> {
-    let c = CString::new(name).ok()?;
-    // SAFETY: valid C string; read at once, before the accept thread
-    // starts (see group_id).
-    let p = unsafe { libc::getpwnam(c.as_ptr()) };
-    // SAFETY: non-null pointer to a passwd entry.
-    (!p.is_null()).then(|| unsafe { (*p).pw_uid })
+/// The uid of the fleet service user `name`: only a local user
+/// (`/etc/passwd`, not a directory service through NSS) with a system uid
+/// (1 to `SYS_UID_MAX` of `/etc/login.defs`, default 999). A directory
+/// account with that name gets nothing.
+fn service_uid(name: &str) -> Option<u32> {
+    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+    let defs = std::fs::read_to_string("/etc/login.defs").unwrap_or_default();
+    local_system_uid(&passwd, &defs, name)
+}
+
+fn local_system_uid(passwd: &str, login_defs: &str, name: &str) -> Option<u32> {
+    let max = login_defs
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("SYS_UID_MAX")?.trim().parse::<u32>().ok())
+        .unwrap_or(999);
+    let uid = passwd.lines().find_map(|l| {
+        let mut f = l.split(':');
+        (f.next() == Some(name)).then(|| f.nth(1)?.parse::<u32>().ok())?
+    })?;
+    (1..=max).contains(&uid).then_some(uid)
 }
 
 fn group_id(name: &str) -> Option<u32> {
@@ -713,6 +727,15 @@ impl Conns {
             Peer::Root | Peer::Group => (&self.clients, MAX_CLIENTS),
         }
     }
+}
+
+/// Who may connect: the group, and the uids of the fleet service users
+/// at the start of sockowld ([`service_uid`]).
+#[derive(Clone, Copy, Debug, Default)]
+struct Access {
+    gid: Option<u32>,
+    relay: Option<u32>,
+    aggregator: Option<u32>,
 }
 
 /// Who is on the other end of a connection, from SO_PEERCRED. Never from
@@ -749,14 +772,14 @@ impl Peer {
     }
 }
 
-fn accept(listener: UnixListener, gid: Option<u32>, tx: SyncSender<Incoming>, conns: Arc<Conns>) {
+fn accept(listener: UnixListener, access: Access, tx: SyncSender<Incoming>, conns: Arc<Conns>) {
     let mut next_id = 0u64;
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         next_id += 1;
         let (id, tx, conns) = (next_id, tx.clone(), conns.clone());
         std::thread::spawn(move || {
-            if let Err(e) = client(stream, id, gid, crate::procmap::user_name, &tx, &conns) {
+            if let Err(e) = client(stream, id, access, crate::procmap::user_name, &tx, &conns) {
                 eprintln!("sockowld: client {id}: {e:#}");
             }
         });
@@ -767,13 +790,13 @@ fn accept(listener: UnixListener, gid: Option<u32>, tx: SyncSender<Incoming>, co
 /// writer, then forwards its requests until it leaves. `name_of` gives the
 /// user name of a uid now, for each connection: a service user made or
 /// made again after the start of sockowld is known all the same.
-fn client(stream: UnixStream, id: u64, gid: Option<u32>, name_of: fn(u32) -> String, tx: &SyncSender<Incoming>, conns: &Conns) -> anyhow::Result<()> {
+fn client(stream: UnixStream, id: u64, access: Access, name_of: fn(u32) -> String, tx: &SyncSender<Incoming>, conns: &Conns) -> anyhow::Result<()> {
     let refuse = |mut s: &UnixStream, why: &str| {
         let _ = s.write_all(proto::line(&ToClient::Error(why.into())).as_bytes());
     };
     let cred = peer_cred(&stream)?;
     let name = name_of(cred.uid);
-    let Some(peer) = allowed(&cred, &name, &peer_groups(&stream)?, gid) else {
+    let Some(peer) = allowed(&cred, &name, &peer_groups(&stream)?, access) else {
         refuse(&stream, "not allowed: root or group sockowl only");
         bail!("refused uid {} ({name}) pid {}", cred.uid, cred.pid);
     };
@@ -901,24 +924,25 @@ fn peer_groups(s: &UnixStream) -> anyhow::Result<Vec<u32>> {
 }
 
 /// Who the peer is, from its uid and `name`, the user name of that uid at
-/// connect time: root (uid 0, whatever its name); then the fleet service
-/// users by name (they are in the group too, to open the socket); then a
-/// member of the group (primary or supplementary). A group member with
-/// another name that starts with `sockowl-` is refused: it is a service
-/// user this sockowld does not know, and must not get the rights of a UI.
-/// None: not allowed. The socket's file mode already enforces the group;
-/// this is the second check.
-fn allowed(cred: &libc::ucred, name: &str, groups: &[u32], gid: Option<u32>) -> Option<Peer> {
+/// connect time: root (uid 0, whatever its name); then a fleet service
+/// user, by its name and the uid that `access` resolved at start (a name
+/// with another uid is refused); then a member of the group (primary or
+/// supplementary). A group member with another name that starts with
+/// `sockowl-` is refused: it is a service user this sockowld does not
+/// know, and must not get the rights of a UI. None: not allowed. The
+/// socket's file mode already enforces the group; this is the second
+/// check.
+fn allowed(cred: &libc::ucred, name: &str, groups: &[u32], access: Access) -> Option<Peer> {
     if cred.uid == 0 {
         return Some(Peer::Root);
     }
     match name {
-        RELAY_USER => return Some(Peer::Relay),
-        AGGREGATOR_USER => return Some(Peer::Aggregator),
+        RELAY_USER => return (access.relay == Some(cred.uid)).then_some(Peer::Relay),
+        AGGREGATOR_USER => return (access.aggregator == Some(cred.uid)).then_some(Peer::Aggregator),
         n if n.starts_with("sockowl-") => return None,
         _ => {}
     }
-    let gid = gid?;
+    let gid = access.gid?;
     (cred.gid == gid || groups.contains(&gid)).then_some(Peer::Group)
 }
 
@@ -983,11 +1007,11 @@ mod tests {
     #[test]
     fn supplementary_groups() {
         let me = libc::ucred { pid: std::process::id() as i32, uid: 1000, gid: 1000 };
-        assert_eq!(allowed(&me, "alice", &[973], None), None, "no group: root only");
-        assert_eq!(allowed(&me, "alice", &[], Some(1000)), Some(Peer::Group), "primary group");
-        assert_eq!(allowed(&me, "alice", &[10, 973], Some(973)), Some(Peer::Group), "supplementary group");
-        assert_eq!(allowed(&me, "alice", &[10, 973], Some(97)), None);
-        assert_eq!(allowed(&libc::ucred { uid: 0, ..me }, "root", &[], None), Some(Peer::Root));
+        assert_eq!(allowed(&me, "alice", &[973], g(None)), None, "no group: root only");
+        assert_eq!(allowed(&me, "alice", &[], g(Some(1000))), Some(Peer::Group), "primary group");
+        assert_eq!(allowed(&me, "alice", &[10, 973], g(Some(973))), Some(Peer::Group), "supplementary group");
+        assert_eq!(allowed(&me, "alice", &[10, 973], g(Some(97))), None);
+        assert_eq!(allowed(&libc::ucred { uid: 0, ..me }, "root", &[], g(None)), Some(Peer::Root));
         let (a, _b) = UnixStream::pair().unwrap();
         peer_groups(&a).expect("SO_PEERGROUPS works on a socket pair");
     }
@@ -1132,7 +1156,9 @@ mod tests {
             let _ = (&a).write_all(input.as_bytes());
         });
         let end = b.try_clone().unwrap();
-        let r = client(b, 1, gid, name_of, &tx, conns);
+        // SAFETY: no preconditions.
+        let me = Some(unsafe { libc::geteuid() });
+        let r = client(b, 1, Access { gid, relay: me, aggregator: me }, name_of, &tx, conns);
         // Ends the writer above if the session stopped reading, and the
         // session's own writer thread.
         let _ = end.shutdown(std::net::Shutdown::Both);
@@ -1213,24 +1239,41 @@ mod tests {
         assert_eq!(got, ["joined Full", "AddRules", "ReadVerifiedHead", "left"]);
     }
 
-    /// The name is looked up for each connection, not once at the start:
-    /// a relay user made after the start of sockowld, or made again with
-    /// another uid, is the relay, never a group member with full rights.
+    /// The group only, no service user.
+    fn g(gid: Option<u32>) -> Access {
+        Access { gid, ..Access::default() }
+    }
+
+    /// A service user needs its name and the uid resolved at the start:
+    /// the name alone (a directory account, or the user made again with
+    /// another uid) gets nothing, and never the rights of a group member.
     /// A `sockowl-` user this sockowld does not know is refused.
     #[test]
-    fn the_peer_kind_comes_from_the_name_at_connect_time() {
-        let me = libc::ucred { pid: 1, uid: 1000, gid: 1000 };
+    fn a_service_user_needs_its_name_and_its_uid() {
+        let me = libc::ucred { pid: 1, uid: 990, gid: 1000 };
         let other_uid = libc::ucred { uid: 1001, ..me };
-        // The same uid is first a user, then (user removed, relay made with
-        // its uid) the relay.
-        assert_eq!(allowed(&me, "alice", &[], Some(1000)), Some(Peer::Group));
-        assert_eq!(allowed(&me, RELAY_USER, &[], Some(1000)), Some(Peer::Relay));
-        // The relay made again with another uid is still the relay.
-        assert_eq!(allowed(&other_uid, RELAY_USER, &[1000], Some(1000)), Some(Peer::Relay));
-        assert_eq!(allowed(&other_uid, AGGREGATOR_USER, &[1000], Some(1000)), Some(Peer::Aggregator));
-        assert_eq!(allowed(&me, "sockowl-other", &[], Some(1000)), None, "unknown service user");
-        assert_eq!(allowed(&me, "sockowl-relayx", &[], Some(1000)), None);
-        assert_eq!(allowed(&libc::ucred { uid: 0, ..me }, RELAY_USER, &[], None), Some(Peer::Root), "uid 0 is root");
+        let a = Access { gid: Some(1000), relay: Some(990), aggregator: Some(989) };
+        assert_eq!(allowed(&me, "alice", &[], a), Some(Peer::Group));
+        assert_eq!(allowed(&me, RELAY_USER, &[], a), Some(Peer::Relay));
+        assert_eq!(allowed(&other_uid, RELAY_USER, &[1000], a), None, "the name with another uid");
+        assert_eq!(allowed(&me, RELAY_USER, &[], g(Some(1000))), None, "no local relay user");
+        assert_eq!(allowed(&libc::ucred { uid: 989, ..me }, AGGREGATOR_USER, &[], a), Some(Peer::Aggregator));
+        assert_eq!(allowed(&other_uid, AGGREGATOR_USER, &[1000], a), None);
+        assert_eq!(allowed(&me, "sockowl-other", &[], a), None, "unknown service user");
+        assert_eq!(allowed(&me, "sockowl-relayx", &[], a), None);
+        assert_eq!(allowed(&libc::ucred { uid: 0, ..me }, RELAY_USER, &[], g(None)), Some(Peer::Root), "uid 0 is root");
+    }
+
+    #[test]
+    fn service_users_are_local_system_users() {
+        let passwd = "root:x:0:0::/root:/bin/sh\nsockowl-relay:x:977:977::/var/lib/sockowl-relay:/usr/bin/nologin\nsockowl-aggregator:x:1500:1500::/:/bin/sh\nbad:x:nope:1::/:/bin/sh\n";
+        assert_eq!(local_system_uid(passwd, "", RELAY_USER), Some(977));
+        assert_eq!(local_system_uid(passwd, "", AGGREGATOR_USER), None, "not a system uid");
+        assert_eq!(local_system_uid(passwd, "SYS_UID_MAX   1999\n", AGGREGATOR_USER), Some(1500));
+        assert_eq!(local_system_uid(passwd, "# SYS_UID_MAX 1999\n", AGGREGATOR_USER), None, "a comment");
+        assert_eq!(local_system_uid(passwd, "", "root"), None, "uid 0");
+        assert_eq!(local_system_uid(passwd, "", "bad"), None);
+        assert_eq!(local_system_uid(passwd, "", "sockowl"), None, "missing");
         // SAFETY: no preconditions.
         let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
         if uid != 0 {
@@ -1422,7 +1465,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sockowld-nonet-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let listener = bind(&dir.join("s.sock"), None).unwrap();
+        let listener = bind(&dir.join("s.sock"), None, None).unwrap();
         // SAFETY: no preconditions.
         let gid = Some(unsafe { libc::getegid() });
         let (m, _) = crate::monitor::tests::monitor();
@@ -1440,7 +1483,7 @@ mod tests {
         #[cfg(not(feature = "fleet"))]
         let mut fleet = Fleet;
         let (tx, rx) = mpsc::sync_channel(REQUEST_QUEUE);
-        std::thread::spawn(move || accept(listener, gid, tx, Arc::new(Conns::default())));
+        std::thread::spawn(move || accept(listener, Access { gid, ..Access::default() }, tx, Arc::new(Conns::default())));
         let path = dir.join("s.sock");
         let ui = std::thread::spawn(move || {
             let s = UnixStream::connect(&path).unwrap();
@@ -1530,19 +1573,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("s.sock");
-        let l = bind(&path, None).unwrap();
+        let l = bind(&path, None, None).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "no group: owner only");
-        assert!(bind(&path, None).is_err(), "a listening daemon is not replaced");
+        assert!(bind(&path, None, None).is_err(), "a listening daemon is not replaced");
         drop(l);
-        bind(&path, None).expect("stale socket replaced");
+        bind(&path, None, None).expect("stale socket replaced");
         let file = dir.join("plain");
         std::fs::write(&file, b"x").unwrap();
-        assert!(bind(&file, None).is_err(), "not a socket");
+        assert!(bind(&file, None, None).is_err(), "not a socket");
         // A missing directory (sockowld started by hand, no systemd
         // RuntimeDirectory) is created, 0755.
         let nested = dir.join("run").join("s.sock");
-        let _l = bind(&nested, None).expect("directory created");
+        let _l = bind(&nested, None, None).expect("directory created");
         let dmode = std::fs::metadata(dir.join("run")).unwrap().permissions().mode() & 0o777;
         assert_eq!(dmode, 0o755);
         std::fs::remove_dir_all(&dir).unwrap();

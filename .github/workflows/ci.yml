@@ -164,9 +164,12 @@ jobs:
         with:
           workspaces: ${{ matrix.crate }}/fuzz
           key: ${{ matrix.target }}
+      # --target: the prebuilt cargo-fuzz (cargo-binstall) is a musl
+      # binary, and without --target it builds for the triple it was built
+      # for. The sanitizers need the glibc target of the toolchain.
       - name: cargo fuzz run ${{ matrix.target }}
         working-directory: ${{ matrix.crate }}
-        run: cargo +${{ env.SOCKOWL_EBPF_TOOLCHAIN }} fuzz run ${{ matrix.target }} -- -max_total_time=60
+        run: cargo +${{ env.SOCKOWL_EBPF_TOOLCHAIN }} fuzz run --target x86_64-unknown-linux-gnu ${{ matrix.target }} -- -max_total_time=60
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: failure()
         with:

@@ -254,11 +254,12 @@ fn group_id(name: &str) -> Option<u32> {
     (!g.is_null()).then(|| unsafe { (*g).gr_gid })
 }
 
-/// Binds a unix socket at `path` with `mode`, and the group `gid` if
-/// given. A stale socket file is removed first; any other file there is
-/// an error. The socket is made with mode 0600, so nobody else can
-/// connect before the mode is set.
-fn bind_unix(path: &Path, mode: u32, gid: Option<u32>) -> Result<UnixListener, String> {
+/// Binds a unix socket at `path` with mode 0600; with `group`, it then
+/// gets that group and mode 0660. A group that cannot be set (the hub is
+/// not in it, or the gid is not mapped) keeps 0600 and is logged. A stale
+/// socket file is removed first; any other file there is an error. The
+/// umask is changed for the bind, so call it before any thread starts.
+fn bind_unix(path: &Path, group: Option<u32>) -> Result<UnixListener, String> {
     match fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_socket() => {
             fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -272,12 +273,16 @@ fn bind_unix(path: &Path, mode: u32, gid: Option<u32>) -> Result<UnixListener, S
     // SAFETY: as above.
     unsafe { libc::umask(old) };
     let l = l.map_err(|e| format!("{}: {e}", path.display()))?;
-    if let Some(gid) = gid {
-        std::os::unix::fs::chown(path, None, Some(gid))
-            .map_err(|e| format!("{}: group {gid}: {e}", path.display()))?;
+    if let Some(gid) = group {
+        let shared = std::os::unix::fs::chown(path, None, Some(gid))
+            .and_then(|()| fs::set_permissions(path, fs::Permissions::from_mode(0o660)));
+        if let Err(e) = shared {
+            eprintln!(
+                "sockowl-hub: {}: group {gid}: {e}; it stays mode 0600, only for this user",
+                path.display()
+            );
+        }
     }
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))
-        .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(l)
 }
 
@@ -305,6 +310,10 @@ fn run(args: Args) -> Result<(), String> {
             args.ui_socket.display()
         );
     }
+    // Before the store opens (its threads) and before any thread of this
+    // hub: bind_unix changes the umask of the process.
+    let ui = bind_unix(&args.ui_socket, ui_gid)?;
+    let admin = bind_unix(&args.admin_socket, None)?;
     let pin = read_pin(&args.source.path(PIN_FILE))?;
     let pass = match &args.passphrase {
         Some(p) => {
@@ -371,13 +380,8 @@ fn run(args: Args) -> Result<(), String> {
         let h = hub.clone();
         spawn("hub-tcp", move || h.serve_tcp(l))?;
     }
-    let ui = match ui_gid {
-        Some(g) => bind_unix(&args.ui_socket, 0o660, Some(g))?,
-        None => bind_unix(&args.ui_socket, 0o600, None)?,
-    };
     let h = hub.clone();
     spawn("hub-ui", move || h.serve_unix(ui))?;
-    let admin = bind_unix(&args.admin_socket, 0o600, None)?;
     let shown: Vec<String> = listen.iter().map(ToString::to_string).collect();
     println!(
         "sockowl-hub: fleet {} on {}, local UIs on {}",
@@ -472,20 +476,24 @@ mod tests {
         let p = dir.join("ui.sock");
         // SAFETY: getegid has no preconditions.
         let gid = unsafe { libc::getegid() };
-        let _l = bind_unix(&p, 0o660, Some(gid)).unwrap();
+        let _l = bind_unix(&p, Some(gid)).unwrap();
         let m = fs::metadata(&p).unwrap();
         assert_eq!((m.permissions().mode() & 0o777, m.gid()), (0o660, gid));
         // A stale socket is replaced; without a group only this user.
-        let _l = bind_unix(&p, 0o600, None).unwrap();
+        let _l = bind_unix(&p, None).unwrap();
         assert_eq!(
             fs::metadata(&p).unwrap().permissions().mode() & 0o777,
             0o600
         );
+        // A group the hub cannot set (here root's, as another user): the
+        // hub still starts, with mode 0600.
+        if gid != 0 {
+            let _l = bind_unix(&p, Some(0)).unwrap();
+            let m = fs::metadata(&p).unwrap();
+            assert_eq!((m.permissions().mode() & 0o777, m.gid()), (0o600, gid));
+        }
         fs::write(dir.join("f"), b"").unwrap();
-        assert!(
-            bind_unix(&dir.join("f"), 0o600, None).is_err(),
-            "not a socket"
-        );
+        assert!(bind_unix(&dir.join("f"), None).is_err(), "not a socket");
         fs::remove_dir_all(&dir).unwrap();
     }
 }
