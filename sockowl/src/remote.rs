@@ -86,7 +86,7 @@ impl Remote {
 
     /// Sends `msg` as its wire struct.
     fn send_line(&mut self, msg: ToDaemon) -> anyhow::Result<()> {
-        let msg = sockowl_proto::local::ToDaemonV4::from(msg);
+        let msg = sockowl_proto::local::ToDaemonV5::from(msg);
         self.stream.write_all(proto::line(&msg).as_bytes()).context("send to sockowld")
     }
 
@@ -130,7 +130,7 @@ mod tests {
     use std::os::unix::net::UnixListener;
 
     fn empty() -> Snapshot {
-        Snapshot { collector: Collector::new(1), names: Names::default(), rules: Rules::default(), questions: Vec::new(), capture: None, devices: Vec::new() }
+        Snapshot { collector: Collector::new(1), names: Names::default(), rules: Rules::default(), questions: Vec::new(), capture: None, devices: Vec::new(), exe_paths: Default::default() }
     }
 
     /// A daemon that reads one line, then writes `lines`, then reads

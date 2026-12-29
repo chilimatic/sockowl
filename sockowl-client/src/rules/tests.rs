@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 
 pub(crate) fn snapshot(rules: Vec<Rule>, fleet_guard: Vec<FleetGuard>) -> Snapshot {
     Snapshot {
+        exe_paths: BTreeMap::new(),
         collector: Collector {
             flows: Vec::new(),
             ifaces: BTreeMap::new(),

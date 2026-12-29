@@ -65,11 +65,39 @@ pub(crate) fn snap(flows: Vec<Flow>) -> Snapshot {
         (2, ("eth0".into(), Kind::Physical)),
         (5, ("veth1".into(), Kind::Peer)),
     ]));
+    fill_paths(&mut s);
     s
+}
+
+/// Sets `exe_paths` as sockowld does (`exe_paths` in
+/// `sockowl/src/proto.rs`): the path of each pid whose flows with details
+/// all name one file. The sample exes stand for exact paths.
+pub(crate) fn fill_paths(s: &mut Snapshot) {
+    let mut paths: BTreeMap<u32, Option<RawStr>> = BTreeMap::new();
+    for o in s.collector.flows.iter().filter_map(|f| f.owner.as_ref()) {
+        let Some(d) = &o.details else { continue };
+        let p = Some(d.exe.clone());
+        let e = paths.entry(o.pid).or_insert_with(|| p.clone());
+        if *e != p {
+            *e = None;
+        }
+    }
+    s.exe_paths = paths
+        .into_iter()
+        .filter_map(|(pid, p)| Some((pid, p?)))
+        .collect();
 }
 
 fn deny(id: u32, m: Match) -> sockowl_proto::local::Rule {
     rule(id, Action::Deny, m, Origin::Local { user: "j".into() })
+}
+
+/// The match of a `ToggleBlock` target of `exe`.
+fn target(exe: &str, quic: bool) -> Match {
+    Match {
+        exe: Some(exe.into()),
+        ..target_match(quic)
+    }
 }
 
 fn limit(exe: &str, up: Option<f64>, down: Option<f64>) -> BandwidthLimit {
@@ -147,7 +175,7 @@ fn cells_and_detail_are_displayed_and_exe_comes_first() {
     let exe = "/tmp/x\u{200b}y";
     let s = snap(vec![flow(1, 7, 2048.0, &evil, exe, 2)]);
     let r = &proc_rows(&s, &Options::default())[0];
-    // Requests and matching use the shown() form; the screen display().
+    // Labels use the shown() form, requests the exact path; the screen display().
     assert_eq!(r.exe, "/tmp/x?y");
     let c = r.cells();
     assert_eq!(c.exe, "/tmp/x?y");
@@ -171,7 +199,7 @@ fn cells_and_detail_are_displayed_and_exe_comes_first() {
 }
 
 #[test]
-fn block_quic_and_limit_requests_carry_the_shown_exe() {
+fn block_quic_and_limit_requests_carry_the_exact_path() {
     let raw = "/opt/a\u{200b}b";
     let s = snap(vec![flow(1, 7, 1.0, "a", raw, 2)]);
     let r = proc_rows(&s, &Options::default()).remove(0);
@@ -181,16 +209,16 @@ fn block_quic_and_limit_requests_carry_the_shown_exe() {
     );
     assert_eq!(
         toggle(&r, &s.rules, false).unwrap(),
-        Request::ToggleBlock(BlockTarget::Exe("/opt/a?b".into()))
+        Request::ToggleBlock(BlockTarget::Exe(raw.into()))
     );
     assert_eq!(
         toggle(&r, &s.rules, true).unwrap(),
-        Request::ToggleBlock(BlockTarget::Quic("/opt/a?b".into()))
+        Request::ToggleBlock(BlockTarget::Quic(raw.into()))
     );
     assert_eq!(
         set_limit(&r, &s.rules).unwrap(),
         Request::SetLimit {
-            exe: "/opt/a?b".into(),
+            exe: raw.into(),
             up_mb: Some(1.0),
             down_mb: Some(1.0)
         }
@@ -220,7 +248,7 @@ fn unblock_and_red_rows_follow_the_rules() {
     let exe = "/usr/bin/curl";
     let mut s = snap(vec![flow(1, 7, 1.0, "curl", exe, 2)]);
     // The QUIC block is not a block of the program: not red.
-    s.rules.rules = vec![deny(1, target_match(exe, true))];
+    s.rules.rules = vec![deny(1, target(exe, true))];
     let r = proc_rows(&s, &Options::default()).remove(0);
     assert_eq!(
         (r.block, r.quic, r.denied),
@@ -228,12 +256,12 @@ fn unblock_and_red_rows_follow_the_rules() {
     );
     assert!(r.detail().contains("Unblock QUIC acts on"));
     // A program block with a direction is no exact target, but red.
-    let mut m = target_match(exe, false);
+    let mut m = target(exe, false);
     m.dir = Some(Dir::Out);
     s.rules.rules = vec![deny(2, m)];
     let r = proc_rows(&s, &Options::default()).remove(0);
     assert_eq!((r.block, r.denied), (Toggle::Block, true));
-    s.rules.rules = vec![deny(3, target_match(exe, false))];
+    s.rules.rules = vec![deny(3, target(exe, false))];
     let r = proc_rows(&s, &Options::default()).remove(0);
     assert_eq!((r.block, r.denied), (Toggle::Unblock, true));
     assert!(r.cells().denied);
@@ -249,76 +277,109 @@ fn unblock_and_red_rows_follow_the_rules() {
         toggle(&r, &s.rules, false).unwrap(),
         Request::ToggleBlock(BlockTarget::Exe(exe.into()))
     );
-    // A rule exe with a zero-width character shows like the exe: red, as
-    // in the terminal UI, but the toggle cannot tell; see below.
-    s.rules.rules = vec![deny(4, target_match("/usr/bin/cu\u{200b}rl", false))];
+    // A rule exe with a zero-width character: the exact path of the
+    // process is that file, so the toggle lifts the rule.
+    s.rules.rules = vec![deny(4, target("/usr/bin/cu\u{200b}rl", false))];
     s.collector.flows = vec![flow(1, 7, 1.0, "curl", "/usr/bin/cu\u{200b}rl", 2)];
+    fill_paths(&mut s);
     let r = proc_rows(&s, &Options::default()).remove(0);
-    assert_eq!((r.block, r.denied), (Toggle::Unknown, true));
+    assert_eq!((r.block, r.denied), (Toggle::Unblock, true));
 }
 
-/// The daemon turns the shown exe back into the running process's path
-/// and then matches exactly. The window claims Unblock or a limit step
-/// only when that match is certain; `sockowl` cross-checks this against
-/// `Rules::find_block` and `Rules::set_limit`
-/// (`client::exe_state_matches_the_daemon`).
+/// The window looks up the exact path sockowld sent, as the daemon does
+/// (`Rules::find_block`, `Rules::set_limit`): paths that show the same
+/// (`/usr/bin/cu?rl` and `/usr/bin/cu<U+200B>rl`) are other files. Only
+/// without an exact path is a state unknown, and nothing is sent.
+/// `sockowl` cross-checks this (`client::exe_state_matches_the_daemon`).
 #[test]
-fn exe_states_the_window_cannot_tell_send_nothing() {
+fn exe_states_follow_the_exact_path() {
     let raw = "/usr/bin/cu\u{200b}rl";
     let shown = "/usr/bin/cu?rl";
     let mut s = snap(vec![flow(1, 7, 1.0, "curl", raw, 2)]);
     let row = |s: &Snapshot| proc_rows(s, &Options::default()).remove(0);
-    // Nothing that shows like the exe: Block and the first step are sure.
+    let r = row(&s);
+    assert_eq!(
+        (r.exe.as_str(), r.path.as_ref()),
+        (shown, Some(&raw.into()))
+    );
+    assert_eq!(
+        (r.block, r.quic, r.limit_set),
+        (Toggle::Block, Toggle::Block, Found::Absent)
+    );
+    // Rules and a limit for the real path: the window knows they are its.
+    let set = |s: &mut Snapshot, exe: &str| {
+        s.rules.rules = vec![deny(1, target(exe, false)), deny(2, target(exe, true))];
+        s.rules.limits = vec![limit(exe, Some(1.0), Some(1.0))];
+    };
+    set(&mut s, raw);
+    let r = row(&s);
+    assert_eq!(
+        (r.block, r.quic, r.limit_set),
+        (
+            Toggle::Unblock,
+            Toggle::Unblock,
+            Found::Exact((Some(1.0), Some(1.0)))
+        )
+    );
+    assert_eq!(
+        toggle(&r, &s.rules, false),
+        Ok(Request::ToggleBlock(BlockTarget::Exe(raw.into())))
+    );
+    // For a literal "?" path: another file, so Block and the first step.
+    // The red row and the Limit cell go by the shown form, as in the
+    // terminal UI.
+    set(&mut s, shown);
     let r = row(&s);
     assert_eq!(
         (r.block, r.quic, r.limit_set),
         (Toggle::Block, Toggle::Block, Found::Absent)
     );
-    assert!(toggle(&r, &s.rules, false).is_ok() && set_limit(&r, &s.rules).is_ok());
-    // A rule or limit for the real path, or for a literal "?" path: the
-    // window cannot tell which one the daemon's path is.
-    for exe in [raw, shown] {
-        s.rules.rules = vec![
-            deny(1, target_match(exe, false)),
-            deny(2, target_match(exe, true)),
-        ];
-        s.rules.limits = vec![limit(exe, Some(1.0), Some(1.0))];
-        let r = row(&s);
-        assert_eq!(
-            (r.block, r.quic, r.limit_set),
-            (Toggle::Unknown, Toggle::Unknown, Found::Unknown),
-            "{exe:?}"
-        );
-        assert_eq!(
-            r.limit,
-            Some((Some(1.0), Some(1.0))),
-            "the cell still shows the limit"
-        );
-        assert_eq!(limit_button(r.limit_set), "Limit: unknown");
-        for quic in [false, true] {
-            assert!(
-                toggle(&r, &s.rules, quic)
-                    .unwrap_err()
-                    .contains("cannot tell")
-            );
-        }
-        assert!(set_limit(&r, &s.rules).unwrap_err().contains("cannot tell"));
-        let d = r.detail();
+    assert!(r.denied);
+    assert_eq!(r.limit, Some((Some(1.0), Some(1.0))));
+    assert_eq!(
+        set_limit(&r, &s.rules),
+        Ok(Request::SetLimit {
+            exe: raw.into(),
+            up_mb: Some(1.0),
+            down_mb: Some(1.0)
+        })
+    );
+    // No exact path (not UTF-8, a control character, two files under the
+    // pid): unknown, nothing is sent.
+    s.exe_paths.clear();
+    let r = row(&s);
+    assert_eq!(
+        (r.block, r.quic, r.limit_set),
+        (Toggle::Unknown, Toggle::Unknown, Found::Unknown)
+    );
+    assert_eq!(limit_button(r.limit_set), "Limit: unknown");
+    for quic in [false, true] {
         assert!(
-            d.contains("program: unknown") && d.contains("limit button: unknown"),
-            "{d}"
+            toggle(&r, &s.rules, quic)
+                .unwrap_err()
+                .contains("no exact path")
         );
     }
-    // Invalid bytes in a rule's exe: shown as U+FFFD, never the exact path.
+    assert!(
+        set_limit(&r, &s.rules)
+            .unwrap_err()
+            .contains("no exact path")
+    );
+    let d = r.detail();
+    assert!(
+        d.contains("program: unknown") && d.contains("limit button: unknown"),
+        "{d}"
+    );
+    // Invalid bytes in a rule's exe are never a clean path's.
     let clean = "/usr/bin/x\u{fffd}y";
     s.collector.flows = vec![flow(1, 7, 1.0, "x", clean, 2)];
-    let mut m = target_match(clean, false);
+    fill_paths(&mut s);
+    let mut m = target(clean, false);
     m.exe = Some(RawStr::from_bytes(b"/usr/bin/x\xffy".to_vec()));
     s.rules.rules = vec![deny(1, m)];
     s.rules.limits = vec![];
-    assert_eq!(row(&s).block, Toggle::Unknown);
-    // A clean path: the exact entry is the daemon's.
-    s.rules.rules = vec![deny(1, target_match(clean, false))];
+    assert_eq!(row(&s).block, Toggle::Block);
+    s.rules.rules = vec![deny(1, target(clean, false))];
     s.rules.limits = vec![limit(clean, Some(5.0), Some(5.0))];
     let r = row(&s);
     assert_eq!(
@@ -326,6 +387,32 @@ fn exe_states_the_window_cannot_tell_send_nothing() {
         (Toggle::Unblock, Found::Exact((Some(5.0), Some(5.0))))
     );
     assert_eq!(limit_button(r.limit_set), "Limit to 20 MB/s");
+}
+
+/// A program known only by its shown path (a log line, a graph node)
+/// gets the exact path only when no other file shows the same.
+#[test]
+fn exact_exe_resolves_only_unique_paths() {
+    let paths: [&[u8]; 4] = [
+        b"/usr/bin/cu\xe2\x80\x8brl",
+        b"/usr/bin/fire\xef\xbb\xbffox",
+        b"/usr/bin/fire\xe2\x80\x8bfox",
+        b"/usr/bin/x\xffy",
+    ];
+    let exact = |e: &str| exact_exe(e, paths.iter().copied());
+    // Nothing replaced: the path itself, also when no process runs it.
+    assert_eq!(exact("/usr/bin/curl"), Some("/usr/bin/curl".into()));
+    assert_eq!(
+        exact("/usr/bin/cu?rl"),
+        Some("/usr/bin/cu\u{200b}rl".into())
+    );
+    assert_eq!(exact("/usr/bin/fire?fox"), None, "two files show the same");
+    assert_eq!(
+        exact("/usr/bin/x\u{fffd}y"),
+        Some(RawStr::from_bytes(b"/usr/bin/x\xffy".to_vec()))
+    );
+    assert_eq!(exact("/usr/bin/a?b"), None, "no file shows so");
+    assert_eq!(exact(""), None);
 }
 
 /// The terminal UI's `next_limit` in `sockowl/src/client.rs`, step by

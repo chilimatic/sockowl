@@ -886,7 +886,7 @@ fn read_request(r: &mut BufReader<UnixStream>, max: u64) -> anyhow::Result<Optio
     if buf.last() != Some(&b'\n') {
         bail!("line too long or cut off");
     }
-    let msg: sockowl_proto::local::ToDaemonV4 = serde_json::from_slice(&buf).context("malformed line")?;
+    let msg: sockowl_proto::local::ToDaemonV5 = serde_json::from_slice(&buf).context("malformed line")?;
     Ok(Some(msg.into()))
 }
 
@@ -1037,6 +1037,7 @@ mod tests {
             questions: Vec::new(),
             capture: None,
             devices: Vec::new(),
+            exe_paths: Default::default(),
         };
         snap.rules.default = crate::rules::Action::Deny;
         send(&mut clients, None, &ToClient::Snapshot(Box::new(snap)));
@@ -1071,6 +1072,7 @@ mod tests {
             questions: Vec::new(),
             capture: None,
             devices: Vec::new(),
+            exe_paths: Default::default(),
         };
         let entry = |port| crate::connlog::Entry {
             time: "2026-12-26T10:00:00Z".into(),
@@ -1185,11 +1187,11 @@ mod tests {
     }
 
     fn req_line(r: Request) -> String {
-        proto::line(&sockowl_proto::local::ToDaemonV4::from(ToDaemon::Request(r)))
+        proto::line(&sockowl_proto::local::ToDaemonV5::from(ToDaemon::Request(r)))
     }
 
     fn hello_line() -> String {
-        proto::line(&sockowl_proto::local::ToDaemonV4::from(ToDaemon::Hello { version: proto::VERSION, light: false }))
+        proto::line(&sockowl_proto::local::ToDaemonV5::from(ToDaemon::Hello { version: proto::VERSION, light: false }))
     }
 
     fn add_rules() -> Request {
@@ -1371,6 +1373,7 @@ mod tests {
             questions: Vec::new(),
             capture: None,
             devices: Vec::new(),
+            exe_paths: Default::default(),
         };
         snap.rules.default = crate::rules::Action::Deny;
         let hello = ToClient::Hello { version: proto::VERSION, interval_ms: 1000, warnings: Vec::new() };
@@ -1413,7 +1416,7 @@ mod tests {
             Request::LoadProfile("default".into()),
             Request::BlockHost { pattern: "example.com".into(), comment: String::new() },
             Request::RemoveHost(1),
-            Request::StopCapture,
+            Request::StopCapture { id: 1 },
             Request::ScanDevices,
             Request::WakeDevice([2, 0, 0, 0, 0, 1]),
             Request::CheckPorts([2, 0, 0, 0, 0, 1]),

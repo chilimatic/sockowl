@@ -341,40 +341,16 @@ impl<K: Kernel> Monitor<K> {
             questions: self.asks.pending.iter().cloned().collect(),
             capture: self.capture.as_ref().map(|c| c.info.clone()),
             devices: self.devices.clone(),
-        }
-    }
-
-    /// The match with the real exe path: UIs show (and send back) paths
-    /// whose zero-width and bidi characters are `?`.
-    pub(crate) fn real_exe(&self, mut m: rules::Match) -> rules::Match {
-        if let Some(e) = &m.exe {
-            m.exe = Some(self.procs.raw_exe(e));
-        }
-        m
-    }
-
-    /// Request with the real exe paths; see `real_exe`.
-    fn real_exes(&self, req: Request) -> Request {
-        match req {
-            Request::ToggleBlock(BlockTarget::Exe(e)) => Request::ToggleBlock(BlockTarget::Exe(self.procs.raw_exe(&e))),
-            Request::ToggleBlock(BlockTarget::Quic(e)) => Request::ToggleBlock(BlockTarget::Quic(self.procs.raw_exe(&e))),
-            Request::SetLimit { exe, up_mb, down_mb } => Request::SetLimit { exe: self.procs.raw_exe(&exe), up_mb, down_mb },
-            Request::AddRules { action, rules, time, place, source } => Request::AddRules {
-                action,
-                rules: rules.into_iter().map(|(m, c)| (self.real_exe(m), c)).collect(),
-                time,
-                place,
-                source,
-            },
-            other => other,
+            exe_paths: crate::proto::exe_paths(&self.collector),
         }
     }
 
     /// Carries out a request of a UI. `user` sent it (the user name of the
     /// socket peer, or of local mode): new rules get it in their origin.
-    /// Returns a status message.
+    /// Exe paths are exact (`ProcDetails::path`): no shown form is mapped
+    /// back to a path. Returns a status message.
     pub(crate) fn request_as(&mut self, req: Request, user: &str) -> String {
-        match self.real_exes(req) {
+        match req {
             Request::ToggleBlock(target) => self.toggle_block(target, user),
             Request::RemoveRule { id, hash } => match self.check_rule_hash(id, hash) {
                 Ok(()) => self.remove_rule(id),
@@ -401,11 +377,11 @@ impl<K: Kernel> Monitor<K> {
                 }
             }
             Request::Answer { question, exe, dest, scope, answer } => self.answer(question, &exe, dest, scope, answer, user),
-            Request::StartCapture(target) => match self.start_capture(target) {
+            Request::StartCapture { target, replace } => match self.start_capture(target, replace) {
                 Ok(()) => String::new(),
                 Err(e) => format!("capture failed: {e:#}"),
             },
-            Request::StopCapture => self.stop_capture(),
+            Request::StopCapture { id } => self.stop_capture(id),
             Request::AddRules { action, rules, time, place, source } => self.add_rules(action, rules, time, place, source.origin(user)),
             Request::SetLimit { exe, up_mb, down_mb } => self.change_rules(|r| r.set_limit(&exe, up_mb, down_mb, "")),
             Request::WakeDevice(mac) => match &self.discovery {

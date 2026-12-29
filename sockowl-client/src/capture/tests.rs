@@ -8,7 +8,10 @@ use super::*;
 use crate::{
     conns::Options,
     logs::{LogOp, Table},
-    procs::{iface_rows, proc_rows, tests::flow, tests::snap},
+    procs::{
+        iface_rows, proc_rows,
+        tests::{fill_paths, flow, snap},
+    },
     state::PACKETS,
     testdata::{tcp_frame, tcp_syn},
 };
@@ -254,13 +257,14 @@ fn stop_acts_only_on_the_shown_capture() {
         target: Target::Process {
             pid: 7,
             comm: "curl".into(),
+            exe: "/usr/bin/curl".into(),
         },
         running,
         dropped: 0,
     };
     assert_eq!(
         stop(Some(3), Some(&info(3, true))),
-        Ok(Request::StopCapture)
+        Ok(Request::StopCapture { id: 3 })
     );
     assert!(stop(Some(3), Some(&info(3, false))).is_err());
     assert!(
@@ -305,12 +309,21 @@ fn start_checks_the_newest_snapshot() {
     let curl = procs.iter().find(|r| r.pid == "7").unwrap();
     assert_eq!(
         process_target(curl, &s),
-        Ok(Request::StartCapture(Target::Process {
-            pid: 7,
-            comm: "curl".into()
-        }))
+        Ok(Request::StartCapture {
+            target: Target::Process {
+                pid: 7,
+                comm: "curl".into(),
+                exe: "/usr/bin/curl".into(),
+            },
+            replace: None,
+        })
     );
-    assert_eq!(flows_of(&s, 7).len(), 2, "also the veth flow");
+    assert_eq!(
+        flows_of(&s, 7, &"/usr/bin/curl".into()).len(),
+        2,
+        "also the veth flow"
+    );
+    assert!(flows_of(&s, 7, &"/usr/bin/cu?rl".into()).is_empty());
     let none = procs.iter().find(|r| r.pid == "-").unwrap();
     assert!(
         process_target(none, &s)
@@ -321,6 +334,7 @@ fn start_checks_the_newest_snapshot() {
     let mut reused = s.clone();
     let o = reused.collector.flows[1].owner.as_mut().unwrap();
     o.details.as_mut().unwrap().exe = "/usr/bin/evil".into();
+    fill_paths(&mut reused);
     assert!(
         process_target(curl, &reused)
             .unwrap_err()
@@ -332,6 +346,7 @@ fn start_checks_the_newest_snapshot() {
         .collector
         .flows
         .push(flow(9, 7, 1.0, "curl", "/tmp/curl", 2));
+    fill_paths(&mut same_label);
     assert!(process_target(curl, &same_label).is_err());
     let mut gone = s.clone();
     gone.collector
@@ -347,10 +362,13 @@ fn start_checks_the_newest_snapshot() {
     let eth0 = ifaces.iter().find(|r| r.index == 2).unwrap();
     assert_eq!(
         iface_target(eth0, &s),
-        Ok(Request::StartCapture(Target::Interface {
-            index: 2,
-            name: "eth0".into()
-        }))
+        Ok(Request::StartCapture {
+            target: Target::Interface {
+                index: 2,
+                name: "eth0".into()
+            },
+            replace: None,
+        })
     );
     let mut renamed = s.clone();
     renamed.names.0.insert(2, ("wlan0".into(), Kind::Physical));
@@ -370,14 +388,67 @@ fn start_checks_the_newest_snapshot() {
     let c = conns.iter().find(|r| r.key.local_port == 3).unwrap();
     assert_eq!(
         conn_target(c, &s),
-        Ok(Request::StartCapture(Target::Connection {
-            key: c.key.clone(),
-            label: "tcp 10.0.0.2:3 → 1.1.1.1:443 on eth0".into()
-        }))
+        Ok(Request::StartCapture {
+            target: Target::Connection {
+                key: c.key.clone(),
+                label: "tcp 10.0.0.2:3 → 1.1.1.1:443 on eth0".into()
+            },
+            replace: None,
+        })
     );
     let mut closed = s.clone();
     closed.collector.flows.retain(|f| f.key != c.key);
     assert!(conn_target(c, &closed).is_err());
+    // A capture runs: each start names it, a stopped one is not named.
+    let mut running = s.clone();
+    running.capture = Some(CaptureInfo {
+        id: 41,
+        target: Target::Interface {
+            index: 5,
+            name: "veth1".into(),
+        },
+        running: true,
+        dropped: 0,
+    });
+    let replace = |r: Result<Request, String>| match r {
+        Ok(Request::StartCapture { replace, .. }) => replace,
+        r => panic!("{r:?}"),
+    };
+    assert_eq!(replace(process_target(curl, &running)), Some(41));
+    assert_eq!(replace(iface_target(eth0, &running)), Some(41));
+    assert_eq!(replace(conn_target(c, &running)), Some(41));
+    running.capture.as_mut().unwrap().running = false;
+    assert_eq!(replace(conn_target(c, &running)), None);
+}
+
+/// A path that shows as another one (`?` for a zero-width space) is sent
+/// as the exact path of the snapshot, never as the row's shown text.
+#[test]
+fn a_process_capture_names_the_exact_path() {
+    let real = "/usr/bin/cu\u{200b}rl";
+    let mut s = snap(vec![flow(1, 7, 1.0, "curl", "/usr/bin/cu?rl", 2)]);
+    s.exe_paths.insert(7, real.into());
+    let row = proc_rows(&s, &Options::default()).remove(0);
+    assert_eq!(row.exe, "/usr/bin/cu?rl");
+    assert_eq!(
+        process_target(&row, &s),
+        Ok(Request::StartCapture {
+            target: Target::Process {
+                pid: 7,
+                comm: "curl".into(),
+                exe: real.into(),
+            },
+            replace: None,
+        })
+    );
+    // No exact path (not UTF-8, a control character, two files): nothing.
+    s.exe_paths.clear();
+    let row = proc_rows(&s, &Options::default()).remove(0);
+    assert!(
+        process_target(&row, &s)
+            .unwrap_err()
+            .contains("no exact program path")
+    );
 }
 
 /// One program, many thread labels: the kernel records the thread that
@@ -402,25 +473,31 @@ fn a_process_with_thread_labels_can_be_captured() {
     for r in &rows {
         assert_eq!(
             process_target(r, &s),
-            Ok(Request::StartCapture(Target::Process {
-                pid: 8,
-                comm: r.process.as_str().into()
-            })),
+            Ok(Request::StartCapture {
+                target: Target::Process {
+                    pid: 8,
+                    comm: r.process.as_str().into(),
+                    exe: ff.into(),
+                },
+                replace: None,
+            }),
             "{r:?}"
         );
     }
-    // A row without an exe: sent while no flow of the pid has one.
+    // A row without an exe: no exact path, nothing sent.
     let mut fresh = snap(vec![flow(4, 9, 1.0, "app", "", 2)]);
     let row = proc_rows(&fresh, &all).remove(0);
     assert_eq!(row.exe, "");
-    assert!(process_target(&row, &fresh).is_ok());
+    assert!(process_target(&row, &fresh).is_err());
     fresh
         .collector
         .flows
         .push(flow(5, 9, 1.0, "app", "/usr/bin/other", 2));
+    fill_paths(&mut fresh);
     assert!(process_target(&row, &fresh).is_err());
     // The pid reused by another exe, while one label stays the same.
     s.collector.flows[0] = flow(1, 8, 3.0, "firefox", "/tmp/evil", 2);
+    fill_paths(&mut s);
     assert!(
         process_target(&rows[0], &s)
             .unwrap_err()

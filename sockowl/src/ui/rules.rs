@@ -176,6 +176,7 @@ mod tests {
                 pid: 42,
                 comm: "curl".into(),
                 exe: "/usr/bin/curl".into(),
+                path: None,
                 user: "j".into(),
                 dests: vec![dest(14, 443, 2), dest(15, 80, 1)],
                 since: std::time::Instant::now(),

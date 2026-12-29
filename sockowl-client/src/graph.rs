@@ -17,8 +17,7 @@ use std::{
 use sockowl_proto::{
     RawStr,
     local::{
-        Action, BlockTarget, Flow, Kind as IfKind, Match, Rules, current::Request,
-        current::Snapshot,
+        Action, BlockTarget, Flow, Kind as IfKind, Match, current::Request, current::Snapshot,
     },
     rawstr,
 };
@@ -355,15 +354,21 @@ pub enum BlockState {
     /// A host block for the pattern exists. The desktop has no request
     /// that lifts it (the Hosts tab comes in U9): nothing to do.
     HostBlocked,
-    /// A deny rule names a path that shows like the exe, and the window
-    /// cannot tell whether the daemon would lift it
-    /// ([`crate::procs::Found`]): nothing to do.
+    /// The exact path of the exe is not known: sockowld sent none, or two
+    /// paths show like the node's exe ([`crate::procs::exact_exe`]):
+    /// nothing to do.
     Unknown,
 }
 
+/// The exact path of an exe node: the node knows only the `shown()` form.
+fn node_path(exe: &str, s: &Snapshot) -> Option<RawStr> {
+    crate::procs::exact_exe(exe, s.exe_paths.values().map(RawStr::as_bytes))
+}
+
 impl BlockState {
-    /// The state of `target` under `rules`.
-    pub fn of(target: &Target, rules: &Rules) -> Self {
+    /// The state of `target` under the rules of `s`.
+    pub fn of(target: &Target, s: &Snapshot) -> Self {
+        let rules = &s.rules;
         let deny = |m: Match| {
             rules.rules.iter().any(|r| {
                 r.action == Action::Deny
@@ -390,13 +395,14 @@ impl BlockState {
         };
         match target {
             Target::None => BlockState::None,
-            // The daemon matches the exe exactly, after turning the shown
-            // form back into the real path: `procs::exe_toggle`.
-            Target::Exe(e) => match crate::procs::exe_toggle(rules, e, false) {
-                crate::procs::Toggle::Unblock => BlockState::Unblock,
-                crate::procs::Toggle::Unknown => BlockState::Unknown,
-                _ => BlockState::Block,
-            },
+            // The daemon matches the exact path: `procs::exe_toggle`.
+            Target::Exe(e) => {
+                match crate::procs::exe_toggle(rules, node_path(e, s).as_ref(), false) {
+                    crate::procs::Toggle::Unblock => BlockState::Unblock,
+                    crate::procs::Toggle::Unknown => BlockState::Unknown,
+                    _ => BlockState::Block,
+                }
+            }
             Target::Addr(ip) => toggle(deny(Match {
                 net: Some((*ip, if ip.is_ipv4() { 32 } else { 128 })),
                 ..none
@@ -558,7 +564,7 @@ pub fn build(s: &Snapshot, o: &Options, open: Option<&str>) -> Graph {
                 .unwrap_or_default(),
             Kind::Host | Kind::More => Target::None,
         };
-        n.block = BlockState::of(&n.target, &s.rules);
+        n.block = BlockState::of(&n.target, s);
     }
     g
 }
@@ -868,7 +874,7 @@ impl Table {
                 format!("Block: {t} is already blocked")
             }
             (Some(t), BlockState::Unknown) => format!(
-                "Block: unknown for {t}; a rule names a path that shows like it (characters shown as ?), and the window cannot tell which one sockowld would change; the Rules tab removes a rule"
+                "Block: unknown for {t}; sockowld sent no exact path for it, or two program files show like it (characters shown as ?); the Processes tab blocks one process's program"
             ),
             (Some(t), _) => format!("Block acts on: {t}"),
             (None, _) => "Block: nothing to block for this node".into(),
@@ -884,11 +890,11 @@ impl Table {
     }
 
     /// The request of the block button for the selected node, built from
-    /// its target, never from shown text. `rules` are those of the
-    /// newest snapshot: if the target's block state changed since the
-    /// window showed the node, nothing is sent, so Block never lifts a
+    /// its target, never from shown text; an exe as its exact path. `s`
+    /// is the newest snapshot: if the target's block state changed since
+    /// the window showed the node, nothing is sent, so Block never lifts a
     /// block and Unblock never adds one.
-    pub fn block(&self, rules: &Rules) -> Result<Request, String> {
+    pub fn block(&self, s: &Snapshot) -> Result<Request, String> {
         let Some(n) = self.selected_node() else {
             return Err("no node selected".into());
         };
@@ -896,13 +902,16 @@ impl Table {
             return Err("this hostname is already blocked: nothing sent".into());
         }
         if n.block == BlockState::Unknown {
-            return Err("the window cannot tell which rule sockowld would change for this exe: nothing sent".into());
+            return Err("the exact path of this exe is not known: nothing sent".into());
         }
-        if n.target != Target::None && BlockState::of(&n.target, rules) != n.block {
+        if n.target != Target::None && BlockState::of(&n.target, s) != n.block {
             return Err("the block state changed since the window showed it: nothing sent".into());
         }
         match &n.target {
-            Target::Exe(e) => Ok(Request::ToggleBlock(BlockTarget::Exe(e.as_str().into()))),
+            Target::Exe(e) => match node_path(e, s) {
+                Some(p) => Ok(Request::ToggleBlock(BlockTarget::Exe(p))),
+                None => Err("the exact path of this exe is not known: nothing sent".into()),
+            },
             Target::Host(h) => Ok(Request::BlockHost {
                 pattern: h.as_str().into(),
                 comment: "".into(),

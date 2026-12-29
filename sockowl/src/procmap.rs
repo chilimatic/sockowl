@@ -36,8 +36,13 @@ pub struct ProcDetails {
     /// kernel hooks record the name of the thread that made the socket,
     /// for example "DNS Resolver #3" of firefox.
     pub name: String,
-    /// Path of the running binary, from /proc/<pid>/exe.
+    /// Path of the running binary, from /proc/<pid>/exe, in its shown
+    /// form (`text::sanitize`): zero-width and bidi characters are `?`.
     pub exe: String,
+    /// The exact path of the binary, as rules and limits name it: None if
+    /// no rule can name it (not UTF-8, a control character, no path).
+    /// Requests carry it; it is never shown.
+    pub path: Option<String>,
     /// User name for the uid, or the uid as a number.
     pub user: String,
     /// systemd unit or scope from the cgroup path, e.g. `sshd.service`.
@@ -411,22 +416,12 @@ pub fn normalize(a: SocketAddr) -> SocketAddr {
 pub struct ProcCache {
     by_pid: HashMap<u32, Option<ProcDetails>>,
     users: Option<HashMap<u32, String>>,
-    /// Shown exe path -> real path, for paths with zero-width or bidi
-    /// characters (`?` in the shown path). Rules need the real path.
-    raw_exes: HashMap<String, String>,
 }
 
 impl ProcCache {
     /// Forgets processes that are gone.
     pub fn prune(&mut self, alive: impl Fn(u32) -> bool) {
         self.by_pid.retain(|pid, _| alive(*pid));
-    }
-
-    /// The real path of the program shown as `exe`: the shown path hides
-    /// zero-width and bidi characters as `?`. A rule from the UI must name
-    /// the real file, or it never matches.
-    pub fn raw_exe(&self, exe: &str) -> String {
-        self.raw_exes.get(exe).cloned().unwrap_or_else(|| exe.to_string())
     }
 
     /// Fills `owner.details` (and `uid` if unknown) from the cache, reading
@@ -436,21 +431,14 @@ impl ProcCache {
             return;
         }
         let users = self.users.get_or_insert_with(read_users);
-        let raw_exes = &mut self.raw_exes;
         let entry = self.by_pid.entry(owner.pid).or_insert_with(|| {
-            read(owner.pid).map(|r| {
-                let exe = crate::text::sanitize(&r.exe);
-                // A path with control characters cannot be a rule at all.
-                if exe != r.exe && !r.exe.chars().any(char::is_control) {
-                    raw_exes.insert(exe.clone(), r.exe.clone());
-                }
-                ProcDetails {
-                    name: crate::text::sanitize(&r.name),
-                    user: users.get(&r.uid).cloned().unwrap_or_else(|| r.uid.to_string()),
-                    unit: unit_of(&r.cgroup).to_string(),
-                    exe,
-                    cgroup: crate::text::sanitize(&r.cgroup),
-                }
+            read(owner.pid).map(|r| ProcDetails {
+                name: crate::text::sanitize(&r.name),
+                user: users.get(&r.uid).cloned().unwrap_or_else(|| r.uid.to_string()),
+                unit: unit_of(&r.cgroup).to_string(),
+                exe: crate::text::sanitize(&r.exe),
+                path: exact_path(&r),
+                cgroup: crate::text::sanitize(&r.cgroup),
             })
         });
         owner.details = entry.clone();
@@ -462,11 +450,21 @@ impl ProcCache {
     }
 }
 
+/// The exact exe path of `r`, if a rule can name it: an absolute path
+/// that was valid UTF-8 and has no control character (`Match::check`
+/// refuses those).
+fn exact_path(r: &RawDetails) -> Option<String> {
+    (r.exe_utf8 && r.exe.starts_with('/') && !r.exe.chars().any(char::is_control)).then(|| r.exe.clone())
+}
+
 /// What /proc says about a process, before formatting.
 pub struct RawDetails {
     /// /proc/<pid>/comm: the main thread's name.
     pub name: String,
     pub exe: String,
+    /// The link was valid UTF-8, so `exe` holds its exact bytes (else
+    /// U+FFFD stands for the bytes that are not).
+    pub exe_utf8: bool,
     pub uid: u32,
     pub cgroup: String,
 }
@@ -477,11 +475,17 @@ pub fn read_details(pid: u32) -> Option<RawDetails> {
     let dir = Path::new("/proc").join(pid.to_string());
     let uid = std::fs::metadata(&dir).ok()?.uid();
     // Kernel threads have no exe; keep them with an empty path.
-    let exe = std::fs::read_link(dir.join("exe")).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let (exe, exe_utf8) = match std::fs::read_link(dir.join("exe")) {
+        Ok(p) => match p.into_os_string().into_string() {
+            Ok(s) => (s, true),
+            Err(os) => (os.to_string_lossy().into_owned(), false),
+        },
+        Err(_) => (String::new(), true),
+    };
     let cgroup = std::fs::read_to_string(dir.join("cgroup")).unwrap_or_default();
     let cgroup = cgroup.lines().find_map(|l| l.strip_prefix("0::")).unwrap_or("").to_string();
     let name = std::fs::read_to_string(dir.join("comm")).unwrap_or_default().trim_end().to_string();
-    Some(RawDetails { name, exe, uid, cgroup })
+    Some(RawDetails { name, exe, exe_utf8, uid, cgroup })
 }
 
 /// The most specific systemd unit or scope in a cgroup path:
@@ -775,7 +779,7 @@ mod tests {
     fn proc_cache_reads_each_pid_once() {
         let mut cache = ProcCache { users: Some(HashMap::from([(1000, "j".to_string())])), ..Default::default() };
         let raw =
-            || Some(RawDetails { name: "curl".into(), exe: "/usr/bin/curl".into(), uid: 1000, cgroup: "/user.slice/s.scope".into() });
+            || Some(RawDetails { name: "curl".into(), exe: "/usr/bin/curl".into(), exe_utf8: true, uid: 1000, cgroup: "/user.slice/s.scope".into() });
         // The kernel recorded the name of a thread.
         let mut a = Owner::new(7, "DNS Resolver #3");
         cache.fill(&mut a, |_| raw());
@@ -795,17 +799,20 @@ mod tests {
     #[test]
     fn hidden_characters_keep_the_real_exe_for_rules() {
         let mut cache = ProcCache { users: Some(HashMap::new()), ..Default::default() };
+        let mut fill = |pid, exe: &str, exe_utf8| {
+            let mut o = Owner::new(pid, "x");
+            cache.fill(&mut o, |_| Some(RawDetails { name: "x".into(), exe: exe.into(), exe_utf8, uid: 0, cgroup: String::new() }));
+            let d = o.details.unwrap();
+            (d.exe, d.path)
+        };
         let real = "/tmp/cu\u{200b}rl";
-        let mut a = Owner::new(9, "curl");
-        cache.fill(&mut a, |_| Some(RawDetails { name: "curl".into(), exe: real.into(), uid: 0, cgroup: String::new() }));
-        let shown = a.details.unwrap().exe;
-        assert_eq!(shown, "/tmp/cu?rl", "shown without the zero-width space");
-        assert_eq!(cache.raw_exe(&shown), real, "rules get the real path");
-        assert_eq!(cache.raw_exe("/usr/bin/curl"), "/usr/bin/curl", "plain paths stay");
-        // Control characters: no rule can name the file, nothing is kept.
-        let mut b = Owner::new(10, "x");
-        cache.fill(&mut b, |_| Some(RawDetails { name: "x".into(), exe: "/tmp/x\u{1b}".into(), uid: 0, cgroup: String::new() }));
-        assert_eq!(cache.raw_exe("/tmp/x?"), "/tmp/x?");
+        assert_eq!(fill(9, real, true), ("/tmp/cu?rl".into(), Some(real.into())), "shown with ?, the exact path for rules");
+        assert_eq!(fill(10, "/tmp/cu?rl", true), ("/tmp/cu?rl".into(), Some("/tmp/cu?rl".into())), "a literal ? is its own file");
+        assert_eq!(fill(11, "/usr/bin/curl", true), ("/usr/bin/curl".into(), Some("/usr/bin/curl".into())));
+        // No rule can name these files: no exact path.
+        assert_eq!(fill(12, "/tmp/x\u{1b}", true).1, None, "control character");
+        assert_eq!(fill(13, "/tmp/\u{fffd}", false).1, None, "not UTF-8");
+        assert_eq!(fill(14, "", true).1, None, "kernel thread");
     }
 
     #[test]

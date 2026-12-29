@@ -20,8 +20,9 @@ pub struct Client {
     pub capture: Option<Capture>,
     /// Id of `capture` at the monitor.
     capture_id: u64,
-    /// Newest traffic data that arrived while paused.
-    live: Option<collector::Collector>,
+    /// Newest traffic data that arrived while paused, with its exact exe
+    /// paths: the paused rows keep the paths of their own snapshot.
+    live: Option<(collector::Collector, std::collections::BTreeMap<u32, String>)>,
     /// Counts the traffic data the UI shows: a new graph is built when it
     /// or the graph settings change.
     traffic_gen: u64,
@@ -54,7 +55,11 @@ impl Client {
         }
         if app.paused {
             std::mem::swap(&mut snap.collector, &mut self.snap.collector);
-            self.live = Some(std::mem::replace(&mut self.snap.collector, collector::Collector::new(1)));
+            std::mem::swap(&mut snap.exe_paths, &mut self.snap.exe_paths);
+            self.live = Some((
+                std::mem::replace(&mut self.snap.collector, collector::Collector::new(1)),
+                std::mem::take(&mut self.snap.exe_paths),
+            ));
         } else {
             self.live = None;
         }
@@ -94,8 +99,9 @@ impl Client {
 
     /// Shows the newest traffic data after a pause.
     pub fn resume(&mut self) {
-        if let Some(c) = self.live.take() {
+        if let Some((c, paths)) = self.live.take() {
             self.snap.collector = c;
+            self.snap.exe_paths = paths;
             self.traffic_gen += 1;
         }
     }
@@ -133,8 +139,16 @@ impl Client {
     /// monitor, if the action needs one; problems go to `app.status`.
     pub fn action(&mut self, app: &mut App, action: Action) -> Option<Request> {
         let req = match action {
-            Action::StartCapture(tab) => self.target_for(app, tab).map(Request::StartCapture),
-            Action::StopCapture => Ok(Request::StopCapture),
+            // Both name the capture this UI shows: the monitor refuses them
+            // when another one runs by then.
+            Action::StartCapture(tab) => {
+                let replace = self.capture.as_ref().filter(|c| c.running).map(|_| self.capture_id);
+                self.target_for(app, tab).map(|target| Request::StartCapture { target, replace })
+            }
+            Action::StopCapture => match &self.capture {
+                Some(c) if c.running => Ok(Request::StopCapture { id: self.capture_id }),
+                _ => Err("no capture running".into()),
+            },
             Action::SavePcap => {
                 app.status = match &self.capture {
                     Some(cap) if !cap.packets.is_empty() => {
@@ -213,9 +227,12 @@ impl Client {
                 let ids: Vec<_> = rows.iter().map(|r| r.id()).collect();
                 let quic = action == Action::ToggleQuicProcess;
                 match app.selected_in(&ids).map(|i| &rows[i]) {
-                    Some(r) if !r.exe.is_empty() && quic => Ok(Request::ToggleBlock(BlockTarget::Quic(r.exe.clone()))),
-                    Some(r) if !r.exe.is_empty() => Ok(Request::ToggleBlock(BlockTarget::Exe(r.exe.clone()))),
-                    Some(_) => Err("exe unknown for this process: block its remote address instead".into()),
+                    Some(r) if r.exe.is_empty() => Err("exe unknown for this process: block its remote address instead".into()),
+                    Some(r) => match self.path_of(r.pid_num) {
+                        Some(p) if quic => Ok(Request::ToggleBlock(BlockTarget::Quic(p.to_string()))),
+                        Some(p) => Ok(Request::ToggleBlock(BlockTarget::Exe(p.to_string()))),
+                        None => Err(NO_PATH.into()),
+                    },
                     None => Err("no process selected".into()),
                 }
             }
@@ -239,32 +256,49 @@ impl Client {
                 }
             },
             Action::AddSuggested => {
-                let list: Vec<_> = app.suggestions.iter().filter(|s| s.picked).map(|s| (s.m.clone(), s.comment())).collect();
-                if list.is_empty() {
-                    Err("no suggestion picked".into())
-                } else {
-                    Ok(Request::AddRules {
+                // The log has the shown exe only: each rule gets the exact path.
+                let list: Result<Vec<_>, String> = app
+                    .suggestions
+                    .iter()
+                    .filter(|s| s.picked)
+                    .map(|s| {
+                        let mut m = s.m.clone();
+                        if let Some(e) = &s.m.exe {
+                            m.exe = Some(self.exact_of(e).ok_or_else(|| format!("{e}: {NO_PATH}; unpick it"))?);
+                        }
+                        Ok((m, s.comment()))
+                    })
+                    .collect();
+                match list {
+                    Ok(l) if l.is_empty() => Err("no suggestion picked".into()),
+                    Ok(l) => Ok(Request::AddRules {
                         action: crate::rules::Action::Allow,
-                        rules: list,
+                        rules: l,
                         time: crate::rules::RuleTime::Always,
                         place: crate::rules::Place::Bottom,
                         source: crate::rules::RuleSource::Learn,
-                    })
+                    }),
+                    Err(e) => Err(e),
                 }
             }
             Action::CycleLimit => {
                 let rows = app.proc_rows(&self.snap.collector, &self.snap.names);
                 let ids: Vec<_> = rows.iter().map(|r| r.id()).collect();
                 match app.selected_in(&ids).map(|i| &rows[i]) {
-                    Some(r) if !r.exe.is_empty() => {
-                        // An uneven limit from the rules file is no step: L turns it off.
-                        let now = self.snap.rules.limit_of(&r.exe).and_then(|l| {
-                            if l.up_mb == l.down_mb { l.down_mb } else { Some(f64::NAN) }
-                        });
-                        let next = next_limit(now);
-                        Ok(Request::SetLimit { exe: r.exe.clone(), up_mb: next, down_mb: next })
-                    }
-                    Some(_) => Err("exe unknown for this process: no limit possible".into()),
+                    Some(r) if r.exe.is_empty() => Err("exe unknown for this process: no limit possible".into()),
+                    Some(r) => match self.path_of(r.pid_num) {
+                        Some(p) => {
+                            // The limit the monitor changes: exactly this path.
+                            // An uneven limit from the rules file is no step:
+                            // L turns it off.
+                            let now = self.snap.rules.limits.iter().find(|l| l.exe == p).and_then(|l| {
+                                if l.up_mb == l.down_mb { l.down_mb } else { Some(f64::NAN) }
+                            });
+                            let next = next_limit(now);
+                            Ok(Request::SetLimit { exe: p.to_string(), up_mb: next, down_mb: next })
+                        }
+                        None => Err(NO_PATH.into()),
+                    },
                     None => Err("no process selected".into()),
                 }
             }
@@ -314,7 +348,10 @@ impl Client {
                 source: crate::rules::RuleSource::Local,
             }),
             Action::BlockGraphNode => match app.graph.nodes.get(app.graph_sel).map(|n| &n.target) {
-                Some(crate::graph::Target::Exe(e)) => Ok(Request::ToggleBlock(BlockTarget::Exe(e.clone()))),
+                Some(crate::graph::Target::Exe(e)) => match self.exact_of(e) {
+                    Some(p) => Ok(Request::ToggleBlock(BlockTarget::Exe(p))),
+                    None => Err(NO_PATH.into()),
+                },
                 Some(crate::graph::Target::Host(h)) => Ok(Request::BlockHost { pattern: h.clone(), comment: String::new() }),
                 Some(crate::graph::Target::Addr(ip)) => Ok(Request::ToggleBlock(BlockTarget::host(*ip))),
                 _ => Err("nothing to block for this node: select a process or a remote end".into()),
@@ -349,7 +386,7 @@ impl Client {
                 let rows = app.log_rows();
                 let ids: Vec<_> = rows.iter().map(|(_, id)| id.clone()).collect();
                 match app.selected_in(&ids).map(|i| rows[i].0) {
-                    Some(e) => log_block(e, part),
+                    Some(e) => log_block(e, part, |exe| self.exact_of(exe)),
                     None => Err("no log line selected".into()),
                 }
             }
@@ -393,11 +430,11 @@ impl Client {
     /// Shows the monitor's reply to `req`.
     pub fn replied(&mut self, app: &mut App, req: &Request, msg: String) {
         app.status = match req {
-            Request::StartCapture(_) if msg.is_empty() => {
+            Request::StartCapture { .. } if msg.is_empty() => {
                 app.tab = Tab::Capture;
                 msg
             }
-            Request::StopCapture if msg.is_empty() => match &self.capture {
+            Request::StopCapture { .. } if msg.is_empty() => match &self.capture {
                 Some(cap) => format!("capture stopped, {} packets kept", cap.packets.len()),
                 None => msg,
             },
@@ -428,13 +465,14 @@ impl Client {
                 if !inbound {
                     remote.port = Some((k.proto, k.remote_port));
                 }
-                crate::rulemenu::menu(&format!("{} to {}", r.process, remote.label), &r.exe, Some(&remote))
+                let path = self.path_of(r.pid.parse().ok());
+                crate::rulemenu::menu(&format!("{} to {}", r.process, remote.label), &r.exe, path, Some(&remote))
             }
             Tab::Processes => {
                 let rows = app.proc_rows(c, names);
                 let ids: Vec<_> = rows.iter().map(|r| r.id()).collect();
                 let r = app.selected_in(&ids).map(|i| &rows[i]).ok_or("no process selected")?;
-                crate::rulemenu::menu(&r.process, &r.exe, None)
+                crate::rulemenu::menu(&r.process, &r.exe, self.path_of(r.pid_num), None)
             }
             Tab::Graph => {
                 let sel = app.graph_sel;
@@ -448,7 +486,10 @@ impl Client {
                     Some(crate::graph::Kind::Process) if exe_of(sel).is_empty() => {
                         Err(format!("{label} is no single program: select one of its remote ends"))
                     }
-                    Some(crate::graph::Kind::Process) => crate::rulemenu::menu(&label, &exe_of(sel), None),
+                    Some(crate::graph::Kind::Process) => {
+                        let exe = exe_of(sel);
+                        crate::rulemenu::menu(&label, &exe, self.exact_of(&exe).as_deref(), None)
+                    }
                     Some(crate::graph::Kind::Remote) => {
                         let remote = match nodes.get(sel).map(|n| &n.target) {
                             Some(G::Host(h)) => Remote::host(c, h, None),
@@ -462,7 +503,7 @@ impl Client {
                             Some(p) => format!("{p} to {label}"),
                             None => label,
                         };
-                        crate::rulemenu::menu(&title, &exe, Some(&remote))
+                        crate::rulemenu::menu(&title, &exe, self.exact_of(&exe).as_deref(), Some(&remote))
                     }
                     Some(crate::graph::Kind::More) => Err("Enter or e shows these remote ends, then a gives a rule".into()),
                     _ => Err("select a process or a remote end".into()),
@@ -495,7 +536,9 @@ impl Client {
                 let ids: Vec<_> = rows.iter().map(|r| r.id()).collect();
                 let r = app.selected_in(&ids).map(|i| &rows[i]).ok_or("no process selected")?;
                 let pid = r.pid_num.ok_or("owner unknown: capture its connections instead")?;
-                Ok(Target::Process { pid, comm: r.process.clone() })
+                // The monitor captures only flows of the pid that run this exact file.
+                let exe = self.path_of(Some(pid)).ok_or("no exact program path for this process: capture its connections instead")?;
+                Ok(Target::Process { pid, comm: r.process.clone(), exe: exe.to_string() })
             }
             Tab::Connections => {
                 let rows = app.conn_rows(c, names);
@@ -510,6 +553,24 @@ impl Client {
         }
     }
 }
+
+impl Client {
+    /// The exact exe path of process `pid` (`Snapshot::exe_paths`): what an
+    /// exe request names. None: the monitor sent none.
+    fn path_of(&self, pid: Option<u32>) -> Option<&str> {
+        self.snap.exe_paths.get(&pid?).map(String::as_str)
+    }
+
+    /// The exact path of a program known only by its shown exe (a log
+    /// line, a graph node, a suggestion): see
+    /// `sockowl_client::procs::exact_exe`.
+    fn exact_of(&self, exe: &str) -> Option<String> {
+        sockowl_client::procs::exact_exe(exe, self.snap.exe_paths.values().map(|p| p.as_bytes())).map(crate::proto::kept)
+    }
+}
+
+/// Why an exe request is not sent.
+const NO_PATH: &str = "the exact program path is not known (characters shown as ?, or no such program runs): nothing sent";
 
 /// The lines of a followed stream, for the view.
 pub(crate) fn stream_view(s: &crate::stream::Stream) -> crate::app::StreamView {
@@ -601,7 +662,8 @@ pub(crate) fn next_limit(now: Option<f64>) -> Option<f64> {
 /// The request that blocks one part of a connection log line. Address,
 /// port and program toggle like in the Connections and Processes tabs: a
 /// second key press removes the block rule again.
-fn log_block(e: &crate::connlog::Entry, part: crate::app::LogBlock) -> Result<Request, String> {
+/// `exact` gives the exact path of the line's shown exe (`Client::exact_of`).
+fn log_block(e: &crate::connlog::Entry, part: crate::app::LogBlock, exact: impl Fn(&str) -> Option<String>) -> Result<Request, String> {
     use crate::app::LogBlock;
     match part {
         LogBlock::Addr => Ok(Request::ToggleBlock(BlockTarget::host(e.remote))),
@@ -619,7 +681,7 @@ fn log_block(e: &crate::connlog::Entry, part: crate::app::LogBlock) -> Result<Re
         LogBlock::Host if e.host.is_empty() => Err("no hostname known for this line: b blocks its address".into()),
         LogBlock::Host => Ok(Request::BlockHost { pattern: e.host.clone(), comment: "from the connection log".into() }),
         LogBlock::Exe if e.exe.is_empty() => Err("exe unknown for this line: b blocks its address".into()),
-        LogBlock::Exe => Ok(Request::ToggleBlock(BlockTarget::Exe(e.exe.clone()))),
+        LogBlock::Exe => exact(&e.exe).map(|p| Request::ToggleBlock(BlockTarget::Exe(p))).ok_or_else(|| NO_PATH.into()),
     }
 }
 
@@ -642,25 +704,26 @@ fn log_block_builds_the_request_for_each_part() {
         parent: String::new(),
         bytes: [0, 0],
     };
-    assert_eq!(log_block(&e, LogBlock::Addr), Ok(Request::ToggleBlock(BlockTarget::host(e.remote))));
+    let exact = |e: &str| Some(e.to_string());
+    assert_eq!(log_block(&e, LogBlock::Addr, exact), Ok(Request::ToggleBlock(BlockTarget::host(e.remote))));
     assert_eq!(
-        log_block(&e, LogBlock::Port),
+        log_block(&e, LogBlock::Port, exact),
         Ok(Request::ToggleBlock(BlockTarget::Port(sockowl_common::IPPROTO_UDP, 853)))
     );
     assert_eq!(
-        log_block(&e, LogBlock::Host),
+        log_block(&e, LogBlock::Host, exact),
         Ok(Request::BlockHost { pattern: "dns.example.com".into(), comment: "from the connection log".into() })
     );
-    assert_eq!(log_block(&e, LogBlock::Exe), Ok(Request::ToggleBlock(BlockTarget::Exe("/usr/bin/curl".into()))));
+    assert_eq!(log_block(&e, LogBlock::Exe, exact), Ok(Request::ToggleBlock(BlockTarget::Exe("/usr/bin/curl".into()))));
     e.host.clear();
     e.exe.clear();
     e.port = 0;
-    assert!(log_block(&e, LogBlock::Host).is_err());
-    assert!(log_block(&e, LogBlock::Exe).is_err());
-    assert!(log_block(&e, LogBlock::Port).is_err());
+    assert!(log_block(&e, LogBlock::Host, exact).is_err());
+    assert!(log_block(&e, LogBlock::Exe, exact).is_err());
+    assert!(log_block(&e, LogBlock::Port, exact).is_err());
     e.proto = "icmp".into();
     e.port = 1;
-    assert!(log_block(&e, LogBlock::Port).is_err());
+    assert!(log_block(&e, LogBlock::Port, exact).is_err());
 }
 
 /// The desktop's limit button (`sockowl_client::procs::next_limit`) steps
@@ -678,8 +741,10 @@ fn limit_steps_match_the_desktop() {
 /// The desktop's Block/Unblock and limit state of a process
 /// (`sockowl_client::procs`) agrees with what this daemon's
 /// `Rules::find_block` and `Rules::set_limit` do for the request the
-/// desktop sends: the `shown()` exe, which `ProcMap::raw_exe` turns back
-/// into a running process's path only when that path shows as `?`.
+/// desktop sends: the exact path of the process (`Snapshot::exe_paths`),
+/// which the daemon uses as it is. Paths that show the same (`?` for a
+/// zero-width space, a literal `?`, a bidi override) are told apart, so
+/// every state is known; only without an exact path is it unknown.
 #[cfg(test)]
 #[test]
 fn exe_state_matches_the_daemon() {
@@ -706,33 +771,34 @@ fn exe_state_matches_the_daemon() {
             }
             let wire = sockowl_proto::local::Rules::from(&rules);
             for running in paths {
-                // The flow carries the shown form; the daemon maps it back
-                // to the running path when they differ.
-                let shown = crate::text::sanitize(running);
-                let daemon_exe = running;
+                // The snapshot carries the exact path; requests name it.
+                let exact = sockowl_proto::RawStr::from(running);
                 for quic in [false, true] {
-                    let found = rules.find_block(&target(daemon_exe, quic)).is_some();
-                    match procs::exe_toggle(&wire, &shown, quic) {
+                    let found = rules.find_block(&target(running, quic)).is_some();
+                    match procs::exe_toggle(&wire, Some(&exact), quic) {
                         Toggle::Unblock => assert!(found, "{set:?} {running:?} {quic}"),
                         Toggle::Block => assert!(!found, "{set:?} {running:?} {quic}"),
-                        _ => continue,
+                        t => panic!("{t:?} for {set:?} {running:?}: the window knows the exact path"),
                     }
                     claims += 1;
                 }
-                let next = match procs::limit_found(&wire, &shown) {
+                let next = match procs::limit_found(&wire, Some(&exact)) {
                     Found::Absent => procs::next_limit(None),
                     Found::Exact(l) => procs::next_limit(procs::limit_step(Some(l))),
-                    Found::Unknown => continue,
+                    Found::Unknown => panic!("{set:?} {running:?}: the window knows the exact path"),
                 };
                 let mut after = rules.clone();
-                let msg = after.set_limit(daemon_exe, next, next, "");
+                let msg = after.set_limit(running, next, next, "");
                 assert!(msg.is_ok(), "{set:?} {running:?}: {msg:?}");
-                let l = after.limit_of(daemon_exe).filter(|l| l.exe == daemon_exe);
+                let l = after.limits.iter().find(|l| l.exe == running);
                 assert_eq!(l.map(|l| (l.up_mb, l.down_mb)), next.map(|n| (Some(n), Some(n))), "{set:?} {running:?}");
                 assert!(after.limits.len() <= rules.limits.len() + 1);
                 claims += 1;
             }
+            // No exact path: unknown, and nothing is sent.
+            assert_eq!(procs::exe_toggle(&wire, None, false), Toggle::Unknown);
+            assert_eq!(procs::limit_found(&wire, None), Found::Unknown);
         }
     }
-    assert!(claims > 50, "{claims}");
+    assert_eq!(claims, sets.len() * 2 * paths.len() * 3);
 }

@@ -291,7 +291,7 @@ fn owner(conn: &Conn) -> Owner {
     let p = &PROCS[conn.proc];
     let mut o = Owner::new(p.pid, p.comm);
     o.uid = Some(if p.user == "alice" { 1000 } else { 0 });
-    o.details = Some(ProcDetails { name: p.comm.into(), exe: p.exe.into(), user: p.user.into(), unit: p.unit.into(), cgroup: String::new() });
+    o.details = Some(ProcDetails { name: p.comm.into(), exe: p.exe.into(), path: Some(p.exe.into()), user: p.user.into(), unit: p.unit.into(), cgroup: String::new() });
     o.container = conn.container.map(str::to_string);
     o
 }
@@ -562,6 +562,7 @@ fn question() -> Prompt {
         pid: 7310,
         comm: "python3".into(),
         exe: "/usr/bin/python3.13".into(),
+        path: Some("/usr/bin/python3.13".into()),
         user: "alice".into(),
         dests: vec![
             Dest { remote: IpAddr::V4(ip(151, 101, 0, 223)), port: 443, proto: IPPROTO_TCP, host: Some("pypi.org".into()), conns: vec![conn, conn2] },
@@ -740,11 +741,12 @@ impl State {
             questions: if self.ask { vec![self.question.clone()] } else { Vec::new() },
             capture: Some(CaptureInfo {
                 id: 1,
-                target: Target::Process { pid: PROCS[0].pid, comm: PROCS[0].comm.into() },
+                target: Target::Process { pid: PROCS[0].pid, comm: PROCS[0].comm.into(), exe: PROCS[0].exe.into() },
                 running: false,
                 dropped: 0,
             }),
             devices: self.devices.clone(),
+            exe_paths: proto::exe_paths(&self.world.collector),
         }
     }
 }
@@ -768,8 +770,8 @@ fn serve(stream: UnixStream, state: Arc<Mutex<State>>, head: Option<Arc<str>>) -
     std::thread::spawn(move || {
         let mut l = String::new();
         while r.read_line(&mut l).unwrap_or(0) > 0 {
-            let req = serde_json::from_str::<sockowl_proto::local::ToDaemonV4>(&l);
-            if let Ok(sockowl_proto::local::ToDaemonV4::Request(sockowl_proto::local::RequestV4::ReadVerifiedHead)) = req {
+            let req = serde_json::from_str::<sockowl_proto::local::ToDaemonV5>(&l);
+            if let Ok(sockowl_proto::local::ToDaemonV5::Request(sockowl_proto::local::RequestV5::ReadVerifiedHead)) = req {
                 let answer = format!("{{\"Head\":{}}}\n", head.as_deref().unwrap_or("null"));
                 if answers.lock().unwrap().write_all(answer.as_bytes()).is_err() {
                     break;

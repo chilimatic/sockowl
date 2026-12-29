@@ -222,7 +222,7 @@ fn new_lines_keep_the_selection_and_a_line_that_goes_away_clears_it() {
     assert_eq!(sel.port, 1);
     assert!(sel.targets().contains("tcp port 1;"), "{}", sel.targets());
     assert_eq!(
-        block(sel, Block::Port),
+        block(sel, Block::Port, None),
         Ok(Request::ToggleBlock(BlockTarget::Port(6, 1)))
     );
     // The ring drops the oldest line, the selected one: no selection, the
@@ -350,37 +350,46 @@ fn the_backlog_after_a_reconnect_makes_no_duplicates() {
 }
 
 #[test]
-fn block_requests_carry_the_terminal_ui_fields_in_the_shown_form() {
+fn block_requests_carry_the_terminal_ui_fields_and_the_exact_exe() {
     let long = format!("/opt/{}\u{200b}/x", "d".repeat(2000));
     let host = format!("{}.example.com", "h".repeat(1500));
     let mut row = LogRow::new(0, &event(LogKind::Opened, 853, &host, &long));
     assert_eq!(
-        block(&row, Block::Addr),
+        block(&row, Block::Addr, None),
         Ok(Request::ToggleBlock(BlockTarget::Net(
             "192.0.2.7".parse().unwrap(),
             32
         )))
     );
     assert_eq!(
-        block(&row, Block::Port),
+        block(&row, Block::Port, None),
         Ok(Request::ToggleBlock(BlockTarget::Port(6, 853)))
     );
     // Host and exe: the full shown() form, not the display() cut.
-    let Ok(Request::BlockHost { pattern, comment }) = block(&row, Block::Host) else {
+    let Ok(Request::BlockHost { pattern, comment }) = block(&row, Block::Host, None) else {
         panic!()
     };
     assert_eq!(pattern.shown(), host);
     assert_ne!(pattern.shown(), rawstr::display(&host));
     assert_eq!(comment.shown(), "from the connection log");
-    let Ok(Request::ToggleBlock(BlockTarget::Exe(exe))) = block(&row, Block::Exe) else {
+    // The exe: its exact path from the snapshot, the one that shows as
+    // the line's; without it nothing is sent.
+    assert!(block(&row, Block::Exe, None).is_err());
+    let mut s = crate::rules::tests::snapshot(Vec::new(), Vec::new());
+    s.exe_paths.insert(42, long.as_str().into());
+    let Ok(Request::ToggleBlock(BlockTarget::Exe(exe))) = block(&row, Block::Exe, Some(&s)) else {
         panic!()
     };
-    assert_eq!(exe.shown(), RawStr::from(long.as_str()).shown());
+    assert_eq!(exe, RawStr::from(long.as_str()));
     assert!(exe.shown().contains("?/x"));
+    // A second file that shows the same: nothing sent.
+    s.exe_paths
+        .insert(43, long.replace('\u{200b}', "\u{feff}").as_str().into());
+    assert!(block(&row, Block::Exe, Some(&s)).is_err());
     // An IPv4-mapped address is blocked as IPv4; IPv6 as /128.
     row.remote = "::ffff:192.0.2.9".parse().unwrap();
     assert_eq!(
-        block(&row, Block::Addr),
+        block(&row, Block::Addr, None),
         Ok(Request::ToggleBlock(BlockTarget::Net(
             "192.0.2.9".parse().unwrap(),
             32
@@ -388,7 +397,7 @@ fn block_requests_carry_the_terminal_ui_fields_in_the_shown_form() {
     );
     row.remote = "2001:db8::1".parse().unwrap();
     assert_eq!(
-        block(&row, Block::Addr),
+        block(&row, Block::Addr, None),
         Ok(Request::ToggleBlock(BlockTarget::Net(
             "2001:db8::1".parse().unwrap(),
             128
@@ -398,16 +407,16 @@ fn block_requests_carry_the_terminal_ui_fields_in_the_shown_form() {
     row.host.clear();
     row.exe.clear();
     row.port = 0;
-    assert!(block(&row, Block::Host).is_err());
-    assert!(block(&row, Block::Exe).is_err());
+    assert!(block(&row, Block::Host, None).is_err());
+    assert!(block(&row, Block::Exe, None).is_err());
     assert_eq!(
-        block(&row, Block::Port),
+        block(&row, Block::Port, None),
         Err("this line has no port".into())
     );
     row.proto = 1;
     row.port = 1;
     assert_eq!(
-        block(&row, Block::Port),
+        block(&row, Block::Port, None),
         Err("no port block for protocol \"ip\"".into())
     );
 }

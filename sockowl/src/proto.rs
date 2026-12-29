@@ -2,6 +2,8 @@
 //! captured packets from the monitor. Plain data with serde, so the same
 //! types run in one process (local mode) and over a socket (daemon).
 
+use std::collections::BTreeMap;
+
 use sockowl_common::FlowKey;
 use sockowl_proto::{Hash, local as wire};
 
@@ -43,7 +45,7 @@ pub fn client_socket(path: &std::path::Path) -> std::path::PathBuf {
 pub const MAX_REQUEST_LINE: u64 = sockowl_proto::limits::MAX_LOCAL_LINE as u64;
 
 /// One line from a UI to the daemon. The first must be `Hello`. On the
-/// socket it is a `wire::ToDaemonV4`.
+/// socket it is a `wire::ToDaemonV5`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ToDaemon {
     /// `light`: the client reads only questions and messages (the
@@ -54,7 +56,7 @@ pub enum ToDaemon {
 }
 
 /// One line from the monitor to a UI. On the socket it is a
-/// `wire::ToClientV5`.
+/// `wire::ToClientV6`.
 #[derive(Clone)]
 pub enum ToClient {
     /// First line after the client's hello.
@@ -104,6 +106,7 @@ impl Snapshot {
             questions: self.questions.clone(),
             capture: None,
             devices: Vec::new(),
+            exe_paths: BTreeMap::new(),
         }
     }
 }
@@ -121,7 +124,9 @@ pub fn line<T: serde::Serialize>(msg: &T) -> String {
 /// exe, rule id, question id), never by their position on the screen: the
 /// monitor's data may have changed since the UI drew it.
 ///
-/// On the wire it is a `wire::RequestV4`.
+/// On the wire it is a `wire::RequestV5`. An exe path in a request is the
+/// exact path (`ProcDetails::path`, `Snapshot::exe_paths`), never its
+/// shown form: the monitor uses it as it is.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Request {
     /// Block, or remove the block rule if it exists.
@@ -145,8 +150,11 @@ pub enum Request {
     /// program path the UI showed: the monitor answers only if question
     /// `question` is still open and asks for this program and `dest`.
     Answer { question: AskId, exe: String, dest: DestId, scope: Scope, answer: Answer },
-    StartCapture(Target),
-    StopCapture,
+    /// Start a capture. `replace`: the id of the running capture this one
+    /// ends, as the UI showed it; None: none may run. Else refused.
+    StartCapture { target: Target, replace: Option<u64> },
+    /// Stop the capture with this id, only if it runs.
+    StopCapture { id: u64 },
     /// Send ARP requests to every address of the LANs now.
     ScanDevices,
     /// Send a Wake-on-LAN packet to a device, by MAC address.
@@ -183,7 +191,7 @@ pub struct DestId {
 }
 
 /// Everything a UI shows, taken after each change. On the wire it is a
-/// `wire::SnapshotV4`.
+/// `wire::SnapshotV5`.
 #[derive(Clone)]
 pub struct Snapshot {
     pub collector: Collector,
@@ -194,6 +202,33 @@ pub struct Snapshot {
     pub capture: Option<CaptureInfo>,
     /// Devices on the LANs, by interface and address.
     pub devices: Vec<crate::devices::Device>,
+    /// The exact exe path of the owner of flows, by pid (see
+    /// `wire::SnapshotV5::exe_paths` and `exe_paths`). A UI reads a flow's
+    /// path here; the flows it gets have none.
+    pub exe_paths: BTreeMap<u32, String>,
+}
+
+/// The exact exe path of each pid that owns a flow: only paths a rule can
+/// name (`ProcDetails::path`), and no pid whose flows name different paths
+/// (a pid reused while flows of the old process are still listed). Flows
+/// without process details do not count: the check of a process capture
+/// in the monitor skips them too.
+pub fn exe_paths(collector: &Collector) -> BTreeMap<u32, String> {
+    let mut paths: BTreeMap<u32, Option<&String>> = BTreeMap::new();
+    for o in collector.flows.values().filter_map(|f| f.owner.as_ref()) {
+        let Some(d) = &o.details else { continue };
+        let path = d.path.as_ref();
+        match paths.get(&o.pid) {
+            None => {
+                paths.insert(o.pid, path);
+            }
+            Some(p) if *p != path => {
+                paths.insert(o.pid, None);
+            }
+            Some(_) => {}
+        }
+    }
+    paths.into_iter().filter_map(|(pid, p)| Some((pid, p?.clone()))).collect()
 }
 
 /// The running or last capture. The packets come separately.
@@ -220,27 +255,27 @@ impl From<&Dest> for DestId {
 // types sockowl works with. Both sides have the same fields, so no
 // direction can fail.
 
-impl From<wire::ToDaemonV4> for ToDaemon {
-    fn from(w: wire::ToDaemonV4) -> Self {
+impl From<wire::ToDaemonV5> for ToDaemon {
+    fn from(w: wire::ToDaemonV5) -> Self {
         match w {
-            wire::ToDaemonV4::Hello(h) => ToDaemon::Hello { version: h.version, light: h.light },
-            wire::ToDaemonV4::Request(r) => ToDaemon::Request(r.into()),
+            wire::ToDaemonV5::Hello(h) => ToDaemon::Hello { version: h.version, light: h.light },
+            wire::ToDaemonV5::Request(r) => ToDaemon::Request(r.into()),
         }
     }
 }
 
-impl From<ToDaemon> for wire::ToDaemonV4 {
+impl From<ToDaemon> for wire::ToDaemonV5 {
     fn from(m: ToDaemon) -> Self {
         match m {
-            ToDaemon::Hello { version, light } => wire::ToDaemonV4::Hello(wire::HelloV1 { version, light }),
-            ToDaemon::Request(r) => wire::ToDaemonV4::Request(r.into()),
+            ToDaemon::Hello { version, light } => wire::ToDaemonV5::Hello(wire::HelloV1 { version, light }),
+            ToDaemon::Request(r) => wire::ToDaemonV5::Request(r.into()),
         }
     }
 }
 
-impl From<wire::RequestV4> for Request {
-    fn from(w: wire::RequestV4) -> Self {
-        use wire::RequestV4 as W;
+impl From<wire::RequestV5> for Request {
+    fn from(w: wire::RequestV5) -> Self {
+        use wire::RequestV5 as W;
         match w {
             W::ToggleBlock(t) => Request::ToggleBlock(t.into()),
             W::RemoveRule { id, hash } => Request::RemoveRule { id, hash },
@@ -253,8 +288,8 @@ impl From<wire::RequestV4> for Request {
             W::Answer { question, exe, dest, scope, answer } => {
                 Request::Answer { question, exe: kept(exe), dest: dest.into(), scope: scope.into(), answer: answer.into() }
             }
-            W::StartCapture(t) => Request::StartCapture(t.into()),
-            W::StopCapture => Request::StopCapture,
+            W::StartCapture { target, replace } => Request::StartCapture { target: target.into(), replace },
+            W::StopCapture { id } => Request::StopCapture { id },
             W::ScanDevices => Request::ScanDevices,
             W::WakeDevice(mac) => Request::WakeDevice(mac),
             W::CheckPorts(mac) => Request::CheckPorts(mac),
@@ -272,9 +307,9 @@ impl From<wire::RequestV4> for Request {
     }
 }
 
-impl From<Request> for wire::RequestV4 {
+impl From<Request> for wire::RequestV5 {
     fn from(r: Request) -> Self {
-        use wire::RequestV4 as W;
+        use wire::RequestV5 as W;
         match r {
             Request::ToggleBlock(t) => W::ToggleBlock(t.into()),
             Request::RemoveRule { id, hash } => W::RemoveRule { id, hash },
@@ -287,8 +322,8 @@ impl From<Request> for wire::RequestV4 {
             Request::Answer { question, exe, dest, scope, answer } => {
                 W::Answer { question, exe: exe.into(), dest: dest.into(), scope: scope.into(), answer: answer.into() }
             }
-            Request::StartCapture(t) => W::StartCapture(t.into()),
-            Request::StopCapture => W::StopCapture,
+            Request::StartCapture { target, replace } => W::StartCapture { target: target.into(), replace },
+            Request::StopCapture { id } => W::StopCapture { id },
             Request::ScanDevices => W::ScanDevices,
             Request::WakeDevice(mac) => W::WakeDevice(mac),
             Request::CheckPorts(mac) => W::CheckPorts(mac),
@@ -374,7 +409,7 @@ impl From<wire::Target> for Target {
     fn from(w: wire::Target) -> Self {
         match w {
             wire::Target::Interface { index, name } => Target::Interface { index, name: kept(name) },
-            wire::Target::Process { pid, comm } => Target::Process { pid, comm: kept(comm) },
+            wire::Target::Process { pid, comm, exe } => Target::Process { pid, comm: kept(comm), exe: kept(exe) },
             wire::Target::Connection { key, label } => Target::Connection { key: from_flow_key(key), label: kept(label) },
         }
     }
@@ -384,7 +419,7 @@ impl From<Target> for wire::Target {
     fn from(t: Target) -> Self {
         match t {
             Target::Interface { index, name } => wire::Target::Interface { index, name: name.into() },
-            Target::Process { pid, comm } => wire::Target::Process { pid, comm: comm.into() },
+            Target::Process { pid, comm, exe } => wire::Target::Process { pid, comm: comm.into(), exe: exe.into() },
             Target::Connection { key, label } => wire::Target::Connection { key: flow_key(&key), label: label.into() },
         }
     }
@@ -425,9 +460,9 @@ pub(crate) fn kept(r: sockowl_proto::RawStr) -> String {
     String::from_utf8(r.into_bytes()).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
-impl From<&ToClient> for wire::ToClientV5 {
+impl From<&ToClient> for wire::ToClientV6 {
     fn from(m: &ToClient) -> Self {
-        use wire::ToClientV5 as W;
+        use wire::ToClientV6 as W;
         match m {
             ToClient::Hello { version, interval_ms, warnings } => W::Hello(wire::DaemonHello {
                 version: *version,
@@ -453,9 +488,9 @@ impl From<&ToClient> for wire::ToClientV5 {
     }
 }
 
-impl From<wire::ToClientV5> for ToClient {
-    fn from(w: wire::ToClientV5) -> Self {
-        use wire::ToClientV5 as W;
+impl From<wire::ToClientV6> for ToClient {
+    fn from(w: wire::ToClientV6) -> Self {
+        use wire::ToClientV6 as W;
         match w {
             W::Hello(h) => ToClient::Hello { version: h.version, interval_ms: h.interval_ms, warnings: h.warnings.into_iter().map(kept).collect() },
             W::Error(e) => ToClient::Error(kept(e)),
@@ -478,19 +513,19 @@ impl From<wire::ToClientV5> for ToClient {
 /// Written from a reference, like the snapshot inside it.
 impl serde::Serialize for ToClient {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        wire::ToClientV5::from(self).serialize(s)
+        wire::ToClientV6::from(self).serialize(s)
     }
 }
 
 impl<'de> serde::Deserialize<'de> for ToClient {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        wire::ToClientV5::deserialize(d).map(Into::into)
+        wire::ToClientV6::deserialize(d).map(Into::into)
     }
 }
 
-impl From<&Snapshot> for wire::SnapshotV4 {
+impl From<&Snapshot> for wire::SnapshotV5 {
     fn from(s: &Snapshot) -> Self {
-        wire::SnapshotV4 {
+        wire::SnapshotV5 {
             collector: (&s.collector).into(),
             names: (&s.names).into(),
             rules: (&s.rules).into(),
@@ -498,36 +533,46 @@ impl From<&Snapshot> for wire::SnapshotV4 {
             capture: s.capture.as_ref().map(|c| wire::CaptureInfo { id: c.id, target: c.target.clone().into(), running: c.running, dropped: c.dropped }),
             devices: s.devices.iter().map(Into::into).collect(),
             fleet_guard: s.rules.fleet_guard.clone(),
+            exe_paths: s.exe_paths.iter().map(|(pid, p)| (*pid, p.as_str().into())).collect(),
         }
     }
 }
 
-impl From<wire::SnapshotV4> for Snapshot {
-    fn from(w: wire::SnapshotV4) -> Self {
+impl From<wire::SnapshotV5> for Snapshot {
+    fn from(w: wire::SnapshotV5) -> Self {
         let mut rules: Rules = w.rules.into();
         rules.fleet_guard = w.fleet_guard;
+        let exe_paths: BTreeMap<u32, String> = w.exe_paths.into_iter().map(|(pid, p)| (pid, kept(p))).collect();
+        let mut collector: Collector = w.collector.into();
+        // The flows carry the shown exe; the exact path comes by pid.
+        for o in collector.flows.values_mut().filter_map(|f| f.owner.as_mut()) {
+            if let Some(d) = o.details.as_mut() {
+                d.path = exe_paths.get(&o.pid).cloned();
+            }
+        }
         Snapshot {
-            collector: w.collector.into(),
+            collector,
             names: w.names.into(),
             rules,
             questions: w.questions.into_iter().map(Into::into).collect(),
             capture: w.capture.map(|c| CaptureInfo { id: c.id, target: c.target.into(), running: c.running, dropped: c.dropped }),
             devices: w.devices.into_iter().map(Into::into).collect(),
+            exe_paths,
         }
     }
 }
 
-/// On the wire a snapshot is a `wire::SnapshotV4`. Written from a
+/// On the wire a snapshot is a `wire::SnapshotV5`. Written from a
 /// reference: a snapshot is large and goes out after each change.
 impl serde::Serialize for Snapshot {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        wire::SnapshotV4::from(self).serialize(s)
+        wire::SnapshotV5::from(self).serialize(s)
     }
 }
 
 impl<'de> serde::Deserialize<'de> for Snapshot {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        wire::SnapshotV4::deserialize(d).map(Into::into)
+        wire::SnapshotV5::deserialize(d).map(Into::into)
     }
 }
 
@@ -638,8 +683,7 @@ mod tests {
                 scope: Scope::Port,
                 answer: Answer::Rule { allow: true, time: RuleTime::Hour },
             },
-            Request::StartCapture(Target::Interface { index: 2, name: "eth0".into() }),
-            Request::StopCapture,
+            Request::StartCapture { target: Target::Interface { index: 2, name: "eth0".into() }, replace: None },
             Request::ScanDevices,
             Request::WakeDevice([1, 2, 3, 4, 5, 6]),
             Request::CheckPorts([1, 2, 3, 4, 5, 6]),
@@ -677,8 +721,7 @@ mod tests {
                 scope: Scope::Destination,
                 answer: Answer::Rule { allow: false, time: RuleTime::Day },
             },
-            Request::StartCapture(Target::Process { pid: u32::MAX, comm: "curl".into() }),
-            Request::StartCapture(Target::Connection { key, label: "curl 192.0.2.1:443".into() }),
+            Request::StartCapture { target: Target::Connection { key, label: "curl 192.0.2.1:443".into() }, replace: None },
             Request::SetLimit { exe: "/usr/bin/curl".into(), up_mb: None, down_mb: Some(0.25) },
             Request::AddRules {
                 action: Action::Ask,
@@ -692,6 +735,15 @@ mod tests {
             },
             Request::DeliverManifest(vec![0xa5, 0, 1, 0xfe, 0xff]),
             Request::ReadVerifiedHead,
+            Request::StartCapture {
+                target: Target::Process { pid: u32::MAX, comm: "curl".into(), exe: "/usr/bin/cu\u{200b}rl".into() },
+                replace: Some(u64::MAX),
+            },
+            Request::StartCapture { target: Target::Connection { key, label: "curl 192.0.2.1:443".into() }, replace: None },
+            Request::StopCapture { id: u64::MAX },
+            Request::ToggleBlock(BlockTarget::Exe("/usr/bin/cu?rl".into())),
+            Request::ToggleBlock(BlockTarget::Quic("/usr/bin/fire\u{feff}fox".into())),
+            Request::SetLimit { exe: "/usr/bin/cu\u{202e}rl".into(), up_mb: Some(20.0), down_mb: Some(20.0) },
         ];
         for r in &all {
             match r {
@@ -704,8 +756,8 @@ mod tests {
                 | Request::LoadProfile(_)
                 | Request::SaveRules
                 | Request::Answer { .. }
-                | Request::StartCapture(_)
-                | Request::StopCapture
+                | Request::StartCapture { .. }
+                | Request::StopCapture { .. }
                 | Request::ScanDevices
                 | Request::WakeDevice(_)
                 | Request::CheckPorts(_)
@@ -722,13 +774,13 @@ mod tests {
     /// `ToClient::Reply` carries it with the same bytes.
     #[test]
     fn requests_keep_their_bytes() {
-        let file = golden("request", 4);
+        let file = golden("request", 5);
         let all = samples();
         assert_eq!(all.len(), file.len(), "one sample per line of the golden file");
         for (r, want) in all.into_iter().zip(&file) {
             let reply = ToClient::Reply { req: r.clone(), msg: "m".into() };
             assert_eq!(line(&reply), format!("{{\"Reply\":{{\"req\":{want},\"msg\":\"m\"}}}}\n"), "in a reply");
-            assert_eq!(line(&wire::ToDaemonV4::from(ToDaemon::Request(r))), format!("{{\"Request\":{want}}}\n"));
+            assert_eq!(line(&wire::ToDaemonV5::from(ToDaemon::Request(r))), format!("{{\"Request\":{want}}}\n"));
         }
     }
 
@@ -738,15 +790,15 @@ mod tests {
         let hellos = [ToDaemon::Hello { version: 14, light: false }, ToDaemon::Hello { version: u32::MAX, light: true }];
         assert_eq!(hellos.len(), file.len());
         for (h, want) in hellos.into_iter().zip(&file) {
-            assert_eq!(line(&wire::ToDaemonV4::from(h)), format!("{{\"Hello\":{want}}}\n"));
+            assert_eq!(line(&wire::ToDaemonV5::from(h)), format!("{{\"Hello\":{want}}}\n"));
         }
     }
 
     #[test]
     fn golden_requests_convert_both_ways() {
-        for l in golden("request", 4) {
-            let w: wire::RequestV4 = serde_json::from_str(&l).unwrap();
-            let back = wire::RequestV4::from(Request::from(w.clone()));
+        for l in golden("request", 5) {
+            let w: wire::RequestV5 = serde_json::from_str(&l).unwrap();
+            let back = wire::RequestV5::from(Request::from(w.clone()));
             assert_eq!(back, w, "{l}");
             let reply = format!("{{\"Reply\":{{\"req\":{l},\"msg\":\"m\"}}}}");
             let Ok(ToClient::Reply { req, .. }) = serde_json::from_str::<ToClient>(&reply) else { panic!("{reply}") };
@@ -759,14 +811,14 @@ mod tests {
     /// `Instant` on this side) may change.
     #[test]
     fn golden_snapshots_convert_both_ways() {
-        let norm = |mut w: wire::SnapshotV4| {
+        let norm = |mut w: wire::SnapshotV5| {
             w.collector.counted.sort_unstable();
             w.questions.iter_mut().for_each(|q| q.since = 0);
             w
         };
-        for l in golden("snapshot", 4) {
-            let w: wire::SnapshotV4 = serde_json::from_str(&l).unwrap();
-            let back = wire::SnapshotV4::from(&Snapshot::from(w.clone()));
+        for l in golden("snapshot", 5) {
+            let w: wire::SnapshotV5 = serde_json::from_str(&l).unwrap();
+            let back = wire::SnapshotV5::from(&Snapshot::from(w.clone()));
             assert_eq!(norm(back), norm(w), "{l}");
         }
     }
@@ -777,23 +829,23 @@ mod tests {
     /// its time as text (`connlog::Entry`), which ends in the year 9999.
     #[test]
     fn golden_to_client_lines_convert_both_ways() {
-        let norm = |w: wire::ToClientV5| match w {
-            wire::ToClientV5::Snapshot(mut s) => {
+        let norm = |w: wire::ToClientV6| match w {
+            wire::ToClientV6::Snapshot(mut s) => {
                 s.collector.counted.sort_unstable();
                 s.questions.iter_mut().for_each(|q| q.since = 0);
-                wire::ToClientV5::Snapshot(s)
+                wire::ToClientV6::Snapshot(s)
             }
-            wire::ToClientV5::Log(mut l) => {
+            wire::ToClientV6::Log(mut l) => {
                 l.iter_mut().filter(|e| e.time > 253_402_300_799).for_each(|e| e.time = 0);
-                wire::ToClientV5::Log(l)
+                wire::ToClientV6::Log(l)
             }
             other => other,
         };
-        let file = golden("to-client", 5);
+        let file = golden("to-client", 6);
         assert_eq!(file.len(), 13, "one line of each kind, the head with and without a value");
         for l in file {
-            let w: wire::ToClientV5 = serde_json::from_str(&l).unwrap();
-            let back = wire::ToClientV5::from(&ToClient::from(w.clone()));
+            let w: wire::ToClientV6 = serde_json::from_str(&l).unwrap();
+            let back = wire::ToClientV6::from(&ToClient::from(w.clone()));
             assert_eq!(norm(back), norm(w), "{l}");
         }
     }

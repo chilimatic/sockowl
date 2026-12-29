@@ -106,8 +106,11 @@ fn host_net(ip: IpAddr) -> Option<(IpAddr, u8)> {
 
 /// The menu for a program (`exe`, empty when unknown) and a remote side.
 /// Err: nothing a rule can match.
-pub fn menu(title: &str, exe: &str, remote: Option<&Remote>) -> Result<RuleMenu, String> {
-    let exe = Some(exe.to_string()).filter(|e| !e.is_empty());
+/// `exe` is the shown path for the labels, `path` the exact path the
+/// rules name (`Snapshot::exe_paths`): without it no line names the
+/// program.
+pub fn menu(title: &str, exe: &str, path: Option<&str>, remote: Option<&Remote>) -> Result<RuleMenu, String> {
+    let exe = path.filter(|_| !exe.is_empty()).map(|p| (exe.to_string(), p.to_string()));
     let mut scopes = Vec::new();
     if let Some(r) = remote {
         let addrs: Vec<IpAddr> = r.addrs.iter().copied().take(MAX_ADDRS).collect();
@@ -129,12 +132,12 @@ pub fn menu(title: &str, exe: &str, remote: Option<&Remote>) -> Result<RuleMenu,
                 })
                 .collect::<Vec<_>>()
         };
-        if let Some(e) = &exe {
-            scopes.push(RuleScope { label: format!("{e} to {what}"), rules: rules(Some(e), None), host: None });
+        if let Some((e, p)) = &exe {
+            scopes.push(RuleScope { label: format!("{e} to {what}"), rules: rules(Some(p), None), host: None });
             if let Some((proto, port)) = r.port.filter(|p| p.1 != 0 && matches!(p.0, IPPROTO_TCP | IPPROTO_UDP)) {
                 scopes.push(RuleScope {
                     label: format!("{e} to {what}, {} port {port}", proto_name(proto)),
-                    rules: rules(Some(e), r.port),
+                    rules: rules(Some(p), r.port),
                     host: None,
                 });
             }
@@ -148,10 +151,10 @@ pub fn menu(title: &str, exe: &str, remote: Option<&Remote>) -> Result<RuleMenu,
         };
         scopes.push(RuleScope { label, rules: rules(None, None), host });
     }
-    if let Some(e) = &exe {
+    if let Some((e, p)) = &exe {
         scopes.push(RuleScope {
             label: format!("{e} to anywhere"),
-            rules: vec![(Match { exe: Some(e.clone()), ..Default::default() }, String::new())],
+            rules: vec![(Match { exe: Some(p.clone()), ..Default::default() }, String::new())],
             host: None,
         });
     }
@@ -176,7 +179,7 @@ mod tests {
     #[test]
     fn connection_with_host_gets_program_port_and_all_program_lines() {
         let r = Remote { label: "github.com".into(), addrs: vec![ip("140.82.121.3"), ip("140.82.121.4")], port: Some((IPPROTO_TCP, 443)) };
-        let m = menu("curl", "/usr/bin/curl", Some(&r)).unwrap();
+        let m = menu("curl", "/usr/bin/curl", Some("/usr/bin/curl"), Some(&r)).unwrap();
         let labels: Vec<&str> = m.scopes.iter().map(|s| s.label.as_str()).collect();
         assert_eq!(
             labels,
@@ -198,14 +201,14 @@ mod tests {
     #[test]
     fn port_line_only_for_tcp_and_udp() {
         let r = Remote { label: "10.0.0.1".into(), addrs: vec![ip("10.0.0.1")], port: Some((1, 8)) };
-        let m = menu("x", "/usr/bin/ping", Some(&r)).unwrap();
+        let m = menu("x", "/usr/bin/ping", Some("/usr/bin/ping"), Some(&r)).unwrap();
         assert!(m.scopes.iter().all(|s| !s.label.contains("port")), "{:?}", m.scopes);
     }
 
     #[test]
     fn address_without_exe_gets_one_line_and_no_comment() {
         let r = Remote::addr(ip("2001:db8::1"));
-        let m = menu("2001:db8::1", "", Some(&r)).unwrap();
+        let m = menu("2001:db8::1", "", None, Some(&r)).unwrap();
         assert_eq!(m.scopes.len(), 1);
         assert_eq!(m.scopes[0].label, "all programs to 2001:db8::1");
         assert_eq!(m.scopes[0].rules, vec![(Match { net: Some((ip("2001:db8::1"), 128)), ..Default::default() }, String::new())]);
@@ -215,14 +218,14 @@ mod tests {
     fn many_addresses_are_capped_and_nothing_known_is_an_error() {
         let addrs: Vec<IpAddr> = (0..20).map(|i| ip(&format!("10.0.0.{i}"))).collect();
         let r = Remote { label: "*.example.com".into(), addrs, port: None };
-        let m = menu("x", "", Some(&r)).unwrap();
+        let m = menu("x", "", None, Some(&r)).unwrap();
         assert_eq!(m.scopes[0].label, "all programs to *.example.com (10.0.0.0, 10.0.0.1, 10.0.0.2 +13 more, 4 left out); d always: host block");
         assert_eq!(m.scopes[0].rules.len(), MAX_ADDRS);
         let empty = Remote { label: "gone.example".into(), addrs: vec![], port: None };
-        assert_eq!(menu("x", "", Some(&empty)).unwrap_err(), "no address from the system resolver for gone.example");
-        assert_eq!(menu("x", "", None).unwrap_err(), "exe unknown: no rule possible");
+        assert_eq!(menu("x", "", None, Some(&empty)).unwrap_err(), "no address from the system resolver for gone.example");
+        assert_eq!(menu("x", "", None, None).unwrap_err(), "exe unknown: no rule possible");
         // An exe with a host that has no address: only "to anywhere".
-        let m = menu("x", "/usr/bin/a", Some(&empty)).unwrap();
+        let m = menu("x", "/usr/bin/a", Some("/usr/bin/a"), Some(&empty)).unwrap();
         assert_eq!(m.scopes.len(), 1);
     }
 
@@ -258,7 +261,7 @@ mod tests {
             flow(&mut c, [10, 0, 0, i], "x", Some("cdn.example"));
         }
         let r = Remote::host(&c, "cdn.example", Some(ip("10.0.0.19")));
-        let m = menu("x", "", Some(&r)).unwrap();
+        let m = menu("x", "", None, Some(&r)).unwrap();
         assert!(m.scopes[0].rules.iter().any(|(m, _)| m.net == Some((ip("10.0.0.19"), 32))), "selected address kept under the cap");
     }
 }

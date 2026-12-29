@@ -146,20 +146,30 @@ pub struct Menu {
     pub time: RuleTime,
 }
 
-fn rule_match(net: Option<IpAddr>, exe: Option<&String>, port: Option<(u8, u16)>) -> Match {
+fn rule_match(net: Option<IpAddr>, exe: Option<&RawStr>, port: Option<(u8, u16)>) -> Match {
     Match {
         net: net.map(|ip| (ip, if ip.is_ipv4() { 32 } else { 128 })),
         proto: port.map(|p| p.0),
         ports: port.map(|p| (p.1, p.1)),
-        exe: exe.map(|e| RawStr::from(e.as_str())),
+        exe: exe.cloned(),
         dir: None,
     }
 }
 
-/// The menu for a program (`exe`, empty when unknown) and a remote side.
-/// Err: nothing a rule can match.
-pub fn menu(title: &str, exe: &str, remote: Option<&Remote>) -> Result<Menu, String> {
-    let exe = Some(exe.to_string()).filter(|e| !e.is_empty());
+/// The menu for a program and a remote side. `exe` is the `shown()` form
+/// of its path for the labels (empty when unknown), `path` the exact path
+/// the rules name ([`crate::procs::exe_path`]). Without `path` the menu
+/// has no program lines, only "all programs". Err: nothing a rule can
+/// match.
+pub fn menu(
+    title: &str,
+    exe: &str,
+    path: Option<&RawStr>,
+    remote: Option<&Remote>,
+) -> Result<Menu, String> {
+    let exe = path
+        .filter(|_| !exe.is_empty())
+        .map(|p| (exe.to_string(), p));
     let mut scopes = Vec::new();
     if let Some(r) = remote {
         let addrs: Vec<IpAddr> = r.addrs.iter().copied().take(MAX_ADDRS).collect();
@@ -170,22 +180,22 @@ pub fn menu(title: &str, exe: &str, remote: Option<&Remote>) -> Result<Menu, Str
         } else {
             String::new()
         };
-        let rules = |exe: Option<&String>, port: Option<(u8, u16)>| {
+        let rules = |exe: Option<&RawStr>, port: Option<(u8, u16)>| {
             addrs
                 .iter()
                 .map(|ip| (rule_match(Some(*ip), exe, port), comment.clone()))
                 .collect::<Vec<_>>()
         };
-        if let Some(e) = &exe {
+        if let Some((e, p)) = &exe {
             scopes.push(Scope {
                 label: format!("{e} to {what}"),
-                rules: rules(Some(e), None),
+                rules: rules(Some(p), None),
                 host: None,
             });
             if let Some((proto, port)) = r.port.filter(|p| p.1 != 0 && matches!(p.0, 6 | 17)) {
                 scopes.push(Scope {
                     label: format!("{e} to {what}, {} port {port}", proto_name(proto)),
-                    rules: rules(Some(e), r.port),
+                    rules: rules(Some(p), r.port),
                     host: None,
                 });
             }
@@ -201,10 +211,10 @@ pub fn menu(title: &str, exe: &str, remote: Option<&Remote>) -> Result<Menu, Str
             host,
         });
     }
-    if let Some(e) = &exe {
+    if let Some((e, p)) = &exe {
         scopes.push(Scope {
             label: format!("{e} to anywhere"),
-            rules: vec![(rule_match(None, Some(e), None), String::new())],
+            rules: vec![(rule_match(None, Some(p), None), String::new())],
             host: None,
         });
     }
@@ -234,9 +244,15 @@ pub fn for_connection(row: &Row, s: &Snapshot) -> Result<Menu, String> {
     if !row.inbound {
         remote.port = Some((row.key.proto, row.key.remote_port));
     }
+    let path = row
+        .pid
+        .parse()
+        .ok()
+        .and_then(|pid| crate::procs::exe_path(s, pid));
     menu(
         &format!("{} to {}", row.process, remote.label),
         &row.exe,
+        path,
         Some(&remote),
     )
 }

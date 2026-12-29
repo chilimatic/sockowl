@@ -100,6 +100,7 @@ impl<K: Kernel> Monitor<K> {
             pid,
             comm,
             exe: if container.is_some() { String::new() } else { d.exe },
+            path: if container.is_some() { None } else { d.path },
             user: d.user,
             dests: Vec::new(),
             since: now,
@@ -152,9 +153,16 @@ impl<K: Kernel> Monitor<K> {
                 format!("{} {comm} to {target}:{} once", if allow { "allowed" } else { "denied" }, d.port)
             }
             Answer::Rule { allow, time } => {
-                let Some(m) = p.rule_match().map(|m| self.real_exe(m)) else {
+                let Some(mut m) = p.rule_match() else {
                     return "process unknown: pick port or destination scope with ←→, or o/x for once".into();
                 };
+                // The rule names the exact file, never the shown path.
+                if m.exe.is_some() {
+                    match &p.path {
+                        Some(path) => m.exe = Some(path.clone()),
+                        None => return "no rule can name this program file (its path is not UTF-8 or has control characters): answer once".into(),
+                    }
+                }
                 let action = if allow { rules::Action::Allow } else { rules::Action::Deny };
                 let label = format!("{action} {m}");
                 let msg = self.change_rules(|r| {

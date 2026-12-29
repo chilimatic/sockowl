@@ -209,8 +209,11 @@ Every string from the daemon is a `RawStr` (`Error` too). Rules:
   `shown()` form plus the display rules (U+2028/U+2029 replaced, long
   runs of combining characters cut, a length cut). `display()` is for
   the screen only.
-- One rule for requests: text fields (`exe`, host patterns) carry the
-  `shown()` form, never the `display()` form; ids and hashes (rule `id`,
+- One rule for requests: text fields (host patterns, comments) carry
+  the `shown()` form, never the `display()` form; an exe path that a
+  request names (`ToggleBlock` Exe/Quic, `SetLimit`, the exe of
+  `AddRules` matches, `Target::Process`) is the exact path the snapshot
+  sent in `exe_paths` (U13), never its `shown()` form; ids and hashes (rule `id`,
   `local::rule_hash`, `AskId`) are sent as received. In the wire
   `Request` most text fields are `RawStr` (`BlockHost.pattern`,
   `comment`, `Answer.exe`, `SetLimit.exe`, `LoadProfile`, the `AddRules`
@@ -642,7 +645,8 @@ against `sockowl-demo --ask`.
     `/tmp/a<U+200B>b` is stored as `/tmp/a?b` and also matches a file
     really named `/tmp/a?b`. This is the existing design, not new in U2.
     Follow-up, an owner decision: match the exe by its raw bytes (or an
-    exe id) in a later protocol change.
+    exe id) in a later protocol change. Done in U13: the snapshot carries
+    the exact path per pid and requests name it.
   - `BlockHost` of a connection (terminal UI `H`): the `shown()` form of
     its hostname, no comment.
   - Every new button is a `PointerButton`; no key sends a request.
@@ -1463,7 +1467,8 @@ against `sockowl-demo --ask`.
     question of U2 (match the exe by raw bytes or an exe id) is the same.
     The terminal UI's `b`, `Q` and `L` send the same requests; it shows
     no toggle state, but its limit step reads `limit_of` (`same_exe`), so
-    `L` has the same gap.
+    `L` has the same gap. Closed in U13 (the first way, with the raw
+    bytes): see "U13".
   - Capture from a process or interface (the terminal UI's Enter): U11.
   - The rule menu of a process (the terminal UI's `a` in Processes).
   - Keyboard selection of rows.
@@ -1892,7 +1897,7 @@ against `sockowl-demo --ask`.
   Both are one local-protocol step (a new `VERSION`, touches
   `sockowl-desktop` and the terminal UI): proposed together with the
   exe-id change of that owner question, after U12 and before the phase 2
-  desktop plan. Not scheduled; the owner decides.
+  desktop plan. Closed in U13 (owner approved 2026-12-29): see "U13".
 - Deferred:
   - Owner question: the save directory. `$HOME` now; the XDG download
     directory (`xdg-user-dir DOWNLOAD`) or a file dialog through the
@@ -2055,7 +2060,9 @@ against `sockowl-demo --ask`.
       exe by raw bytes or an exe id). `Matcher` uses it as `same_exe` does,
       and only to leave a suggestion out; the daemon maps the `shown()`
       form of an added rule back to the last path it saw for it, as for
-      the terminal UI's suggestions.
+      the terminal UI's suggestions. Changed in U13: the daemon maps
+      nothing; Add names the exact path from the snapshot's `exe_paths`
+      (`procs::exact_exe`) and sends nothing when it is not known.
     - S6: Add does not pin the profile: rows unchanged against a profile
       loaded since are added to it, exactly as shown. The reload warning
       on Load is above.
@@ -2103,9 +2110,9 @@ is in the window, except the fleet requests and fields (phase 2). The
 gaps that are left, each listed under "Deferred" of its step:
 
 - Fleet requests and fields of S16, S21, S24: a phase 2 desktop plan.
-- Owner question (U2, U8, U11, U12-S4): match the exe by raw bytes or an exe id;
-  until then a path that shows `?` cannot always be blocked, limited or
-  captured from the window (the terminal UI has the same gap).
+- Owner question (U2, U8, U11, U12-S4): match the exe by raw bytes or an
+  exe id. Closed by U13 (raw bytes); what is left is in "U13", "Known
+  limits".
 - Keyboard selection of rows in the tables (U8, U9, U10, U11); request
   buttons stay pointer-only by design.
 - The rule menu of a process (the terminal UI's `a` in Processes, U8).
@@ -2114,6 +2121,133 @@ gaps that are left, each listed under "Deferred" of its step:
   port check result (U10).
 - Owner question (U11): the `.pcap` save directory.
 - The profile list over an SSH forward and `--log` (U12, above).
+
+### U13 – Exact exe and capture ids (M)
+
+Owner approved 2026-12-29. A local protocol change that closes the exe
+gaps of U2, U8, U11 and U12-S4 and the capture gaps of U11.
+
+- Plan:
+  - Exe identity: the snapshot carries the exact exe path of each pid
+    that owns a flow; the requests that name an exe carry that path, and
+    `sockowld` uses it as it is. No more mapping from the `shown()` form
+    back to a running path (`ProcCache::raw_exe` and `Monitor::real_exe`
+    go). The window knows the exact path, so it can tell Block from
+    Unblock and the limit step for every path, also for
+    `/usr/bin/cu<U+200B>rl` against a file really named `/usr/bin/cu?rl`.
+  - Process capture: `Target::Process` carries the exe path. `sockowld`
+    refuses the start unless every flow of the pid with known details
+    runs that file (and at least one does), and during the capture it
+    follows only flows of the pid that run it: flows of a reused pid
+    drop out at the next tick.
+  - Capture ids: `StopCapture { id }`, refused when `id` is not the
+    running capture. `StartCapture { target, replace }`: `replace` is
+    the id of the capture the client saw running (None: none ran);
+    sockowld refuses the start when a capture runs whose id is not
+    `replace`.
+  - `VERSION` 21, new `RequestV5`, `ToDaemonV5`, `SnapshotV5`,
+    `ToClientV6`; the terminal UI, `sockowl-client` and the window use
+    the new fields. Old clients follow the existing version check.
+- As built:
+  - Choice: raw bytes, not an exe id. The snapshot has
+    `exe_paths: BTreeMap<pid, RawStr>` (`SnapshotV5`); the requests carry
+    the path as a `RawStr`. Reasons: `RawStr` carries bytes already;
+    rules, limits and the kernel's exe ids are keyed by the path, so a
+    request with the path needs no table to look up; an id table would
+    need a lifetime, pruning and a check that an id of an earlier daemon
+    run is not reused; and the path is what the rule stores anyway.
+  - Which paths: only paths a rule can name (`ProcDetails::path`,
+    `procmap.rs`): valid UTF-8, absolute, no control character (the
+    rules file, the rule check and the kernel's exe ids hold strings).
+    Format characters (zero-width, bidi) are allowed: their shown form
+    has `?`, the exact path does not. A pid whose flows with details
+    name different files (a pid reused while flows of the old process
+    are still listed) gets no entry (`proto::exe_paths`). A pid without
+    an entry has unknown block and limit states, and nothing is sent
+    ("sockowld sent no exact path for this program ...").
+  - `sockowld`: `ToggleBlock`, `SetLimit`, `AddRules` use the request's
+    path as it is (`exe_requests_name_the_exact_file`: a `?` path is a
+    file of its own). The ask answer's program rule names the
+    question's exact path (`ask::Prompt::path`, kept in sockowld, not on
+    the wire); a process whose path no rule can name gets "no rule can
+    name this program file ...: answer once". Two questions merge only
+    for the same exe and the same path.
+  - Upcast of an old request (`RequestV4` to `RequestV5`): a process
+    capture is refused (`UNBOUND_PROCESS_CAPTURE`), `StopCapture` is
+    refused (`UNBOUND_STOP`), and an exe with `?`, U+FFFD or invalid
+    UTF-8 in `ToggleBlock`, `SetLimit` or an `AddRules` match is refused
+    (`SHOWN_EXE`): such a path is a `shown()` form, not the exact path.
+    Other starts get `replace: None`, so they start only when no capture
+    runs. Fail closed: no old request changes a rule of another file.
+  - Paths known only by their shown form (a log line, a graph node, a
+    learn suggestion): `procs::exact_exe` gives the shown text itself
+    when `shown()` changed nothing in it (no `?`, no U+FFFD), else the
+    one entry of `exe_paths` whose shown form it is. None or two such
+    entries: nothing is sent. Used by the log tab's Block program
+    (`logs::block`), the graph's Block (`graph::Table::block`,
+    `BlockState::of`), learn Add (`learn::Picker::request`), and the
+    same in the terminal UI (`Client::exact_of`).
+  - Capture: `capture::process_target` sends the row's exact path and
+    checks the newest snapshot still gives the pid that path;
+    `capture::flows_of(s, pid, exe)` equals `Monitor::process_flows(pid,
+    exe)`. Every start names `replace` from the newest snapshot
+    (`capture::replaces`); Stop sends the shown id. The terminal UI does
+    the same with its own capture id. Decision on `replace`: a client
+    that saw a capture running may still replace it (the terminal UI's
+    and the window's "start a new capture" keep working); what is closed
+    is the race, a capture that another client started after the
+    snapshot is never ended.
+  - Fleet: the net protocol is unchanged. The relay turns `SnapshotV5`
+    into `SnapshotV4` (`From<SnapshotV5> for SnapshotV4`): the exe paths
+    stay on the host.
+  - The red row and the Limit cell still go by the `shown()` form, as in
+    the terminal UI (they show, they send nothing).
+  - Tests: proto golden files `request/v5.jsonl`, `snapshot/v5.jsonl`,
+    `to-client/v6.jsonl` (zero-width, literal `?`, bidi and BOM paths,
+    `u64::MAX` ids), `upcast_v4`, `old_captures_and_shown_exes_are_refused`,
+    `a_fleet_snapshot_has_no_exe_paths`. `sockowl`:
+    `capture_requests_name_the_running_capture` (stop of a wrong id, a
+    start without or with a wrong `replace`, a replace by another
+    client, then the first client's stop refused),
+    `a_process_capture_drops_a_reused_pid`, `exe_requests_name_the_exact_file`,
+    `ask_rule_names_the_exact_file`, `procmap` `hidden_characters_keep_the_real_exe_for_rules`
+    (shown and exact path for zero-width, literal `?`, a control
+    character, invalid UTF-8, empty), and the cross-checks
+    `client::exe_state_matches_the_daemon` (now every state is known when
+    the path is; every claim checked, no skips) and
+    `capture_target_matches_the_daemon` (also a request built before a
+    pid reuse is refused and takes no flow of the other program).
+    `sockowl-client`: `exe_states_follow_the_exact_path`,
+    `exact_exe_resolves_only_unique_paths`,
+    `a_process_capture_names_the_exact_path`, `replace` of each start,
+    the log, graph, rule menu and learn requests with the exact path and
+    nothing without it. `sockowl-desktop`: the Processes clicks send the
+    exact path, "Limit: unknown" without it, each start names the
+    running capture, Stop its id.
+  - Counts (`cargo test --locked`): `sockowl-proto` 167; `sockowl-client`
+    154 (151 before U13); `sockowl` lib 283 (279), with
+    `--features fleet,demo` 294 (288); `sockowl-desktop` 25 (10 lib, 15
+    `main.rs`, unchanged).
+- Not verified:
+  - Against a real `sockowld` with a real process whose path has a
+    zero-width character (the tests use the fake kernel and synthetic
+    paths); the demo daemon (`smoke.sh`) connects with protocol 21.
+- Known limits:
+  - A path that is not UTF-8 or has a control character cannot be named
+    by a rule (as before): no Block, limit, program rule or process
+    capture for it; capture its connections, block its address.
+  - The process cache can still give one tick a stale path for a pid
+    reused within that tick; the daemon's start check and the per-tick
+    filter use the same data, so a capture never takes flows whose
+    details name another file.
+  - Capture ids restart at 1 with each daemon run; a client reconnects
+    and gets a new snapshot first.
+  - A learn suggestion whose shown path has `?` is added only while the
+    program runs (its exact path is in the snapshot); else Add names it
+    and sends nothing, and the user unpicks it.
+  - Step S21 of the fleet track also takes local `VERSION` 21 and the
+    names `RequestV5`/`SnapshotV5`/`ToClientV6`/`ToDaemonV5`: whichever
+    merges second renumbers its types and golden files.
 
 ### U9-U12 – The rest
 

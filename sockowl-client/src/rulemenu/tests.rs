@@ -10,7 +10,7 @@ fn ip(s: &str) -> IpAddr {
 }
 
 fn m(net: Option<&str>, exe: Option<&str>, port: Option<(u8, u16)>) -> Match {
-    rule_match(net.map(ip), exe.map(str::to_string).as_ref(), port)
+    rule_match(net.map(ip), exe.map(RawStr::from).as_ref(), port)
 }
 
 #[test]
@@ -20,7 +20,13 @@ fn connection_with_host_gets_program_port_and_all_program_lines() {
         addrs: vec![ip("140.82.121.3"), ip("140.82.121.4")],
         port: Some((6, 443)),
     };
-    let menu = menu("curl", "/usr/bin/curl", Some(&r)).unwrap();
+    let menu = menu(
+        "curl",
+        "/usr/bin/curl",
+        Some(&"/usr/bin/curl".into()),
+        Some(&r),
+    )
+    .unwrap();
     let labels: Vec<&str> = menu.scopes.iter().map(|s| s.label.as_str()).collect();
     assert_eq!(
         labels,
@@ -56,14 +62,20 @@ fn port_line_only_for_tcp_and_udp() {
         addrs: vec![ip("10.0.0.1")],
         port: Some((1, 8)),
     };
-    let menu = menu("x", "/usr/bin/ping", Some(&r)).unwrap();
+    let menu = menu(
+        "x",
+        "/usr/bin/ping",
+        Some(&"/usr/bin/ping".into()),
+        Some(&r),
+    )
+    .unwrap();
     assert!(menu.scopes.iter().all(|s| !s.label.contains("port")));
 }
 
 #[test]
 fn address_without_exe_gets_one_line_and_no_comment() {
     let r = Remote::addr(ip("2001:db8::1"));
-    let menu = menu("2001:db8::1", "", Some(&r)).unwrap();
+    let menu = menu("2001:db8::1", "", None, Some(&r)).unwrap();
     assert_eq!(menu.scopes.len(), 1);
     assert_eq!(menu.scopes[0].label, "all programs to 2001:db8::1");
     assert_eq!(
@@ -84,7 +96,7 @@ fn many_addresses_are_capped_and_nothing_known_is_an_error() {
         addrs,
         port: None,
     };
-    let menu = menu("x", "", Some(&r)).unwrap();
+    let menu = menu("x", "", None, Some(&r)).unwrap();
     assert_eq!(
         menu.scopes[0].label,
         "all programs to *.example.com (10.0.0.0, 10.0.0.1, 10.0.0.2 +13 more, 4 left out); Deny always: host block"
@@ -96,15 +108,15 @@ fn many_addresses_are_capped_and_nothing_known_is_an_error() {
         port: None,
     };
     assert_eq!(
-        super::menu("x", "", Some(&empty)).unwrap_err(),
+        super::menu("x", "", None, Some(&empty)).unwrap_err(),
         "no address from the system resolver for gone.example"
     );
     assert_eq!(
-        super::menu("x", "", None).unwrap_err(),
+        super::menu("x", "", None, None).unwrap_err(),
         "exe unknown: no rule possible"
     );
     assert_eq!(
-        super::menu("x", "/usr/bin/a", Some(&empty))
+        super::menu("x", "/usr/bin/a", Some(&"/usr/bin/a".into()), Some(&empty))
             .unwrap()
             .scopes
             .len(),
@@ -205,12 +217,15 @@ fn menu_of_a_connection_row_and_its_requests() {
             Some("github.com"),
         ),
     ];
+    let raw = "/usr/bin/\u{202e}curl";
+    s.exe_paths.insert(7, raw.into());
     let rows = crate::conns::rows(&s, &crate::conns::Options::default());
     let row = rows.iter().find(|r| r.key.remote_addr[0] == 6).unwrap();
     let mut menu = for_connection(row, &s).unwrap();
     assert_eq!(menu.title, "curl to github.com");
-    // The exe in its shown() form, never the raw bytes.
-    let exe = "/usr/bin/?curl";
+    // The labels show the exe in its shown() form; the rules name the
+    // exact path sockowld sent.
+    let exe = raw;
     assert_eq!(
         menu.scopes
             .iter()
@@ -275,6 +290,14 @@ fn menu_of_a_connection_row_and_its_requests() {
     inbound.inbound = true;
     let menu = for_connection(&inbound, &s).unwrap();
     assert!(menu.scopes.iter().all(|s| !s.label.contains("port")));
+    // No exact path: no program lines, only all programs.
+    s.exe_paths.clear();
+    let menu = for_connection(row, &s).unwrap();
+    let labels: Vec<&str> = menu.scopes.iter().map(|s| s.label.as_str()).collect();
+    assert_eq!(
+        labels,
+        ["all programs to github.com (6.6.6.6, 140.82.121.3); Deny always: host block"]
+    );
 }
 
 #[test]

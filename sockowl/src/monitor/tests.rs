@@ -257,19 +257,30 @@ fn secs(t0: Instant, s: u64) -> Instant {
 #[test]
 fn a_capture_that_fails_to_start_leaves_none_running() {
     let (mut m, t0) = monitor();
-    let owner = Some(Owner::new(4242, "curl"));
+    let owner = Some(curl_owner());
     m.probe.flows = vec![(key(50001), tx(10))];
     m.tick_at(secs(t0, 1));
     m.collector.flows.get_mut(&key(50001)).unwrap().owner = owner;
-    m.start_capture(Target::Process { pid: 4242, comm: "curl".into() }).unwrap();
+    m.start_capture(curl_target(), None).unwrap();
+    let id = m.capture.as_ref().unwrap().info.id;
     m.probe.fail_capture = true;
-    assert!(m.start_capture(Target::Connection { key: key(50001), label: "x".into() }).is_err());
+    assert!(m.start_capture(Target::Connection { key: key(50001), label: "x".into() }, Some(id)).is_err());
     assert_eq!(m.probe.mode, Mode::Off, "a half-started capture is turned off");
     assert!(!m.capture.as_ref().unwrap().info.running, "the old capture is not running either");
     m.probe.fail_capture = false;
     m.tick_at(secs(t0, 2));
     assert_eq!(m.probe.mode, Mode::Off, "the old process capture does not come back");
-    assert_eq!(m.stop_capture(), "no capture running");
+    assert_eq!(m.stop_capture(id), "no capture running");
+}
+
+/// pid 4242 running /usr/bin/curl, with the exact path a process capture names.
+fn curl_owner() -> Owner {
+    let details = crate::procmap::ProcDetails { exe: "/usr/bin/curl".into(), path: Some("/usr/bin/curl".into()), ..Default::default() };
+    Owner { details: Some(details), ..Owner::new(4242, "curl") }
+}
+
+fn curl_target() -> Target {
+    Target::Process { pid: 4242, comm: "curl".into(), exe: "/usr/bin/curl".into() }
 }
 
 #[test]
@@ -342,11 +353,11 @@ fn connection_capture_start_stop_and_restart() {
 #[test]
 fn process_capture_follows_new_flows_until_stopped() {
     let (mut m, t0) = monitor();
-    let owner = Some(Owner::new(4242, "curl"));
+    let owner = Some(curl_owner());
     m.probe.flows = vec![(key(50001), tx(10))];
     m.tick_at(secs(t0, 1));
     m.collector.flows.get_mut(&key(50001)).unwrap().owner = owner.clone();
-    m.start_capture(Target::Process { pid: 4242, comm: "curl".into() }).unwrap();
+    m.start_capture(curl_target(), None).unwrap();
     assert_eq!(m.probe.mode, Mode::Flows(HashSet::from([key(50001)])));
 
     m.probe.flows.push((key(50002), tx(10)));
@@ -861,6 +872,31 @@ fn dns_answers_name_flows() {
     assert!(m.sni.is_empty());
 }
 
+/// A program rule from an answer names the exact file of the question's
+/// process, never its shown path; a process whose path no rule can name
+/// gets no program rule.
+#[test]
+fn ask_rule_names_the_exact_file() {
+    use crate::app::Answer;
+    let (mut m, t0) = monitor();
+    let ev = sockowl_common::AskEvent { key: sockowl_common::ConnKey::from_flow(&key(443)), tgid: std::process::id(), _pad: 0 };
+    m.probe.asks.push_back(ev);
+    m.poll_asks(t0);
+    let real = "/usr/bin/cu\u{200b}rl";
+    m.asks.pending[0].exe = "/usr/bin/cu?rl".into();
+    m.asks.pending[0].path = Some(real.into());
+    let mut app = App::default();
+    let always = Answer::Rule { allow: true, time: crate::proto::RuleTime::Always };
+    m.asks.pending[0].path = None;
+    act(&mut m, &mut app, Action::Answer(always));
+    assert!(app.status.starts_with("no rule can name this program file"), "{}", app.status);
+    assert!(m.rules.rules.is_empty() && m.asks.pending.len() == 1);
+    m.asks.pending[0].path = Some(real.into());
+    act(&mut m, &mut app, Action::Answer(always));
+    assert!(m.asks.pending.is_empty(), "{}", app.status);
+    assert_eq!(m.rules.rules[0].m.exe.as_deref(), Some(real));
+}
+
 #[test]
 fn ask_answers_once_or_by_rule() {
     use crate::app::Answer;
@@ -995,7 +1031,7 @@ fn process_block_marks_running_pids_by_exe() {
     let pid = std::process::id();
     let f = m.collector.flows.get_mut(&key(50001)).unwrap();
     f.owner = Some(crate::procmap::Owner {
-        details: Some(crate::procmap::ProcDetails { exe: me.clone(), ..Default::default() }),
+        details: Some(crate::procmap::ProcDetails { exe: me.clone(), path: Some(me.clone()), ..Default::default() }),
         ..Owner::new(pid, "test")
     });
     let mut app = App { tab: Tab::Processes, ..App::default() };
@@ -1019,7 +1055,7 @@ fn snapshot_and_requests_survive_json() {
     let k = sockowl_common::ConnKey::from_flow(&key(50001));
     m.probe.asks.push_back(sockowl_common::AskEvent { key: k, tgid: std::process::id(), _pad: 0 });
     m.poll_asks(t0);
-    m.start_capture(Target::Connection { key: key(50001), label: "x".into() }).unwrap();
+    m.start_capture(Target::Connection { key: key(50001), label: "x".into() }, None).unwrap();
     m.probe.ring.push_back(PacketEvent { cap_len: 3, data: [7; CAPTURE_LEN], ..packet() });
     m.drain_capture(DRAIN_BATCH);
 
@@ -1032,8 +1068,10 @@ fn snapshot_and_requests_survive_json() {
     assert_eq!(back.names.get(2), snap.names.get(2));
     assert_eq!(back.rules.rules, snap.rules.rules);
     assert_eq!(back.rules.exe_ids(), snap.rules.exe_ids());
+    // The exact path stays in sockowld: the answer names the question.
     let same_since = |mut p: ask::Prompt| {
         p.since = t0;
+        p.path = None;
         p
     };
     assert_eq!(back.questions.iter().cloned().map(same_since).collect::<Vec<_>>(), snap.questions.iter().cloned().map(same_since).collect::<Vec<_>>());
@@ -1060,11 +1098,12 @@ fn snapshot_and_requests_survive_json() {
             scope: ask::Scope::Port,
             answer: crate::app::Answer::Rule { allow: true, time: crate::proto::RuleTime::Session },
         },
-        Request::StartCapture(Target::Process { pid: 7, comm: "curl".into() }),
-        Request::StopCapture,
+        Request::StartCapture { target: Target::Process { pid: 7, comm: "curl".into(), exe: "/usr/bin/cu\u{200b}rl".into() }, replace: Some(3) },
+        Request::StopCapture { id: 3 },
+        Request::ToggleBlock(BlockTarget::Exe("/usr/bin/cu\u{202e}rl".into())),
     ] {
-        let json = serde_json::to_string(&sockowl_proto::local::RequestV4::from(req.clone())).unwrap();
-        let back: sockowl_proto::local::RequestV4 = serde_json::from_str(&json).unwrap();
+        let json = serde_json::to_string(&sockowl_proto::local::RequestV5::from(req.clone())).unwrap();
+        let back: sockowl_proto::local::RequestV5 = serde_json::from_str(&json).unwrap();
         assert_eq!(Request::from(back), req, "{json}");
     }
 }
@@ -1715,7 +1754,7 @@ fn capture_target_matches_the_daemon() {
     m.probe.flows = (50001..=50004).map(|p| (key(p), tx(10))).collect();
     m.tick_at(secs(t0, 1));
     let own = |m: &mut Monitor<Fake>, port, pid, comm: &str, exe: &str| {
-        let details = crate::procmap::ProcDetails { exe: exe.into(), ..Default::default() };
+        let details = crate::procmap::ProcDetails { exe: exe.into(), path: Some(exe.into()), ..Default::default() };
         let owner = Owner { details: Some(details), ..Owner::new(pid, comm) };
         m.collector.flows.get_mut(&key(port)).unwrap().owner = Some(owner);
     };
@@ -1729,13 +1768,15 @@ fn capture_target_matches_the_daemon() {
         ks.into_iter().map(|k| crate::proto::from_flow_key(k.clone())).collect()
     };
     let mut started = 0;
+    // Each start names the capture of the newest snapshot it replaces.
+    let now = |m: &Monitor<Fake>| sockowl_proto::local::current::Snapshot::from(&m.snapshot());
     for r in procs::proc_rows(&wire, &o) {
-        match capture::process_target(&r, &wire) {
+        match capture::process_target(&r, &now(&m)) {
             Ok(req) => {
                 let Ok(pid) = r.pid.parse::<u32>() else { panic!("{r:?}") };
                 assert_eq!(m.request(Request::from(req)), "");
-                let want = keys(capture::flows_of(&wire, pid));
-                assert_eq!(want, m.process_flows(pid));
+                let want = keys(capture::flows_of(&wire, pid, r.path.as_ref().unwrap()));
+                assert_eq!(want, m.process_flows(pid, &crate::proto::kept(r.path.clone().unwrap())));
                 assert_eq!(m.probe.mode, Mode::Flows(want), "{r:?}");
                 started += 1;
             }
@@ -1743,25 +1784,133 @@ fn capture_target_matches_the_daemon() {
         }
     }
     for r in procs::iface_rows(&wire, &o) {
-        let req = capture::iface_target(&r, &wire).unwrap();
+        let req = capture::iface_target(&r, &now(&m)).unwrap();
         assert_eq!(m.request(Request::from(req)), "");
         assert_eq!(m.probe.mode, Mode::Iface(r.index));
         started += 1;
     }
     for r in conns::rows(&wire, &o) {
-        let req = capture::conn_target(&r, &wire).unwrap();
+        let req = capture::conn_target(&r, &now(&m)).unwrap();
         assert_eq!(m.request(Request::from(req)), "");
         assert_eq!(m.probe.mode, Mode::Flows(keys(vec![&r.key])));
         started += 1;
     }
     assert_eq!(started, 3 + 1 + 4, "three process rows (two of curl), one interface, four flows");
-    // pid 4242 is reused by another program for one flow: the daemon
-    // would capture it with curl's, so the window sends nothing.
+    // pid 4242 is reused by another program for one flow: sockowld
+    // sends no exact path for the pid, so the window sends nothing.
     let curl = procs::proc_rows(&wire, &o).into_iter().find(|r| r.pid == "4242").unwrap();
+    let stale = capture::process_target(&curl, &now(&m)).unwrap();
     own(&mut m, 50002, 4242, "curl", "/usr/bin/evil");
     let newest = sockowl_proto::local::current::Snapshot::from(&m.snapshot());
-    assert!(m.process_flows(4242).contains(&key(50002)));
+    assert_eq!(newest.exe_paths.get(&4242), None, "the pid's flows name two files");
     assert!(capture::process_target(&curl, &newest).is_err());
+    // A request the window built before the reuse: sockowld refuses it,
+    // and its process capture never takes the other program's flow.
+    let running = m.capture.as_ref().map(|c| c.info.id);
+    let msg = m.request(Request::from(stale));
+    assert!(msg.starts_with("capture failed: process 4242 does not run this program"), "{msg}");
+    assert_eq!(m.capture.as_ref().map(|c| c.info.id), running, "nothing changed");
+    assert_eq!(m.process_flows(4242, "/usr/bin/curl"), HashSet::from([key(50001)]));
+    assert_eq!(m.process_flows(4242, "/usr/bin/evil"), HashSet::from([key(50002)]));
+}
+
+/// A process capture follows its pid only while the pid runs the exe of
+/// the request: after a reuse the other program's flows are dropped at
+/// the next tick, and a request with only the `shown()` form of a path
+/// (`?` for a zero-width space) captures nothing.
+#[test]
+fn a_process_capture_drops_a_reused_pid() {
+    let (mut m, t0) = monitor();
+    m.probe.flows = (50001..=50003).map(|p| (key(p), tx(10))).collect();
+    m.tick_at(secs(t0, 1));
+    let own = |m: &mut Monitor<Fake>, port, exe: &str| {
+        let details = crate::procmap::ProcDetails { exe: crate::text::sanitize(exe), path: Some(exe.into()), ..Default::default() };
+        m.collector.flows.get_mut(&key(port)).unwrap().owner = Some(Owner { details: Some(details), ..Owner::new(4242, "x") });
+    };
+    let real = "/usr/bin/cu\u{200b}rl";
+    own(&mut m, 50001, real);
+    own(&mut m, 50002, real);
+    let target = |exe: &str| Target::Process { pid: 4242, comm: "x".into(), exe: exe.into() };
+    // The shown form is another file: refused, nothing runs.
+    let msg = m.request(Request::StartCapture { target: target("/usr/bin/cu?rl"), replace: None });
+    assert!(msg.starts_with("capture failed: process 4242 does not run this program"), "{msg}");
+    assert!(m.capture.is_none());
+    assert_eq!(m.request(Request::StartCapture { target: target(real), replace: None }), "");
+    assert_eq!(m.probe.mode, Mode::Flows(HashSet::from([key(50001), key(50002)])));
+    // The pid now runs another program for one flow, and a new flow comes.
+    own(&mut m, 50002, "/usr/bin/evil");
+    own(&mut m, 50003, real);
+    m.sync_process_capture().unwrap();
+    assert_eq!(m.probe.mode, Mode::Flows(HashSet::from([key(50001), key(50003)])));
+}
+
+/// `StopCapture` and `StartCapture` name the capture they end: a click
+/// based on an older snapshot never ends a capture another client
+/// started since.
+#[test]
+fn capture_requests_name_the_running_capture() {
+    let (mut m, t0) = monitor();
+    m.probe.flows = vec![(key(50001), tx(10))];
+    m.tick_at(secs(t0, 1));
+    let eth = |index| Target::Interface { index, name: "eth0".into() };
+    let id = |m: &Monitor<Fake>| m.capture.as_ref().filter(|c| c.info.running).map(|c| c.info.id);
+    assert_eq!(m.request(Request::StopCapture { id: 1 }), "no capture running");
+    assert_eq!(m.request(Request::StartCapture { target: eth(2), replace: Some(9) }), "");
+    let a = id(&m).unwrap();
+    // A start that expects no capture, or another one, changes nothing.
+    for replace in [None, Some(a + 1)] {
+        let msg = m.request(Request::StartCapture { target: eth(3), replace });
+        assert!(msg.starts_with("capture failed: another capture runs now"), "{msg}");
+        assert_eq!((id(&m), &m.probe.mode), (Some(a), &Mode::Iface(2)));
+    }
+    // Another client replaces capture a with b.
+    assert_eq!(m.request(Request::StartCapture { target: eth(3), replace: Some(a) }), "");
+    let b = id(&m).unwrap();
+    assert_ne!(a, b);
+    // The first client's stop of a is refused: b keeps running.
+    let msg = m.request(Request::StopCapture { id: a });
+    assert_eq!(msg, format!("capture {a} is not the one running: nothing stopped"));
+    assert_eq!((id(&m), &m.probe.mode), (Some(b), &Mode::Iface(3)));
+    assert_eq!(m.request(Request::StopCapture { id: b }), "");
+    assert_eq!(id(&m), None);
+    // A stopped capture is not running: a start needs no id.
+    assert_eq!(m.request(Request::StartCapture { target: eth(2), replace: None }), "");
+}
+
+/// Requests name the exact exe path, and sockowld uses it as it is: a
+/// path in its `shown()` form (`?` for a zero-width space) is a file of
+/// its own, never mapped to a running program that shows the same.
+#[test]
+fn exe_requests_name_the_exact_file() {
+    let (mut m, t0) = monitor();
+    m.probe.flows = vec![(key(50001), tx(10))];
+    m.tick_at(secs(t0, 1));
+    let real = "/usr/bin/cu\u{200b}rl";
+    let shown = "/usr/bin/cu?rl";
+    let details = crate::procmap::ProcDetails { exe: shown.into(), path: Some(real.into()), ..Default::default() };
+    m.collector.flows.get_mut(&key(50001)).unwrap().owner = Some(Owner { details: Some(details), ..Owner::new(4242, "curl") });
+    let snap = m.snapshot();
+    assert_eq!(snap.exe_paths.get(&4242).map(String::as_str), Some(real), "the snapshot names the real file");
+    m.request(Request::ToggleBlock(BlockTarget::Exe(shown.into())));
+    m.request(Request::SetLimit { exe: shown.into(), up_mb: Some(1.0), down_mb: Some(1.0) });
+    let m1 = crate::rules::Match { exe: Some(shown.into()), ..Default::default() };
+    m.request(Request::AddRules {
+        action: crate::rules::Action::Allow,
+        rules: vec![(m1, String::new())],
+        time: crate::rules::RuleTime::Always,
+        place: crate::rules::Place::Bottom,
+        source: crate::rules::RuleSource::Learn,
+    });
+    let exes: Vec<&str> = m.rules.rules.iter().filter_map(|r| r.m.exe.as_deref()).collect();
+    assert_eq!(exes, [shown, shown], "taken as they are");
+    assert_eq!(m.rules.limits.iter().map(|l| l.exe.as_str()).collect::<Vec<_>>(), [shown]);
+    // The real file: its own block rule, which the same request lifts.
+    m.request(Request::ToggleBlock(BlockTarget::Exe(real.into())));
+    assert!(m.rules.find_block(&BlockTarget::Exe(real.into())).is_some());
+    assert!(m.rules.find_block(&BlockTarget::Exe(shown.into())).is_some());
+    m.request(Request::ToggleBlock(BlockTarget::Exe(real.into())));
+    assert!(m.rules.find_block(&BlockTarget::Exe(real.into())).is_none());
+    assert!(m.rules.find_block(&BlockTarget::Exe(shown.into())).is_some(), "the other file keeps its rule");
 }
 
 /// The order the desktop relies on (`State::set_snapshot` in
@@ -1777,12 +1926,12 @@ fn a_started_capture_sends_no_old_packets() {
     m.probe.flows = vec![(key(50001), tx(10))];
     m.tick_at(secs(t0, 1));
     let eth = || Target::Interface { index: 2, name: "eth0".into() };
-    m.start_capture(eth()).unwrap();
+    m.start_capture(eth(), None).unwrap();
     m.probe.ring.extend([packet(), packet()]);
     m.drain_capture(usize::MAX);
     m.probe.ring.push_back(packet());
     let mut e = Engine::new(m, Duration::from_secs(60));
-    let out = e.request_quiet(Request::StartCapture(eth()), "root");
+    let out = e.request_quiet(Request::StartCapture { target: eth(), replace: Some(1) }, "root");
     assert!(matches!(out.as_slice(), [ToClient::Reply { msg, .. }] if msg.is_empty()), "{} messages", out.len());
     e.mon.probe.ring.push_back(packet());
     let packets: Vec<usize> = e
@@ -1866,7 +2015,7 @@ fn profiles_and_suggestions_match_the_daemon() {
         ["allow out exe /usr/bin/curl tcp port 80", "allow out exe /usr/bin/curl tcp port 443", "allow out exe /usr/bin/git tcp port 22", "allow out exe /usr/bin/smtp tcp port 25"]
     );
     p.toggle(2, t0);
-    let req = p.request(Some(&wire), later).unwrap();
+    let req = p.request(Some(&wire), &Default::default(), later).unwrap();
     let msg = m.request_as(req.into(), "alice");
     assert!(!msg.is_empty());
     let added: Vec<(String, String, String)> =

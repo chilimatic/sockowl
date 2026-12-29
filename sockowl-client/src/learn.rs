@@ -631,7 +631,19 @@ impl Picker {
     /// as the terminal UI's `AddSuggested`. Sent only when the delay is
     /// over and the newest rules still give each picked row unchanged:
     /// a rule added since may cover some of its connections.
-    pub fn request(&self, newest: Option<&Rules>, now: Instant) -> Result<Request, String> {
+    ///
+    /// The log has only the `shown()` form of each exe; a rule names the
+    /// exact path. `paths` are the newest snapshot's exact paths
+    /// (`exe_paths`), and [`crate::procs::exact_exe`] picks the path: a
+    /// path that `shown()` left as it was is its own exact path, else the
+    /// one running program that shows like it. When none or two do,
+    /// nothing is sent.
+    pub fn request(
+        &self,
+        newest: Option<&Rules>,
+        paths: &BTreeMap<u32, RawStr>,
+        now: Instant,
+    ) -> Result<Request, String> {
         if self.picked() == 0 {
             return Err("no suggestion picked".into());
         }
@@ -654,14 +666,25 @@ impl Picker {
                 ));
             }
         }
+        let mut rules = Vec::new();
+        for s in self.rows.iter().filter(|s| s.picked) {
+            let mut m = s.m.clone();
+            if let Some(e) = &s.m.exe {
+                let shown = e.shown();
+                let exact = crate::procs::exact_exe(&shown, paths.values().map(RawStr::as_bytes));
+                let Some(exact) = exact else {
+                    return Err(format!(
+                        "the exact path of {} is not known now (characters shown as ?, and no running program, or two, show like it): nothing sent, unpick it",
+                        rawstr::display(&shown)
+                    ));
+                };
+                m.exe = Some(exact);
+            }
+            rules.push((m, s.comment().into()));
+        }
         Ok(Request::AddRules {
             action: Action::Allow,
-            rules: self
-                .rows
-                .iter()
-                .filter(|s| s.picked)
-                .map(|s| (s.m.clone(), s.comment().into()))
-                .collect(),
+            rules,
             time: RuleTime::Always,
             place: Place::Bottom,
             source: RuleSource::Learn,

@@ -21,6 +21,7 @@ use std::{
 };
 
 use sockowl_proto::{
+    RawStr,
     local::{
         CaptureInfo, FlowKey, Names, RawPacket, Target,
         current::{Request, Snapshot},
@@ -199,7 +200,7 @@ pub fn detail(ring: &Ring<RawPacket>, n: u64, names: &Names) -> Option<Detail> {
 pub fn target_label(t: &Target) -> String {
     rawstr::display(&match t {
         Target::Interface { name, .. } => format!("interface {}", name.shown()),
-        Target::Process { pid, comm } => format!("process {} ({pid})", comm.shown()),
+        Target::Process { pid, comm, .. } => format!("process {} ({pid})", comm.shown()),
         Target::Connection { label, .. } => format!("connection {}", label.shown()),
     })
 }
@@ -240,12 +241,13 @@ pub fn parse_filter(text: &str) -> Result<Option<Filter>, String> {
     Filter::parse(text).map(Some)
 }
 
-/// `StopCapture`, only for the capture the window showed: the newest
-/// snapshot's capture must be the same one (`id`) and still run. A
-/// capture another client started since is not stopped by this click.
+/// `StopCapture` of the capture the window showed, by its id: the newest
+/// snapshot's capture must be the same one and still run. sockowld stops
+/// it only if that id still runs, so a capture another client started
+/// since is never stopped by this click.
 pub fn stop(shown: Option<u64>, newest: Option<&CaptureInfo>) -> Result<Request, String> {
     match (shown, newest) {
-        (Some(id), Some(c)) if c.id == id && c.running => Ok(Request::StopCapture),
+        (Some(id), Some(c)) if c.id == id && c.running => Ok(Request::StopCapture { id }),
         (Some(id), Some(c)) if c.id == id => Err("the capture already stopped".into()),
         (Some(_), Some(_)) => {
             Err("another capture started since the window showed this one: nothing sent".into())
@@ -254,16 +256,33 @@ pub fn stop(shown: Option<u64>, newest: Option<&CaptureInfo>) -> Result<Request,
     }
 }
 
-/// The flows of `pid` in the snapshot: what sockowld captures for a
-/// process at the start (`process_flows` in
-/// `sockowl/src/monitor/capturing.rs`).
-pub fn flows_of(s: &Snapshot, pid: u32) -> Vec<&FlowKey> {
+/// The flows of `pid` in the snapshot whose owner runs the exact path
+/// `exe`: what sockowld captures for a process at the start
+/// (`process_flows` in `sockowl/src/monitor/capturing.rs`). The flows
+/// carry no path: the snapshot's path of the pid stands for every flow
+/// of it whose details are known (sockowld sends none for a pid whose
+/// flows name different files).
+pub fn flows_of<'a>(s: &'a Snapshot, pid: u32, exe: &RawStr) -> Vec<&'a FlowKey> {
+    if s.exe_paths.get(&pid) != Some(exe) {
+        return Vec::new();
+    }
     s.collector
         .flows
         .iter()
-        .filter(|f| f.owner.as_ref().is_some_and(|o| o.pid == pid))
+        .filter(|f| {
+            f.owner
+                .as_ref()
+                .is_some_and(|o| o.pid == pid && o.details.is_some())
+        })
         .map(|f| &f.key)
         .collect()
+}
+
+/// The capture a start replaces: the running one of the newest snapshot.
+/// sockowld refuses the start if another one runs by then, so a capture
+/// another client started after this snapshot is never ended.
+fn replaces(s: &Snapshot) -> Option<u64> {
+    s.capture.as_ref().filter(|c| c.running).map(|c| c.id)
 }
 
 /// `StartCapture` of an interface row (the terminal UI's Enter in
@@ -277,49 +296,58 @@ pub fn iface_target(r: &IfaceRow, s: &Snapshot) -> Result<Request, String> {
             r.name
         ));
     }
-    Ok(Request::StartCapture(Target::Interface {
-        index: r.index,
-        name: r.name.as_str().into(),
-    }))
+    Ok(Request::StartCapture {
+        target: Target::Interface {
+            index: r.index,
+            name: r.name.as_str().into(),
+        },
+        replace: replaces(s),
+    })
 }
 
 /// `StartCapture` of a process row (Enter in Processes). sockowld
-/// captures the flows whose owner has the pid, and new ones as they come
-/// (`process_flows`). A pid can be reused: the newest snapshot must have
-/// flows of the pid, and the program of each one must be the row's.
+/// captures the flows whose owner has the pid and runs the exact exe
+/// path of the request, and new ones as they come (`process_flows`). A
+/// pid can be reused: the newest snapshot must still give the pid the
+/// row's exact path ([`crate::procs::exe_path`]); sockowld checks it again
+/// at the start and drops flows of another program under the pid.
 ///
-/// The program is the exe from `/proc/<pid>/exe` (`ProcDetails`), never
-/// the label: the kernel records the name of the thread that opened a
-/// socket, so one program has flows with many labels ("firefox", "DNS
-/// Resolver #3"). A flow whose details are not known yet is skipped. A
-/// row without an exe is sent only while no flow of the pid has one: an
-/// exe that showed up since may be another program.
+/// The program is the exe from `/proc/<pid>/exe`, never the label: the
+/// kernel records the name of the thread that opened a socket, so one
+/// program has flows with many labels ("firefox", "DNS Resolver #3"). A
+/// process without an exact path (unknown exe, a path that is not UTF-8
+/// or has a control character) is not sent: capture its connections.
 pub fn process_target(r: &ProcRow, s: &Snapshot) -> Result<Request, String> {
     let pid: u32 = r
         .pid
         .parse()
         .map_err(|_| "owner unknown: capture its connections instead".to_string())?;
-    let owners: Vec<_> = s
+    let Some(exe) = r.path.as_ref() else {
+        return Err(format!(
+            "no exact program path for pid {pid}: capture its connections instead"
+        ));
+    };
+    if !s
         .collector
         .flows
         .iter()
-        .filter_map(|f| f.owner.as_ref().filter(|o| o.pid == pid))
-        .collect();
-    if owners.is_empty() {
+        .any(|f| f.owner.as_ref().is_some_and(|o| o.pid == pid))
+    {
         return Err(format!("pid {pid} has no flows now: nothing sent"));
     }
-    let mut exes = owners
-        .iter()
-        .filter_map(|o| o.details.as_ref().map(|d| d.exe.shown()));
-    if exes.any(|e| e != r.exe) {
+    if crate::procs::exe_path(s, pid) != Some(exe) {
         return Err(format!(
             "pid {pid} now belongs to another program: nothing sent"
         ));
     }
-    Ok(Request::StartCapture(Target::Process {
-        pid,
-        comm: r.process.as_str().into(),
-    }))
+    Ok(Request::StartCapture {
+        target: Target::Process {
+            pid,
+            comm: r.process.as_str().into(),
+            exe: exe.clone(),
+        },
+        replace: replaces(s),
+    })
 }
 
 /// `StartCapture` of a connection row (Enter in Connections). sockowld
@@ -330,12 +358,15 @@ pub fn conn_target(r: &conns::Row, s: &Snapshot) -> Result<Request, String> {
     if !s.collector.flows.iter().any(|f| f.key == r.key) {
         return Err("the connection is gone: nothing sent".into());
     }
-    Ok(Request::StartCapture(Target::Connection {
-        key: r.key.clone(),
-        label: format!("{} {} → {} on {}", r.proto, r.local, r.remote_addr, r.iface)
-            .as_str()
-            .into(),
-    }))
+    Ok(Request::StartCapture {
+        target: Target::Connection {
+            key: r.key.clone(),
+            label: format!("{} {} → {} on {}", r.proto, r.local, r.remote_addr, r.iface)
+                .as_str()
+                .into(),
+        },
+        replace: replaces(s),
+    })
 }
 
 /// Who sent a line of a TCP stream.
