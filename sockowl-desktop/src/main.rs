@@ -171,11 +171,12 @@ fn window(args: Args, instance: Option<instance::Instance>) -> Result<(), String
     connect_graph(&ui, &shared, &view, &client);
     // A second start, a tray click: the window comes to the front. Both
     // run on other threads and reach the window only through this.
+    // True: the event loop took it.
     let act = {
         let (weak, s) = (ui.as_weak(), shared.clone());
         move |a: tray::Action| {
             let (weak, s) = (weak.clone(), s.clone());
-            let _ = slint::invoke_from_event_loop(move || {
+            slint::invoke_from_event_loop(move || {
                 if let Some(ui) = weak.upgrade() {
                     VIEW.with(|v| {
                         if let Some(v) = v.borrow().as_ref() {
@@ -183,7 +184,8 @@ fn window(args: Args, instance: Option<instance::Instance>) -> Result<(), String
                         }
                     });
                 }
-            });
+            })
+            .is_ok()
         }
     };
     if let Some(i) = instance {
@@ -195,7 +197,9 @@ fn window(args: Args, instance: Option<instance::Instance>) -> Result<(), String
         .to_rgba8()
         .map(|b| tray::Icons::from_rgba(b.as_bytes(), b.width() as usize, b.height() as usize))
         .unwrap_or_default();
-    *view.tray.borrow_mut() = Some(tray::start(icons, act));
+    *view.tray.borrow_mut() = Some(tray::start(icons, move |a| {
+        act(a);
+    }));
     // With the tray icon, closing hides the window and the program keeps
     // running; without it, closing ends the program.
     let v = view.clone();
@@ -293,6 +297,8 @@ struct View {
     tray_sent: Cell<Option<tray::Model>>,
     /// A tray host shows the icon: closing the window only hides it.
     tray_on: Cell<bool>,
+    /// Spaces the raises of a tray click or a second start.
+    raises: RefCell<tray::Raises>,
 }
 
 impl View {
@@ -345,6 +351,7 @@ impl View {
             tray: RefCell::new(None),
             tray_sent: Cell::new(None),
             tray_on: Cell::new(false),
+            raises: RefCell::new(tray::Raises::default()),
         }
     }
 
@@ -783,32 +790,49 @@ const LOG_TAB: i32 = 3;
 const QUESTIONS_TAB: i32 = 5;
 
 /// Shows the window, out of the tray or minimized, and in front where the
-/// desktop lets it. What is under the pointer is new: Allow waits again.
-fn raise(ui: &MainWindow, shared: &Arc<Shared>, view: &View) {
+/// desktop lets it. A window that was hidden or minimized shows something
+/// new under the pointer: Allow waits again. A window that was shown
+/// re-arms only through the focus event, so raises in a loop cannot keep
+/// Allow off. `limited`: drop the raise if the last one was less than
+/// `tray::RAISE_GAP` ago (a click or a second start; not a lost tray host).
+/// False: dropped.
+fn raise(ui: &MainWindow, shared: &Arc<Shared>, view: &View, limited: bool) -> bool {
     use slint::winit_030::WinitWindowAccessor;
+    if limited && !view.raises.borrow_mut().allow(Instant::now()) {
+        return false;
+    }
     let w = ui.window();
+    let was_shown = w.is_visible() && !w.is_minimized();
     w.set_minimized(false);
     if let Err(e) = ui.show() {
         eprintln!("sockowl-desktop: show the window: {e}");
-        return;
+        return false;
     }
     // X11 only; on Wayland winit cannot take focus without an
     // activation token.
     w.with_winit_window(|w| w.focus_window());
     refresh(ui, shared, view);
-    view.rearm(ui);
+    if !was_shown {
+        view.rearm(ui);
+    }
+    true
 }
 
 /// A tray click or a second start. Nothing here sends a request.
 fn on_tray(ui: &MainWindow, shared: &Arc<Shared>, view: &View, a: tray::Action) {
     match a {
-        tray::Action::Open => raise(ui, shared, view),
+        tray::Action::Open => {
+            raise(ui, shared, view, true);
+        }
         tray::Action::Questions => {
-            raise(ui, shared, view);
-            ui.set_current_tab(QUESTIONS_TAB);
-            let now = Instant::now();
-            view.asks.borrow_mut().select(0, now);
-            view.rearm(ui);
+            if raise(ui, shared, view, true) {
+                // A new tab re-arms Allow (`layout-changed`), so does a
+                // new selection; the same question again changes nothing.
+                ui.set_current_tab(QUESTIONS_TAB);
+                let now = Instant::now();
+                view.asks.borrow_mut().select(0, now);
+                view.show_ask(ui, now);
+            }
         }
         tray::Action::Quit => {
             let _ = slint::quit_event_loop();
@@ -818,7 +842,7 @@ fn on_tray(ui: &MainWindow, shared: &Arc<Shared>, view: &View, a: tray::Action) 
             // Never a running program without a window and without an
             // icon.
             if !on && !ui.window().is_visible() {
-                raise(ui, shared, view);
+                raise(ui, shared, view, false);
             }
         }
     }
@@ -2487,11 +2511,25 @@ mod tests {
         allow_waits("questions");
         assert_eq!(ui.get_current_tab(), QUESTIONS_TAB);
         assert_eq!((ui.get_asks().row_count(), ui.get_ask_selected()), (2, 0));
-        // "Open sockowl", a click on the icon, a second start.
+        // "Open sockowl", a click on the icon, a second start: less than
+        // RAISE_GAP after the last raise it is dropped.
         ui.hide().unwrap();
         act(tray::Action::Open);
+        assert!(!ui.window().is_visible(), "a raise right after a raise");
+        std::thread::sleep(tray::RAISE_GAP);
+        act(tray::Action::Open);
         allow_waits("open");
-        // The tray host goes away while the window is hidden: it shows.
+        // Raises of a shown window, in a loop, do not keep Allow off.
+        std::thread::sleep(asks::ARM_DELAY + Duration::from_millis(50));
+        view.show_ask(&ui, Instant::now());
+        assert!(ui.get_ask_allow_once());
+        for a in [tray::Action::Open, tray::Action::Questions] {
+            std::thread::sleep(tray::RAISE_GAP);
+            act(a);
+            assert!(ui.get_ask_allow_once(), "{a:?} of a shown window");
+        }
+        // The tray host goes away while the window is hidden: it shows,
+        // even right after a raise.
         ui.hide().unwrap();
         act(tray::Action::Online(false));
         allow_waits("tray host gone");

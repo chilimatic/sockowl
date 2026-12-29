@@ -6,7 +6,10 @@
 //! session bus), its menu changes no state, and it never notifies: that
 //! stays in `sockowl-notify`.
 
-use std::sync::{Arc, mpsc};
+use std::{
+    sync::{Arc, Mutex, mpsc},
+    time::{Duration, Instant},
+};
 
 use ksni::{Icon, MenuItem, Status, ToolTip, blocking::TrayMethods, menu::StandardItem};
 
@@ -18,6 +21,9 @@ pub struct Model {
     /// The window has no connection to `sockowld`.
     pub offline: bool,
 }
+
+/// Receives the tray's actions.
+type OnAction = Arc<dyn Fn(Action) + Send + Sync>;
 
 /// What a click in the tray asks of the window. No variant sends a
 /// request to `sockowld`.
@@ -51,6 +57,31 @@ impl Model {
         }
         items.push(("Quit".into(), Action::Quit));
         items
+    }
+}
+
+/// The shortest time between two raises of the window.
+pub const RAISE_GAP: Duration = Duration::from_millis(300);
+
+/// Drops a raise (a tray click, a second start) that comes less than
+/// [`RAISE_GAP`] after the last one, so a process of the session cannot
+/// keep taking the focus with a loop.
+#[derive(Debug, Default)]
+pub struct Raises {
+    last: Option<Instant>,
+}
+
+impl Raises {
+    /// True: raise now. Only a raise that runs counts as the last one.
+    pub fn allow(&mut self, now: Instant) -> bool {
+        if self
+            .last
+            .is_some_and(|l| now.saturating_duration_since(l) < RAISE_GAP)
+        {
+            return false;
+        }
+        self.last = Some(now);
+        true
     }
 }
 
@@ -167,7 +198,77 @@ fn dot(px: &[[u8; 4]], size: usize) -> Vec<[u8; 4]> {
 struct Tray {
     model: Model,
     icons: Icons,
-    on_action: Arc<dyn Fn(Action) + Send + Sync>,
+    on_action: OnAction,
+    online: Arc<Online>,
+}
+
+/// Puts the tray's availability in one order. The tray host's callbacks
+/// (on a `ksni` thread) and the start and end of the service (on the
+/// `tray` thread) post [`Action::Online`] under one lock, so the window
+/// gets them in the order they happened, and the last one is the state.
+struct Online {
+    state: Mutex<OnlineState>,
+    on_action: OnAction,
+}
+
+#[derive(Default)]
+struct OnlineState {
+    /// `spawn` returned the handle.
+    started: bool,
+    /// `spawn` failed or the service ended: no icon from now on.
+    ended: bool,
+    /// The last word of the tray host, if any.
+    host: Option<bool>,
+}
+
+impl Online {
+    fn new(on_action: OnAction) -> Self {
+        Online {
+            state: Mutex::default(),
+            on_action,
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, OnlineState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The tray host went away (false) or came back (true). Before the
+    /// start it is only kept for [`Online::started`].
+    fn host(&self, on: bool) {
+        let mut s = self.lock();
+        s.host = Some(on);
+        if s.started && !s.ended {
+            (self.on_action)(Action::Online(on));
+        }
+    }
+
+    /// `spawn` worked: on, unless the host went away in the meantime.
+    fn started(&self) {
+        let mut s = self.lock();
+        s.started = true;
+        if !s.ended {
+            (self.on_action)(Action::Online(s.host.unwrap_or(true)));
+        }
+    }
+
+    /// No tray from now on; later host callbacks post nothing.
+    fn ended(&self) {
+        let mut s = self.lock();
+        if !s.ended {
+            s.ended = true;
+            (self.on_action)(Action::Online(false));
+        }
+    }
+}
+
+/// Ends the availability when the `tray` thread ends, however it ends.
+struct EndGuard(Arc<Online>);
+
+impl Drop for EndGuard {
+    fn drop(&mut self) {
+        self.0.ended();
+    }
 }
 
 impl ksni::Tray for Tray {
@@ -226,19 +327,21 @@ impl ksni::Tray for Tray {
     }
 
     fn tray_unavailable(&self, _reason: ksni::Error) -> bool {
-        (self.on_action)(Action::Online(false));
+        self.online.host(false);
         // Keep the service: the icon comes back with the tray host.
         true
     }
 
     fn tray_available(&self) {
-        (self.on_action)(Action::Online(true));
+        self.online.host(true);
     }
 }
 
-/// Starts the tray on its own thread; `on_action` runs on a `ksni`
-/// thread. Without a tray host it says so once on stderr and ends; then
-/// `on_action` never runs. Send the newest [`Model`] through the returned
+/// Starts the tray on its own thread; `on_action` runs on the `tray`
+/// thread or a `ksni` thread. `Online(true)` comes only after the icon is
+/// up; when the tray thread ends (no tray host, no session bus, the
+/// service ended) `Online(false)` comes last. Without a tray host it says
+/// so once on stderr. Send the newest [`Model`] through the returned
 /// sender; the thread skips models it had no time for, so the window never
 /// waits on the session bus.
 pub fn start(
@@ -246,14 +349,17 @@ pub fn start(
     on_action: impl Fn(Action) + Send + Sync + 'static,
 ) -> mpsc::Sender<Model> {
     let (tx, rx) = mpsc::channel::<Model>();
-    let on_action: Arc<dyn Fn(Action) + Send + Sync> = Arc::new(on_action);
+    let on_action: OnAction = Arc::new(on_action);
     let spawned = std::thread::Builder::new()
         .name("tray".into())
         .spawn(move || {
+            let online = Arc::new(Online::new(on_action.clone()));
+            let _end = EndGuard(online.clone());
             let tray = Tray {
                 model: Model::default(),
                 icons,
-                on_action: on_action.clone(),
+                on_action,
+                online: online.clone(),
             };
             let handle = match tray.spawn() {
                 Ok(h) => h,
@@ -262,12 +368,13 @@ pub fn start(
                     return;
                 }
             };
-            on_action(Action::Online(true));
+            online.started();
             while let Ok(mut m) = rx.recv() {
                 while let Ok(newer) = rx.try_recv() {
                     m = newer;
                 }
                 if handle.update(|t| t.model = m).is_none() {
+                    eprintln!("sockowl-desktop: the tray icon ended; closing the window quits");
                     return;
                 }
             }
@@ -281,17 +388,63 @@ pub fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
 
-    fn tray(model: Model) -> (Tray, Arc<Mutex<Vec<Action>>>) {
+    fn recorder() -> (OnAction, Arc<Mutex<Vec<Action>>>) {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let s = seen.clone();
+        (Arc::new(move |a| s.lock().unwrap().push(a)), seen)
+    }
+
+    fn tray(model: Model) -> (Tray, Arc<Mutex<Vec<Action>>>) {
+        let (on_action, seen) = recorder();
         let t = Tray {
             model,
             icons: Icons::default(),
-            on_action: Arc::new(move |a| s.lock().unwrap().push(a)),
+            online: Arc::new(Online::new(on_action.clone())),
+            on_action,
         };
         (t, seen)
+    }
+
+    #[test]
+    fn raises_are_spaced() {
+        let t = Instant::now();
+        let mut r = Raises::default();
+        assert!(r.allow(t));
+        assert!(!r.allow(t + RAISE_GAP / 2));
+        // A dropped raise does not push the next one out.
+        assert!(r.allow(t + RAISE_GAP));
+        assert!(!r.allow(t + RAISE_GAP + RAISE_GAP / 3));
+        assert!(!r.allow(t + RAISE_GAP + RAISE_GAP * 2 / 3));
+        assert!(r.allow(t + RAISE_GAP * 2));
+    }
+
+    #[test]
+    fn availability_has_one_order() {
+        let on = |v| Action::Online(v);
+        // The host goes away while `spawn` runs: off, not on.
+        let (a, seen) = recorder();
+        let o = Online::new(a);
+        o.host(false);
+        assert!(seen.lock().unwrap().is_empty());
+        o.started();
+        o.host(true);
+        o.host(false);
+        assert_eq!(*seen.lock().unwrap(), [on(false), on(true), on(false)]);
+        // The service ends: off, once; the host posts nothing after it.
+        let (a, seen) = recorder();
+        let o = Arc::new(Online::new(a));
+        o.started();
+        drop(EndGuard(o.clone()));
+        o.host(true);
+        o.ended();
+        assert_eq!(*seen.lock().unwrap(), [on(true), on(false)]);
+        // `spawn` failed: off only.
+        let (a, seen) = recorder();
+        let o = Arc::new(Online::new(a));
+        drop(EndGuard(o.clone()));
+        o.started();
+        assert_eq!(*seen.lock().unwrap(), [on(false)]);
     }
 
     #[test]

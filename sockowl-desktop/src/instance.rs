@@ -156,9 +156,11 @@ fn same_user(stream: &UnixStream) -> bool {
 }
 
 impl Instance {
-    /// Takes raise messages on a thread of its own; `on_raise` runs there.
-    /// A message from another user, or anything but "raise", is dropped.
-    pub fn serve(self, on_raise: impl Fn() + Send + 'static) {
+    /// Takes raise messages on a thread of its own; `on_raise` runs there
+    /// and says whether the window took the raise. Only then the answer
+    /// is "ok". A message from another user, or anything but "raise", is
+    /// dropped.
+    pub fn serve(self, on_raise: impl Fn() -> bool + Send + 'static) {
         let spawned = std::thread::Builder::new()
             .name("instance".into())
             .spawn(move || {
@@ -169,8 +171,7 @@ impl Instance {
                         continue;
                     }
                     let mut msg = [0u8; RAISE.len()];
-                    if stream.read_exact(&mut msg).is_ok() && msg == RAISE {
-                        on_raise();
+                    if stream.read_exact(&mut msg).is_ok() && msg == RAISE && on_raise() {
                         let _ = stream.write_all(OK);
                     }
                 }
@@ -208,11 +209,20 @@ mod tests {
             .mode();
         assert_eq!(mode & 0o777, 0o600);
         let (tx, raised) = mpsc::channel();
-        first.serve(move || tx.send(()).unwrap());
+        // The window takes the first two raises; then its event loop is
+        // gone, and the second start hears no "ok".
+        let taken = std::sync::atomic::AtomicUsize::new(0);
+        first.serve(move || {
+            tx.send(()).unwrap();
+            taken.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2
+        });
         for _ in 0..2 {
             assert!(matches!(start(&d).unwrap(), Start::Raised));
             raised.recv_timeout(WAIT).unwrap();
         }
+        let e = start(&d).err().unwrap();
+        assert!(e.contains("no answer"), "{e}");
+        raised.recv_timeout(WAIT).unwrap();
         // Anything but "raise" reaches nothing.
         let mut s = UnixStream::connect(d.join("sockowl-desktop.sock")).unwrap();
         s.write_all(b"allow\n").unwrap();

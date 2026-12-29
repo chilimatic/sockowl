@@ -526,7 +526,8 @@ against `sockowl-demo --ask`.
     backend needs zbus 5 to read the color scheme from the desktop portal
     on the session bus; a peer on that bus can at most stop the window
     from following a dark/light switch. Remove the entry when Slint moves
-    to zbus 6.
+    to zbus 6. Removed in U6: zbus 5.19.1 fixes it (see "U6", "As
+    built").
   - CI time of the `desktop` job: not measured yet (first run on the pull
     request).
 
@@ -1122,6 +1123,9 @@ against `sockowl-demo --ask`.
     6.10 uses zruntime 0.3 and ksni 0.4.0 zruntime 0.2, so there would be
     two runtimes. ksni and zbus 6 need Rust 1.89, below the MSRV 1.90.
     RUSTSEC-2026-0724 does not apply to zbus 6.9.0 (fixed from 6.9.0).
+    It is fixed in the 5 series too, from 5.19.1: `Cargo.lock` now has
+    zbus 5.19.1 and zbus_macros 5.19.2 for Slint (MIT, Rust 1.87; Slint
+    1.16.1 needs ^5), and the ignore entry in `deny.toml` is gone.
     `cargo deny check advisories bans sources` passes;
     `packaging/check-headless.sh` counts `ksni` as a GUI crate (`zbus.*`
     was one already).
@@ -1139,6 +1143,19 @@ against `sockowl-demo --ask`.
     service stays and registers the icon again. While the tray is
     unavailable, closing the window ends the program, and a hidden window
     shows at once.
+  - One order for `Online` (review fix): the host callbacks (a `ksni`
+    thread) and the start and end of the service (the `tray` thread) post
+    under one lock (`tray::Online`). `Online(true)` comes after `spawn`
+    returned, unless the host went away in the meantime; then `false`.
+    When the `tray` thread ends for any reason (`spawn` failed, the
+    service ended and `Handle::update` returns None, the window ended),
+    `Online(false)` comes last, and later host callbacks post nothing.
+  - Raises are spaced (review fix): a tray click or a second start less
+    than 300 ms (`tray::RAISE_GAP`) after the last raise is dropped. A
+    lost tray host always shows the window. A raise re-arms Allow only if
+    the window was hidden or minimized; a shown window re-arms through
+    its focus event. The Questions item re-arms only through a new tab or
+    a new selection. So raises in a loop cannot keep Allow off.
   - No watcher or no session bus: `spawn` fails, one line on stderr
     ("no tray icon (...); closing the window quits"), and the window works
     as before (closing ends it).
@@ -1162,8 +1179,9 @@ against `sockowl-demo --ask`.
     `$XDG_RUNTIME_DIR/sockowl-desktop.sock` (mode 0600). The directory
     must belong to the user and must not be writable by the group or
     others. Both ends check that the peer is the same user
-    (`SO_PEERCRED`). The message is `raise`, the answer `ok`; anything
-    else is dropped; the first instance waits at most 1 s for a message.
+    (`SO_PEERCRED`). The message is `raise`, the answer `ok`, sent only
+    when the window's event loop took the raise; anything else is
+    dropped; the first instance waits at most 1 s for a message.
     A second start waits at most 3 s for the first one to listen, then
     exits ("already running; raised its window"). The lock goes with the
     process, also after a crash; a stale socket is replaced. Without a
@@ -1175,21 +1193,25 @@ against `sockowl-demo --ask`.
     and block the window.
   - Tests: `tray::menu_items_change_no_state` (each menu item and the
     icon click only pass on Open, Questions or Quit, and the tray's state
-    stays); `tray::counts_only`; `tray::icon_states`; `tray::pixmaps`;
-    `instance::a_second_start_raises_the_first` (twice; mode 0600;
-    anything but `raise` reaches nothing);
+    stays); `tray::availability_has_one_order`; `tray::raises_are_spaced`;
+    `tray::counts_only`; `tray::icon_states`; `tray::pixmaps`;
+    `instance::a_second_start_raises_the_first` (twice; no `ok` when the
+    window did not take it; mode 0600; anything but `raise` reaches
+    nothing);
     `instance::a_stale_socket_does_not_block`;
     `instance::a_lock_holder_that_does_not_answer`;
     `instance::the_directory_must_be_private` (also a symlinked lock
     file); in `main.rs` `tray_and_second_start_only_show_the_window` (the
     tray gets the count while hidden, once; Questions, Open and a lost
-    tray host show the window, Allow waits; nothing is sent; the window
-    icon decodes).
+    tray host show the window, Allow waits; a raise right after a raise is
+    dropped; Open and Questions of a shown window leave Allow armed;
+    nothing is sent; the window icon decodes).
   - Checked by hand with a fake StatusNotifierWatcher (Python, in
     `dbus-run-session`): the icon registers; title "sockowl: 2 open
     questions", status `NeedsAttention` and two pixmaps read over D-Bus;
     the watcher goes away (`Online(false)`) and comes back (the icon
-    registers again, `Online(true)`). Without a watcher and without a
+    registers again, `Online(true)`); the window's sender is dropped
+    (`Online(false)` last, nothing after it). Without a watcher and without a
     session bus: the one stderr line, no action.
 - Not verified:
   - A real tray host (KDE, XFCE, Cinnamon, GNOME with the extension),

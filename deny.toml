@@ -9,17 +9,11 @@ targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
 # Vulnerabilities always fail; unmaintained crates fail only when a
 # workspace crate depends on them directly.
 unmaintained = "workspace"
-ignore = [
-    # zbus 5 stops reading a D-Bus connection at a header field it does not
-    # know; fixed in zbus 6. Only Slint's winit backend uses zbus (1.16.1
-    # needs ^5): to read the color scheme from the desktop portal on the
-    # session bus, and (since U3) through AccessKit's AT-SPI adapter
-    # (accesskit_unix, atspi) on the accessibility bus. A peer on those
-    # buses can at most stop the window from following a dark/light switch
-    # or stop screen readers from seeing it; no request goes over D-Bus.
-    # Remove when Slint moves to zbus 6.
-    { id = "RUSTSEC-2026-0724", reason = "zbus only serves Slint's color scheme and AT-SPI; no fix for zbus 5" },
-]
+# RUSTSEC-2026-0724 (zbus stops reading at an unknown header field) was
+# ignored here until zbus 5.19.1 fixed it in the 5 series: Slint 1.16.1
+# needs zbus ^5, and the lock file has 5.19.1 since U6. ksni (the tray
+# icon) brings zbus 6.9.0, which is fixed too.
+ignore = []
 
 [bans]
 # The Slint tree brings several versions of some crates (rustix,
