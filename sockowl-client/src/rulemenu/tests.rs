@@ -290,6 +290,17 @@ fn menu_of_a_connection_row_and_its_requests() {
     inbound.inbound = true;
     let menu = for_connection(&inbound, &s).unwrap();
     assert!(menu.scopes.iter().all(|s| !s.label.contains("port")));
+    // The pid runs another file in the newest snapshot (reused): the
+    // path does not show as the drawn row's exe, so no program lines.
+    s.exe_paths.insert(7, "/usr/bin/evil".into());
+    let menu = for_connection(row, &s).unwrap();
+    assert!(
+        menu.scopes
+            .iter()
+            .all(|s| s.rules.iter().all(|(m, _)| m.exe.is_none())),
+        "{:?}",
+        menu.scopes
+    );
     // No exact path: no program lines, only all programs.
     s.exe_paths.clear();
     let menu = for_connection(row, &s).unwrap();

@@ -273,6 +273,22 @@ impl From<ToDaemon> for wire::ToDaemonV5 {
     }
 }
 
+/// Refuses a request whose exe path is not valid UTF-8. An exe in a
+/// request is the exact path (`exe_paths`), and only UTF-8 paths are
+/// there: the lossy conversion would name another file (U+FFFD in place
+/// of the bytes). `Answer.exe` is only compared, never stored.
+pub fn check_exact_exes(r: &wire::RequestV5) -> Result<(), &'static str> {
+    use wire::RequestV5 as W;
+    let utf8 = |e: &sockowl_proto::RawStr| std::str::from_utf8(e.as_bytes()).is_ok();
+    let ok = match r {
+        W::ToggleBlock(wire::BlockTarget::Exe(e) | wire::BlockTarget::Quic(e)) | W::SetLimit { exe: e, .. } => utf8(e),
+        W::StartCapture { target: wire::Target::Process { exe, .. }, .. } => utf8(exe),
+        W::AddRules { rules, .. } => rules.iter().all(|(m, _)| m.exe.as_ref().is_none_or(utf8)),
+        _ => true,
+    };
+    if ok { Ok(()) } else { Err("exe path is not UTF-8: no rule can name it") }
+}
+
 impl From<wire::RequestV5> for Request {
     fn from(w: wire::RequestV5) -> Self {
         use wire::RequestV5 as W;

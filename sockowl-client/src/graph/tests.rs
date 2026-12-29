@@ -759,6 +759,9 @@ fn exe_block_state_uses_the_daemons_exact_match() {
     );
     // A second file that shows the same: the node cannot name one.
     let mut two = s.clone();
+    two.collector
+        .flows
+        .push(flow(2, [8, 8, 8, 8], 1.0, "curl", "/usr/bin/cu\u{feff}rl"));
     two.exe_paths.insert(2, "/usr/bin/cu\u{feff}rl".into());
     assert_eq!(BlockState::of(&target, &two), BlockState::Unknown);
     assert!(t.block(&two).is_err());

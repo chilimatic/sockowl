@@ -355,14 +355,14 @@ pub enum BlockState {
     /// that lifts it (the Hosts tab comes in U9): nothing to do.
     HostBlocked,
     /// The exact path of the exe is not known: sockowld sent none, or two
-    /// paths show like the node's exe ([`crate::procs::exact_exe`]):
+    /// paths show like the node's exe ([`crate::procs::running_exe`]):
     /// nothing to do.
     Unknown,
 }
 
 /// The exact path of an exe node: the node knows only the `shown()` form.
 fn node_path(exe: &str, s: &Snapshot) -> Option<RawStr> {
-    crate::procs::exact_exe(exe, s.exe_paths.values().map(RawStr::as_bytes))
+    crate::procs::running_exe(s, exe)
 }
 
 impl BlockState {

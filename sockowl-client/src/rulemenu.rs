@@ -158,8 +158,9 @@ fn rule_match(net: Option<IpAddr>, exe: Option<&RawStr>, port: Option<(u8, u16)>
 
 /// The menu for a program and a remote side. `exe` is the `shown()` form
 /// of its path for the labels (empty when unknown), `path` the exact path
-/// the rules name ([`crate::procs::exe_path`]). Without `path` the menu
-/// has no program lines, only "all programs". Err: nothing a rule can
+/// the rules name ([`crate::procs::exe_path`]). Without `path`, or when
+/// `path` does not show as `exe`, the menu has no program lines, only
+/// "all programs". Err: nothing a rule can
 /// match.
 pub fn menu(
     title: &str,
@@ -167,8 +168,10 @@ pub fn menu(
     path: Option<&RawStr>,
     remote: Option<&Remote>,
 ) -> Result<Menu, String> {
+    // The path only when it shows as the label: the label is from the
+    // drawn row, the path may be from a newer snapshot (a reused pid).
     let exe = path
-        .filter(|_| !exe.is_empty())
+        .filter(|p| !exe.is_empty() && p.shown() == exe)
         .map(|p| (exe.to_string(), p));
     let mut scopes = Vec::new();
     if let Some(r) = remote {

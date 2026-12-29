@@ -389,30 +389,57 @@ fn exe_states_follow_the_exact_path() {
     assert_eq!(limit_button(r.limit_set), "Limit to 20 MB/s");
 }
 
-/// A program known only by its shown path (a log line, a graph node)
-/// gets the exact path only when no other file shows the same.
+/// A program known only by its shown path from an old source (a log
+/// line, a suggestion): the text may itself be the file, running or
+/// exited. A shown `?` path is sent only when a running path is the
+/// text itself and no other running path shows like it.
 #[test]
 fn exact_exe_resolves_only_unique_paths() {
-    let paths: [&[u8]; 4] = [
-        b"/usr/bin/cu\xe2\x80\x8brl",
-        b"/usr/bin/fire\xef\xbb\xbffox",
-        b"/usr/bin/fire\xe2\x80\x8bfox",
-        b"/usr/bin/x\xffy",
-    ];
-    let exact = |e: &str| exact_exe(e, paths.iter().copied());
+    let exact = |e: &str, paths: &[&[u8]]| exact_exe(e, paths.iter().copied());
+    let zw: &[u8] = b"/usr/bin/cu\xe2\x80\x8brl";
+    let literal: &[u8] = b"/usr/bin/cu?rl";
     // Nothing replaced: the path itself, also when no process runs it.
-    assert_eq!(exact("/usr/bin/curl"), Some("/usr/bin/curl".into()));
+    assert_eq!(exact("/usr/bin/curl", &[]), Some("/usr/bin/curl".into()));
+    // The zero-width file runs: the line may be of an exited "cu?rl".
+    assert_eq!(exact("/usr/bin/cu?rl", &[zw]), None);
+    // The literal file runs, and nothing else shows so: that file.
     assert_eq!(
-        exact("/usr/bin/cu?rl"),
-        Some("/usr/bin/cu\u{200b}rl".into())
+        exact("/usr/bin/cu?rl", &[literal]),
+        Some("/usr/bin/cu?rl".into())
     );
-    assert_eq!(exact("/usr/bin/fire?fox"), None, "two files show the same");
+    // Both run: two candidates.
+    assert_eq!(exact("/usr/bin/cu?rl", &[literal, zw]), None);
+    // Nothing runs: not known.
+    assert_eq!(exact("/usr/bin/cu?rl", &[]), None);
+    // Invalid bytes show as U+FFFD: never the file of the bytes.
+    assert_eq!(exact("/usr/bin/x\u{fffd}y", &[b"/usr/bin/x\xffy"]), None);
+    assert_eq!(exact("", &[]), None);
+}
+
+/// A graph node of this snapshot: the path its flows' pids run.
+#[test]
+fn running_exe_takes_the_path_of_the_flows() {
+    let raw = "/usr/bin/cu\u{200b}rl";
+    let mut s = snap(vec![flow(1, 7, 1.0, "curl", "/usr/bin/cu?rl", 2)]);
     assert_eq!(
-        exact("/usr/bin/x\u{fffd}y"),
-        Some(RawStr::from_bytes(b"/usr/bin/x\xffy".to_vec()))
+        running_exe(&s, "/usr/bin/curl"),
+        Some("/usr/bin/curl".into())
     );
-    assert_eq!(exact("/usr/bin/a?b"), None, "no file shows so");
-    assert_eq!(exact(""), None);
+    s.exe_paths.insert(7, raw.into());
+    assert_eq!(running_exe(&s, "/usr/bin/cu?rl"), Some(raw.into()));
+    // A second pid with another file that shows the same: none.
+    s.collector
+        .flows
+        .push(flow(2, 8, 1.0, "curl", "/usr/bin/cu?rl", 2));
+    s.exe_paths.insert(8, "/usr/bin/cu\u{feff}rl".into());
+    assert_eq!(running_exe(&s, "/usr/bin/cu?rl"), None);
+    // A pid without an exact path: none.
+    s.exe_paths.remove(&8);
+    assert_eq!(running_exe(&s, "/usr/bin/cu?rl"), None);
+    // A path that does not show as the flow's exe (newer snapshot): none.
+    s.collector.flows.pop();
+    s.exe_paths.insert(7, "/usr/bin/evil".into());
+    assert_eq!(running_exe(&s, "/usr/bin/cu?rl"), None);
 }
 
 /// The terminal UI's `next_limit` in `sockowl/src/client.rs`, step by

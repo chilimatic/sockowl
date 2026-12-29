@@ -307,6 +307,10 @@ struct View {
     /// The id of the capture the Capture tab showed at its last refresh;
     /// Stop acts only on it.
     capture_shown: Cell<Option<u64>>,
+    /// The running capture of the snapshot of the last refresh (None:
+    /// none ran). Each "Capture packets" names it as the capture it
+    /// replaces, and sends nothing when the newest snapshot has another.
+    capture_seen: Cell<Option<u64>>,
     stream_model: Rc<VecModel<StreamLine>>,
     /// The snapshot count the chart shows; None: draw it at the next
     /// refresh.
@@ -408,6 +412,7 @@ impl View {
             packet_model,
             capture_filter: RefCell::new(None),
             capture_shown: Cell::new(None),
+            capture_seen: Cell::new(None),
             stream_model,
             chart_applied: Cell::new(None),
             arm_timer: slint::Timer::default(),
@@ -1896,19 +1901,19 @@ fn connect_capture(ui: &MainWindow, shared: &Arc<Shared>, view: &Rc<View>, clien
                     .borrow()
                     .selected_row()
                     .ok_or_else(|| "no process selected".to_string())
-                    .and_then(|r| capture::process_target(r, snap)),
+                    .and_then(|r| capture::process_target(r, snap, v.capture_seen.get())),
                 IFACES_TAB => v
                     .ifaces
                     .borrow()
                     .selected_row()
                     .ok_or_else(|| "no interface selected".to_string())
-                    .and_then(|r| capture::iface_target(r, snap)),
+                    .and_then(|r| capture::iface_target(r, snap, v.capture_seen.get())),
                 _ => v
                     .table
                     .borrow()
                     .selected_row()
                     .ok_or_else(|| "no connection selected".to_string())
-                    .and_then(|r| capture::conn_target(r, snap)),
+                    .and_then(|r| capture::conn_target(r, snap, v.capture_seen.get())),
             };
             drop(st);
             send(&ui, &c, req);
@@ -1937,6 +1942,13 @@ fn options(ui: &MainWindow) -> Options {
 /// Copies the state into the window's properties.
 fn refresh(ui: &MainWindow, shared: &Arc<Shared>, view: &View) {
     let mut s = shared.take();
+    view.capture_seen.set(
+        s.snapshot
+            .as_ref()
+            .and_then(|x| x.capture.as_ref())
+            .filter(|c| c.running)
+            .map(|c| c.id),
+    );
     let (text, connected, fatal) = match &s.phase {
         Phase::Connecting => ("connecting".to_string(), false, false),
         Phase::Connected => ("connected".to_string(), true, false),
@@ -4591,6 +4603,18 @@ mod tests {
         none_sent("Clear");
         assert_eq!(ui.get_packet_lines().row_count(), 0);
         assert!(shared.take().packets.items.is_empty());
+        // A capture another client started after the last refresh: the
+        // window did not show it, so "Capture packets" sends nothing.
+        set(vec![curl("curl", "/usr/bin/curl")], Some(info(3)), 3);
+        ui.invoke_select(0);
+        ui.invoke_capture_conn();
+        none_sent("a capture the window did not show");
+        assert!(
+            ui.get_reply().contains("another capture started"),
+            "{}",
+            ui.get_reply()
+        );
+        set(vec![curl("curl", "/usr/bin/curl")], Some(info(2)), 2);
         // "Capture packets" of a connection, a process, an interface.
         ui.invoke_select(0);
         ui.invoke_capture_conn();

@@ -107,10 +107,12 @@ fn host_net(ip: IpAddr) -> Option<(IpAddr, u8)> {
 /// The menu for a program (`exe`, empty when unknown) and a remote side.
 /// Err: nothing a rule can match.
 /// `exe` is the shown path for the labels, `path` the exact path the
-/// rules name (`Snapshot::exe_paths`): without it no line names the
-/// program.
+/// rules name (`Snapshot::exe_paths`): without it, or when it does not
+/// show as `exe`, no line names the program.
 pub fn menu(title: &str, exe: &str, path: Option<&str>, remote: Option<&Remote>) -> Result<RuleMenu, String> {
-    let exe = path.filter(|_| !exe.is_empty()).map(|p| (exe.to_string(), p.to_string()));
+    // The path only when it shows as the label: the label is from the
+    // drawn row, the path may be from a newer snapshot.
+    let exe = path.filter(|p| !exe.is_empty() && crate::text::sanitize(p) == exe).map(|p| (exe.to_string(), p.to_string()));
     let mut scopes = Vec::new();
     if let Some(r) = remote {
         let addrs: Vec<IpAddr> = r.addrs.iter().copied().take(MAX_ADDRS).collect();
@@ -227,6 +229,11 @@ mod tests {
         // An exe with a host that has no address: only "to anywhere".
         let m = menu("x", "/usr/bin/a", Some("/usr/bin/a"), Some(&empty)).unwrap();
         assert_eq!(m.scopes.len(), 1);
+        // A path that does not show as the label (a newer snapshot): no
+        // program line. One that does: the rules name the path.
+        assert_eq!(menu("x", "/usr/bin/a", Some("/usr/bin/b"), None).unwrap_err(), "exe unknown: no rule possible");
+        let m = menu("x", "/usr/bin/a?b", Some("/usr/bin/a\u{200b}b"), None).unwrap();
+        assert_eq!(m.scopes[0].rules[0].0.exe.as_deref(), Some("/usr/bin/a\u{200b}b"));
     }
 
     fn flow(c: &mut Collector, remote: [u8; 4], host: &str, trusted: Option<&str>) {

@@ -530,7 +530,7 @@ impl<K: Kernel> Monitor<K> {
         self.collector.resolve(&table, &self.containers, &listeners, kernel);
         self.prof.add("resolve owners", t);
         let t = Instant::now();
-        self.procs.prune(|pid| std::path::Path::new(&format!("/proc/{pid}")).exists());
+        self.procs.prune(procmap::start_time);
         for o in self.collector.flows.values_mut().filter_map(|f| f.owner.as_mut()) {
             self.procs.fill(o, read_details);
         }

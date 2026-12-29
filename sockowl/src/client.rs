@@ -348,7 +348,7 @@ impl Client {
                 source: crate::rules::RuleSource::Local,
             }),
             Action::BlockGraphNode => match app.graph.nodes.get(app.graph_sel).map(|n| &n.target) {
-                Some(crate::graph::Target::Exe(e)) => match self.exact_of(e) {
+                Some(crate::graph::Target::Exe(e)) => match self.running_of(e) {
                     Some(p) => Ok(Request::ToggleBlock(BlockTarget::Exe(p))),
                     None => Err(NO_PATH.into()),
                 },
@@ -488,7 +488,7 @@ impl Client {
                     }
                     Some(crate::graph::Kind::Process) => {
                         let exe = exe_of(sel);
-                        crate::rulemenu::menu(&label, &exe, self.exact_of(&exe).as_deref(), None)
+                        crate::rulemenu::menu(&label, &exe, self.running_of(&exe).as_deref(), None)
                     }
                     Some(crate::graph::Kind::Remote) => {
                         let remote = match nodes.get(sel).map(|n| &n.target) {
@@ -503,7 +503,7 @@ impl Client {
                             Some(p) => format!("{p} to {label}"),
                             None => label,
                         };
-                        crate::rulemenu::menu(&title, &exe, self.exact_of(&exe).as_deref(), Some(&remote))
+                        crate::rulemenu::menu(&title, &exe, self.running_of(&exe).as_deref(), Some(&remote))
                     }
                     Some(crate::graph::Kind::More) => Err("Enter or e shows these remote ends, then a gives a rule".into()),
                     _ => Err("select a process or a remote end".into()),
@@ -566,6 +566,29 @@ impl Client {
     /// `sockowl_client::procs::exact_exe`.
     fn exact_of(&self, exe: &str) -> Option<String> {
         sockowl_client::procs::exact_exe(exe, self.snap.exe_paths.values().map(|p| p.as_bytes())).map(crate::proto::kept)
+    }
+
+    /// The exact path of the program a graph node of this snapshot shows
+    /// as `exe`: see `sockowl_client::procs::running_exe`.
+    fn running_of(&self, exe: &str) -> Option<String> {
+        if exe.is_empty() {
+            return None;
+        }
+        if !exe.contains(['?', '\u{FFFD}']) {
+            return Some(exe.to_string());
+        }
+        let mut found: Option<&String> = None;
+        for o in self.snap.collector.flows.values().filter_map(|f| f.owner.as_ref()) {
+            if o.details.as_ref().is_none_or(|d| d.exe != exe) {
+                continue;
+            }
+            let p = self.snap.exe_paths.get(&o.pid).filter(|p| crate::text::sanitize(p) == exe)?;
+            match found {
+                Some(f) if f != p => return None,
+                _ => found = Some(p),
+            }
+        }
+        found.cloned()
     }
 }
 

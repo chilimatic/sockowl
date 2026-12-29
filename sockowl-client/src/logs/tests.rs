@@ -372,20 +372,20 @@ fn block_requests_carry_the_terminal_ui_fields_and_the_exact_exe() {
     assert_eq!(pattern.shown(), host);
     assert_ne!(pattern.shown(), rawstr::display(&host));
     assert_eq!(comment.shown(), "from the connection log");
-    // The exe: its exact path from the snapshot, the one that shows as
-    // the line's; without it nothing is sent.
+    // The exe shows "?": the line may be of an exited file really named
+    // so, so a running file that only shows like it is never named.
+    let shown = RawStr::from(long.as_str()).shown();
     assert!(block(&row, Block::Exe, None).is_err());
     let mut s = crate::rules::tests::snapshot(Vec::new(), Vec::new());
     s.exe_paths.insert(42, long.as_str().into());
+    assert!(block(&row, Block::Exe, Some(&s)).is_err());
+    // The file named as shown runs, and no other: that file.
+    s.exe_paths.insert(42, shown.as_str().into());
     let Ok(Request::ToggleBlock(BlockTarget::Exe(exe))) = block(&row, Block::Exe, Some(&s)) else {
         panic!()
     };
-    assert_eq!(exe, RawStr::from(long.as_str()));
+    assert_eq!(exe.shown(), shown);
     assert!(exe.shown().contains("?/x"));
-    // A second file that shows the same: nothing sent.
-    s.exe_paths
-        .insert(43, long.replace('\u{200b}', "\u{feff}").as_str().into());
-    assert!(block(&row, Block::Exe, Some(&s)).is_err());
     // An IPv4-mapped address is blocked as IPv4; IPv6 as /128.
     row.remote = "::ffff:192.0.2.9".parse().unwrap();
     assert_eq!(

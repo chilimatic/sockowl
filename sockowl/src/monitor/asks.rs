@@ -187,9 +187,12 @@ impl<K: Kernel> Monitor<K> {
     pub(crate) fn drop_decided_asks(&mut self) {
         let rules = &self.rules;
         for p in self.asks.pending.iter_mut() {
-            let exe = p.exe.clone();
+            // The exact path, as the kernel matches: a rule for another
+            // file that shows like it decides nothing here.
+            let path = p.path.clone();
             p.drop_decided(|d| {
-                rules.first_match(d.proto, std::net::SocketAddr::new(d.remote, d.port), &exe, rules::Dir::Out).is_some()
+                let remote = std::net::SocketAddr::new(d.remote, d.port);
+                rules.first_match_exact(d.proto, remote, path.as_deref(), rules::Dir::Out).is_some()
             });
         }
         self.asks.pending.retain(|p| !p.dests.is_empty());

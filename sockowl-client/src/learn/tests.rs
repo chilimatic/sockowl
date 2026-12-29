@@ -463,8 +463,9 @@ fn comments_fit_the_daemon_limit() {
     assert_eq!(comment(1, std::slice::from_ref(&fill)).len(), MAX_COMMENT);
 }
 
-/// The log has the `shown()` exe; Add names the exact path of the
-/// snapshot (`procs::exact_exe`), or sends nothing when it is not known.
+/// The log has the `shown()` exe; the line may be of an exited program.
+/// Add names the text itself only when that file runs and no other file
+/// shows like it (`procs::exact_exe`), else it sends nothing.
 #[test]
 fn add_names_the_exact_path() {
     let t0 = Instant::now();
@@ -472,20 +473,19 @@ fn add_names_the_exact_path() {
     let r = rules(Vec::new());
     let log = vec![c("/usr/bin/cu?rl", "out", "tcp", "1.1.1.1", 443, "")];
     let p = Picker::open(log, "the log".into(), &r, HashSet::new(), t0).unwrap();
-    let real = "/usr/bin/cu\u{200b}rl";
-    let mut paths = BTreeMap::from([(7, RawStr::from(real))]);
+    let literal = "/usr/bin/cu?rl";
+    let zw = "/usr/bin/cu\u{200b}rl";
+    let paths = BTreeMap::from([(7, RawStr::from(literal))]);
     let Ok(Request::AddRules { rules: list, .. }) = p.request(Some(&r), &paths, later) else {
         panic!()
     };
-    assert_eq!(list[0].0.exe, Some(real.into()));
-    // No running program, or two, show like it: nothing sent.
-    for other in [None, Some("/usr/bin/cu\u{feff}rl")] {
-        paths.remove(&8);
-        paths.remove(&7);
-        if let Some(o) = other {
-            paths.insert(7, real.into());
-            paths.insert(8, o.into());
-        }
+    assert_eq!(list[0].0.exe, Some(literal.into()));
+    // Nothing runs, the zero-width file runs, or both: nothing sent.
+    for paths in [
+        BTreeMap::new(),
+        BTreeMap::from([(7, RawStr::from(zw))]),
+        BTreeMap::from([(7, RawStr::from(literal)), (8, RawStr::from(zw))]),
+    ] {
         let e = p.request(Some(&r), &paths, later).unwrap_err();
         assert!(e.contains("is not known now"), "{e}");
     }

@@ -278,18 +278,29 @@ pub fn flows_of<'a>(s: &'a Snapshot, pid: u32, exe: &RawStr) -> Vec<&'a FlowKey>
         .collect()
 }
 
-/// The capture a start replaces: the running one of the newest snapshot.
-/// sockowld refuses the start if another one runs by then, so a capture
-/// another client started after this snapshot is never ended.
-fn replaces(s: &Snapshot) -> Option<u64> {
-    s.capture.as_ref().filter(|c| c.running).map(|c| c.id)
+/// The capture a start replaces: `shown`, the running capture the window
+/// showed (None: none). The newest snapshot must still have that one
+/// running, else nothing is sent: a capture another client started after
+/// the window showed its state is never ended. sockowld checks the same
+/// again (`replace`).
+fn replaces(s: &Snapshot, shown: Option<u64>) -> Result<Option<u64>, String> {
+    let newest = s.capture.as_ref().filter(|c| c.running).map(|c| c.id);
+    if newest != shown {
+        return Err(
+            "another capture started or stopped since the window showed the capture state: nothing sent".into(),
+        );
+    }
+    Ok(shown)
 }
 
+/// `shown` of each start is the running capture the window showed (see
+/// [`replaces`]).
+///
 /// `StartCapture` of an interface row (the terminal UI's Enter in
 /// Interfaces). sockowld captures by the index; the newest snapshot must
 /// still name the index as the row did, so a renamed or replaced
 /// interface sends nothing.
-pub fn iface_target(r: &IfaceRow, s: &Snapshot) -> Result<Request, String> {
+pub fn iface_target(r: &IfaceRow, s: &Snapshot, shown: Option<u64>) -> Result<Request, String> {
     if !s.collector.ifaces.contains_key(&r.index) || iface_name(&s.names, r.index) != r.name {
         return Err(format!(
             "interface {} changed since the window showed it: nothing sent",
@@ -301,7 +312,7 @@ pub fn iface_target(r: &IfaceRow, s: &Snapshot) -> Result<Request, String> {
             index: r.index,
             name: r.name.as_str().into(),
         },
-        replace: replaces(s),
+        replace: replaces(s, shown)?,
     })
 }
 
@@ -317,7 +328,7 @@ pub fn iface_target(r: &IfaceRow, s: &Snapshot) -> Result<Request, String> {
 /// program has flows with many labels ("firefox", "DNS Resolver #3"). A
 /// process without an exact path (unknown exe, a path that is not UTF-8
 /// or has a control character) is not sent: capture its connections.
-pub fn process_target(r: &ProcRow, s: &Snapshot) -> Result<Request, String> {
+pub fn process_target(r: &ProcRow, s: &Snapshot, shown: Option<u64>) -> Result<Request, String> {
     let pid: u32 = r
         .pid
         .parse()
@@ -346,7 +357,7 @@ pub fn process_target(r: &ProcRow, s: &Snapshot) -> Result<Request, String> {
             comm: r.process.as_str().into(),
             exe: exe.clone(),
         },
-        replace: replaces(s),
+        replace: replaces(s, shown)?,
     })
 }
 
@@ -354,7 +365,7 @@ pub fn process_target(r: &ProcRow, s: &Snapshot) -> Result<Request, String> {
 /// captures this one flow key; the newest snapshot must still have it.
 /// The label names the address, never the hostname (a program or the
 /// network chooses that).
-pub fn conn_target(r: &conns::Row, s: &Snapshot) -> Result<Request, String> {
+pub fn conn_target(r: &conns::Row, s: &Snapshot, shown: Option<u64>) -> Result<Request, String> {
     if !s.collector.flows.iter().any(|f| f.key == r.key) {
         return Err("the connection is gone: nothing sent".into());
     }
@@ -365,7 +376,7 @@ pub fn conn_target(r: &conns::Row, s: &Snapshot) -> Result<Request, String> {
                 .as_str()
                 .into(),
         },
-        replace: replaces(s),
+        replace: replaces(s, shown)?,
     })
 }
 

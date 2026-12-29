@@ -1046,11 +1046,11 @@ impl Rules {
     pub fn set_limit(&mut self, exe: &str, up_mb: Option<f64>, down_mb: Option<f64>, comment: &str) -> Result<String, String> {
         if up_mb.is_none() && down_mb.is_none() {
             let Some(i) = self.limits.iter().position(|l| l.exe == exe) else {
-                return Err(format!("no limit for {exe}"));
+                return Err(format!("no limit for {}", crate::text::sanitize(exe)));
             };
             self.limits.remove(i);
             self.release_exe(exe);
-            return Ok(format!("limit removed for {exe}"));
+            return Ok(format!("limit removed for {}", crate::text::sanitize(exe)));
         }
         Match { exe: Some(exe.to_string()), ..Match::default() }.check()?;
         for v in [up_mb, down_mb].into_iter().flatten() {
@@ -1074,7 +1074,7 @@ impl Rules {
         if !comment.is_empty() {
             l.comment = comment.to_string();
         }
-        Ok(format!("limit {} for {exe}", l.label()))
+        Ok(format!("limit {} for {}", l.label(), crate::text::sanitize(exe)))
     }
 
     pub fn limit_of(&self, exe: &str) -> Option<&BandwidthLimit> {
@@ -1130,13 +1130,25 @@ impl Rules {
     /// `exe` ("" if unknown) on a connection opened in direction `dir`,
     /// with the kernel's match logic.
     pub fn first_match(&self, proto: u8, remote: SocketAddr, exe: &str, dir: Dir) -> Option<&Rule> {
-        let remote = normalize(remote);
-        let (family, addr) = addr_bytes(remote.ip());
         let exe = match self.exe_ids.get(exe) {
             Some(id) => *id,
             None if exe.contains('?') => self.exe_ids.iter().find(|(p, _)| same_exe(p, exe)).map_or(0, |(_, id)| *id),
             None => 0,
         };
+        self.first_match_id(proto, remote, exe, dir)
+    }
+
+    /// [`Rules::first_match`] for the exact exe path `exe`, as the kernel
+    /// matches it: a rule for another file that shows the same never
+    /// matches. None: no program rule matches.
+    pub fn first_match_exact(&self, proto: u8, remote: SocketAddr, exe: Option<&str>, dir: Dir) -> Option<&Rule> {
+        let exe = exe.and_then(|e| self.exe_ids.get(e)).copied().unwrap_or(0);
+        self.first_match_id(proto, remote, exe, dir)
+    }
+
+    fn first_match_id(&self, proto: u8, remote: SocketAddr, exe: u32, dir: Dir) -> Option<&Rule> {
+        let remote = normalize(remote);
+        let (family, addr) = addr_bytes(remote.ip());
         self.rules
             .iter()
             .find(|r| rule_matches(&self.entry(r), family, &addr, proto, remote.port(), exe, dir.kernel()))
@@ -1409,6 +1421,17 @@ mod tests {
         assert!(r.set_limit("/usr/bin/x", Some(f64::NAN), None, "").is_err());
         assert!(r.set_limit("/usr/bin/x", None, Some(20_000.0), "").is_err());
         assert_eq!(r.limit_of("/usr/bin/steam").unwrap().comment, "games");
+    }
+
+    /// Limit replies name the exe in its shown form: no bidi, invisible or
+    /// control character goes back to the terminal.
+    #[test]
+    fn limit_replies_show_the_sanitized_exe() {
+        let mut r = Rules::default();
+        let exe = "/usr/bin/cu\u{202e}rl";
+        assert_eq!(r.set_limit(exe, Some(1.0), Some(1.0), "").unwrap(), "limit ↓1 ↑1 MB/s for /usr/bin/cu?rl");
+        assert_eq!(r.set_limit(exe, None, None, "").unwrap(), "limit removed for /usr/bin/cu?rl");
+        assert_eq!(r.set_limit("/x\u{1b}[2J", None, None, "").unwrap_err(), "no limit for /x?[2J");
     }
 
     #[test]

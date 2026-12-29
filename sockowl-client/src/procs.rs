@@ -65,11 +65,15 @@ pub fn exe_path(s: &Snapshot, pid: u32) -> Option<&RawStr> {
 }
 
 /// The exact exe path of a program known only by the `shown()` form
-/// `exe` of its path (a log line, a graph node): `exe` itself when
-/// `shown()` changed nothing in it (no `?` and no U+FFFD, the only
-/// characters it puts in place of others); else the one path of `paths`
-/// that shows as `exe`. None when no path or two paths show as `exe`:
-/// `/usr/bin/cu?rl` may be that file or `/usr/bin/cu<U+200B>rl`.
+/// `exe` of its path, from a source that may be old (a log line, a learn
+/// suggestion): `exe` itself when `shown()` changed nothing in it (no `?`
+/// and no U+FFFD, the only characters it puts in place of others).
+/// Else the text may be the shown form of another file
+/// (`/usr/bin/cu<U+200B>rl`) or a file really named so (`/usr/bin/cu?rl`),
+/// running or exited: the text itself is a candidate, and so is each
+/// running path (`paths`) that shows as `exe`. It is sent only when a
+/// running path is the text itself and no other running path shows like
+/// it; else None, nothing is sent.
 pub fn exact_exe<'a>(exe: &str, paths: impl IntoIterator<Item = &'a [u8]>) -> Option<RawStr> {
     if exe.is_empty() {
         return None;
@@ -77,16 +81,42 @@ pub fn exact_exe<'a>(exe: &str, paths: impl IntoIterator<Item = &'a [u8]>) -> Op
     if !exe.contains(['?', '\u{FFFD}']) {
         return Some(exe.into());
     }
-    let mut found: Option<&[u8]> = None;
+    let mut running = false;
     for p in paths {
         if rawstr::sanitize(&String::from_utf8_lossy(p)) == exe {
-            match found {
-                Some(f) if f != p => return None,
-                _ => found = Some(p),
+            if p != exe.as_bytes() {
+                return None;
             }
+            running = true;
         }
     }
-    found.map(|p| RawStr::from_bytes(p.to_vec()))
+    running.then(|| exe.into())
+}
+
+/// The exact path of the running program whose flows in `s` show the
+/// exe `exe` (a graph node of this snapshot): `exe` itself when `shown()`
+/// changed nothing in it, else the one path of `exe_paths` that every
+/// pid with such a flow has. None when a pid has none, or two files show
+/// as `exe`.
+pub fn running_exe(s: &Snapshot, exe: &str) -> Option<RawStr> {
+    if exe.is_empty() {
+        return None;
+    }
+    if !exe.contains(['?', '\u{FFFD}']) {
+        return Some(exe.into());
+    }
+    let mut found: Option<&RawStr> = None;
+    for o in s.collector.flows.iter().filter_map(|f| f.owner.as_ref()) {
+        if o.details.as_ref().is_none_or(|d| d.exe.shown() != exe) {
+            continue;
+        }
+        let p = exe_path(s, o.pid).filter(|p| p.shown() == exe)?;
+        match found {
+            Some(f) if f != p => return None,
+            _ => found = Some(p),
+        }
+    }
+    found.cloned()
 }
 
 /// What a toggle button does to the exe of a row, by the rules of the

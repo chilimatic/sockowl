@@ -2157,8 +2157,9 @@ gaps of U2, U8, U11 and U12-S4 and the capture gaps of U11.
     need a lifetime, pruning and a check that an id of an earlier daemon
     run is not reused; and the path is what the rule stores anyway.
   - Which paths: only paths a rule can name (`ProcDetails::path`,
-    `procmap.rs`): valid UTF-8, absolute, no control character (the
-    rules file, the rule check and the kernel's exe ids hold strings).
+    `procmap.rs`): valid UTF-8, absolute, under `MAX_EXE_PATH` (256)
+    bytes, no control character (the rules file, the rule check and the
+    kernel's exe ids hold strings; `Match::check` refuses the rest).
     Format characters (zero-width, bidi) are allowed: their shown form
     has `?`, the exact path does not. A pid whose flows with details
     name different files (a pid reused while flows of the old process
@@ -2171,7 +2172,23 @@ gaps of U2, U8, U11 and U12-S4 and the capture gaps of U11.
     question's exact path (`ask::Prompt::path`, kept in sockowld, not on
     the wire); a process whose path no rule can name gets "no rule can
     name this program file ...: answer once". Two questions merge only
-    for the same exe and the same path.
+    for the same exe and the same path. A rule change drops waiting
+    destinations by the question's exact path (`drop_decided_asks`,
+    `Rules::first_match_exact`): a rule for a file that only shows the
+    same decides nothing; without a path no program rule does.
+  - An exe in a V5 request that is not valid UTF-8 (`ToggleBlock`,
+    `SetLimit`, an `AddRules` match, `Target::Process`) closes the
+    connection (`proto::check_exact_exes` in `read_request`): the lossy
+    conversion would name the U+FFFD file. Honest clients never send it,
+    `exe_paths` holds only UTF-8.
+  - The process cache (`ProcCache`) keys a process by pid and start time
+    (field 22 of `/proc/<pid>/stat`, read before the exe): each tick it
+    drops an entry whose pid now has another start time, so a reused
+    pid is read again and never keeps the old exe.
+  - Limit replies name the exe in its `sanitize()` form, and the
+    terminal UI draws its status line (replies, alerts, listener lines)
+    through `display()`: no bidi, invisible or control character reaches
+    the terminal.
   - Upcast of an old request (`RequestV4` to `RequestV5`): a process
     capture is refused (`UNBOUND_PROCESS_CAPTURE`), `StopCapture` is
     refused (`UNBOUND_STOP`), and an exe with `?`, U+FFFD or invalid
@@ -2179,20 +2196,34 @@ gaps of U2, U8, U11 and U12-S4 and the capture gaps of U11.
     (`SHOWN_EXE`): such a path is a `shown()` form, not the exact path.
     Other starts get `replace: None`, so they start only when no capture
     runs. Fail closed: no old request changes a rule of another file.
-  - Paths known only by their shown form (a log line, a graph node, a
-    learn suggestion): `procs::exact_exe` gives the shown text itself
-    when `shown()` changed nothing in it (no `?`, no U+FFFD), else the
-    one entry of `exe_paths` whose shown form it is. None or two such
-    entries: nothing is sent. Used by the log tab's Block program
-    (`logs::block`), the graph's Block (`graph::Table::block`,
-    `BlockState::of`), learn Add (`learn::Picker::request`), and the
-    same in the terminal UI (`Client::exact_of`).
+  - Paths known only by their shown form from a source that may be old
+    (a log line, a learn suggestion): `procs::exact_exe` gives the shown
+    text itself when `shown()` changed nothing in it (no `?`, no
+    U+FFFD). Else the text may be the shown form of another file or a
+    file really named so (`/usr/bin/cu?rl`), running or exited: the text
+    itself is one candidate, each running path that shows like it
+    another. It is sent only when a running path is the text itself and
+    no other running path shows like it; else nothing is sent. So a
+    zero-width program from the log is never named: the Processes tab
+    names it. Used by the log tab's Block program (`logs::block`), learn
+    Add (`learn::Picker::request`), and the terminal UI's `b` in the log
+    and suggestions (`Client::exact_of`).
+  - A graph node is of the current snapshot: `procs::running_exe` takes
+    the one exact path of the pids whose flows show the node's exe, and
+    none when a pid has no path or two files show the same
+    (`graph::Table::block`, `BlockState::of`; the terminal UI's
+    `Client::running_of` for its graph block and rule menu).
+  - The rule menu names a path only when it shows as the drawn row's
+    exe (`rulemenu::menu` in both crates): the label is from the drawn
+    row, the path may be from a newer snapshot with the pid reused.
   - Capture: `capture::process_target` sends the row's exact path and
     checks the newest snapshot still gives the pid that path;
     `capture::flows_of(s, pid, exe)` equals `Monitor::process_flows(pid,
-    exe)`. Every start names `replace` from the newest snapshot
+    exe)`. Every start names `replace`: the running capture of the
+    snapshot of the window's last refresh (`View::capture_seen`), and
+    nothing is sent when the newest snapshot has another one running
     (`capture::replaces`); Stop sends the shown id. The terminal UI does
-    the same with its own capture id. Decision on `replace`: a client
+    the same with the capture it shows. Decision on `replace`: a client
     that saw a capture running may still replace it (the terminal UI's
     and the window's "start a new capture" keep working); what is closed
     is the race, a capture that another client started after the
@@ -2224,9 +2255,21 @@ gaps of U2, U8, U11 and U12-S4 and the capture gaps of U11.
     nothing without it. `sockowl-desktop`: the Processes clicks send the
     exact path, "Limit: unknown" without it, each start names the
     running capture, Stop its id.
+  - Review round 1 (code review 1-4, security U13-S1 to S6) tests:
+    `exact_exe_resolves_only_unique_paths`,
+    `running_exe_takes_the_path_of_the_flows`, `add_names_the_exact_path`,
+    the log tab's exe block, the rule menu with a path that does not
+    show as the row (both crates), each start with a capture the window
+    did not show (`sockowl-client` and the window's `capture_tab`),
+    `decided_asks_match_the_exact_file`,
+    `a_reused_pid_never_keeps_the_old_exe`,
+    `start_time_is_field_22_after_the_name`,
+    `requests_with_an_exe_that_is_not_utf8_are_refused`,
+    `limit_replies_show_the_sanitized_exe`, `status_line_is_sanitized`,
+    and long and relative paths in `hidden_characters_keep_the_real_exe_for_rules`.
   - Counts (`cargo test --locked`): `sockowl-proto` 167; `sockowl-client`
-    154 (151 before U13); `sockowl` lib 283 (279), with
-    `--features fleet,demo` 294 (288); `sockowl-desktop` 25 (10 lib, 15
+    155 (151 before U13); `sockowl` lib 289 (279), with
+    `--features fleet,demo` 300 (288); `sockowl-desktop` 25 (10 lib, 15
     `main.rs`, unchanged).
 - Not verified:
   - Against a real `sockowld` with a real process whose path has a
@@ -2236,12 +2279,19 @@ gaps of U2, U8, U11 and U12-S4 and the capture gaps of U11.
   - A path that is not UTF-8 or has a control character cannot be named
     by a rule (as before): no Block, limit, program rule or process
     capture for it; capture its connections, block its address.
-  - The process cache can still give one tick a stale path for a pid
-    reused within that tick; the daemon's start check and the per-tick
-    filter use the same data, so a capture never takes flows whose
-    details name another file.
-  - Capture ids restart at 1 with each daemon run; a client reconnects
-    and gets a new snapshot first.
+  - A pid reused between the read of its start time and of its exe gives
+    the old start time with the new exe for one tick; the next prune
+    sees the new start time and reads the pid again. The daemon's start
+    check and the per-tick filter use the same data, so a capture never
+    takes flows whose details name another file.
+  - Capture ids restart at 1 with each daemon run (security U13-S5):
+    a client that holds an id of an earlier run could stop or replace a
+    new capture with the same number. The window is about one snapshot:
+    `sockowl-client` and the terminal UI take the capture id from the
+    first snapshot after a connect. The impact is a stopped capture, and
+    members of group `sockowl` are equal (any may stop any capture it
+    sees). A boot nonce in the id, as `AskId` has, would close it; not
+    done.
   - A learn suggestion whose shown path has `?` is added only while the
     program runs (its exact path is in the snapshot); else Add names it
     and sends nothing, and the user unpicks it.

@@ -86,7 +86,9 @@ pub fn draw(f: &mut Frame, app: &mut App, c: &Collector, names: &Names, cap: Opt
             } + &profile
                 + paused,
             capturing,
-            app.status
+            // Replies carry paths and names from other programs: no bidi
+            // or invisible characters reach the terminal.
+            crate::text::display(&app.status)
         ))
         .style(Style::new().add_modifier(Modifier::BOLD)),
         header,
@@ -254,6 +256,18 @@ mod tests {
         println!("{screen}");
         assert!(screen.lines().nth(1).unwrap().contains("traffic (excl. lo)"));
         assert!(screen.contains("now"));
+    }
+
+    /// A reply in the status line (a path from another program) reaches
+    /// the terminal without bidi, invisible or control characters.
+    #[test]
+    fn status_line_is_sanitized() {
+        let mut app = App { status: "limit removed for /usr/bin/\u{202e}lruc\u{200b}\u{1b}[2J".into(), ..App::default() };
+        let mut term = Terminal::new(TestBackend::new(160, 10)).unwrap();
+        term.draw(|f| draw(f, &mut app, &Collector::new(1), &Names::default(), None, &Rules::default())).unwrap();
+        let s = screen(&term);
+        assert!(s.contains("limit removed for /usr/bin/?lruc??[2J"), "{s}");
+        assert!(!s.contains(['\u{202e}', '\u{200b}', '\u{1b}']));
     }
 
     #[test]

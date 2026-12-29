@@ -897,6 +897,40 @@ fn ask_rule_names_the_exact_file() {
     assert_eq!(m.rules.rules[0].m.exe.as_deref(), Some(real));
 }
 
+/// A rule added while a question waits drops the destinations it
+/// decides, by the question's exact path as the kernel matches: a rule
+/// for another file that shows the same decides nothing.
+#[test]
+fn decided_asks_match_the_exact_file() {
+    let (mut m, t0) = monitor();
+    let ev = sockowl_common::AskEvent { key: sockowl_common::ConnKey::from_flow(&key(443)), tgid: std::process::id(), _pad: 0 };
+    m.probe.asks.push_back(ev);
+    m.poll_asks(t0);
+    let real = "/usr/bin/cu\u{200b}rl";
+    m.asks.pending[0].exe = "/usr/bin/cu?rl".into();
+    m.asks.pending[0].path = Some(real.into());
+    let allow = |exe: &str| Request::AddRules {
+        action: crate::rules::Action::Allow,
+        rules: vec![(crate::rules::Match { exe: Some(exe.into()), ..Default::default() }, String::new())],
+        time: crate::rules::RuleTime::Always,
+        place: crate::rules::Place::Bottom,
+        source: crate::rules::RuleSource::Local,
+    };
+    // An answer or a profile load runs this check.
+    m.request(allow("/usr/bin/cu?rl"));
+    assert_eq!(m.rules.rules.len(), 1);
+    m.drop_decided_asks();
+    assert_eq!(m.asks.pending.len(), 1, "a rule for the literal ? file decides nothing here");
+    // No exact path: no program rule decides it.
+    m.request(allow(real));
+    m.asks.pending[0].path = None;
+    m.drop_decided_asks();
+    assert_eq!(m.asks.pending.len(), 1);
+    m.asks.pending[0].path = Some(real.into());
+    m.drop_decided_asks();
+    assert!(m.asks.pending.is_empty(), "the rule for the exact file decides it");
+}
+
 #[test]
 fn ask_answers_once_or_by_rule() {
     use crate::app::Answer;
@@ -1770,8 +1804,10 @@ fn capture_target_matches_the_daemon() {
     let mut started = 0;
     // Each start names the capture of the newest snapshot it replaces.
     let now = |m: &Monitor<Fake>| sockowl_proto::local::current::Snapshot::from(&m.snapshot());
+    let seen = |s: &sockowl_proto::local::current::Snapshot| s.capture.as_ref().filter(|c| c.running).map(|c| c.id);
     for r in procs::proc_rows(&wire, &o) {
-        match capture::process_target(&r, &now(&m)) {
+        let s = now(&m);
+        match capture::process_target(&r, &s, seen(&s)) {
             Ok(req) => {
                 let Ok(pid) = r.pid.parse::<u32>() else { panic!("{r:?}") };
                 assert_eq!(m.request(Request::from(req)), "");
@@ -1784,13 +1820,15 @@ fn capture_target_matches_the_daemon() {
         }
     }
     for r in procs::iface_rows(&wire, &o) {
-        let req = capture::iface_target(&r, &now(&m)).unwrap();
+        let s = now(&m);
+        let req = capture::iface_target(&r, &s, seen(&s)).unwrap();
         assert_eq!(m.request(Request::from(req)), "");
         assert_eq!(m.probe.mode, Mode::Iface(r.index));
         started += 1;
     }
     for r in conns::rows(&wire, &o) {
-        let req = capture::conn_target(&r, &now(&m)).unwrap();
+        let s = now(&m);
+        let req = capture::conn_target(&r, &s, seen(&s)).unwrap();
         assert_eq!(m.request(Request::from(req)), "");
         assert_eq!(m.probe.mode, Mode::Flows(keys(vec![&r.key])));
         started += 1;
@@ -1799,11 +1837,12 @@ fn capture_target_matches_the_daemon() {
     // pid 4242 is reused by another program for one flow: sockowld
     // sends no exact path for the pid, so the window sends nothing.
     let curl = procs::proc_rows(&wire, &o).into_iter().find(|r| r.pid == "4242").unwrap();
-    let stale = capture::process_target(&curl, &now(&m)).unwrap();
+    let s = now(&m);
+    let stale = capture::process_target(&curl, &s, seen(&s)).unwrap();
     own(&mut m, 50002, 4242, "curl", "/usr/bin/evil");
     let newest = sockowl_proto::local::current::Snapshot::from(&m.snapshot());
     assert_eq!(newest.exe_paths.get(&4242), None, "the pid's flows name two files");
-    assert!(capture::process_target(&curl, &newest).is_err());
+    assert!(capture::process_target(&curl, &newest, seen(&newest)).is_err());
     // A request the window built before the reuse: sockowld refuses it,
     // and its process capture never takes the other program's flow.
     let running = m.capture.as_ref().map(|c| c.info.id);
