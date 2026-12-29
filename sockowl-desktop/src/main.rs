@@ -117,6 +117,9 @@ fn check(args: &Args) -> Result<(), String> {
 
 fn window(args: Args) -> Result<(), String> {
     let ui = MainWindow::new().map_err(|e| format!("open the window: {e}"))?;
+    // The name of the installed .desktop file (dist/), so the desktop
+    // shows its icon for the window. Before the window is shown.
+    slint::set_xdg_app_id("sockowl-desktop").map_err(|e| format!("open the window: {e}"))?;
     ui.set_version(env!("CARGO_PKG_VERSION").into());
     let shared = Shared::new();
     let view = Rc::new(View::new(&ui));
@@ -2311,5 +2314,69 @@ mod tests {
         assert_eq!((a.socket, a.check), (PathBuf::from(DEFAULT_SOCKET), false));
         assert!(parse(["--rules".to_string()].into_iter()).is_err());
         assert!(parse(["--socket".to_string()].into_iter()).is_err());
+    }
+    /// The Slint royalty-free license: the AboutSlint widget in an About
+    /// dialog reached from the top level menu (Help > About).
+    #[test]
+    fn help_menu_opens_about_with_the_slint_credit() {
+        use i_slint_backend_testing::{ElementHandle, ElementRoot};
+        use slint::platform::{Key, PointerEventButton, WindowEvent};
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = MainWindow::new().unwrap();
+        ui.show().unwrap();
+        let find = |name: &str| {
+            ElementHandle::query_descendants(&ui.root_element())
+                .match_type_name(name)
+                .find_all()
+        };
+        assert!(find("AboutSlint").is_empty());
+        let help = find("MenuBarItem");
+        assert_eq!(help.len(), 1);
+        help[0].mock_single_click(PointerEventButton::Left);
+        assert_eq!(
+            ElementHandle::find_by_accessible_label(&ui, "About sockowl-desktop").count(),
+            1
+        );
+        // The item by keyboard: in the testing backend a pointer click
+        // does not reach the menu's popup window.
+        for key in [Key::DownArrow, Key::Return] {
+            ui.window()
+                .dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+            ui.window()
+                .dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+        }
+        assert_eq!(find("AboutSlint").len(), 1);
+        assert_eq!(
+            ElementHandle::find_by_accessible_label(&ui, "Close").count(),
+            1
+        );
+    }
+    /// The keys of `screenshots.sh`: the first Tab reaches the Chart check
+    /// box (Space turns the chart off), two more reach the tab bar, then
+    /// Right and Return select each next tab.
+    #[test]
+    fn keyboard_walk_of_the_screenshot_script() {
+        use slint::platform::{Key, WindowEvent};
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = MainWindow::new().unwrap();
+        ui.show().unwrap();
+        let key = |k: slint::SharedString| {
+            ui.window()
+                .dispatch_event(WindowEvent::KeyPressed { text: k.clone() });
+            ui.window()
+                .dispatch_event(WindowEvent::KeyReleased { text: k });
+        };
+        key(Key::Tab.into());
+        assert!(ui.get_show_chart());
+        key(" ".into());
+        assert!(!ui.get_show_chart());
+        key(Key::Tab.into());
+        key(Key::Tab.into());
+        assert_eq!(ui.get_current_tab(), 0);
+        for want in 1..6 {
+            key(Key::RightArrow.into());
+            key(Key::Return.into());
+            assert_eq!(ui.get_current_tab(), want);
+        }
     }
 }

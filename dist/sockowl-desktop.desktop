@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=sockowl
+GenericName=Network monitor and firewall
+Comment=Connections, rules and questions of the sockowld firewall
+Exec=sockowl-desktop
+Icon=sockowl-desktop
+Terminal=false
+Categories=System;Monitor;Security;
+Keywords=firewall;network;ebpf;traffic;
+StartupWMClass=sockowl-desktop
