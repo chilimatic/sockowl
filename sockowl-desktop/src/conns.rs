@@ -334,7 +334,7 @@ fn source_label(s: &OwnerSource) -> &'static str {
 }
 
 /// Why a flow has no process, as `no_owner` of the terminal UI.
-fn no_owner(f: &Flow) -> &'static str {
+pub fn no_owner(f: &Flow) -> &'static str {
     const CLOSED: [&str; 6] = [
         "TIME-WAIT",
         "CLOSE",
@@ -374,7 +374,7 @@ pub fn human(bytes: f64) -> String {
     }
 }
 
-fn rate(v: f64) -> String {
+pub fn rate(v: f64) -> String {
     format!("{}/s", human(v))
 }
 

@@ -15,7 +15,7 @@ use sockowl_desktop::{
     asks,
     conn::{self, Failure},
     conns::{self, Op, Options, Sort, Table},
-    diff,
+    diff, graph,
     logs::{self, DnsRow, LogRow},
     rulemenu, rules,
     state::{self, Client, Config, Phase, Shared},
@@ -150,6 +150,7 @@ fn window(args: Args) -> Result<(), String> {
     connect_asks(&ui, &view, &client);
     connect_logs(&ui, &shared, &view, &client);
     connect_usage(&ui, &shared, &view);
+    connect_graph(&ui, &shared, &view, &client);
     // The window gets the focus back, or is no longer covered (a restore
     // from minimized, another window moved away): what is under the
     // pointer may be new to the user, so Allow waits again.
@@ -219,6 +220,11 @@ struct View {
     usage: RefCell<usage::Table>,
     usage_model: Rc<VecModel<UsageLine>>,
     usage_titles: Rc<VecModel<slint::SharedString>>,
+    graph: RefCell<graph::Table>,
+    graph_model: Rc<VecModel<GraphNode>>,
+    /// The snapshot count the chart shows; None: draw it at the next
+    /// refresh.
+    chart_applied: Cell<Option<u64>>,
     /// Enables Allow when its delay is over.
     arm_timer: slint::Timer,
     /// The window was hidden or minimized at the last refresh.
@@ -247,6 +253,8 @@ impl View {
         ui.set_usage_lines(usage_model.clone().into());
         let usage_titles = Rc::new(VecModel::default());
         ui.set_usage_titles(usage_titles.clone().into());
+        let graph_model = Rc::new(VecModel::default());
+        ui.set_graph_nodes(graph_model.clone().into());
         View {
             table: RefCell::new(Table::default()),
             model,
@@ -265,6 +273,9 @@ impl View {
             usage: RefCell::new(usage::Table::default()),
             usage_model,
             usage_titles,
+            graph: RefCell::new(graph::Table::default()),
+            graph_model,
+            chart_applied: Cell::new(None),
             arm_timer: slint::Timer::default(),
             hidden: Cell::new(true),
         }
@@ -373,6 +384,25 @@ impl View {
                 .unwrap_or_default()
                 .into(),
         );
+    }
+
+    /// Shows the selected graph node, its detail and what its buttons do.
+    fn show_graph_selection(&self, ui: &MainWindow) {
+        let t = self.graph.borrow();
+        ui.set_graph_selected(t.selected().map_or(-1, |i| i as i32));
+        ui.set_graph_detail(t.detail().into());
+        let b = t.block_state();
+        ui.set_graph_can_block(matches!(
+            b,
+            graph::BlockState::Block | graph::BlockState::Unblock
+        ));
+        ui.set_graph_block_text(b.button().into());
+        ui.set_graph_open(t.selected_open());
+        ui.set_graph_level(t.options().level.label().into());
+        ui.set_graph_hidden(match t.hidden() {
+            0 => Default::default(),
+            n => format!("{n} quiet processes not shown").into(),
+        });
     }
 
     /// Shows the selected rule and its detail.
@@ -669,8 +699,10 @@ fn slint_log(r: &LogRow) -> LogLine {
     }
 }
 
+/// The index of the Graph tab in the window's tab bar.
+const GRAPH_TAB: i32 = 2;
 /// The index of the Log tab in the window's tab bar.
-const LOG_TAB: i32 = 2;
+const LOG_TAB: i32 = 3;
 
 /// Applies one change of a log table to its model. New lines go on top
 /// row by row, and lines that left the ring go from the end, so the rows
@@ -844,6 +876,72 @@ fn connect_usage(ui: &MainWindow, shared: &Arc<Shared>, view: &Rc<View>) {
     });
 }
 
+fn slint_node(r: &graph::NodeRow) -> GraphNode {
+    GraphNode {
+        text: r.text.as_str().into(),
+        kind: match r.kind {
+            graph::Kind::Host => 0,
+            graph::Kind::Process => 1,
+            graph::Kind::Remote | graph::Kind::Name => 2,
+            graph::Kind::More => 3,
+        },
+        x: r.x,
+        y: r.y,
+        left: r.left,
+    }
+}
+
+/// The Graph tab and the chart. A click on a node only selects it; only
+/// a pointer click on Block sends a request.
+fn connect_graph(ui: &MainWindow, shared: &Arc<Shared>, view: &Rc<View>, client: &Rc<Client>) {
+    let (weak, v) = (ui.as_weak(), view.clone());
+    ui.on_select_node(move |i| {
+        if let Some(ui) = weak.upgrade() {
+            v.graph.borrow_mut().select(i.max(0) as usize);
+            v.show_graph_selection(&ui);
+        }
+    });
+    let (weak, v, s) = (ui.as_weak(), view.clone(), shared.clone());
+    ui.on_graph_level_next(move || {
+        if let Some(ui) = weak.upgrade() {
+            let mut o = v.graph.borrow().options();
+            o.level = o.level.next();
+            v.graph.borrow_mut().set_options(o);
+            refresh(&ui, &s, &v);
+            v.show_graph_selection(&ui);
+        }
+    });
+    let (weak, v, s) = (ui.as_weak(), view.clone(), shared.clone());
+    ui.on_graph_open_toggle(move || {
+        if let Some(ui) = weak.upgrade() {
+            let r = v.graph.borrow_mut().toggle_open();
+            if let Err(e) = r {
+                ui.set_reply(e.into());
+            }
+            refresh(&ui, &s, &v);
+            v.show_graph_selection(&ui);
+        }
+    });
+    let (weak, v, c, s) = (ui.as_weak(), view.clone(), client.clone(), shared.clone());
+    ui.on_graph_block(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        // Checked against the newest snapshot's rules: what the button
+        // said must still be true.
+        let req = match &s.take().snapshot {
+            Some(snap) => v.graph.borrow().block(&snap.rules),
+            None => Err("no snapshot".into()),
+        };
+        send(&ui, &c, req);
+    });
+    let (weak, v, s) = (ui.as_weak(), view.clone(), shared.clone());
+    ui.on_chart_changed(move || {
+        if let Some(ui) = weak.upgrade() {
+            v.chart_applied.set(None);
+            refresh(&ui, &s, &v);
+        }
+    });
+}
+
 fn options(ui: &MainWindow) -> Options {
     Options {
         filter: ui.get_filter().to_string(),
@@ -954,6 +1052,48 @@ fn refresh(ui: &MainWindow, shared: &Arc<Shared>, view: &View) {
         drop(u);
     }
     let Some(snapshot) = &s.snapshot else { return };
+    // The chart: at most once per snapshot, nothing while it is off.
+    if ui.get_show_chart() && view.chart_applied.get() != Some(s.snapshots) {
+        view.chart_applied.set(Some(s.snapshots));
+        let c = graph::chart(&snapshot.collector.total_history);
+        ui.set_chart_down(c.down.into());
+        ui.set_chart_up(c.up.into());
+        ui.set_chart_down_label(c.down_label.into());
+        ui.set_chart_up_label(c.up_label.into());
+    }
+    // The graph costs only while its tab is open: at most once per
+    // snapshot or new options; it catches up when the tab opens.
+    if ui.get_current_tab() == GRAPH_TAB {
+        let mut g = view.graph.borrow_mut();
+        let level = g.options().level;
+        g.set_options(graph::Options {
+            level,
+            show_hosts: ui.get_show_hosts(),
+            show_virtual: ui.get_show_virtual(),
+        });
+        if g.stale(s.snapshots) {
+            let m = &view.graph_model;
+            let edges = g.update(snapshot, s.snapshots, |op| match op {
+                diff::Op::Remove(i) => {
+                    m.remove(i);
+                }
+                diff::Op::Set(i, r) => m.set_row_data(i, slint_node(r)),
+                diff::Op::Push(r) => m.push(slint_node(r)),
+                diff::Op::Reset(rows) => m.set_vec(rows.iter().map(slint_node).collect::<Vec<_>>()),
+            });
+            if edges {
+                let p = g.paths();
+                ui.set_graph_spokes(p.spokes.as_str().into());
+                ui.set_graph_idle(p.idle.as_str().into());
+                ui.set_graph_none(p.none.as_str().into());
+                ui.set_graph_allow(p.allow.as_str().into());
+                ui.set_graph_ask(p.ask.as_str().into());
+                ui.set_graph_deny(p.deny.as_str().into());
+            }
+            drop(g);
+            view.show_graph_selection(ui);
+        }
+    }
     let mut table = view.table.borrow_mut();
     if table.stale(s.snapshots) {
         let m = &view.model;
@@ -1532,6 +1672,7 @@ mod tests {
         for (tab, buttons) in [
             ("Connections", 4),
             ("Rules", 3),
+            ("Graph", 1),
             ("Log", 4),
             ("Usage", 0),
             ("Questions (2)", 6),
@@ -1656,8 +1797,9 @@ mod tests {
         armed();
         tab("Usage");
         tab("Log");
+        tab("Graph");
         tab("Questions (1)");
-        refused("tab switch to Usage and Log");
+        refused("tab switch to Usage, Log and Graph");
         // The About popup opens and closes.
         armed();
         ElementHandle::find_by_accessible_label(&ui, "About")
@@ -1671,6 +1813,13 @@ mod tests {
             .unwrap()
             .invoke_accessible_default_action();
         refused("About closed");
+        // The chart above the tabs is turned off: every button moves.
+        armed();
+        ElementHandle::find_by_accessible_label(&ui, "Chart")
+            .next()
+            .unwrap()
+            .invoke_accessible_default_action();
+        refused("chart turned off");
         // The window is hidden and shown again between two polls: the
         // click handler sees it.
         armed();
@@ -1973,6 +2122,178 @@ mod tests {
             (-1, "".into())
         );
         none_sent("usage tab");
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn graph_tab_and_chart() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::platform::PointerEventButton;
+        use sockowl_proto::local::BlockTarget;
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = MainWindow::new().unwrap();
+        let view = Rc::new(View::new(&ui));
+        let shared = Shared::new();
+        let client_shared = Shared::new();
+        let client = Rc::new(Client::start(
+            Config::new("/nonexistent/sockowl.sock".into()),
+            client_shared.clone(),
+            || {},
+        ));
+        connect_graph(&ui, &shared, &view, &client);
+        let none_sent = |why: &str| {
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(
+                client_shared.take().replies.is_empty(),
+                "{why}: a request was sent"
+            );
+        };
+        let evil = format!("\u{202e}x\u{2028}{}", "y".repeat(80));
+        let set = |flows: Vec<Flow>, history: Vec<(f64, f64)>, n: u64| {
+            let mut snap = snapshot(flows);
+            snap.collector.total_history = history;
+            let mut s = shared.take();
+            s.phase = Phase::Connected;
+            s.snapshot = Some(snap);
+            s.snapshots = n;
+        };
+        let mut other = flow(2, 50.0, "b");
+        other.key.remote_addr[..4].copy_from_slice(&[9, 9, 9, 9]);
+        other.remote = "9.9.9.9:443".parse().unwrap();
+        set(
+            vec![flow(1, 10.0, &evil), other.clone()],
+            vec![(10.0, 2048.0)],
+            1,
+        );
+        ui.show().unwrap();
+        refresh(&ui, &shared, &view);
+        // The chart shows on every tab; the graph does no work while its
+        // tab is not open.
+        assert_eq!(ui.get_chart_down_label(), "↓ 2.0K/s  peak 2.0K/s");
+        assert_eq!(
+            ui.get_chart_up(),
+            "M 119 100 L 120 100 L 120 200.0 L 119 200.0 Z "
+        );
+        assert_eq!(ui.get_graph_nodes().row_count(), 0);
+        assert_eq!(ui.get_graph_spokes(), "");
+        // Turned off, the chart is not redrawn.
+        ui.set_show_chart(false);
+        ui.invoke_chart_changed();
+        set(
+            vec![flow(1, 10.0, &evil), other.clone()],
+            vec![(1.0, 1.0)],
+            2,
+        );
+        refresh(&ui, &shared, &view);
+        assert_eq!(ui.get_chart_down_label(), "↓ 2.0K/s  peak 2.0K/s");
+        ui.set_show_chart(true);
+        ui.invoke_chart_changed();
+        assert_eq!(ui.get_chart_down_label(), "↓ 1B/s  peak 1B/s");
+        // The Graph tab opens: this host, two processes, two remote ends.
+        ui.set_current_tab(GRAPH_TAB);
+        refresh(&ui, &shared, &view);
+        let nodes = ui.get_graph_nodes();
+        assert_eq!(nodes.row_count(), 5);
+        let texts: Vec<String> = nodes.iter().map(|n| n.text.to_string()).collect();
+        let at = |label: &str| texts.iter().position(|t| t == label).unwrap() as i32;
+        let x = texts.iter().find(|t| t.contains("yyy")).unwrap();
+        assert!(x.chars().count() <= graph::LABEL_CHARS && x.ends_with('…'));
+        assert!(!x.contains('\u{2028}') && !x.contains('\u{202e}'), "{x}");
+        assert!(ui.get_graph_spokes().matches('M').count() == 2);
+        assert!(!ui.get_graph_allow().is_empty() || !ui.get_graph_none().is_empty());
+        // Nothing selected: Block is off and sends nothing.
+        assert!(!ui.get_graph_can_block());
+        ui.invoke_graph_block();
+        assert_eq!(ui.get_reply(), "no node selected");
+        // A click on a node selects it and shows its detail, nothing more.
+        ui.invoke_select_node(at("9.9.9.9"));
+        assert_eq!(ui.get_graph_selected(), at("9.9.9.9"));
+        assert!(ui.get_graph_can_block());
+        assert!(
+            ui.get_graph_detail()
+                .ends_with("Block acts on: address 9.9.9.9/32"),
+            "{}",
+            ui.get_graph_detail()
+        );
+        none_sent("a click on a node");
+        // New rates, the same nodes: no row changes, the selection stays.
+        let before: Vec<GraphNode> = ui.get_graph_nodes().iter().collect();
+        other.tx_rate = 5e6;
+        set(vec![flow(1, 10.0, &evil), other.clone()], vec![], 3);
+        refresh(&ui, &shared, &view);
+        assert_eq!(ui.get_graph_nodes().iter().collect::<Vec<_>>(), before);
+        assert_eq!(ui.get_graph_selected(), at("9.9.9.9"));
+        assert!(ui.get_graph_detail().contains("↑ 4.8M/s"));
+        // A pointer click on Block sends the block of the node's address.
+        ElementHandle::find_by_accessible_label(&ui, "Block")
+            .next()
+            .unwrap()
+            .mock_single_click(PointerEventButton::Left);
+        assert_eq!(
+            sent(&client_shared),
+            Request::ToggleBlock(BlockTarget::Net("9.9.9.9".parse().unwrap(), 32))
+        );
+        // The block exists now: the button says Unblock.
+        assert_eq!(ui.get_graph_block_text(), "Block");
+        {
+            let mut s = shared.take();
+            let snap = s.snapshot.as_mut().unwrap();
+            snap.rules.rules.push(sockowl_proto::local::Rule {
+                id: 1,
+                action: Action::Deny,
+                m: sockowl_proto::local::Match {
+                    net: Some(("9.9.9.9".parse().unwrap(), 32)),
+                    proto: None,
+                    ports: None,
+                    exe: None,
+                    dir: None,
+                },
+                comment: "".into(),
+                hits: 0,
+                hits_base: 0,
+                temporary: true,
+                until: None,
+                origin: sockowl_proto::local::Origin::Local { user: "j".into() },
+            });
+            s.snapshots = 4;
+        }
+        refresh(&ui, &shared, &view);
+        assert_eq!(ui.get_graph_block_text(), "Unblock");
+        assert!(ui.get_graph_can_block());
+        // The rule goes again before the click: nothing is sent.
+        shared.take().snapshot.as_mut().unwrap().rules.rules.clear();
+        ui.invoke_graph_block();
+        assert!(
+            ui.get_reply().contains("changed since"),
+            "{}",
+            ui.get_reply()
+        );
+        none_sent("a block state that changed");
+        // Another tab: the node goes, the graph waits.
+        ui.set_current_tab(0);
+        set(vec![flow(1, 10.0, &evil)], vec![], 5);
+        refresh(&ui, &shared, &view);
+        assert_eq!(ui.get_graph_nodes().row_count(), 5);
+        // Back on the Graph tab it catches up; the selection is gone, not
+        // moved, and Block sends nothing.
+        ui.set_current_tab(GRAPH_TAB);
+        refresh(&ui, &shared, &view);
+        assert_eq!(ui.get_graph_nodes().row_count(), 3);
+        assert_eq!(
+            (ui.get_graph_selected(), ui.get_graph_detail()),
+            (-1, "".into())
+        );
+        assert!(!ui.get_graph_can_block());
+        ui.invoke_graph_block();
+        none_sent("a node that went away");
+        // The level button switches the rings; no request.
+        ui.invoke_graph_level_next();
+        assert_eq!(ui.get_graph_level(), "container");
+        assert_eq!(
+            ui.get_graph_nodes().row_data(1).unwrap().text,
+            "host processes"
+        );
+        none_sent("level");
         ui.hide().unwrap();
     }
 

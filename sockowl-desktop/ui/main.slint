@@ -68,6 +68,18 @@ export struct UsageLine {
     month: string,
 }
 
+// One node of the Graph tab. `x` and `y` are fractions of the canvas;
+// `text` went through `display()` and is cut.
+export struct GraphNode {
+    text: string,
+    // 0 this host, 1 process, 2 remote end, 3 "+n more".
+    kind: int,
+    x: float,
+    y: float,
+    // The label ends at the node (left half of the ring).
+    left: bool,
+}
+
 // One open question; every text through `display()`.
 export struct AskRow {
     // The full exe path: the main label.
@@ -258,6 +270,41 @@ export component MainWindow inherits Window {
     callback usage-sort(int);
     callback usage-options-changed();
 
+    // The Graph tab: nodes and the edges as SVG path commands in the view
+    // box 0..1000, one path per colour. Built only while the tab is open.
+    in property <[GraphNode]> graph-nodes;
+    in property <int> graph-selected: -1;
+    // The selected node in full (`display()` form) and what Block acts on.
+    in property <string> graph-detail;
+    in property <bool> graph-can-block;
+    // "Block" or "Unblock": what the button does to the node's target.
+    in property <string> graph-block-text: "Block";
+    // The selected node's process shows all its remote ends.
+    in property <bool> graph-open;
+    in property <string> graph-level: "process";
+    // "N quiet processes not shown".
+    in property <string> graph-hidden;
+    in property <string> graph-spokes;
+    in property <string> graph-idle;
+    in property <string> graph-none;
+    in property <string> graph-allow;
+    in property <string> graph-ask;
+    in property <string> graph-deny;
+    // A click on a node only selects it.
+    callback select-node(int);
+    callback graph-level-next();
+    callback graph-open-toggle();
+    callback graph-block();
+
+    // The throughput chart above the tabs: bars as SVG path commands in
+    // the view box 120 x 200, download above the middle, upload below.
+    in-out property <bool> show-chart: true;
+    in property <string> chart-down;
+    in property <string> chart-up;
+    in property <string> chart-down-label;
+    in property <string> chart-up-label;
+    callback chart-changed();
+
     about := PopupWindow {
         x: (root.width - self.width) / 2;
         y: 40px;
@@ -401,11 +448,76 @@ export component MainWindow inherits Window {
                     root.retry();
                 }
             }
+            CheckBox {
+                text: "Chart";
+                checked <=> root.show-chart;
+                // The chart above the tabs moves every button under it.
+                toggled => {
+                    root.chart-changed();
+                    root.layout-changed();
+                }
+            }
+
             Button {
                 text: "About";
                 clicked => {
                     about.show();
                     root.layout-changed();
+                }
+            }
+        }
+
+        // The total traffic, as the terminal UI's chart; costs nothing
+        // while turned off.
+        if root.show-chart: HorizontalLayout {
+            height: 64px;
+            spacing: 8px;
+            opacity: root.connected ? 1.0 : 0.5;
+            VerticalLayout {
+                width: 190px;
+                alignment: center;
+                Text {
+                    text: "traffic";
+                    font-weight: 700;
+                }
+
+                Text {
+                    text: root.chart-down-label;
+                    color: #30a030;
+                    overflow: elide;
+                }
+
+                Text {
+                    text: root.chart-up-label;
+                    color: #b040b0;
+                    overflow: elide;
+                }
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+                border-width: 1px;
+                border-color: Palette.border;
+                Path {
+                    viewbox-width: 120;
+                    viewbox-height: 200;
+                    fit: fill;
+                    commands: root.chart-down;
+                    fill: #30a030;
+                }
+
+                Path {
+                    viewbox-width: 120;
+                    viewbox-height: 200;
+                    fit: fill;
+                    commands: root.chart-up;
+                    fill: #b040b0;
+                }
+
+                Rectangle {
+                    y: parent.height / 2;
+                    height: 1px;
+                    background: Palette.border;
                 }
             }
         }
@@ -811,6 +923,161 @@ export component MainWindow inherits Window {
                             text: root.rule-detail;
                             wrap: word-wrap;
                             min-height: 48px;
+                        }
+                    }
+                }
+                Tab {
+                    title: "Graph";
+                    VerticalBox {
+                        HorizontalBox {
+                            padding: 0;
+                            // These change only the view; no request.
+                            Button {
+                                text: "By " + root.graph-level;
+                                clicked => {
+                                    root.graph-level-next();
+                                }
+                            }
+
+                            Button {
+                                text: root.graph-open ? "Fold remote ends" : "Show all remote ends";
+                                enabled: root.graph-selected > 0;
+                                clicked => {
+                                    root.graph-open-toggle();
+                                }
+                            }
+
+                            Text {
+                                text: root.graph-hidden;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                            }
+                        }
+
+                        canvas := Rectangle {
+                            vertical-stretch: 1;
+                            min-height: 200px;
+                            clip: true;
+                            opacity: root.connected ? 1.0 : 0.5;
+                            Path {
+                                viewbox-width: 1000;
+                                viewbox-height: 1000;
+                                fit: fill;
+                                commands: root.graph-spokes;
+                                stroke: #80808060;
+                                stroke-width: 1px;
+                            }
+
+                            Path {
+                                viewbox-width: 1000;
+                                viewbox-height: 1000;
+                                fit: fill;
+                                commands: root.graph-idle;
+                                stroke: #808080;
+                                stroke-width: 1px;
+                            }
+
+                            Path {
+                                viewbox-width: 1000;
+                                viewbox-height: 1000;
+                                fit: fill;
+                                commands: root.graph-none;
+                                stroke: #4070d0;
+                                stroke-width: 1.5px;
+                            }
+
+                            Path {
+                                viewbox-width: 1000;
+                                viewbox-height: 1000;
+                                fit: fill;
+                                commands: root.graph-allow;
+                                stroke: #30a030;
+                                stroke-width: 1.5px;
+                            }
+
+                            Path {
+                                viewbox-width: 1000;
+                                viewbox-height: 1000;
+                                fit: fill;
+                                commands: root.graph-ask;
+                                stroke: #c0a000;
+                                stroke-width: 1.5px;
+                            }
+
+                            Path {
+                                viewbox-width: 1000;
+                                viewbox-height: 1000;
+                                fit: fill;
+                                commands: root.graph-deny;
+                                stroke: #d03030;
+                                stroke-width: 1.5px;
+                            }
+
+                            // A node: a dot and its label, which ends at
+                            // the dot on the left half. A click selects it,
+                            // nothing more.
+                            for n[i] in root.graph-nodes: Rectangle {
+                                width: 180px;
+                                height: 18px;
+                                x: n.left ? canvas.width * n.x - self.width + 5px : canvas.width * n.x - 5px;
+                                y: canvas.height * n.y - self.height / 2;
+                                Rectangle {
+                                    x: n.left ? parent.width - self.width : 0;
+                                    y: (parent.height - self.height) / 2;
+                                    width: 10px;
+                                    height: 10px;
+                                    border-radius: 5px;
+                                    background: n.kind == 0 ? Palette.foreground : n.kind == 1 ? #4070d0 : n.kind == 2 ? #808080 : #b0b0b0;
+                                }
+
+                                Rectangle {
+                                    x: n.left ? 0 : 14px;
+                                    width: parent.width - 14px;
+                                    background: i == root.graph-selected ? Palette.selection-background : transparent;
+                                    Text {
+                                        width: parent.width;
+                                        text: n.text;
+                                        overflow: elide;
+                                        horizontal-alignment: n.left ? right : left;
+                                        vertical-alignment: center;
+                                        font-weight: n.kind <= 1 ? 700 : 400;
+                                        color: i == root.graph-selected ? Palette.selection-foreground : n.kind == 3 ? #909090 : Palette.foreground;
+                                    }
+                                }
+
+                                TouchArea {
+                                    clicked => {
+                                        root.select-node(i);
+                                    }
+                                }
+                            }
+                        }
+
+                        HorizontalBox {
+                            padding: 0;
+                            // Pointer clicks only; no key sends a request.
+                            PointerButton {
+                                text: root.graph-block-text;
+                                enabled: root.graph-can-block && root.connected;
+                                clicked => {
+                                    root.graph-block();
+                                }
+                            }
+
+                            Text {
+                                text: "Lines: green allowed, red denied, yellow asking, blue no rule state, grey idle.";
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                            }
+                        }
+
+                        // The selected node in full, and what Block acts on.
+                        Text {
+                            text: root.graph-detail;
+                            wrap: word-wrap;
+                            min-height: 40px;
                         }
                     }
                 }
