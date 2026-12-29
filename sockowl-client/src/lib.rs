@@ -8,8 +8,8 @@
 //! - The view model over wire types, so far used by the desktop: the
 //!   connection to `sockowld` ([`conn`], [`state`]) and the tables and
 //!   requests of each tab ([`asks`], [`capture`], [`conns`], [`devices`],
-//!   [`graph`], [`hosts`], [`logs`], [`procs`], [`rulemenu`], [`rules`],
-//!   [`usage`], with [`diff`]).
+//!   [`graph`], [`hosts`], [`learn`], [`logs`], [`procs`], [`profiles`],
+//!   [`rulemenu`], [`rules`], [`usage`], with [`diff`]).
 
 pub mod asks;
 pub mod capture;
@@ -20,10 +20,12 @@ pub mod devices;
 pub mod diff;
 pub mod graph;
 pub mod hosts;
+pub mod learn;
 pub mod logs;
 pub mod packet;
 pub mod pfilter;
 pub mod procs;
+pub mod profiles;
 pub mod rulemenu;
 pub mod rules;
 pub mod state;

@@ -16,10 +16,10 @@ use sockowl_client::{
     capture::{self, PacketRow},
     conn::{self, Failure},
     conns::{self, Op, Options, Sort, Table},
-    devices, diff, graph, hosts,
+    devices, diff, graph, hosts, learn,
     logs::{self, DnsRow, LogRow},
     procs::{self, IfaceRow, ProcRow},
-    rulemenu, rules,
+    profiles, rulemenu, rules,
     state::{self, Client, Config, Phase, Shared},
     usage,
 };
@@ -168,6 +168,7 @@ fn window(args: Args, instance: Option<instance::Instance>) -> Result<(), String
     ui.on_retry(move || c.retry());
     connect_table(&ui, &shared, &view, &client);
     connect_rules(&ui, &shared, &view, &client);
+    connect_profiles(&ui, &shared, &view, &client);
     connect_asks(&ui, &view, &client);
     connect_logs(&ui, &shared, &view, &client);
     connect_usage(&ui, &shared, &view);
@@ -312,6 +313,17 @@ struct View {
     chart_applied: Cell<Option<u64>>,
     /// Enables Allow when its delay is over.
     arm_timer: slint::Timer,
+    /// The open profile picker; None when it is closed.
+    profiles: RefCell<Option<profiles::Picker>>,
+    profile_model: Rc<VecModel<slint::SharedString>>,
+    /// The open suggestion dialog; None when it is closed.
+    learn: RefCell<Option<learn::Picker>>,
+    learn_model: Rc<VecModel<LearnRow>>,
+    /// The connection log for the suggestions (the terminal UI's `--log`
+    /// default).
+    log_path: PathBuf,
+    /// Enables Load and Add when their delay is over.
+    pick_timer: slint::Timer,
     /// The window was hidden or minimized at the last refresh.
     hidden: Cell<bool>,
     /// Sends what the tray icon shows; None without a tray thread.
@@ -360,6 +372,10 @@ impl View {
         ui.set_packet_lines(packet_model.clone().into());
         let stream_model = Rc::new(VecModel::default());
         ui.set_stream_lines(stream_model.clone().into());
+        let profile_model = Rc::new(VecModel::default());
+        ui.set_profile_names(profile_model.clone().into());
+        let learn_model = Rc::new(VecModel::default());
+        ui.set_learn_rows(learn_model.clone().into());
         View {
             table: RefCell::new(Table::default()),
             model,
@@ -395,6 +411,12 @@ impl View {
             stream_model,
             chart_applied: Cell::new(None),
             arm_timer: slint::Timer::default(),
+            profiles: RefCell::new(None),
+            profile_model,
+            learn: RefCell::new(None),
+            learn_model,
+            log_path: learn::DEFAULT_LOG.into(),
+            pick_timer: slint::Timer::default(),
             hidden: Cell::new(true),
             tray: RefCell::new(None),
             tray_sent: Cell::new(None),
@@ -418,6 +440,54 @@ impl View {
         let now = Instant::now();
         self.asks.borrow_mut().rearm(now);
         self.show_ask(ui, now);
+        if let Some(p) = self.profiles.borrow_mut().as_mut() {
+            p.rearm(now);
+        }
+        if let Some(p) = self.learn.borrow_mut().as_mut() {
+            p.rearm(now);
+        }
+        self.show_pickers(ui, now);
+    }
+
+    /// Shows the pick and the Load button of the profile picker, and the
+    /// count and the Add button of the suggestions. While one waits, a
+    /// timer shows them again when the delay is over.
+    fn show_pickers(&self, ui: &MainWindow, now: Instant) {
+        let mut wait: Option<Duration> = None;
+        match self.profiles.borrow().as_ref() {
+            Some(p) => {
+                ui.set_profile_selected(p.selected().map_or(-1, |i| i as i32));
+                ui.set_profile_load_text(p.button().into());
+                ui.set_profile_can_load(p.ready(now));
+                wait = p.wait(now);
+            }
+            None => ui.set_profile_can_load(false),
+        }
+        match self.learn.borrow().as_ref() {
+            Some(p) => {
+                ui.set_learn_summary(p.summary().into());
+                ui.set_learn_add_text(p.button().into());
+                ui.set_learn_can_add(p.ready(now));
+                wait = match (wait, p.wait(now)) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+            }
+            None => ui.set_learn_can_add(false),
+        }
+        if let Some(wait) = wait {
+            let weak = ui.as_weak();
+            self.pick_timer
+                .start(slint::TimerMode::SingleShot, wait, move || {
+                    if let Some(ui) = weak.upgrade() {
+                        VIEW.with(|v| {
+                            if let Some(v) = v.borrow().as_ref() {
+                                v.show_pickers(&ui, Instant::now());
+                            }
+                        });
+                    }
+                });
+        }
     }
 
     /// Shows the selected question, its destinations and which answer
@@ -856,6 +926,198 @@ fn connect_rules(ui: &MainWindow, shared: &Arc<Shared>, view: &Rc<View>, client:
             None => Err("the rule menu is closed".into()),
         };
         send(&ui, &c, req);
+    });
+}
+
+fn slint_learn(s: &learn::Suggestion) -> LearnRow {
+    LearnRow {
+        picked: s.picked,
+        rule: s.label().into(),
+        dests: s.dests().into(),
+    }
+}
+
+/// Whether the window is hidden now. The 1 s poll in `refresh` can miss a
+/// hide and show between two polls, so a request button looks too; a
+/// window shown again makes the delays start again.
+fn hidden_now(ui: &MainWindow, view: &View) -> bool {
+    let w = ui.window();
+    if !w.is_visible() || w.is_minimized() {
+        view.hidden.set(true);
+        ui.set_reply("the window is hidden: nothing sent".into());
+        return true;
+    }
+    if view.hidden.replace(false) {
+        view.rearm(ui);
+    }
+    false
+}
+
+/// The profile picker and the suggestions of learning mode (Rules tab).
+/// Both are made when they open, from the newest snapshot, and nothing is
+/// read while they are closed. Load and Add change the firewall: as Allow
+/// of a question they work only by a pointer click, 1 s after the pick
+/// changed or the window showed, and the request is checked again
+/// against the newest snapshot at the click.
+fn connect_profiles(ui: &MainWindow, shared: &Arc<Shared>, view: &Rc<View>, client: &Rc<Client>) {
+    let newest_rules = |s: &Arc<Shared>| s.take().snapshot.as_ref().map(|snap| snap.rules.clone());
+    let (weak, v, s) = (ui.as_weak(), view.clone(), shared.clone());
+    ui.on_open_profiles(move || {
+        let Some(ui) = weak.upgrade() else {
+            return false;
+        };
+        let Some(rules) = newest_rules(&s) else {
+            ui.set_reply("no rules from sockowld yet".into());
+            return false;
+        };
+        let now = Instant::now();
+        let p = profiles::Picker::open(&rules, now);
+        v.profile_model.set_vec(
+            p.names()
+                .iter()
+                .map(|n| rawstr::display(n).into())
+                .collect::<Vec<slint::SharedString>>(),
+        );
+        ui.set_profile_summary(p.summary().into());
+        *v.profiles.borrow_mut() = Some(p);
+        v.show_pickers(&ui, now);
+        true
+    });
+    let (weak, v) = (ui.as_weak(), view.clone());
+    ui.on_select_profile(move |i| {
+        let Some(ui) = weak.upgrade() else { return };
+        let now = Instant::now();
+        if let Some(p) = v.profiles.borrow_mut().as_mut() {
+            p.select(i.max(0) as usize, now);
+        }
+        v.show_pickers(&ui, now);
+    });
+    let (weak, v, s, c) = (ui.as_weak(), view.clone(), shared.clone(), client.clone());
+    ui.on_load_profile(move || {
+        let Some(ui) = weak.upgrade() else {
+            return false;
+        };
+        if hidden_now(&ui, &v) {
+            return false;
+        }
+        let rules = newest_rules(&s);
+        let req = match v.profiles.borrow().as_ref() {
+            Some(p) => p.request(rules.as_ref(), Instant::now()),
+            None => Err("the profile list is closed".into()),
+        };
+        let ok = req.is_ok();
+        send(&ui, &c, req);
+        if ok {
+            *v.profiles.borrow_mut() = None;
+        }
+        ok
+    });
+    let (weak, v) = (ui.as_weak(), view.clone());
+    ui.on_close_profiles(move || {
+        *v.profiles.borrow_mut() = None;
+        if let Some(ui) = weak.upgrade() {
+            v.show_pickers(&ui, Instant::now());
+        }
+    });
+    let (weak, v, s) = (ui.as_weak(), view.clone(), shared.clone());
+    ui.on_open_learn(move || {
+        let Some(ui) = weak.upgrade() else {
+            return false;
+        };
+        let Some(rules) = newest_rules(&s) else {
+            ui.set_reply("no rules from sockowld yet".into());
+            return false;
+        };
+        let loaded = learn::load(&v.log_path, || {
+            learn::from_events(s.take().log.numbered().map(|(_, e)| e))
+        });
+        let now = Instant::now();
+        let picker = loaded.and_then(|(log, source)| {
+            learn::Picker::open(log, source, &rules, learn::read_resolvers(), now)
+        });
+        match picker {
+            Ok(p) => {
+                v.learn_model
+                    .set_vec(p.rows().iter().map(slint_learn).collect::<Vec<_>>());
+                ui.set_learn_detail(Default::default());
+                ui.set_learn_selected(-1);
+                *v.learn.borrow_mut() = Some(p);
+                v.show_pickers(&ui, now);
+                true
+            }
+            Err(e) => {
+                ui.set_reply(rawstr::display(&e).into());
+                false
+            }
+        }
+    });
+    // The detail of a row: the rule and its comment in full, so a cut row
+    // can be read without unpicking it.
+    let show_learn = |ui: &MainWindow, v: &View, i: usize| {
+        if let Some(s) = v.learn.borrow().as_ref().and_then(|p| p.rows().get(i)) {
+            ui.set_learn_selected(i as i32);
+            ui.set_learn_detail(
+                rawstr::display(&format!("{} ({})", s.label(), s.comment())).into(),
+            );
+        }
+    };
+    let (weak, v) = (ui.as_weak(), view.clone());
+    ui.on_show_learn(move |i| {
+        if let Some(ui) = weak.upgrade() {
+            show_learn(&ui, &v, i.max(0) as usize);
+        }
+    });
+    let (weak, v) = (ui.as_weak(), view.clone());
+    ui.on_toggle_learn(move |i| {
+        let Some(ui) = weak.upgrade() else { return };
+        let now = Instant::now();
+        let i = i.max(0) as usize;
+        if let Some(p) = v.learn.borrow_mut().as_mut() {
+            p.toggle(i, now);
+            if let Some(s) = p.rows().get(i) {
+                v.learn_model.set_row_data(i, slint_learn(s));
+            }
+        }
+        show_learn(&ui, &v, i);
+        v.show_pickers(&ui, now);
+    });
+    let (weak, v) = (ui.as_weak(), view.clone());
+    ui.on_toggle_learn_all(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let now = Instant::now();
+        if let Some(p) = v.learn.borrow_mut().as_mut() {
+            p.toggle_all(now);
+            v.learn_model
+                .set_vec(p.rows().iter().map(slint_learn).collect::<Vec<_>>());
+        }
+        v.show_pickers(&ui, now);
+    });
+    let (weak, v, s, c) = (ui.as_weak(), view.clone(), shared.clone(), client.clone());
+    ui.on_learn_add(move || {
+        let Some(ui) = weak.upgrade() else {
+            return false;
+        };
+        if hidden_now(&ui, &v) {
+            return false;
+        }
+        let rules = newest_rules(&s);
+        let req = match v.learn.borrow().as_ref() {
+            Some(p) => p.request(rules.as_ref(), Instant::now()),
+            None => Err("the suggestions are closed".into()),
+        };
+        let ok = req.is_ok();
+        send(&ui, &c, req);
+        if ok {
+            *v.learn.borrow_mut() = None;
+        }
+        ok
+    });
+    let (weak, v) = (ui.as_weak(), view.clone());
+    ui.on_close_learn(move || {
+        *v.learn.borrow_mut() = None;
+        if let Some(ui) = weak.upgrade() {
+            v.show_pickers(&ui, Instant::now());
+        }
     });
 }
 
@@ -1962,6 +2224,15 @@ fn refresh(ui: &MainWindow, shared: &Arc<Shared>, view: &View) {
         }
         drop(rules);
         view.show_rule_selection(ui);
+        let p = &snapshot.rules.profile;
+        ui.set_profile_active(
+            if p.is_empty() {
+                profiles::DEFAULT.into()
+            } else {
+                p.display()
+            }
+            .into(),
+        );
     }
     let mut a = view.asks.borrow_mut();
     if a.stale(s.snapshots) {
@@ -2497,7 +2768,7 @@ mod tests {
         for (tab, buttons) in [
             ("Connections", 5),
             ("Capture", 4),
-            ("Rules", 3),
+            ("Rules", 5),
             ("Graph", 1),
             ("Log", 4),
             ("Usage", 0),
@@ -3513,6 +3784,271 @@ mod tests {
     /// The Hosts tab: rows only while open, the held list, Block of a
     /// typed pattern (its `shown()` form, only when sockowld would add
     /// it), Remove of the selected entry checked at the click, Reload.
+    #[test]
+    fn profiles_and_suggestions() {
+        use sockowl_proto::local::{
+            Dir, LogEventV1, LogKind, Match, Origin, Place, Rule, RuleSource,
+        };
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = MainWindow::new().unwrap();
+        let dir = std::env::temp_dir().join(format!("sockowl-desktop-u12-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("profiles")).unwrap();
+        for f in ["home.toml", "work.toml", "Bad.toml"] {
+            std::fs::write(dir.join("profiles").join(f), "").unwrap();
+        }
+        let line = |exe: &str, port: u16| {
+            format!(
+                r#"{{"time":"2026-11-25T10:00:00Z","event":"new","dir":"out","proto":"tcp","remote":"1.1.1.1","port":{port},"host":"","pid":1,"comm":"x","exe":"{exe}"}}"#
+            ) + "\n"
+        };
+        let log = dir.join("connections.log");
+        std::fs::write(
+            &log,
+            line("/usr/bin/curl", 443) + &line("/usr/bin/curl", 80) + &line("/usr/bin/git", 22),
+        )
+        .unwrap();
+        let mut view = View::new(&ui);
+        view.log_path = log.clone();
+        let view = Rc::new(view);
+        let shared = Shared::new();
+        let client_shared = Shared::new();
+        let client = Rc::new(Client::start(
+            Config::new("/nonexistent/sockowl.sock".into()),
+            client_shared.clone(),
+            || {},
+        ));
+        connect_rules(&ui, &shared, &view, &client);
+        connect_profiles(&ui, &shared, &view, &client);
+        let none_sent = |why: &str| {
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(client_shared.take().replies.is_empty(), "{why}");
+        };
+        let wait = || std::thread::sleep(asks::ARM_DELAY + Duration::from_millis(50));
+        let profiles_dir = dir.join("profiles").to_str().unwrap().to_string();
+        let set = |n: u64, pdir: &str, rules: Vec<Rule>| {
+            let mut s = shared.take();
+            s.phase = Phase::Connected;
+            let mut snap = snapshot(Vec::new());
+            snap.rules.profiles_dir = pdir.into();
+            snap.rules.profile = "work".into();
+            snap.rules.exe_ids = rules
+                .iter()
+                .filter_map(|r| r.m.exe.clone())
+                .enumerate()
+                .map(|(i, e)| (e, i as u32 + 1))
+                .collect();
+            snap.rules.rules = rules;
+            s.snapshot = Some(snap);
+            s.snapshots = n;
+        };
+        // Nothing from sockowld yet: no list.
+        assert!(!ui.invoke_open_profiles());
+        assert!(!ui.invoke_open_learn());
+        set(1, &profiles_dir, Vec::new());
+        ui.show().unwrap();
+        refresh(&ui, &shared, &view);
+        assert_eq!(ui.get_profile_active(), "work");
+
+        // The profile picker: the active profile is picked, Load waits.
+        assert!(ui.invoke_open_profiles());
+        let names: Vec<String> = ui
+            .get_profile_names()
+            .iter()
+            .map(|n| n.to_string())
+            .collect();
+        assert_eq!(names, ["default", "home", "work"]);
+        assert_eq!(ui.get_profile_selected(), 2);
+        assert_eq!(
+            ui.get_profile_load_text(),
+            "Load profile work again: unsaved rule changes are lost"
+        );
+        assert!(!ui.get_profile_can_load());
+        assert!(!ui.invoke_load_profile());
+        assert!(
+            ui.get_reply().starts_with("Load works 1 s after"),
+            "{}",
+            ui.get_reply()
+        );
+        none_sent("Load during the delay");
+        // A new pick waits again and names what Load loads.
+        wait();
+        ui.invoke_select_profile(1);
+        assert_eq!(ui.get_profile_load_text(), "Load profile home");
+        assert!(!ui.invoke_load_profile());
+        none_sent("Load after a new pick");
+        wait();
+        assert!(ui.invoke_load_profile());
+        assert_eq!(sent(&client_shared), Request::LoadProfile("home".into()));
+        // Sent once: the list closed.
+        assert!(!ui.invoke_load_profile());
+        assert_eq!(ui.get_reply(), "the profile list is closed");
+        // The newest snapshot names another directory: nothing sent.
+        assert!(ui.invoke_open_profiles());
+        wait();
+        set(2, "/elsewhere/profiles", Vec::new());
+        assert!(!ui.invoke_load_profile());
+        assert!(
+            ui.get_reply().contains("profiles directory changed"),
+            "{}",
+            ui.get_reply()
+        );
+        none_sent("another directory");
+        ui.invoke_close_profiles();
+        assert!(!ui.get_profile_can_load());
+        set(3, &profiles_dir, Vec::new());
+        // A hidden window sends nothing, and Load waits again after it shows.
+        assert!(ui.invoke_open_profiles());
+        wait();
+        ui.hide().unwrap();
+        assert!(!ui.invoke_load_profile());
+        assert_eq!(ui.get_reply(), "the window is hidden: nothing sent");
+        ui.show().unwrap();
+        assert!(!ui.invoke_load_profile());
+        none_sent("hidden, then shown again");
+        ui.invoke_close_profiles();
+
+        // The suggestions: all picked, Add waits.
+        assert!(ui.invoke_open_learn());
+        let rows = ui.get_learn_rows();
+        assert_eq!(rows.row_count(), 3);
+        let r0 = rows.row_data(0).unwrap();
+        assert!(r0.picked);
+        assert_eq!(
+            r0.rule,
+            "allow out tcp port 80 to any address: exe /usr/bin/curl"
+        );
+        assert_eq!(r0.dests, "1 dest: 1.1.1.1");
+        assert_eq!(ui.get_learn_add_text(), "Add 3 allow rules at the end");
+        assert_eq!(
+            ui.get_learn_summary(),
+            "3 of 3 picked, from the connection log file"
+        );
+        assert!(!ui.get_learn_can_add());
+        assert!(!ui.invoke_learn_add());
+        none_sent("Add during the delay");
+        // A click on a row shows it in full and picks nothing.
+        ui.invoke_show_learn(2);
+        assert_eq!(ui.get_learn_selected(), 2);
+        assert_eq!(
+            ui.get_learn_detail(),
+            "allow out tcp port 22 to any address: exe /usr/bin/git (learned: 1 destination, e.g. 1.1.1.1)"
+        );
+        assert!(ui.get_learn_rows().row_data(2).unwrap().picked);
+        assert_eq!(ui.get_learn_add_text(), "Add 3 allow rules at the end");
+        // A click on the box unpicks a row; Add waits again.
+        wait();
+        ui.invoke_toggle_learn(0);
+        assert!(!ui.get_learn_rows().row_data(0).unwrap().picked);
+        assert!(ui.get_learn_detail().starts_with(
+            "allow out tcp port 80 to any address: exe /usr/bin/curl (learned: 1 destination"
+        ));
+        assert_eq!(ui.get_learn_add_text(), "Add 2 allow rules at the end");
+        assert!(!ui.invoke_learn_add());
+        none_sent("Add after a change");
+        wait();
+        assert!(ui.invoke_learn_add());
+        let Request::AddRules {
+            action,
+            rules,
+            place,
+            source,
+            ..
+        } = sent(&client_shared)
+        else {
+            panic!("not AddRules")
+        };
+        assert_eq!(
+            (action, place, source),
+            (Action::Allow, Place::Bottom, RuleSource::Learn)
+        );
+        let got: Vec<String> = rules
+            .iter()
+            .map(|(m, _)| sockowl_client::rules::match_label(m))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                "out exe /usr/bin/curl tcp port 443",
+                "out exe /usr/bin/git tcp port 22"
+            ]
+        );
+        // A rule added since covers a picked row: nothing sent.
+        assert!(ui.invoke_open_learn());
+        wait();
+        let curl = Rule {
+            id: 1,
+            action: Action::Allow,
+            m: Match {
+                net: None,
+                proto: None,
+                ports: Some((443, 443)),
+                exe: Some("/usr/bin/curl".into()),
+                dir: None,
+            },
+            comment: "".into(),
+            hits: 0,
+            hits_base: 0,
+            temporary: false,
+            until: None,
+            origin: Origin::File,
+        };
+        set(4, &profiles_dir, vec![curl.clone()]);
+        assert!(!ui.invoke_learn_add());
+        assert!(
+            ui.get_reply().starts_with("the rules changed"),
+            "{}",
+            ui.get_reply()
+        );
+        none_sent("rules changed");
+        ui.invoke_close_learn();
+        // Opened again against these rules: curl port 443 is no suggestion.
+        assert!(ui.invoke_open_learn());
+        assert_eq!(ui.get_learn_rows().row_count(), 2);
+        ui.invoke_toggle_learn_all();
+        assert_eq!(ui.get_learn_add_text(), "Add allow rules");
+        ui.invoke_toggle_learn_all();
+        assert_eq!(ui.get_learn_add_text(), "Add 2 allow rules at the end");
+        ui.invoke_close_learn();
+        // Without the file: the events sockowld sent, with their shown() text.
+        std::fs::remove_file(&log).unwrap();
+        assert!(!ui.invoke_open_learn());
+        assert!(
+            ui.get_reply().starts_with("connection log: "),
+            "{}",
+            ui.get_reply()
+        );
+        shared.take().log.extend([LogEventV1 {
+            time: 0,
+            kind: LogKind::Opened,
+            dir: Some(Dir::Out),
+            proto: 6,
+            remote: "9.9.9.9".parse().unwrap(),
+            port: 853,
+            host: "dns\u{202e}.example".into(),
+            pid: 1,
+            comm: "x".into(),
+            exe: "/usr/bin/res\u{200b}olved".into(),
+            ppid: 0,
+            parent: "".into(),
+            up: 0,
+            down: 0,
+        }]);
+        assert!(ui.invoke_open_learn());
+        let r = ui.get_learn_rows().row_data(0).unwrap();
+        assert_eq!(
+            r.rule,
+            "allow out tcp port 853 to any address: exe /usr/bin/res?olved"
+        );
+        assert_eq!(r.dests, "1 dest: dns?.example");
+        assert!(
+            ui.get_learn_summary()
+                .contains("the 1 new connections sockowld sent")
+        );
+        ui.invoke_close_learn();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn hosts_tab() {
         use i_slint_backend_testing::ElementHandle;

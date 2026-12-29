@@ -162,6 +162,15 @@ export struct AskRow {
     dests: string,
 }
 
+// One suggested allow rule of learning mode; text through `display()`.
+export struct LearnRow {
+    picked: bool,
+    // "allow out exe /usr/bin/curl tcp port 443"
+    rule: string,
+    // "2 dest: example.com, 1.1.1.1"
+    dests: string,
+}
+
 // A button for requests: a pointer click only. It has no focus, so no
 // key presses it (std `Button` reacts to Space and Enter).
 component PointerButton inherits Rectangle {
@@ -277,6 +286,38 @@ export component MainWindow inherits Window {
     callback open-menu() -> bool;
     callback menu-time-next();
     callback menu-add(bool);
+
+    // The active rule profile, and the profile picker (Rules tab).
+    in property <string> profile-active: "default";
+    in property <string> profile-summary;
+    in property <[string]> profile-names;
+    in property <int> profile-selected: -1;
+    in property <string> profile-load-text;
+    in property <bool> profile-can-load;
+    // Lists the profiles; false: nothing to show (the reply says why).
+    callback open-profiles() -> bool;
+    callback select-profile(int);
+    // Sends LoadProfile; false: nothing sent, the list stays open.
+    callback load-profile() -> bool;
+    callback close-profiles();
+
+    // Learning mode: allow rules suggested from the connection log.
+    in property <[LearnRow]> learn-rows;
+    in property <string> learn-summary;
+    // The last clicked suggestion in full.
+    in property <string> learn-detail;
+    // The row whose detail shows, -1 for none.
+    in property <int> learn-selected: -1;
+    // A click on a row: its detail, nothing picked or sent.
+    callback show-learn(int);
+    in property <string> learn-add-text;
+    in property <bool> learn-can-add;
+    callback open-learn() -> bool;
+    callback toggle-learn(int);
+    callback toggle-learn-all();
+    // Sends AddRules; false: nothing sent, the list stays open.
+    callback learn-add() -> bool;
+    callback close-learn();
 
     // The Questions tab (ask mode). New questions go at the end; nothing
     // raises the window or takes focus.
@@ -618,6 +659,198 @@ export component MainWindow inherits Window {
                         text: "Cancel";
                         clicked => {
                             menu.close();
+                            root.layout-changed();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    profiles := PopupWindow {
+        x: (root.width - self.width) / 2;
+        y: 60px;
+        width: min(root.width - 40px, 560px);
+        // Only its buttons close it, so each close makes Allow wait
+        // again (Slint 1.16 has no "popup closed" event).
+        close-policy: no-auto-close;
+
+        Rectangle {
+            background: Palette.background;
+            border-color: Palette.border;
+            border-width: 1px;
+            border-radius: 6px;
+
+            VerticalBox {
+                Text {
+                    text: "Rule profile";
+                    font-weight: 700;
+                }
+
+                Text {
+                    text: root.profile-summary;
+                    wrap: word-wrap;
+                }
+
+                ListView {
+                    height: min(root.profile-names.length * 24px, 288px);
+                    for name[i] in root.profile-names: Rectangle {
+                        height: 24px;
+                        background: i == root.profile-selected ? Palette.selection-background : transparent;
+                        Text {
+                            x: 6px;
+                            width: parent.width - 12px;
+                            text: name;
+                            overflow: elide;
+                            vertical-alignment: center;
+                        }
+
+                        TouchArea {
+                            clicked => {
+                                root.select-profile(i);
+                            }
+                        }
+                    }
+                }
+
+                Text {
+                    text: "Load replaces the rules, the default action, the host blocks and the block lists with the profile's; temporary rules stay. It works 1 s after the pick changed.";
+                    wrap: word-wrap;
+                }
+
+                HorizontalBox {
+                    padding: 0;
+                    // Pointer clicks only; no key sends a request.
+                    PointerButton {
+                        text: root.profile-load-text;
+                        enabled: root.profile-can-load && root.connected;
+                        clicked => {
+                            if (root.load-profile()) {
+                                profiles.close();
+                                root.layout-changed();
+                            }
+                        }
+                    }
+
+                    PointerButton {
+                        text: "Cancel";
+                        clicked => {
+                            root.close-profiles();
+                            profiles.close();
+                            root.layout-changed();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    learn := PopupWindow {
+        x: (root.width - self.width) / 2;
+        y: 40px;
+        width: min(root.width - 40px, 860px);
+        // Only its buttons close it, so each close makes Allow wait
+        // again (Slint 1.16 has no "popup closed" event).
+        close-policy: no-auto-close;
+
+        Rectangle {
+            background: Palette.background;
+            border-color: Palette.border;
+            border-width: 1px;
+            border-radius: 6px;
+
+            VerticalBox {
+                Text {
+                    text: "Allow rules learned from the connection log";
+                    font-weight: 700;
+                }
+
+                Text {
+                    text: root.learn-summary;
+                    wrap: word-wrap;
+                }
+
+                ListView {
+                    height: min(root.learn-rows.length * 24px, max(96px, root.height - 300px));
+                    for row[i] in root.learn-rows: Rectangle {
+                        height: 24px;
+                        background: i == root.learn-selected ? Palette.selection-background : transparent;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            padding-left: 6px;
+                            Cell {
+                                text: row.picked ? "[x]" : "[ ]";
+                                width: 30px;
+                            }
+
+                            Cell {
+                                text: row.rule;
+                                horizontal-stretch: 2;
+                                min-width: 120px;
+                            }
+
+                            Cell {
+                                text: row.dests;
+                                horizontal-stretch: 1;
+                                min-width: 80px;
+                                color: Palette.alternate-foreground;
+                            }
+                        }
+
+                        // A click on the row shows it in full; only the
+                        // [x] box picks or unpicks. Neither sends anything.
+                        TouchArea {
+                            clicked => {
+                                root.show-learn(i);
+                            }
+                        }
+
+                        TouchArea {
+                            x: 0;
+                            width: 36px;
+                            clicked => {
+                                root.toggle-learn(i);
+                            }
+                        }
+                    }
+                }
+
+                Text {
+                    text: root.learn-detail;
+                    wrap: word-wrap;
+                }
+
+                Text {
+                    text: "Add puts the picked rules at the end of the table, after your own rules; save them with Save rules. It works 1 s after the last change.";
+                    wrap: word-wrap;
+                }
+
+                HorizontalBox {
+                    padding: 0;
+                    PointerButton {
+                        text: "All / none";
+                        clicked => {
+                            root.toggle-learn-all();
+                        }
+                    }
+
+                    // Pointer clicks only; no key sends a request.
+                    PointerButton {
+                        text: root.learn-add-text;
+                        enabled: root.learn-can-add && root.connected;
+                        clicked => {
+                            if (root.learn-add()) {
+                                learn.close();
+                                root.layout-changed();
+                            }
+                        }
+                    }
+
+                    PointerButton {
+                        text: "Cancel";
+                        clicked => {
+                            root.close-learn();
+                            learn.close();
                             root.layout-changed();
                         }
                     }
@@ -1742,6 +1975,26 @@ export component MainWindow inherits Window {
                                 enabled: root.connected;
                                 clicked => {
                                     root.save-rules();
+                                }
+                            }
+
+                            PointerButton {
+                                text: "Profile: " + root.profile-active + "…";
+                                enabled: root.connected;
+                                clicked => {
+                                    if (root.open-profiles()) {
+                                        profiles.show();
+                                    }
+                                }
+                            }
+
+                            PointerButton {
+                                text: "Suggest rules…";
+                                enabled: root.connected;
+                                clicked => {
+                                    if (root.open-learn()) {
+                                        learn.show();
+                                    }
                                 }
                             }
                         }

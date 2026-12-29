@@ -1795,3 +1795,88 @@ fn a_started_capture_sends_no_old_packets() {
         .collect();
     assert_eq!(packets, [1], "only the packet of the new capture");
 }
+
+/// The desktop's profile picker and suggestions (`sockowl_client::profiles`
+/// and `sockowl_client::learn`) against this daemon: the window lists what
+/// the terminal UI lists, Load loads exactly the picked profile, the
+/// window's names check as the daemon's, and Add appends exactly the
+/// picked suggestions at the end with the `learn` origin, after which the
+/// log suggests nothing more.
+#[test]
+fn profiles_and_suggestions_match_the_daemon() {
+    use sockowl_client::{learn, profiles};
+    use std::time::Instant;
+    let _fs = crate::test_fs_lock();
+    rulefile::TRUST_OWN_FILES.with(|t| t.set(true));
+    let dir = std::env::temp_dir().join(format!("sockowl-window-profiles-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("profiles")).unwrap();
+    let base = dir.join("rules.toml");
+    std::fs::write(&base, "[[rule]]\naction = \"deny\"\nport = 25\n").unwrap();
+    std::fs::write(dir.join("profiles/home.toml"), "[[rule]]\naction = \"allow\"\nport = 443\n").unwrap();
+    std::fs::write(dir.join("profiles/work.toml"), "default = \"deny\"\n").unwrap();
+    for f in ["Bad.toml", "default.toml", "notes.txt", "a.b.toml"] {
+        std::fs::write(dir.join("profiles").join(f), "").unwrap();
+    }
+    let (mut m, _) = monitor();
+    let a = Args { rules: Some(base.clone()), ..args(1000, 30) };
+    m.load_rules_file(&a).unwrap();
+    let wire = sockowl_proto::local::Rules::from(&m.rules);
+    let shown = profiles::dir_of(&wire);
+    assert_eq!(shown, dir.join("profiles"));
+    let (names, note) = profiles::list(&shown);
+    assert_eq!(note, None);
+    assert_eq!(names, crate::client::list_profiles(&shown));
+    assert_eq!(names, ["default", "home", "work"]);
+    for name in ["home", "a-b_9", "", "Home", "../etc", "a.b", "x\u{202e}", &"x".repeat(33)] {
+        assert_eq!(profiles::check_name(name), crate::monitor::check_profile_name(name), "{name:?}");
+    }
+    let t0 = Instant::now();
+    let later = t0 + sockowl_client::asks::ARM_DELAY;
+    for want in ["work", "home", "default"] {
+        let wire = sockowl_proto::local::Rules::from(&m.rules);
+        let mut p = profiles::Picker::open(&wire, t0);
+        let i = p.names().iter().position(|n| n == want).unwrap();
+        p.select(i, t0);
+        let req = p.request(Some(&wire), later).unwrap();
+        let msg = m.request(req.into());
+        assert!(msg.starts_with(&format!("profile {want}: ")), "{msg}");
+        let active = if want == "default" { "" } else { want };
+        assert_eq!(m.rules.profile, active);
+    }
+    rulefile::TRUST_OWN_FILES.with(|t| t.set(false));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // The suggestions: added at the end, as learn:alice, in the window's order.
+    let c = |exe: &str, remote: &str, port| learn::conn("new", "out", "tcp", remote.parse().unwrap(), port, "", exe).unwrap();
+    let log = vec![
+        c("/usr/bin/curl", "1.1.1.1", 443),
+        c("/usr/bin/curl", "1.1.1.1", 80),
+        c("/usr/bin/git", "2.2.2.2", 22),
+        c("/usr/bin/smtp", "3.3.3.3", 25),
+    ];
+    let wire = sockowl_proto::local::Rules::from(&m.rules);
+    let before = m.rules.rules.len();
+    let mut p = learn::Picker::open(log.clone(), "the log".into(), &wire, Default::default(), t0).unwrap();
+    // The daemon's text of a rule's match, for comparing with its table.
+    let lab = |s: &learn::Suggestion| format!("allow {}", sockowl_client::rules::match_label(&s.m));
+    let want: Vec<String> = p.rows().iter().map(lab).collect();
+    assert_eq!(
+        want,
+        ["allow out exe /usr/bin/curl tcp port 80", "allow out exe /usr/bin/curl tcp port 443", "allow out exe /usr/bin/git tcp port 22", "allow out exe /usr/bin/smtp tcp port 25"]
+    );
+    p.toggle(2, t0);
+    let req = p.request(Some(&wire), later).unwrap();
+    let msg = m.request_as(req.into(), "alice");
+    assert!(!msg.is_empty());
+    let added: Vec<(String, String, String)> =
+        m.rules.rules[before..].iter().map(|r| (format!("allow {}", r.m), r.comment.clone(), r.origin.to_string())).collect();
+    let picked: Vec<(String, String, String)> =
+        p.rows().iter().filter(|s| s.picked).map(|s| (lab(s), s.comment(), "learn:alice".to_string())).collect();
+    assert_eq!(added, picked, "{msg}");
+    // The deny of port 25 comes first: the smtp suggestion stays.
+    let wire = sockowl_proto::local::Rules::from(&m.rules);
+    let p = learn::Picker::open(log, "the log".into(), &wire, Default::default(), t0).unwrap();
+    let left: Vec<String> = p.rows().iter().map(lab).collect();
+    assert_eq!(left, ["allow out exe /usr/bin/git tcp port 22", "allow out exe /usr/bin/smtp tcp port 25"]);
+}
