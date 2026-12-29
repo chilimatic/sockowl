@@ -1,0 +1,4 @@
+# The fleet files of a host or hub: the pin, the genesis and the keys
+# (written by the admin), and the head that sockowld verified.
+d /etc/sockowl/fleet 0700 root root -
+d /var/lib/sockowl/fleet 0700 root root -

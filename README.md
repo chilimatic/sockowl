@@ -422,6 +422,19 @@ menu cannot allow or block anything. Other programs of your desktop session
 can read the session bus, and one of them can show a fake sockowl icon; a
 click on it can only open a window that has no access to the socket.
 
+The `sockowl` package also has the fleet part of a later release, off by
+default: `sockowl-relay` and `sockowl-hub` with their units (not enabled;
+they start only when the fleet files are in `/etc/sockowl/fleet`), the
+users `sockowl-relay` and `sockowl-hub`, the group `sockowl-ui` (local
+users who may connect to the hub's `ui.sock`), the directories
+`/etc/sockowl/fleet` and `/var/lib/sockowl/fleet` (root, 0700), and
+`sockowl-hub-passphrase.socket`, the prompt at each start of the hub for a
+disk key with a passphrase (see
+`/usr/share/doc/sockowl/sockowl-hub-passphrase.conf`); no file holds the
+passphrase.
+The release build of `sockowld` has no fleet support yet (cargo feature
+`fleet`), so the relay has nothing to read.
+
 `packaging/check-headless.sh` checks that the `sockowl` package has no GUI
 dependency; CI runs it on the `.deb` files.
 
@@ -553,8 +566,11 @@ Changed in protocol version 20: two fleet requests, `DeliverManifest`
 and `ReadVerifiedHead`, for the fleet relay of a later release.
 `sockowld` knows the relay (user `sockowl-relay`) and a site aggregator
 (user `sockowl-aggregator`) by the user id of the socket peer: these
-users may send only fleet requests, even though they are in group
-`sockowl`. The relay reads the snapshots, the connection log, alerts,
+users may send only fleet requests. They are not in group `sockowl`:
+`sockowld` gives the relay (a local system user) an ACL entry on its
+socket, so it cannot read the connection log or the usage files; its unit
+also hides `/etc/sockowl` and `/var/lib/sockowl`. The package removes
+`sockowl-relay` from group `sockowl` if an older setup added it. The relay reads the snapshots, the connection log, alerts,
 listeners and usage as they happen (no packets, no DNS log); the
 aggregator gets only its answers. A member of the group cannot send
 manifest data. Without the
@@ -569,6 +585,21 @@ Options of the daemon: `--socket PATH`,
 `/var/lib/sockowl/usage.json`), `--no-usage` (no usage count),
 `--devices PATH` (the known devices, default `/var/lib/sockowl/devices.json`)
 and `--no-devices` (no ARP requests and no Devices tab).
+
+### Many hosts (SSH)
+
+Until the fleet UI ships, SSH is the supported way to watch and control
+another host. Forward its socket and start the UI on it:
+
+```sh
+ssh -N -L /tmp/web1.sock:/run/sockowl/sockowl.sock admin@web1 &
+sockowl --socket /tmp/web1.sock
+```
+
+The remote user must be in group `sockowl`. SSH gives the keys and the
+encryption. It is one UI per host, with no merged view. The Log and
+Usage tabs come from the remote `sockowld` over the socket. It is also the
+way to reach one host when a fleet hub is down.
 
 ## The user interface
 

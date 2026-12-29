@@ -9,12 +9,14 @@
 # (`sockowl fleet keygen hub --disk-plain` on a LUKS volume, then the pin
 # and the genesis of `sockowl fleet init`). Enable it then:
 #   sudo systemctl enable --now sockowl-hub
-# The user sockowl-hub must exist (no groups needed).
+# The user sockowl-hub and the group sockowl-ui come with the package
+# (sysusers.d). Local users who may run a UI on this machine:
+#   sudo usermod -aG sockowl-ui USER
 #
-# A disk key with a passphrase: add
-#   LoadCredentialEncrypted=hub-disk.pass:...  (or LoadCredential=)
-# and append `--disk-passphrase-file ${CREDENTIALS_DIRECTORY}/hub-disk.pass`
-# to ExecStart. A prompt at boot is a later packaging step (S19).
+# A disk key with a passphrase: the prompt at boot is
+# sockowl-hub-passphrase.socket. Turn it on with the drop-in
+#   /usr/share/doc/sockowl/sockowl-hub-passphrase.conf
+# copied to /etc/systemd/system/sockowl-hub.service.d/.
 
 [Unit]
 Description=sockowl fleet hub
@@ -34,6 +36,8 @@ ExecStart=/usr/local/bin/sockowl-hub
 Restart=on-failure
 RestartSec=5
 User=sockowl-hub
+# To give ui.sock the group sockowl-ui.
+SupplementaryGroups=sockowl-ui
 # The fleet files (root 0600 in /etc/sockowl/fleet), given to this unit
 # only: the hub reads them in $CREDENTIALS_DIRECTORY with the checks of a
 # credential.
@@ -47,7 +51,8 @@ InaccessiblePaths=-/etc/sockowl -/var/lib/sockowl -/var/log/sockowl -/run/sockow
 # The encrypted store: /var/lib/sockowl-hub/store.
 StateDirectory=sockowl-hub
 StateDirectoryMode=0700
-# ui.sock (0666, Noise on top) for local UIs; admin.sock (0600) for
+# ui.sock (0660, group sockowl-ui, Noise on top) for local UIs;
+# admin.sock (0600) for
 # `sockowl fleet status` (root) and `sockowl-hub reset-timestamp`.
 RuntimeDirectory=sockowl-hub
 RuntimeDirectoryMode=0755
@@ -85,10 +90,15 @@ SystemCallErrorNumber=EPERM
 UMask=0077
 # A core dump would hold the hub Noise key and the disk key.
 LimitCORE=0
-# One thread per connection: the listeners, the admin socket, 2 fjall
-# workers, up to 256 connections before the handshake and 2 sessions per
-# member. S19 measures the memory of the decoders and sets MemoryMax=.
+# One thread per connection: the listeners, the admin socket, the fjall
+# workers, up to 256 + 32 connections before the handshake and up to 2
+# sessions per member (MAX_MEMBERS is 1024): about 2 400 at most.
 TasksMax=4096
+# One decoder per host session and one encoder per host and UI: each
+# keeps about 6 MiB for a host with 1 000 flows and up to about 65 MiB for
+# the largest snapshot that encodes (S19, docs/MULTIHOST-IMPLEMENTATION.md).
+# 2 GiB: 50 busy hosts with 2 UIs and room for a few very large ones.
+MemoryMax=2G
 # One descriptor per connection plus the store's files.
 LimitNOFILE=16384
 CPUQuota=200%

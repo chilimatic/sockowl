@@ -10,10 +10,9 @@ publish = false
 [dependencies]
 anyhow = { workspace = true }
 serde_json = "1.0.154"
-sockowl-proto = { path = "../sockowl-proto" }
-
-[dev-dependencies]
 sockowl-fleet = { path = "../sockowl-fleet" }
+sockowl-proto = { path = "../sockowl-proto" }
+sockowl-transport = { path = "../sockowl-transport" }
 
 [lib]
 path = "src/lib.rs"
@@ -21,3 +20,7 @@ path = "src/lib.rs"
 [[bin]]
 name = "udp-echo"
 path = "src/bin/udp-echo.rs"
+
+[[bin]]
+name = "noise-probe"
+path = "src/bin/noise-probe.rs"

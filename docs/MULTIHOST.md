@@ -626,8 +626,9 @@ The root daemon must not touch the network. `sockowl-relay` does that:
 hub --Noise over TCP--> sockowl-relay --unix socket--> sockowld (root)
 ```
 
-- `sockowl-relay` runs as its own user `sockowl-relay`. It is in group
-  `sockowl` only to open the socket. It has a strict systemd sandbox
+- `sockowl-relay` runs as its own user `sockowl-relay`. It is in no
+  group: `sockowld` gives its uid (a local system user) an ACL entry on
+  its socket (S19), so it cannot read the files of group `sockowl`. It has a strict systemd sandbox
   (`ProtectSystem=strict`, no capabilities, `IPAddressAllow` set to the
   hub or aggregator addresses from the manifest).
 - The relay unit ships with `IPAddressDeny=any`. `sockowld` sets the

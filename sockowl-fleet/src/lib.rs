@@ -26,6 +26,7 @@ pub mod init;
 pub mod keyfile;
 pub mod keys;
 pub mod manifest;
+pub mod sandbox;
 pub mod sign;
 pub mod store;
 

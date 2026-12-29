@@ -1,0 +1,25 @@
+# One question for the passphrase of the hub disk key, started by
+# sockowl-hub-passphrase.socket. The answer goes to the connection (the
+# credential of sockowl-hub) and nowhere else.
+
+[Unit]
+Description=Passphrase of the sockowl hub disk key
+CollectMode=inactive-or-failed
+
+[Service]
+StandardInput=null
+StandardOutput=socket
+StandardError=journal
+# A time limit, so a hub start that was cancelled while it waits does not
+# keep the one connection of the socket (MaxConnections=1) for ever.
+RuntimeMaxSec=11min
+ExecStart=/usr/bin/systemd-ask-password --timeout=600 --id=sockowl-hub:disk "Passphrase of the sockowl hub disk key:"
+NoNewPrivileges=yes
+# systemd-ask-password asks through /run/systemd/ask-password; the rest of
+# the system stays read-only.
+ProtectSystem=strict
+ReadWritePaths=/run/systemd/ask-password
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+LimitCORE=0

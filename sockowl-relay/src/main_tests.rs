@@ -288,3 +288,45 @@ fn manifest_deliveries_are_limited_per_second() {
     assert_eq!(out.with(|q| q.lines.len()), MANIFESTS_PER_SECOND as usize);
     assert_eq!(relay.dropped_manifests, 9 - u64::from(MANIFESTS_PER_SECOND));
 }
+
+#[test]
+fn a_refused_timestamp_far_ahead_offers_the_reset() {
+    let dir = std::env::temp_dir().join(format!("sockowl-relay-clock-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    let hub = *key(2).public();
+    // The clock was a day ahead at the last handshake.
+    let mut store = FileTimestampStore::new(dir.join(TIMESTAMPS));
+    let ahead =
+        Tai64N::from_system_time(std::time::SystemTime::now() + Duration::from_secs(86_400));
+    sockowl_transport::TimestampStore::store(&mut store, &hub, ahead).unwrap();
+    // A hub that refuses: it reads message 1 and closes.
+    let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addr = l.local_addr().unwrap();
+    let t = std::thread::spawn(move || {
+        let (mut c, _) = l.accept().unwrap();
+        let mut b = [0u8; 512];
+        let _ = c.read(&mut b);
+    });
+    let e = handshake(addr, &hub, &key(1), &mut store).err().unwrap();
+    t.join().unwrap();
+    assert!(e.contains("too far ahead"), "{e}");
+    assert!(
+        e.contains(&format!("sockowl-relay reset-timestamp {}", hex(&hub))),
+        "{e}"
+    );
+
+    // The offered command: the next handshake uses this clock.
+    let args = [hex(&hub), "--state".into(), dir.display().to_string()];
+    reset_timestamp(args.into_iter()).unwrap();
+    assert_eq!(sockowl_transport::TimestampStore::last(&store, &hub), None);
+    let (init, _) =
+        Initiator::start(&key(1), &hub, &mut store, Tai64N::now(), Instant::now()).unwrap();
+    assert!(!init.clock_warning());
+    assert!(
+        reset_timestamp(["AB".to_string()].into_iter()).is_err(),
+        "not a key"
+    );
+    assert!(reset_timestamp(std::iter::empty()).is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
+}

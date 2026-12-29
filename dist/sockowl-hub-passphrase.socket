@@ -1,0 +1,24 @@
+# sockowl-hub-passphrase: the passphrase of the hub disk key, asked at each
+# start of the hub, for a hub whose disk key has a passphrase. sockowl-hub
+# runs as its own user and cannot ask itself.
+#
+# No file holds the passphrase: the hub unit reads it as a credential from
+# this socket (LoadCredential= with a socket path). Each connection starts
+# sockowl-hub-passphrase@.service, which asks with systemd-ask-password
+# (the console, Plymouth or `systemd-tty-ask-password-agent`) and writes
+# the answer to the connection.
+#
+# Off by default. Turn it on with the drop-in of the hub
+# (/usr/share/doc/sockowl/sockowl-hub-passphrase.conf in
+# /etc/systemd/system/sockowl-hub.service.d/). A wrong passphrase: the hub
+# fails at start and asks again at its next start.
+
+[Unit]
+Description=Passphrase of the sockowl hub disk key (socket)
+ConditionPathExists=/etc/sockowl/fleet/hub-disk.key
+
+[Socket]
+ListenStream=/run/sockowl-hub-passphrase.sock
+SocketMode=0600
+Accept=yes
+MaxConnections=1
