@@ -17,6 +17,7 @@ use sockowl_client::{
     conns::{self, Op, Options, Sort, Table},
     diff, graph,
     logs::{self, DnsRow, LogRow},
+    procs::{self, IfaceRow, ProcRow},
     rulemenu, rules,
     state::{self, Client, Config, Phase, Shared},
     usage,
@@ -170,6 +171,7 @@ fn window(args: Args, instance: Option<instance::Instance>) -> Result<(), String
     connect_logs(&ui, &shared, &view, &client);
     connect_usage(&ui, &shared, &view);
     connect_graph(&ui, &shared, &view, &client);
+    connect_procs(&ui, &shared, &view, &client);
     // A second start, a tray click: the window comes to the front. Both
     // run on other threads and reach the window only through this.
     // True: the event loop took it.
@@ -285,6 +287,10 @@ struct View {
     usage_titles: Rc<VecModel<slint::SharedString>>,
     graph: RefCell<graph::Table>,
     graph_model: Rc<VecModel<GraphNode>>,
+    procs: RefCell<procs::Table<ProcRow>>,
+    proc_model: Rc<VecModel<ProcLine>>,
+    ifaces: RefCell<procs::Table<IfaceRow>>,
+    iface_model: Rc<VecModel<IfaceLine>>,
     /// The snapshot count the chart shows; None: draw it at the next
     /// refresh.
     chart_applied: Cell<Option<u64>>,
@@ -326,6 +332,10 @@ impl View {
         ui.set_usage_titles(usage_titles.clone().into());
         let graph_model = Rc::new(VecModel::default());
         ui.set_graph_nodes(graph_model.clone().into());
+        let proc_model = Rc::new(VecModel::default());
+        ui.set_proc_lines(proc_model.clone().into());
+        let iface_model = Rc::new(VecModel::default());
+        ui.set_iface_lines(iface_model.clone().into());
         View {
             table: RefCell::new(Table::default()),
             model,
@@ -346,6 +356,10 @@ impl View {
             usage_titles,
             graph: RefCell::new(graph::Table::default()),
             graph_model,
+            procs: RefCell::new(procs::Table::default()),
+            proc_model,
+            ifaces: RefCell::new(procs::Table::default()),
+            iface_model,
             chart_applied: Cell::new(None),
             arm_timer: slint::Timer::default(),
             hidden: Cell::new(true),
@@ -487,6 +501,52 @@ impl View {
             0 => Default::default(),
             n => format!("{n} quiet processes not shown").into(),
         });
+    }
+
+    /// Shows the selected process, its detail and what its buttons do.
+    fn show_proc_selection(&self, ui: &MainWindow) {
+        let t = self.procs.borrow();
+        let r = t.selected_row();
+        ui.set_proc_selected(t.selected().map_or(-1, |i| i as i32));
+        ui.set_proc_detail(r.map(|r| r.detail()).unwrap_or_default().into());
+        let toggle = |t: Option<procs::Toggle>, what: &str| {
+            let t = t.unwrap_or_default();
+            let text = match t {
+                procs::Toggle::Unblock => format!("Unblock {what}"),
+                procs::Toggle::Unknown => format!("{what}: unknown"),
+                _ => format!("Block {what}"),
+            };
+            let can = matches!(t, procs::Toggle::Block | procs::Toggle::Unblock);
+            (slint::SharedString::from(text), can)
+        };
+        let (text, can) = toggle(r.map(|r| r.block), "program");
+        ui.set_proc_block_text(text);
+        ui.set_proc_can_block(can);
+        let (text, can) = toggle(r.map(|r| r.quic), "QUIC");
+        ui.set_proc_quic_text(text);
+        ui.set_proc_can_quic(can);
+        let limit = r.map_or(procs::Found::Absent, |r| r.limit_set);
+        ui.set_proc_limit_text(procs::limit_button(limit).into());
+        ui.set_proc_can_limit(
+            r.is_some_and(|r| !r.exe.is_empty()) && limit != procs::Found::Unknown,
+        );
+    }
+
+    /// Shows the selected interface, its detail and its history, from
+    /// the newest snapshot.
+    fn show_iface_selection(
+        &self,
+        ui: &MainWindow,
+        snapshot: Option<&sockowl_proto::local::current::Snapshot>,
+    ) {
+        let t = self.ifaces.borrow();
+        ui.set_iface_selected(t.selected().map_or(-1, |i| i as i32));
+        let (detail, history) = match (t.selected_row(), snapshot) {
+            (Some(r), Some(s)) => procs::iface_detail(s, r),
+            _ => Default::default(),
+        };
+        ui.set_iface_detail(detail.into());
+        ui.set_iface_history(history.into());
     }
 
     /// Shows the selected rule and its detail.
@@ -783,12 +843,16 @@ fn slint_log(r: &LogRow) -> LogLine {
     }
 }
 
+/// The index of the Processes tab in the window's tab bar.
+const PROCS_TAB: i32 = 1;
+/// The index of the Interfaces tab in the window's tab bar.
+const IFACES_TAB: i32 = 2;
 /// The index of the Graph tab in the window's tab bar.
-const GRAPH_TAB: i32 = 2;
+const GRAPH_TAB: i32 = 4;
 /// The index of the Log tab in the window's tab bar.
-const LOG_TAB: i32 = 3;
+const LOG_TAB: i32 = 5;
 /// The index of the Questions tab in the window's tab bar.
-const QUESTIONS_TAB: i32 = 5;
+const QUESTIONS_TAB: i32 = 7;
 
 /// Shows the window, out of the tray or minimized, and in front where the
 /// desktop lets it. A window that was hidden or minimized shows something
@@ -1087,6 +1151,87 @@ fn connect_graph(ui: &MainWindow, shared: &Arc<Shared>, view: &Rc<View>, client:
     });
 }
 
+fn slint_proc(r: &ProcRow) -> ProcLine {
+    let c = r.cells();
+    ProcLine {
+        pid: c.pid.into(),
+        user: c.user.into(),
+        exe: c.exe.into(),
+        process: c.process.into(),
+        limit: c.limit.into(),
+        flows: c.flows.into(),
+        up: c.up.into(),
+        down: c.down.into(),
+        total: c.total.into(),
+        denied: c.denied,
+        limited: c.limited,
+    }
+}
+
+fn slint_iface(r: &IfaceRow) -> IfaceLine {
+    let c = r.cells();
+    IfaceLine {
+        name: c.name.into(),
+        kind: c.kind.into(),
+        up: c.up.into(),
+        down: c.down.into(),
+        total: c.total.into(),
+    }
+}
+
+/// The Processes and Interfaces tabs: selection, the held lists, and the
+/// three requests of a process, which only a pointer click on their
+/// buttons sends. Each request is checked against the newest snapshot's
+/// rules: what the button said must still be true.
+fn connect_procs(ui: &MainWindow, shared: &Arc<Shared>, view: &Rc<View>, client: &Rc<Client>) {
+    let (weak, v) = (ui.as_weak(), view.clone());
+    ui.on_select_proc(move |i| {
+        if let Some(ui) = weak.upgrade() {
+            v.procs.borrow_mut().select(i.max(0) as usize);
+            v.show_proc_selection(&ui);
+        }
+    });
+    let (weak, v, s) = (ui.as_weak(), view.clone(), shared.clone());
+    ui.on_select_iface(move |i| {
+        if let Some(ui) = weak.upgrade() {
+            v.ifaces.borrow_mut().select(i.max(0) as usize);
+            v.show_iface_selection(&ui, s.take().snapshot.as_deref());
+        }
+    });
+    let (weak, v, s) = (ui.as_weak(), view.clone(), shared.clone());
+    ui.on_procs_hover(move |hover| {
+        if let Some(ui) = weak.upgrade() {
+            v.procs.borrow_mut().set_hover(hover);
+            refresh(&ui, &s, &v);
+        }
+    });
+    let (weak, v, s) = (ui.as_weak(), view.clone(), shared.clone());
+    ui.on_ifaces_hover(move |hover| {
+        if let Some(ui) = weak.upgrade() {
+            v.ifaces.borrow_mut().set_hover(hover);
+            refresh(&ui, &s, &v);
+        }
+    });
+    for what in 0..3 {
+        let (weak, v, c, s) = (ui.as_weak(), view.clone(), client.clone(), shared.clone());
+        let f = move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let req = match (v.procs.borrow().selected_row(), &s.take().snapshot) {
+                (None, _) => Err("no process selected".into()),
+                (Some(_), None) => Err("no snapshot".into()),
+                (Some(r), Some(snap)) if what == 2 => procs::set_limit(r, &snap.rules),
+                (Some(r), Some(snap)) => procs::toggle(r, &snap.rules, what == 1),
+            };
+            send(&ui, &c, req);
+        };
+        match what {
+            0 => ui.on_proc_block(f),
+            1 => ui.on_proc_quic(f),
+            _ => ui.on_proc_limit(f),
+        }
+    }
+}
+
 fn options(ui: &MainWindow) -> Options {
     Options {
         filter: ui.get_filter().to_string(),
@@ -1245,6 +1390,46 @@ fn refresh(ui: &MainWindow, shared: &Arc<Shared>, view: &View) {
             }
             drop(g);
             view.show_graph_selection(ui);
+        }
+    }
+    // The Processes and Interfaces tabs cost only while open; they catch
+    // up when the tab opens. They share the Connections options.
+    if ui.get_current_tab() == PROCS_TAB {
+        let mut t = view.procs.borrow_mut();
+        t.set_options(options(ui));
+        if t.stale(s.snapshots) {
+            let m = &view.proc_model;
+            let new = procs::proc_rows(snapshot, t.options());
+            t.update(new, s.snapshots, |op| match op {
+                diff::Op::Remove(i) => {
+                    m.remove(i);
+                }
+                diff::Op::Set(i, r) => m.set_row_data(i, slint_proc(r)),
+                diff::Op::Push(r) => m.push(slint_proc(r)),
+                diff::Op::Reset(rows) => m.set_vec(rows.iter().map(slint_proc).collect::<Vec<_>>()),
+            });
+            drop(t);
+            view.show_proc_selection(ui);
+        }
+    }
+    if ui.get_current_tab() == IFACES_TAB {
+        let mut t = view.ifaces.borrow_mut();
+        t.set_options(options(ui));
+        if t.stale(s.snapshots) {
+            let m = &view.iface_model;
+            let new = procs::iface_rows(snapshot, t.options());
+            t.update(new, s.snapshots, |op| match op {
+                diff::Op::Remove(i) => {
+                    m.remove(i);
+                }
+                diff::Op::Set(i, r) => m.set_row_data(i, slint_iface(r)),
+                diff::Op::Push(r) => m.push(slint_iface(r)),
+                diff::Op::Reset(rows) => {
+                    m.set_vec(rows.iter().map(slint_iface).collect::<Vec<_>>())
+                }
+            });
+            drop(t);
+            view.show_iface_selection(ui, Some(snapshot));
         }
     }
     let mut table = view.table.borrow_mut();
@@ -2601,6 +2786,212 @@ mod tests {
             1
         );
     }
+    #[test]
+    fn processes_and_interfaces_tabs() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::platform::PointerEventButton;
+        use sockowl_proto::local::{BandwidthLimit, BlockTarget, IfaceStats, Kind, ProcDetails};
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = MainWindow::new().unwrap();
+        let view = Rc::new(View::new(&ui));
+        let shared = Shared::new();
+        let client_shared = Shared::new();
+        let client = Rc::new(Client::start(
+            Config::new("/nonexistent/sockowl.sock".into()),
+            client_shared.clone(),
+            || {},
+        ));
+        connect_table(&ui, &shared, &view, &client);
+        connect_procs(&ui, &shared, &view, &client);
+        let none_sent = |why: &str| {
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(client_shared.take().replies.is_empty(), "{why}");
+        };
+        let with_exe = |port: u16, rate: f64, comm: &str, exe: &str| {
+            let mut f = flow(port, rate, comm);
+            f.owner.as_mut().unwrap().details = Some(ProcDetails {
+                name: comm.into(),
+                exe: exe.into(),
+                user: "j".into(),
+                unit: "".into(),
+                cgroup: "".into(),
+            });
+            f
+        };
+        let evil = "\u{202e}evil";
+        {
+            let mut s = shared.take();
+            s.phase = Phase::Connected;
+            let mut snap = snapshot(vec![
+                with_exe(1, 1.0, evil, "/usr/bin/cu\u{200b}rl"),
+                with_exe(2, 9.0, "wget", "/usr/bin/wget"),
+            ]);
+            snap.names = Names(BTreeMap::from([(2, ("eth0".into(), Kind::Physical))]));
+            snap.collector.ifaces = BTreeMap::from([(
+                2,
+                IfaceStats {
+                    tx_rate: 10.0,
+                    rx_rate: 0.0,
+                    tx_total: 1,
+                    rx_total: 1,
+                    history: vec![5, 10],
+                },
+            )]);
+            s.snapshot = Some(snap);
+            s.snapshots = 1;
+        }
+        ui.show().unwrap();
+        // Not the current tab: no rows built.
+        refresh(&ui, &shared, &view);
+        assert_eq!(ui.get_proc_lines().row_count(), 0);
+        assert_eq!(ui.get_iface_lines().row_count(), 0);
+        // The tab opens: it catches up.
+        ui.set_current_tab(PROCS_TAB);
+        refresh(&ui, &shared, &view);
+        let lines: Vec<ProcLine> = ui.get_proc_lines().iter().collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].exe, "/usr/bin/wget");
+        assert_eq!(lines[1].exe, "/usr/bin/cu?rl");
+        assert!(!lines[1].process.contains('\u{202e}'));
+        // Nothing selected: the buttons are off and send nothing.
+        assert!(!ui.get_proc_can_block() && ui.get_proc_selected() == -1);
+        ui.invoke_proc_block();
+        assert_eq!(ui.get_reply(), "no process selected");
+        // A click on a row selects it, and sends nothing.
+        ui.invoke_select_proc(1);
+        assert!(ui.get_proc_can_block() && ui.get_proc_can_quic() && ui.get_proc_can_limit());
+        assert!(ui.get_proc_detail().starts_with("exe /usr/bin/cu?rl\n"));
+        assert_eq!(ui.get_proc_limit_text(), "Limit to 1 MB/s");
+        none_sent("a click on a row");
+        // The pointer over the list holds it: a new order waits.
+        ui.invoke_procs_hover(true);
+        {
+            let mut s = shared.take();
+            s.snapshot.as_mut().unwrap().collector.flows[0].tx_rate = 50.0;
+            s.snapshots = 2;
+        }
+        refresh(&ui, &shared, &view);
+        assert_eq!(ui.get_proc_lines().iter().collect::<Vec<_>>(), lines);
+        assert_eq!(ui.get_proc_selected(), 1);
+        // The pointer leaves: the rows move, the selection follows its process.
+        ui.invoke_procs_hover(false);
+        assert_eq!(
+            ui.get_proc_lines().row_data(0).unwrap().exe,
+            "/usr/bin/cu?rl"
+        );
+        assert_eq!(ui.get_proc_selected(), 0);
+        // Pointer clicks send the shown() form of the exe.
+        let click = |label: &str| {
+            ElementHandle::find_by_accessible_label(&ui, label)
+                .next()
+                .unwrap()
+                .mock_single_click(PointerEventButton::Left);
+        };
+        click("Block program");
+        assert_eq!(
+            sent(&client_shared),
+            Request::ToggleBlock(BlockTarget::Exe("/usr/bin/cu?rl".into()))
+        );
+        click("Block QUIC");
+        assert_eq!(
+            sent(&client_shared),
+            Request::ToggleBlock(BlockTarget::Quic("/usr/bin/cu?rl".into()))
+        );
+        click("Limit to 1 MB/s");
+        assert_eq!(
+            sent(&client_shared),
+            Request::SetLimit {
+                exe: "/usr/bin/cu?rl".into(),
+                up_mb: Some(1.0),
+                down_mb: Some(1.0)
+            }
+        );
+        // The limit comes: the button names the next step.
+        {
+            let mut s = shared.take();
+            s.snapshot.as_mut().unwrap().rules.limits = vec![BandwidthLimit {
+                id: 1,
+                exe: "/usr/bin/cu\u{200b}rl".into(),
+                up_mb: Some(1.0),
+                down_mb: Some(1.0),
+                comment: "".into(),
+            }];
+            s.snapshots = 3;
+        }
+        refresh(&ui, &shared, &view);
+        // The limit names the real path, which only shows like the exe:
+        // the window cannot tell what sockowld would change, so the
+        // button is off and sends nothing. The cell still shows it.
+        assert_eq!(ui.get_proc_limit_text(), "Limit: unknown");
+        assert!(!ui.get_proc_can_limit() && ui.get_proc_can_block());
+        assert!(ui.get_proc_lines().row_data(0).unwrap().limited);
+        ui.invoke_proc_limit();
+        assert!(ui.get_reply().contains("cannot tell"), "{}", ui.get_reply());
+        none_sent("a limit the window cannot tell");
+        // It goes again: the first step again.
+        shared
+            .take()
+            .snapshot
+            .as_mut()
+            .unwrap()
+            .rules
+            .limits
+            .clear();
+        shared.take().snapshots = 4;
+        refresh(&ui, &shared, &view);
+        assert_eq!(ui.get_proc_limit_text(), "Limit to 1 MB/s");
+        // It comes back before the click: nothing is sent.
+        shared.take().snapshot.as_mut().unwrap().rules.limits = vec![BandwidthLimit {
+            id: 2,
+            exe: "/usr/bin/cu\u{200b}rl".into(),
+            up_mb: Some(1.0),
+            down_mb: Some(1.0),
+            comment: "".into(),
+        }];
+        ui.invoke_proc_limit();
+        assert!(
+            ui.get_reply().contains("changed since"),
+            "{}",
+            ui.get_reply()
+        );
+        none_sent("a limit that changed");
+        // Keys and accessibility actions send nothing.
+        for k in [" ", "\n"] {
+            ui.window()
+                .dispatch_event(slint::platform::WindowEvent::KeyPressed { text: k.into() });
+        }
+        for label in ["Block program", "Block QUIC", "Limit to 1 MB/s"] {
+            for e in ElementHandle::find_by_accessible_label(&ui, label) {
+                e.invoke_accessible_default_action();
+            }
+        }
+        none_sent("keys and accessibility actions");
+        // The selected process goes: no selection, the buttons are off.
+        {
+            let mut s = shared.take();
+            s.snapshot.as_mut().unwrap().collector.flows.remove(0);
+            s.snapshots = 5;
+        }
+        refresh(&ui, &shared, &view);
+        assert_eq!(ui.get_proc_selected(), -1);
+        assert!(!ui.get_proc_can_block() && !ui.get_proc_can_quic() && !ui.get_proc_can_limit());
+        ui.invoke_proc_quic();
+        assert_eq!(ui.get_reply(), "no process selected");
+        none_sent("a process that went");
+        // The Interfaces tab: rows, selection, history; no request.
+        ui.set_current_tab(IFACES_TAB);
+        refresh(&ui, &shared, &view);
+        assert_eq!(ui.get_iface_lines().row_data(0).unwrap().name, "eth0");
+        ui.invoke_select_iface(0);
+        assert!(
+            ui.get_iface_detail()
+                .starts_with("eth0   physical   index 2")
+        );
+        assert_eq!(ui.get_iface_history().matches('M').count(), 2);
+        none_sent("the Interfaces tab");
+        ui.hide().unwrap();
+    }
+
     /// The keys of `screenshots.sh`: the first Tab reaches the Chart check
     /// box (Space turns the chart off), two more reach the tab bar, then
     /// Right and Return select each next tab.
@@ -2623,7 +3014,7 @@ mod tests {
         key(Key::Tab.into());
         key(Key::Tab.into());
         assert_eq!(ui.get_current_tab(), 0);
-        for want in 1..6 {
+        for want in 1..8 {
             key(Key::RightArrow.into());
             key(Key::Return.into());
             assert_eq!(ui.get_current_tab(), want);

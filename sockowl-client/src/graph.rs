@@ -355,6 +355,10 @@ pub enum BlockState {
     /// A host block for the pattern exists. The desktop has no request
     /// that lifts it (the Hosts tab comes in U9): nothing to do.
     HostBlocked,
+    /// A deny rule names a path that shows like the exe, and the window
+    /// cannot tell whether the daemon would lift it
+    /// ([`crate::procs::Found`]): nothing to do.
+    Unknown,
 }
 
 impl BlockState {
@@ -386,10 +390,13 @@ impl BlockState {
         };
         match target {
             Target::None => BlockState::None,
-            Target::Exe(e) => toggle(deny(Match {
-                exe: Some(e.as_str().into()),
-                ..none
-            })),
+            // The daemon matches the exe exactly, after turning the shown
+            // form back into the real path: `procs::exe_toggle`.
+            Target::Exe(e) => match crate::procs::exe_toggle(rules, e, false) {
+                crate::procs::Toggle::Unblock => BlockState::Unblock,
+                crate::procs::Toggle::Unknown => BlockState::Unknown,
+                _ => BlockState::Block,
+            },
             Target::Addr(ip) => toggle(deny(Match {
                 net: Some((*ip, if ip.is_ipv4() { 32 } else { 128 })),
                 ..none
@@ -860,6 +867,9 @@ impl Table {
             (Some(t), BlockState::HostBlocked) => {
                 format!("Block: {t} is already blocked")
             }
+            (Some(t), BlockState::Unknown) => format!(
+                "Block: unknown for {t}; a rule names a path that shows like it (characters shown as ?), and the window cannot tell which one sockowld would change; the Rules tab removes a rule"
+            ),
             (Some(t), _) => format!("Block acts on: {t}"),
             (None, _) => "Block: nothing to block for this node".into(),
         });
@@ -884,6 +894,9 @@ impl Table {
         };
         if n.block == BlockState::HostBlocked {
             return Err("this hostname is already blocked: nothing sent".into());
+        }
+        if n.block == BlockState::Unknown {
+            return Err("the window cannot tell which rule sockowld would change for this exe: nothing sent".into());
         }
         if n.target != Target::None && BlockState::of(&n.target, rules) != n.block {
             return Err("the block state changed since the window showed it: nothing sent".into());

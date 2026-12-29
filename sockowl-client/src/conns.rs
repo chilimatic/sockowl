@@ -245,7 +245,7 @@ pub fn rows(s: &Snapshot, o: &Options) -> Vec<Row> {
     rows
 }
 
-fn row(f: &Flow, s: &Snapshot, show_hosts: bool) -> Row {
+pub(crate) fn row(f: &Flow, s: &Snapshot, show_hosts: bool) -> Row {
     let (process, pid) = match &f.owner {
         Some(o) => match &o.container {
             Some(c) => (

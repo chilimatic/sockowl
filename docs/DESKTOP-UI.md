@@ -1320,11 +1320,158 @@ against `sockowl-demo --ask`.
     move.
   - A wire `RawPacket` to `Captured` conversion for the desktop: U11.
 
-### U8-U12 – The rest
+### U8 – Processes, Interfaces (M)
+
+- Content: both tabs; `ToggleBlock` of exe and QUIC; `SetLimit`.
+- Tests: limit steps match `next_limit`.
+- Out of scope: many hosts.
+- As built:
+  - Two more tabs after Connections, in the terminal UI's order:
+    Connections, Processes, Interfaces, Rules, Graph, Log, Usage,
+    Questions. Both go through `changed current-index`, so a switch to or
+    from them makes Allow wait again like any tab switch.
+  - `sockowl-client/src/procs.rs` (no Slint): `App::proc_rows` and
+    `App::iface_rows` on wire types. A process row is the flows of one
+    (process, pid), with the same process label and reason without owner
+    as the Connections table (`conns::row`, now `pub(crate)`); veth and
+    bridge flows only with "Virtual interfaces"; the filter looks at
+    process, pid, user and exe, case-insensitive; the sorts rate, total
+    and name. Groups are built in a `BTreeMap` and sorted stably, so rows
+    with equal keys keep one order (the terminal UI's `HashMap` order
+    changes from run to run). Interfaces: name (`shown()`), kind
+    (physical, bridge, veth/vlan, other), rates, total; an index without
+    a name shows as "ifN"; the filter looks at the name only.
+  - Options: the Processes and Interfaces tabs share the filter, the sort
+    and "Virtual interfaces" with Connections, as the terminal UI's `/`,
+    `s` and `v` are one setting for all tables. Each tab has its own
+    filter field and column titles bound to the same values.
+  - Identity: processes by (process, pid), interfaces by index, through
+    the diff of `src/diff.rs` in a generic `procs::Table`. The selection
+    never moves: a process or interface that goes leaves no selection and
+    turns the buttons off.
+  - Held list: while the pointer is over a list (`has-hover` of a
+    `TouchArea` around it), a new snapshot changes no row of it, so no
+    row moves under the pointer; rates wait too. The user's own change
+    (filter, sort, check box) still applies. When the pointer leaves, the
+    list catches up at once.
+  - Cost: rows are built at most once per snapshot (or after new
+    options), and only while their tab is open and the window shown; a
+    tab catches up when it opens.
+  - Cells put what the program cannot choose first: PID, User, Exe,
+    Process (`comm`), Limit, Flows, ↑, ↓, Total (the terminal UI: Process
+    first). Red: a deny rule names the exe and no address, port or
+    protocol (`Rules::denies_exe`); yellow: the exe has a limit; the Limit
+    cell is `BandwidthLimit::label` ("↓5 ↑1 MB/s"). Exe and the limit
+    compare by the `shown()` form, as the flows carry it.
+  - Requests, each a `PointerButton` off while no process with a known
+    exe is selected; no key sends one:
+    - "Block program" / "Unblock program": `ToggleBlock` `Exe`;
+    - "Block QUIC" / "Unblock QUIC": `ToggleBlock` `Quic` (outbound UDP
+      443 of the exe);
+    - "Limit to 1 MB/s", "Limit to 5 MB/s", "Limit to 20 MB/s", "Limit
+      off": `SetLimit` of the next step, both directions (`next_limit`:
+      off, 1, 5, 20, off; an uneven limit or one that is not a step goes
+      to off).
+    The exe is the `shown()` form of the selected row. The button texts
+    are fixed. At the click each
+    request is checked against the newest snapshot's rules, as in U4b: a
+    block state or a limit that changed since the window showed the row
+    sends nothing, and the reply says so. None has the Allow delay: like
+    the other block buttons (U1b, U4a, U4b), they take effect at once.
+  - Which rule the daemon changes (review fix): the window has only the
+    `shown()` form S of the exe. `sockowld` turns S back into the path R
+    of a running process (`ProcMap::raw_exe`, only when R has characters
+    that S shows as `?`) and then needs an exact match: `Rules::find_block`
+    (`r.m == m`) for `ToggleBlock`, `l.exe == exe` in `Rules::set_limit`.
+    Comparing by `shown()` was wrong: with a rule for `/usr/bin/cu<U+200B>rl`
+    and a running `/usr/bin/cu?rl`, the window said Unblock and the daemon
+    added a second rule; a limit under the real path made the next step a
+    new limit and "Limit off" failed with "no limit for ...". Now
+    (`procs::exact`, `procs::Found`):
+    - no rule (or limit) whose exe shows as S: Block, and the first limit
+      step; the daemon finds nothing either;
+    - S has no `?`: the daemon looks for S itself, so a rule or limit whose
+      exe is exactly S decides Unblock or the next step;
+    - else (S has `?`, or the entry's bytes differ, for example invalid
+      UTF-8): unknown. The button reads "program: unknown", "QUIC:
+      unknown" or "Limit: unknown", is off, and a click sends nothing; the
+      detail says why and points to the Rules tab (it removes a rule by
+      id) or to `rules.toml` for the limit. The red row and the Limit cell
+      still follow the `shown()` form, as in the terminal UI.
+    The Graph tab's exe block (`graph::BlockState::of`, U4b) has the same
+    fix: a new state `Unknown`, Block off, "Block: unknown for ...".
+  - The detail pane names what each button acts on: "Block program acts
+    on: /usr/bin/curl", "Block QUIC acts on: outbound udp port 443 of
+    /usr/bin/curl", "limit now none; the limit button sets ↓1 ↑1 MB/s";
+    with an unknown exe "nothing to block or limit".
+  - Interfaces: no request. The selected interface shows its detail and
+    its history as bars (`Path`, numbers only, the newest 120 samples,
+    scaled to the peak), as the terminal UI's sparkline.
+  - Screenshots: `screenshots.sh` walks 8 tabs (`01-connections.png` to
+    `08-questions.png`); the check is unchanged and counts from the tab
+    list. `TAB_PRESSES` stays 3: the new tabs put no focus stop before
+    the tab bar (`keyboard_walk_of_the_screenshot_script` now walks 7
+    steps).
+  - Tests: `sockowl-client` `procs::tests` (7): grouping, filter, sort,
+    virtual flows, no owner; cells and detail through `display()`, exe
+    first; each request with the `shown()` exe and the unknown exe;
+    Block/Unblock and red rows by the rules, exe with a zero-width
+    character; the limit steps against the terminal UI's values, a full
+    cycle through the rules, uneven limits, the click-time refusal; the
+    held table and the selection; interfaces, the history path and its
+    cut; `exe_states_the_window_cannot_tell_send_nothing` (a rule or
+    limit for the real path or a literal `?` path, invalid bytes, a clean
+    path); in `graph::tests` `exe_block_state_uses_the_daemons_exact_match`.
+    In `sockowl` `client::limit_steps_match_the_desktop` compares
+    `next_limit` with `sockowl_client::procs::next_limit` directly, and
+    `client::exe_state_matches_the_daemon` cross-checks the window's state
+    against this daemon's `Rules`: for every set of up to two of
+    `/usr/bin/curl`, `/usr/bin/cu<U+200B>rl`, `/usr/bin/cu?rl` and
+    `/usr/bin/cu<U+202E>rl` with exe blocks, QUIC blocks and limits (1 and
+    20 MB/s), and each of them as the running path, Block means
+    `find_block` finds nothing for the path the daemon uses, Unblock means
+    it finds the rule, and the limit step is the one `set_limit` makes
+    (also off). With the old `shown()` comparison this test fails. In
+    `main.rs` `processes_and_interfaces_tabs`: no rows while the tab is
+    closed, catch-up when it opens, a row click sends nothing, the held
+    list keeps every row while hovered and catches up after, a pointer
+    click on each button sends its request, the limit button names the
+    next step, a changed limit sends nothing, Space, Enter and every
+    accessibility action send nothing, a process that goes leaves no
+    selection, the Interfaces tab rows and history.
+  - Counts (`cargo test --locked`): `sockowl-client` 113 (104 before
+    U8); `sockowl` lib 269 (267 before); `sockowl-desktop` 21 (10 lib, 11
+    `main.rs`; 20 before).
+- Not verified:
+  - How the tabs and the history bars look on a real screen (the testing
+    backend does not render) and the screenshot walk over 8 tabs (no Xvfb
+    on this machine; the CI job runs it).
+  - The requests against a real `sockowld`: the tests check the request
+    each click hands to the writer (a client without a daemon answers
+    "not sent"), not the daemon's reply.
+- Deferred:
+  - Owner question, a daemon change (proposal): let a request name the
+    exe so that the daemon's match is certain, for example one of
+    - the snapshot carries an exe id (or the raw bytes) per flow, and
+      `ToggleBlock`/`SetLimit` name that id: the window would know the
+      exact path and could also lift a rule for `/usr/bin/cu<U+200B>rl`;
+    - or the daemon matches a target whose exe holds `?` by `shown()`
+      form, as `same_exe` does for flows, and refuses when two entries
+      show the same.
+    Either needs a protocol or matching change; until then the window
+    leaves these cases to the Rules tab and `rules.toml`. The open owner
+    question of U2 (match the exe by raw bytes or an exe id) is the same.
+    The terminal UI's `b`, `Q` and `L` send the same requests; it shows
+    no toggle state, but its limit step reads `limit_of` (`same_exe`), so
+    `L` has the same gap.
+  - Capture from a process or interface (the terminal UI's Enter): U11.
+  - The rule menu of a process (the terminal UI's `a` in Processes).
+  - Keyboard selection of rows.
+
+### U9-U12 – The rest
 
 | Step | Content | Size | Tests | Out of scope |
 |------|---------|------|-------|--------------|
-| U8 Processes, Interfaces | both tabs; `ToggleBlock` of exe and QUIC; `SetLimit` | M | limit steps match `next_limit` | many hosts |
 | U9 Hosts | `BlockHost`, `RemoveHost`, `ReloadBlocklists` | S | a pattern from untrusted text carries the `shown()` form, not the `display()` form or raw bytes | editing block list files |
 | U10 Devices | `ScanDevices`, `WakeDevice`, `CheckPorts` | S | requests carry the MAC of the selected row | many hosts |
 | U11 Capture | on `sockowl-client`; `StartCapture`, `StopCapture`, filter, TCP stream, `.pcap` save; two pull requests if too large | L | packet ring bounded; decoded text sanitized | capture on other hosts |
