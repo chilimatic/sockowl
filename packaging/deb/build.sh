@@ -55,6 +55,9 @@ cat > "$root/DEBIAN/postinst" <<'EOF'
 set -e
 if [ "$1" = configure ]; then
     systemd-sysusers sockowl.conf >/dev/null 2>&1 || getent group sockowl >/dev/null || addgroup --system sockowl
+    # The fleet users and directories; the fleet units stay off.
+    systemd-sysusers sockowl-fleet.conf >/dev/null 2>&1 || echo "sockowl: systemd-sysusers sockowl-fleet.conf failed: no fleet users" >&2
+    systemd-tmpfiles --create sockowl-fleet.conf >/dev/null 2>&1 || true
     systemctl daemon-reload >/dev/null 2>&1 || true
     # An upgrade: the UI must match the daemon's protocol version.
     systemctl try-restart sockowld.service >/dev/null 2>&1 || true

@@ -1961,6 +1961,176 @@ network code. They ship together as release 2.
 - Risks: live root check of the guard entries with deny-all and ask
   mode on a real machine.
 
+- As built:
+  - Harness `sockowl-harness/tests/phase1.rs` (with the helpers of
+    `tests/relay.rs` moved to `tests/common/mod.rs`, and the new binary
+    `noise-probe`): the relay of `h1` gets a session with the real hub
+    and the static genesis; then the relay's CPU time and peak memory
+    over 30 s and the bytes the hub got from `h1` in that time. A
+    second host key `h2` sends a fresh message 1 (message 2 comes), then
+    the same bytes again: no message 2, and the hub counts a refused
+    handshake. After a hub restart the replay is refused again (the
+    store kept the timestamp) and a new message 1 still gets in. The
+    snapshots between namespaces, a restart of the local daemon, the cuts
+    and the store over a hub restart stay in `tests/relay.rs`. Both ran
+    green with `SOCKOWL_HARNESS_USERNS=1 sockowl-harness/run.sh`.
+  - Measurements (a desktop machine; debug build in the harness, release
+    build for the delta example):
+    - Relay with the demo daemon (a made-up busy host, not an idle one):
+      0.40 % of one core, peak 7.6 MiB, 1 553 bytes per second to the
+      hub. The design budget (1 % and 30 MB) holds; an idle host sends
+      less than this busy one, so the 1.5 KB/s budget of an idle host
+      is close to met already in this test, but must be measured with
+      the real `sockowld` (manual acceptance).
+    - Delta encoder and decoder (`cargo run --release -p sockowl-proto
+      --example delta_memory`, a counting allocator, the golden snapshot
+      with N flows, a third of the flows changing per step):
+
+      | Flows | Encoder full / delta | Encoder keeps | Decoder full / delta | Decoder peak | Decoder keeps |
+      |---|---|---|---|---|---|
+      | 100 | 0.5 / 0.9 ms | 0.6 MiB | 0.7 / 0.6 ms | 0.7 MiB | 0.6 MiB |
+      | 1 000 | 4.4 / 8.0 ms | 6.1 MiB | 6.2 / 5.5 ms | 6.2 MiB | 5.7 MiB |
+      | 5 000 | 23.5 / 53.4 ms | 30.3 MiB | 48.5 / 30.5 ms | 33.6 MiB | 29.9 MiB |
+      | 10 145 | 51.2 / 91.7 ms | 61.5 MiB | 67.0 / 63.0 ms | 67.9 MiB | 60.5 MiB |
+
+      10 145 flows is the largest snapshot of this shape that encodes:
+      above it one update is over `MAX_UPDATE` (`TooLarge`), before the
+      tree limits (`MAX_TREE_NODES`, `MAX_TREE_BYTES`) are reached. So
+      the decoder peak of the S14 estimate (300 to 400 MiB in `apply`) is
+      not reachable with snapshots that the relay sends whole; the relay
+      sends a larger host without its traffic part (S17).
+    - The hub's cost per UI: one encoder per host and UI. Per tick and
+      changed host it costs the delta time of the table above (about
+      8 ms for 1 000 flows) and keeps the memory of the encoder column.
+      10 UIs on 50 hosts of 1 000 flows: about 3 GiB and 4 s of CPU per
+      tick, too much; 2 UIs: about 600 MiB and 0.8 s per tick.
+  - The relay's rights on the socket. `sockowld` gives each fleet
+    service user that exists (`sockowl-relay`, `sockowl-aggregator`) an
+    ACL entry (rw) on its socket after it set root:sockowl 0660
+    (`grant_users`, the xattr `system.posix_acl_access`; the mode stays
+    0660, the ACL mask is the group's rw). The relay is in no group: the
+    unit lost `SupplementaryGroups=sockowl` and `InaccessiblePaths=`. A
+    file system without ACLs logs a warning (the relay then needs the
+    group again). No new group: an ACL entry for the uid is narrower
+    than a group `sockowl-socket`, and users of the UI keep their one
+    group.
+  - Relay: `reset-timestamp`. When a handshake whose timestamp is more
+    than an hour ahead of this clock (`clock_warning`) gets no message 2
+    (the hub refuses `ClockAhead` without an answer), the error in the
+    log names the cause and the exact command:
+    `sudo -u sockowl-relay sockowl-relay reset-timestamp HUB_KEY`. The
+    command forgets the stored timestamp of that hub key
+    (`FileTimestampStore::reset`; it must run as the user that owns the
+    file). The next dial uses this clock.
+  - Start check of the sandbox (`sockowl_fleet::sandbox`): under systemd
+    (`INVOCATION_ID`) the relay tries a TCP connect to 127.0.0.1:47466
+    (`IPAddressDeny=any` refuses it with `EPERM`) and a bind on it
+    (`SocketBindDeny=any`); the hub tries the bind. Anything but `EPERM`
+    logs a warning that the filter is not in effect (or could not be
+    checked). The start goes on: the filters are a second line.
+  - Hub: `ui.sock` is mode 0660 with the group `--ui-group` (default
+    `sockowl-ui`), made with umask 0177 so nobody connects before the
+    mode is set. Without the group it is 0600 and the hub logs it. The
+    unit has `SupplementaryGroups=sockowl-ui` (to set the group).
+  - Hub passphrase at boot: `dist/sockowl-hub-passphrase.service`
+    (oneshot, root, `systemd-ask-password`, the answer in
+    `/run/sockowl-hub-passphrase/pass`, 0600, while the unit is active)
+    and the drop-in `dist/sockowl-hub-passphrase.conf` (`Requires=`, the
+    answer as the credential `hub-disk.pass`, `--disk-passphrase-file`).
+    Off by default; the hub unit says how to turn it on.
+  - Units: relay `MemoryMax=128M` and `CPUQuota=10%` stay (not lowered):
+    a normal host is far below, but the largest snapshot that encodes
+    needs about 62 MiB for its encoder and 90 ms per update. Hub
+    `TasksMax=1024` (was 4096: 288 pending connections, 2 sessions per
+    member, about 350 members) and `MemoryMax=2G`.
+  - Packaging (optional part of the `sockowl` package, no new package):
+    `sockowl-relay` and `sockowl-hub` in `/usr/bin`, their units and
+    `sockowl-hub-passphrase.service` (none enabled),
+    `sysusers.d/sockowl-fleet.conf` (users `sockowl-relay`, `sockowl-hub`,
+    group `sockowl-ui` with `sockowl-hub` in it), `tmpfiles.d/sockowl-fleet.conf`
+    (`/etc/sockowl/fleet` and `/var/lib/sockowl/fleet`, root 0700), the
+    drop-in in `/usr/share/doc/sockowl/`. The .deb postinst runs
+    `systemd-sysusers` and `systemd-tmpfiles` for them; Arch runs both
+    from its pacman hooks. The PKGBUILD and `.SRCINFO` did not change
+    (they use `install-tree.sh`). `check-headless.sh` passes: both
+    binaries are default members without GUI crates.
+  - CI: a job `audit` (`cargo audit`; vulnerabilities fail, unmaintained
+    and yanked crates are warnings, `cargo deny` decides on them) and a
+    job `fuzz` with one entry per target (`genesis_file`, `delta`,
+    `snapshot`, `frame`, `message1`), 60 s each on the pinned nightly,
+    crash inputs as artifacts. The arm64 build of the new crates was
+    already there: the `kernel` job builds the release (default members:
+    hub, relay, `snow`, `ed25519-dalek`, `argon2`, `zstd`) on
+    `ubuntu-24.04-arm`, and the release builds `ubuntu-22.04-arm`.
+  - README: "Many hosts (SSH)" (phase 0 as the supported way until phase
+    2), the fleet part of the package, and the relay's ACL in the note of
+    protocol version 20.
+- Manual acceptance (the owner; root, the kernel part and systemd).
+  Build `sockowld` with `--features fleet` and eBPF; a hub machine and a
+  host in one static genesis (as `tests/relay.rs` makes it):
+  1. Packages: install the .deb or the Arch package. `getent passwd
+     sockowl-relay sockowl-hub` and `getent group sockowl-ui` exist;
+     `id sockowl-relay` shows no group `sockowl`; `/etc/sockowl/fleet`
+     and `/var/lib/sockowl/fleet` are root 0700; `systemctl is-enabled
+     sockowl-relay sockowl-hub sockowl-hub-passphrase` says disabled.
+  2. Socket ACL: after a restart of `sockowld`, `getfacl
+     /run/sockowl/sockowl.sock` shows `user:sockowl-relay:rw-`. As the
+     relay user, `sudo -u sockowl-relay cat /var/log/sockowl/connections.log`
+     is refused, and the relay still gets its session.
+  3. `sockowld` has no listening socket: `sudo ss -lntup | grep sockowld`
+     and `sudo ss -lnwp | grep sockowld` print nothing (only the unix
+     socket in `ss -lx`).
+  4. Guard entries: with the host in the fleet, a rules file with one
+     deny rule for every program (`[[rule]] action = "deny"`) and
+     `--ask`, the relay keeps its session (`sockowl fleet status` on the
+     hub: `h1` has 1 session, updates go on) for 10 minutes; the Rules
+     tab shows the `guard (fleet)` rows.
+  5. Direction: with the deny-all rule of item 4 and a listener on port
+     8080 of the host, send SYNs from the hub with source port 7466
+     (`sudo hping3 -S -s 7466 -k -p 8080 -c 3 HOST`): the listener gets
+     no connection and the host's connection log shows the denials.
+  6. Keepalive with the real `sockowld` (from S16 and S17): with the
+     deny-all rule, delete the `CONNS` entry of the hub session (`sudo
+     bpftool map delete` on the pinned map with its key); the hub's next push reaches the relay within one
+     keepalive interval (10 s) and the session stays (`sessions_total`
+     does not grow).
+  7. Budgets on a real idle host: over 10 minutes `sockowl fleet status
+     --json` shows `bytes_per_second` of the host at most 1 500, and
+     `systemctl show sockowl-relay -p CPUUsageNSec -p MemoryPeak` gives
+     at most 1 % of one core and 30 MB.
+  8. Sandbox: `journalctl -u sockowl-relay -u sockowl-hub` has no
+     "is not in effect" warning on each supported system (Debian 12 and
+     13, Ubuntu 22.04 and 24.04, Arch); `systemd-analyze security
+     sockowl-relay` for the record.
+  9. Passphrase: a disk key with a passphrase, the drop-in installed; at
+     boot the console asks; the hub starts. A wrong passphrase: the hub
+     fails, `systemctl restart sockowl-hub-passphrase sockowl-hub` asks
+     again.
+  10. Clock: set the host clock two hours ahead, let the relay dial,
+     set it back: the hub refuses the relay, its log offers
+     `reset-timestamp`; the command ends it at once.
+  11. `ui.sock`: `stat /run/sockowl-hub/ui.sock` shows 0660 and the group
+     `sockowl-ui`; a user outside the group cannot connect.
+- Deferred:
+  - The criteria of the kernel part (items 3 to 7 above) have no
+    automatic test: the harness has no eBPF, and `sockowld` reads its
+    fleet files from fixed paths in `/etc` and `/var/lib`. A CI job as
+    root on the `kernel` runners could run them once `sockowld` takes
+    its fleet paths as options.
+  - The idle budget (1.5 KB/s) is measured only with the busy demo
+    host; the real idle number is item 7.
+  - `MAX_TREE_NODES` and `MAX_TREE_BYTES` are not lowered: the update
+    limit binds first for the snapshots measured, and the numbers of
+    real busy hosts (item 7 on a busy host) should decide them.
+  - A hub-wide memory budget in the code (for example a cap on the
+    encoders of all UIs, or one shared encoding per host for UIs at the
+    same state): `MemoryMax=` is the only bound now. With many UIs the
+    per-UI encoders cost the most (see the table); phase 2 (S37, S38)
+    should share them.
+  - The relay does not reset the timestamp by itself: only the admin
+    command, as the design says.
+  - The harness measures a debug build; the release relay is lighter.
+
 ## Phase 1b – Fleet trust
 
 The first steps (S20 to S28) give a fleet with one controller. It needs

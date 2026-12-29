@@ -11,7 +11,7 @@
 //! ```text
 //! sockowl-hub [--config DIR] [--state DIR] [--listen IP[:PORT]]...
 //!             [--ui-socket PATH] [--admin-socket PATH]
-//!             [--disk-passphrase-file PATH]
+//!             [--ui-group GROUP] [--disk-passphrase-file PATH]
 //! sockowl-hub reset-timestamp MEMBER [--admin-socket PATH]
 //! ```
 //!
@@ -21,6 +21,10 @@
 //! checked as credentials), else from `/etc/sockowl/fleet`. A disk key
 //! with a passphrase needs `--disk-passphrase-file`. The store is in
 //! `STATE/store` (default `$STATE_DIRECTORY`, else `/var/lib/sockowl-hub`).
+//!
+//! `ui.sock` is mode 0660 with the group `--ui-group` (default
+//! `sockowl-ui`; local users who may run a UI are in it). Without that
+//! group it is mode 0600: only this user.
 //!
 //! `reset-timestamp` forgets the stored handshake timestamp of one member
 //! over the admin socket of the running hub: for a member whose clock was
@@ -53,6 +57,8 @@ use zeroize::Zeroizing;
 const DEFAULT_STATE: &str = "/var/lib/sockowl-hub";
 /// The unix socket of local UIs.
 const DEFAULT_UI_SOCKET: &str = "/run/sockowl-hub/ui.sock";
+/// The group of the local UIs.
+const DEFAULT_UI_GROUP: &str = "sockowl-ui";
 /// Longest pin file and passphrase file.
 const MAX_SMALL_FILE: usize = 1024;
 
@@ -77,13 +83,15 @@ struct Args {
     state: PathBuf,
     listen: Vec<SocketAddr>,
     ui_socket: PathBuf,
+    ui_group: String,
     admin_socket: PathBuf,
     passphrase: Option<PathBuf>,
 }
 
 fn usage() -> String {
     "usage: sockowl-hub [--config DIR] [--state DIR] [--listen IP[:PORT]]... \
-     [--ui-socket PATH] [--admin-socket PATH] [--disk-passphrase-file PATH]\n       \
+     [--ui-socket PATH] [--admin-socket PATH] [--ui-group GROUP] \
+     [--disk-passphrase-file PATH]\n       \
      sockowl-hub reset-timestamp MEMBER [--admin-socket PATH]"
         .into()
 }
@@ -102,6 +110,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut state = None;
     let mut listen = Vec::new();
     let mut ui_socket = PathBuf::from(DEFAULT_UI_SOCKET);
+    let mut ui_group = String::from(DEFAULT_UI_GROUP);
     let mut admin_socket = PathBuf::from(DEFAULT_ADMIN_SOCKET);
     let mut passphrase = None;
     while let Some(a) = it.next() {
@@ -111,6 +120,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--state" => state = Some(PathBuf::from(val()?)),
             "--listen" => listen.push(parse_listen(&val()?)?),
             "--ui-socket" => ui_socket = val()?.into(),
+            "--ui-group" => ui_group = val()?,
             "--admin-socket" => admin_socket = val()?.into(),
             "--disk-passphrase-file" => passphrase = Some(PathBuf::from(val()?)),
             _ => return Err(usage()),
@@ -129,6 +139,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         state,
         listen,
         ui_socket,
+        ui_group,
         admin_socket,
         passphrase,
     })
@@ -233,9 +244,21 @@ fn load_genesis(
     Ok((g, damage))
 }
 
-/// Binds a unix socket at `path` with `mode`. A stale socket file is
-/// removed first; any other file there is an error.
-fn bind_unix(path: &Path, mode: u32) -> Result<UnixListener, String> {
+/// The id of the group `name`, if it exists.
+fn group_id(name: &str) -> Option<u32> {
+    let c = std::ffi::CString::new(name).ok()?;
+    // SAFETY: valid C string; called before any thread starts, so nothing
+    // else uses getgrnam's static buffer.
+    let g = unsafe { libc::getgrnam(c.as_ptr()) };
+    // SAFETY: non-null pointer to a group entry.
+    (!g.is_null()).then(|| unsafe { (*g).gr_gid })
+}
+
+/// Binds a unix socket at `path` with `mode`, and the group `gid` if
+/// given. A stale socket file is removed first; any other file there is
+/// an error. The socket is made with mode 0600, so nobody else can
+/// connect before the mode is set.
+fn bind_unix(path: &Path, mode: u32, gid: Option<u32>) -> Result<UnixListener, String> {
     match fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_socket() => {
             fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -243,7 +266,16 @@ fn bind_unix(path: &Path, mode: u32) -> Result<UnixListener, String> {
         Ok(_) => return Err(format!("{}: exists and is not a socket", path.display())),
         Err(_) => {}
     }
-    let l = UnixListener::bind(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    // SAFETY: umask has no preconditions; restored right after.
+    let old = unsafe { libc::umask(0o177) };
+    let l = UnixListener::bind(path);
+    // SAFETY: as above.
+    unsafe { libc::umask(old) };
+    let l = l.map_err(|e| format!("{}: {e}", path.display()))?;
+    if let Some(gid) = gid {
+        std::os::unix::fs::chown(path, None, Some(gid))
+            .map_err(|e| format!("{}: group {gid}: {e}", path.display()))?;
+    }
     fs::set_permissions(path, fs::Permissions::from_mode(mode))
         .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(l)
@@ -258,6 +290,21 @@ fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> Result<(), String> {
 }
 
 fn run(args: Args) -> Result<(), String> {
+    // The unit's SocketBindDeny=any next to SocketBindAllow=tcp:7466 (S19).
+    if sockowl_fleet::sandbox::under_systemd() {
+        use sockowl_fleet::sandbox::{check_bind_deny, warning};
+        if let Some(w) = warning("SocketBindDeny=", check_bind_deny()) {
+            eprintln!("sockowl-hub: {w}");
+        }
+    }
+    let ui_gid = group_id(&args.ui_group);
+    if ui_gid.is_none() {
+        eprintln!(
+            "sockowl-hub: group {} does not exist: {} is only for this user",
+            args.ui_group,
+            args.ui_socket.display()
+        );
+    }
     let pin = read_pin(&args.source.path(PIN_FILE))?;
     let pass = match &args.passphrase {
         Some(p) => {
@@ -324,10 +371,13 @@ fn run(args: Args) -> Result<(), String> {
         let h = hub.clone();
         spawn("hub-tcp", move || h.serve_tcp(l))?;
     }
-    let ui = bind_unix(&args.ui_socket, 0o666)?;
+    let ui = match ui_gid {
+        Some(g) => bind_unix(&args.ui_socket, 0o660, Some(g))?,
+        None => bind_unix(&args.ui_socket, 0o600, None)?,
+    };
     let h = hub.clone();
     spawn("hub-ui", move || h.serve_unix(ui))?;
-    let admin = bind_unix(&args.admin_socket, 0o600)?;
+    let admin = bind_unix(&args.admin_socket, 0o600, None)?;
     let shown: Vec<String> = listen.iter().map(ToString::to_string).collect();
     println!(
         "sockowl-hub: fleet {} on {}, local UIs on {}",
@@ -410,5 +460,32 @@ mod tests {
         assert!(args(&["--listen", "nope"]).is_err());
         assert!(args(&["--what"]).is_err());
         assert!(args(&["--state"]).is_err());
+        assert_eq!(a.ui_group, "sockowl-ui");
+        assert_eq!(args(&["--ui-group", "ui"]).unwrap().ui_group, "ui");
+    }
+
+    #[test]
+    fn the_ui_socket_takes_the_group_and_mode() {
+        let dir = std::env::temp_dir().join(format!("sockowl-hub-ui-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        let p = dir.join("ui.sock");
+        // SAFETY: getegid has no preconditions.
+        let gid = unsafe { libc::getegid() };
+        let _l = bind_unix(&p, 0o660, Some(gid)).unwrap();
+        let m = fs::metadata(&p).unwrap();
+        assert_eq!((m.permissions().mode() & 0o777, m.gid()), (0o660, gid));
+        // A stale socket is replaced; without a group only this user.
+        let _l = bind_unix(&p, 0o600, None).unwrap();
+        assert_eq!(
+            fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::write(dir.join("f"), b"").unwrap();
+        assert!(
+            bind_unix(&dir.join("f"), 0o600, None).is_err(),
+            "not a socket"
+        );
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

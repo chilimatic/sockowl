@@ -623,7 +623,67 @@ fn open_group(path: &Path, gid: u32) -> anyhow::Result<()> {
     // chmod through the descriptor: /proc/self/fd/N names this inode.
     std::fs::set_permissions(format!("/proc/self/fd/{}", fd.as_raw_fd()), std::fs::Permissions::from_mode(0o660))
         .with_context(|| format!("chmod {}", path.display()))?;
+    // The fleet service users open the socket through ACL entries of their
+    // own: they are not in the group, so they cannot read the connection
+    // log, the usage and device files or /etc/sockowl (step S19).
+    let users: Vec<u32> = [RELAY_USER, AGGREGATOR_USER].into_iter().filter_map(user_id).collect();
+    if !users.is_empty()
+        && let Err(e) = grant_users(&fd, &users)
+    {
+        eprintln!(
+            "warning: no ACL on {} for {RELAY_USER}: {e}; the relay cannot connect unless it is in group sockowl",
+            path.display()
+        );
+    }
     Ok(())
+}
+
+/// Sets the access ACL of the file of `fd` (an `O_PATH` descriptor) to
+/// owner rw, group rw, rw for each of `uids`, nothing for others: the
+/// file mode stays 0660.
+fn grant_users(fd: &OwnedFd, uids: &[u32]) -> std::io::Result<()> {
+    let acl = socket_acl(uids);
+    let p = CString::new(format!("/proc/self/fd/{}", fd.as_raw_fd()))?;
+    // SAFETY: valid C strings and a buffer of acl.len() bytes.
+    let r = unsafe { libc::setxattr(p.as_ptr(), c"system.posix_acl_access".as_ptr(), acl.as_ptr().cast(), acl.len(), 0) };
+    if r != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// A POSIX access ACL in the kernel's xattr format (version 2, then
+/// entries of tag u16, permissions u16, id u32, sorted by tag and id).
+fn socket_acl(uids: &[u32]) -> Vec<u8> {
+    const USER_OBJ: u16 = 0x01;
+    const USER: u16 = 0x02;
+    const GROUP_OBJ: u16 = 0x04;
+    const MASK: u16 = 0x10;
+    const OTHER: u16 = 0x20;
+    const RW: u16 = 6;
+    const NO_ID: u32 = u32::MAX;
+    let mut uids = uids.to_vec();
+    uids.sort_unstable();
+    uids.dedup();
+    let mut entries = vec![(USER_OBJ, RW, NO_ID)];
+    entries.extend(uids.into_iter().map(|u| (USER, RW, u)));
+    entries.extend([(GROUP_OBJ, RW, NO_ID), (MASK, RW, NO_ID), (OTHER, 0, NO_ID)]);
+    let mut b = 2u32.to_le_bytes().to_vec();
+    for (tag, perm, id) in entries {
+        b.extend_from_slice(&tag.to_le_bytes());
+        b.extend_from_slice(&perm.to_le_bytes());
+        b.extend_from_slice(&id.to_le_bytes());
+    }
+    b
+}
+
+fn user_id(name: &str) -> Option<u32> {
+    let c = CString::new(name).ok()?;
+    // SAFETY: valid C string; read at once, before the accept thread
+    // starts (see group_id).
+    let p = unsafe { libc::getpwnam(c.as_ptr()) };
+    // SAFETY: non-null pointer to a passwd entry.
+    (!p.is_null()).then(|| unsafe { (*p).pw_uid })
 }
 
 fn group_id(name: &str) -> Option<u32> {
@@ -865,6 +925,48 @@ fn allowed(cred: &libc::ucred, name: &str, groups: &[u32], gid: Option<u32>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_relay_gets_an_acl_entry_on_the_socket() {
+        let acl = socket_acl(&[2000, 1000, 2000]);
+        assert_eq!(acl.len(), 4 + 6 * 8, "owner, two users, group, mask, other");
+        assert_eq!(&acl[..4], &2u32.to_le_bytes());
+        let e = |i: usize| {
+            let x = &acl[4 + i * 8..12 + i * 8];
+            (u16::from_le_bytes([x[0], x[1]]), u16::from_le_bytes([x[2], x[3]]), u32::from_le_bytes([x[4], x[5], x[6], x[7]]))
+        };
+        assert_eq!(e(0), (0x01, 6, u32::MAX));
+        assert_eq!((e(1), e(2)), ((0x02, 6, 1000), (0x02, 6, 2000)), "sorted, each once");
+        assert_eq!((e(3), e(4), e(5)), ((0x04, 6, u32::MAX), (0x10, 6, u32::MAX), (0x20, 0, u32::MAX)));
+
+        // On a real socket of this user (no root needed). A file system
+        // without ACLs (EOPNOTSUPP) cannot show it.
+        let dir = std::env::temp_dir().join(format!("sockowld-acl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("s.sock");
+        let _l = UnixListener::bind(&path).unwrap();
+        let c = CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: valid C string.
+        let fd = unsafe { libc::open(c.as_ptr(), libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+        assert!(fd >= 0);
+        // SAFETY: a new descriptor.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        // SAFETY: geteuid has no preconditions.
+        let me = unsafe { libc::geteuid() };
+        match grant_users(&fd, &[me.wrapping_add(1)]) {
+            Ok(()) => {
+                let mut buf = [0u8; 256];
+                // SAFETY: valid C strings and buffer.
+                let n = unsafe { libc::getxattr(c.as_ptr(), c"system.posix_acl_access".as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+                assert_eq!(&buf[..usize::try_from(n).unwrap()], &socket_acl(&[me.wrapping_add(1)])[..]);
+                let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o660, "the mask is the group's bits");
+            }
+            Err(e) => assert_eq!(e.raw_os_error(), Some(libc::EOPNOTSUPP), "{e}"),
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_restart_job_keeps_the_rules() {

@@ -25,6 +25,12 @@
 //! read with the checks of a credential, `keyfile::read_credential`). The state
 //! directory (default `$STATE_DIRECTORY`) holds the last sent handshake
 //! timestamp per hub key.
+//!
+//! `sockowl-relay reset-timestamp HUB_KEY [--state DIR]` forgets the last
+//! sent timestamp for one hub key (64 hex digits). Run it as the user
+//! `sockowl-relay` when the hub refuses the relay because this clock was
+//! far ahead before (`ClockAhead`) and is right now: the relay offers it in
+//! its log then. Never as a routine step.
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
@@ -314,7 +320,62 @@ fn parse_args() -> Result<Args, String> {
     Ok(a)
 }
 
+/// The log note when a handshake with a timestamp far ahead of this
+/// clock got no answer: the hub probably refuses it (`ClockAhead`). It
+/// offers the reset of the stored timestamp.
+fn clock_hint(hub: &[u8; 32]) -> String {
+    format!(
+        "the sent timestamp is more than an hour ahead of this clock, so the hub probably refuses it as too far ahead; \
+         if this clock is right now, reset the stored timestamp: \
+         sudo -u sockowl-relay sockowl-relay reset-timestamp {}",
+        hex(hub)
+    )
+}
+
+/// `reset-timestamp HUB_KEY [--state DIR]`.
+fn reset_timestamp(mut it: impl Iterator<Item = String>) -> Result<String, String> {
+    const USAGE: &str = "usage: sockowl-relay reset-timestamp HUB_KEY [--state DIR]";
+    let key = it.next().ok_or(USAGE)?;
+    let mut state = std::env::var("STATE_DIRECTORY")
+        .ok()
+        .and_then(|s| s.split(':').next().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_STATE));
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--state" => state = it.next().ok_or(USAGE)?.into(),
+            _ => return Err(USAGE.into()),
+        }
+    }
+    let ok = key.len() == 64 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    let mut hub = [0u8; 32];
+    for (i, b) in hub.iter_mut().enumerate() {
+        *b = key
+            .get(2 * i..2 * i + 2)
+            .filter(|_| ok)
+            .and_then(|h| u8::from_str_radix(h, 16).ok())
+            .ok_or("HUB_KEY: not 64 lowercase hex digits")?;
+    }
+    let mut store = FileTimestampStore::new(state.join(TIMESTAMPS));
+    sockowl_transport::TimestampStore::reset(&mut store, &hub)
+        .map_err(|e| format!("{}: {e}", state.join(TIMESTAMPS).display()))?;
+    Ok(format!(
+        "The stored handshake timestamp for hub key {key} is reset; the next dial uses this clock."
+    ))
+}
+
 fn main() -> ExitCode {
+    if std::env::args().nth(1).as_deref() == Some("reset-timestamp") {
+        return match reset_timestamp(std::env::args().skip(2)) {
+            Ok(m) => {
+                println!("{m}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("sockowl-relay: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let args = match parse_args() {
         Ok(a) => a,
         Err(e) => {
@@ -337,6 +398,17 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // The unit's IPAddressDeny=any and SocketBindDeny=any (S19).
+    if sockowl_fleet::sandbox::under_systemd() {
+        use sockowl_fleet::sandbox::{check_address_deny, check_bind_deny, warning};
+        let checks = [
+            ("IPAddressDeny=", check_address_deny()),
+            ("SocketBindDeny=", check_bind_deny()),
+        ];
+        for w in checks.into_iter().filter_map(|(s, f)| warning(s, f)) {
+            eprintln!("sockowl-relay: {w}");
+        }
+    }
     let (tx, rx) = mpsc::sync_channel(EVENTS);
     let local_tx = tx.clone();
     let socket = args.socket.clone();
@@ -1050,6 +1122,14 @@ fn handshake(
     }
     .map_err(|e| format!("handshake: {e}"))?;
     let clock_warning = init.clock_warning();
+    // No message 2 for a timestamp far ahead: offer the reset.
+    let no_answer = |e: String| {
+        if clock_warning {
+            format!("{e}; {}", clock_hint(hub))
+        } else {
+            e
+        }
+    };
     let sent = Instant::now();
     let m1 = frame::prefixed(&m1).map_err(|e| e.to_string())?;
     s.write_all(&m1).map_err(|e| format!("send: {e}"))?;
@@ -1058,9 +1138,11 @@ fn handshake(
     let mut reader = StreamReader::response(sent);
     let mut buf = [0u8; 4096];
     let (m2, rest) = loop {
-        let n = s.read(&mut buf).map_err(|e| format!("read: {e}"))?;
+        let n = s
+            .read(&mut buf)
+            .map_err(|e| no_answer(format!("read: {e}")))?;
         if n == 0 {
-            return Err("closed before message 2".into());
+            return Err(no_answer("closed before message 2".into()));
         }
         let (used, msg) = reader
             .feed(&buf[..n], Instant::now())

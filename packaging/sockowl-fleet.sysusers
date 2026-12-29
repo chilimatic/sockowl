@@ -1,0 +1,10 @@
+# The fleet services (docs/MULTIHOST.md, "Process layout"). Their units
+# (sockowl-relay, sockowl-hub) are off until the machine is in a fleet.
+# sockowl-relay is in no group: sockowld gives it an ACL entry on its
+# socket, so it cannot read the files of group sockowl.
+u sockowl-relay - "sockowl fleet relay" /var/lib/sockowl-relay
+u sockowl-hub - "sockowl fleet hub" /var/lib/sockowl-hub
+# Local users who may connect to the hub's ui.sock. Add users with:
+# usermod -aG sockowl-ui USER
+g sockowl-ui -
+m sockowl-hub sockowl-ui

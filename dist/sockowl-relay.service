@@ -5,8 +5,9 @@
 # Off until the host is in a fleet: it starts only when the pin and the
 # relay's Noise key exist in /etc/sockowl/fleet. Enable it then:
 #   sudo systemctl enable --now sockowl-relay
-# The user sockowl-relay must exist and be in group sockowl (to open the
-# socket of sockowld).
+# The user sockowl-relay comes with the package (sysusers.d). It is in no
+# group: sockowld gives it an ACL entry on its socket, so it cannot read
+# the connection log, the usage and device files or /etc/sockowl.
 
 [Unit]
 Description=sockowl fleet relay (host to hub)
@@ -26,18 +27,11 @@ ExecStart=/usr/local/bin/sockowl-relay
 Restart=on-failure
 RestartSec=5
 User=sockowl-relay
-SupplementaryGroups=sockowl
 # The host's Noise key (root 0600 in /etc/sockowl/fleet), given to this
 # unit only: the relay reads $CREDENTIALS_DIRECTORY/relay-noise.key (root,
 # mode 0400 with an ACL for the service user; read with the checks of a
 # credential).
 LoadCredential=relay-noise.key:/etc/sockowl/fleet/relay-noise.key
-# The group sockowl is for the socket of sockowld only (/run/sockowl stays
-# reachable). The group may also read the connection log, the usage and
-# device files and /etc/sockowl: hide them. PID 1 reads the credential, so
-# LoadCredential still works. A group for the socket alone is a later step
-# (S19).
-InaccessiblePaths=-/var/log/sockowl -/var/lib/sockowl -/etc/sockowl
 # The last sent handshake timestamp per hub key:
 # /var/lib/sockowl-relay/timestamps.
 StateDirectory=sockowl-relay
@@ -45,7 +39,8 @@ StateDirectoryMode=0700
 # No network but the hub: sockowld adds the hub addresses as a runtime
 # IPAddressAllow. Without this line that list would restrict nothing.
 # IPAddressDeny= and SocketBindDeny= need cgroup v2 with BPF; without it
-# systemd only logs a warning and they do nothing (S19 checks this).
+# systemd only logs a warning and they do nothing. The relay tries both at
+# start and logs a warning when they are not in effect.
 IPAddressDeny=any
 # The relay only dials; it binds no port.
 SocketBindDeny=any
@@ -78,7 +73,12 @@ SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources
 SystemCallErrorNumber=EPERM
 UMask=0077
-# The budget of the design is 30 MB and 1 % of one core; S19 measures it.
+# The budget of the design is 30 MB and 1 % of one core; a normal host
+# stays well below it (S19 measured about 8 MiB and 0.4 %). The limits are
+# for the largest snapshot that still encodes (about 10 000 flows): its
+# encoder keeps about 62 MiB and needs about 90 ms per update, plus the
+# queue of a hub that is away (8 MiB). See "S19" in
+# docs/MULTIHOST-IMPLEMENTATION.md.
 MemoryMax=128M
 CPUQuota=10%
 # The main loop, the sockowld reader, a dial, and the reader and writer of

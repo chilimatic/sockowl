@@ -5,177 +5,20 @@
 //! --head` (it answers `ReadVerifiedHead`); no write passes yet. Needs
 //! root: run with `sockowl-harness/run.sh`.
 
-use std::{
-    fs::DirBuilder,
-    os::unix::fs::DirBuilderExt,
-    path::Path,
-    time::{Duration, Instant},
-};
+mod common;
 
-use serde_json::Value;
-use sockowl_fleet::{
-    KeyKind, Secret, SecretKey,
-    host::{FLEET_PORT, PIN_FILE, SEED_FILE},
-    keyfile,
-    keys::{self, HUB_DISK_KEY, HUB_NOISE_KEY},
-    manifest::{Genesis, HubAddr, Key32, MemberKind, MemberV1, Role},
-};
-use sockowl_harness::{Harness, NodeSpec, Role as Node, bin_dir};
-use sockowl_proto::{
-    event::ActorId,
-    local::{Bytes, VerifiedHeadV1},
-};
+use std::time::Duration;
 
-const HOST: Node = Node::Host(1);
-
-/// A counter of the hub's status.
-fn n(v: &Value, k: &str) -> u64 {
-    v["Status"]["total"][k].as_u64().unwrap_or(0)
-}
-
-/// The hub's status once `ok` holds; panics with the last one after
-/// `timeout`.
-fn wait(h: &Harness, what: &str, timeout: Duration, ok: impl Fn(&Value) -> bool) -> Value {
-    let t0 = Instant::now();
-    loop {
-        let v = h.reach(Node::Hub).unwrap_or(Value::Null);
-        if ok(&v) {
-            return v;
-        }
-        assert!(t0.elapsed() < timeout, "{what}: not after {timeout:?}: {v}");
-        std::thread::sleep(Duration::from_millis(200));
-    }
-}
-
-fn hold(d: Duration) {
-    std::thread::sleep(d);
-}
-
-fn member(name: &str, kind: MemberKind, role: Role, noise: [u8; 32]) -> MemberV1 {
-    MemberV1 {
-        name: ActorId::new(name).unwrap(),
-        kind,
-        role,
-        capture: false,
-        noise: Key32(noise),
-        host_key: None,
-        request_key: None,
-        controller_key: None,
-        data_key: None,
-        binding: None,
-        valid_until: None,
-        aggregator: None,
-        forwards: Vec::new(),
-        addrs: Vec::new(),
-    }
-}
-
-fn ed(kind: KeyKind) -> (SecretKey, Key32) {
-    let k = SecretKey::new(kind, &Secret::random().unwrap()).unwrap();
-    let p = Key32(k.public().to_bytes());
-    (k, p)
-}
-
-fn x() -> Key32 {
-    Key32(keys::x25519_public(&Secret::random().unwrap()))
-}
-
-/// The static genesis of the test: the hub, the host `h1` with the
-/// relay's key, and a controller.
-fn genesis(hub: [u8; 32], relay: [u8; 32], hub_addr: std::net::Ipv4Addr) -> Genesis {
-    let (ctl_key, ctl_pub) = ed(KeyKind::Controller);
-    let mut ctl = member("ctl", MemberKind::User, Role::Control, x().0);
-    ctl.request_key = Some(ed(KeyKind::Request).1);
-    ctl.controller_key = Some(ctl_pub);
-    ctl.data_key = Some(x());
-    let mut hubm = member("hub", MemberKind::Hub, Role::None, hub);
-    hubm.addrs = vec![HubAddr(hub_addr.into())];
-    let mut h1 = member("h1", MemberKind::Host, Role::None, relay);
-    h1.host_key = Some(ed(KeyKind::Host).1);
-    Genesis::sign(1, ed(KeyKind::Recovery).1, vec![ctl, hubm, h1], &ctl_key).unwrap()
-}
+use common::{Fleet, HOST, hold, n, start_fleet, wait};
+use sockowl_fleet::host::SEED_FILE;
+use sockowl_harness::{Role as Node, bin_dir};
 
 #[test]
 #[ignore = "needs root, sockowl-demo, sockowl-relay and sockowl-hub; run sockowl-harness/run.sh"]
 fn relay_keeps_a_session_with_the_hub() {
-    let hub_secret = Secret::random().unwrap();
-    let relay_secret = Secret::random().unwrap();
-    let hub_spec = NodeSpec {
-        role: Node::Hub,
-        bin: "sockowl-hub".into(),
-        args: vec![
-            "--config".into(),
-            "{dir}".into(),
-            "--state".into(),
-            "{dir}".into(),
-            "--ui-socket".into(),
-            "{dir}/ui.sock".into(),
-            "--admin-socket".into(),
-            "{dir}/admin.sock".into(),
-        ],
-        socket: "admin.sock".into(),
-        hello: r#"{"Status":{}}"#.into(),
-        env: Vec::new(),
-    };
-    let mut host_spec = NodeSpec::demo(HOST);
-    host_spec.args = vec!["--head".into(), "{dir}/head.json".into(), "{dir}".into()];
-    let mut h = Harness::new(vec![hub_spec, host_spec]).unwrap();
-
-    // The files of both nodes, before they start.
-    let (hub_dir, host_dir) = (h.dir().join("hub"), h.dir().join("h1"));
-    let private = |d: &Path| {
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(d)
-            .unwrap()
-    };
-    private(&hub_dir);
-    private(&host_dir);
-    let g = genesis(
-        keys::x25519_public(&hub_secret),
-        keys::x25519_public(&relay_secret),
-        h.addr(Node::Hub),
-    );
-    keyfile::write_plain(&hub_dir.join(HUB_NOISE_KEY), KeyKind::Noise, &hub_secret).unwrap();
-    let disk = Secret::random().unwrap();
-    keyfile::write_plain(&hub_dir.join(HUB_DISK_KEY), KeyKind::Disk, &disk).unwrap();
-    std::fs::write(hub_dir.join(PIN_FILE), format!("{}\n", g.fingerprint())).unwrap();
-    std::fs::write(hub_dir.join(SEED_FILE), g.to_file().unwrap()).unwrap();
-    let relay_key = host_dir.join(keys::RELAY_NOISE_KEY);
-    keyfile::write_plain(&relay_key, KeyKind::Noise, &relay_secret).unwrap();
-    let state = host_dir.join("relay-state");
-    private(&state);
-    let head = VerifiedHeadV1 {
-        fleet: g.fingerprint(),
-        head: g.fingerprint(),
-        rev: 0,
-        hub_noise: Bytes(keys::x25519_public(&hub_secret).to_vec()),
-        hub_addrs: vec![h.addr(Node::Hub).into()],
-        port: FLEET_PORT,
-    };
-    std::fs::write(
-        host_dir.join("head.json"),
-        serde_json::to_string(&head).unwrap(),
-    )
-    .unwrap();
-
-    h.start_all().unwrap();
-    let relay = bin_dir().join("sockowl-relay");
-    let socket = h.socket(HOST);
-    h.spawn_in(
-        HOST,
-        &relay,
-        &[
-            "--socket",
-            socket.to_str().unwrap(),
-            "--key",
-            relay_key.to_str().unwrap(),
-            "--state",
-            state.to_str().unwrap(),
-        ],
-    )
-    .unwrap();
+    let Fleet {
+        mut h, hub_dir, g, ..
+    } = start_fleet(&[]);
 
     // A session: the hello, then a full snapshot and deltas.
     let v = wait(&h, "session", Duration::from_secs(20), |v| {
