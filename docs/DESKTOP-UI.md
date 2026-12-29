@@ -1020,14 +1020,15 @@ against `sockowl-demo --ask`.
     the demo's rates change every second, so comparing them proves
     nothing. The script takes two pictures of Connections 2 s apart
     (`00-calibration.png`, `01-connections.png`); rows that differ there
-    are noise. The tab bar band is the first run of rows (at most 32, the
-    height of a Fluent tab, so no tab content)
-    from the top that is still in both but changes from Connections to
-    Rules; no row above it may be noise (else the chart is still on or
-    no tab changed). Each tab picture must differ from every earlier one
-    in that band, and no quiet row above the band may differ from
-    Connections (the About popup covers the status bar). Any fault
-    stops the script. `screenshots.sh --check DIR` runs only this check.
+    are noise. All Tab presses come before them, so the focus ring
+    already sits on the tab bar. The tab bar band is the first run of
+    rows (at most 32, the height of a Fluent tab, so no tab content) from
+    the top that is quiet and changes at every step of the walk (01 to
+    02, 02 to 03, ...); no row above it may be noise (else the chart is
+    still on). Each tab picture must differ from every earlier one in
+    that band, and from 02 on no quiet row above the band may change (the
+    About popup covers the status bar). Any fault stops the script.
+    `screenshots.sh --check DIR` runs only this check.
   - Second CI run (6f27472): Connections to Rules passed, then
     `03-graph.png` showed the tab bar of `02-rules.png`. The pictures
     were not uploaded (the upload step ran only on success). The same
@@ -1041,10 +1042,19 @@ against `sockowl-demo --ask`.
     more; the check itself is unchanged. The upload step now runs also
     after a failure (`!cancelled()`) and includes the window's log
     (`app.log`, written on a failure).
-    Tested on made-up pictures (ImageMagick, 1280 x 800): a correct walk
-    passes; a popup over every picture, a walk that never leaves
-    Connections, a tab that comes back, and a popup opened in the middle
-    of a correct walk each fail with their own message.
+  - Third CI run (8bad298): the walk was right (the uploaded pictures
+    show Rules, Graph, ... selected, chart off), but the check was wrong.
+    The calibration pictures were taken with the focus ring on the Chart
+    check box; the ring moved away before 02, so the status row changed
+    from 01 to 02 and was taken as the tab bar (rows 56 to 87), where
+    Rules and Graph look the same. Fix: the band must change at every
+    step, not only the first; the rows above it are compared from 02 on;
+    the Tab presses come before the calibration (the moving ring also
+    ended the wait for a new tab too early). On the CI pictures the
+    check finds rows 104 to 135 (the tab bar) and passes. Broken copies
+    of those pictures each fail: 03 equal to 02, 05 equal to 03, 06
+    equal to 05, every picture equal to 01, every picture 01 with a
+    popup, a popup drawn on 04 to 06.
   - Slint license, checked against `LICENSES/` of the `slint` 1.16.1
     crate (the same files are in `i-slint-core`): the crate is
     `GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR

@@ -18,11 +18,12 @@
 # always differ. 00-calibration.png and 01-connections.png show the same
 # tab 2 s apart: rows that differ there are noise (rates, sort order).
 # The tab bar is the first band of rows from the top that is still in both
-# but changes from 01 to 02; no row above it may be noise. Each tab
-# picture must differ from every earlier one in that band, and the rows
-# above it (menu bar, status bar) must not change. An open About popup (it
-# covers the status bar), a key that did not reach the tab bar, or a tab
-# that came back fails.
+# and changes at every step of the walk (01 to 02, 02 to 03, ...); no row
+# above it may be noise. Each tab picture must differ from every earlier
+# one in that band, and from 02 on the rows above it (menu bar, status
+# bar) must not change. An open About popup (it covers the status bar), a
+# key that did not reach the tab bar, a step that changed nothing, or a
+# tab that came back fails.
 set -euo pipefail
 
 tabs=(connections rules graph log usage questions)
@@ -63,25 +64,37 @@ rows_changed() {
 }
 
 check_walk() {
-    local dir=$1 y y0=-1 y1 i j name prev hit
-    local -a noisy switched changed names
+    local dir=$1 y y0=-1 y1 i j k name prev hit
+    local -a noisy changed names
+    local -A steady
     for i in "${!tabs[@]}"; do
         names[i]=$(printf '%s/%02d-%s.png' "$dir" $((i + 1)) "${tabs[$i]}")
         [ -f "${names[$i]}" ] || fail "missing ${names[$i]}"
     done
     mapfile -t noisy < <(rows_changed "$dir/00-calibration.png" "${names[0]}")
-    mapfile -t switched < <(rows_changed "${names[0]}" "${names[1]}")
+    # The tab bar changes at every step of the walk. Other rows change at
+    # one step only (the focus ring leaving the Chart check box at the
+    # first step) or by themselves (noise).
     for y in "${!noisy[@]}"; do
-        if [ "${noisy[$y]}" = 0 ] && [ "${switched[$y]}" = 1 ]; then
+        steady[$y]=1
+    done
+    for k in $(seq 1 $((${#tabs[@]} - 1))); do
+        mapfile -t changed < <(rows_changed "${names[$((k - 1))]}" "${names[$k]}")
+        for y in "${!noisy[@]}"; do
+            [ "${changed[$y]}" = 1 ] || steady[$y]=0
+        done
+    done
+    for y in "${!noisy[@]}"; do
+        if [ "${noisy[$y]}" = 0 ] && [ "${steady[$y]}" = 1 ]; then
             y0=$y
             break
         fi
     done
-    [ "$y0" -ge 0 ] || fail "no tab bar found: ${names[1]} shows the same tab as ${names[0]}"
+    [ "$y0" -ge 0 ] || fail "no tab bar found: no quiet row changes at every step of the walk (TAB_PRESSES?)"
     # Noise belongs below the tab bar (the table). Noise above it: the
-    # chart is still on, or the "tab bar" found is noise itself.
+    # chart is still on.
     for y in $(seq 0 "$y0"); do
-        [ "${noisy[$y]}" = 0 ] || fail "row $y above the tab bar (row $y0) changes by itself: chart still on, or no tab change from ${names[0]} to ${names[1]}"
+        [ "${noisy[$y]}" = 0 ] || fail "row $y above the tab bar (row $y0) changes by itself: is the chart still on?"
     done
     y1=$y0
     while [ $((y1 + 1)) -lt "${#noisy[@]}" ] && [ $((y1 + 1 - y0)) -lt "$band_max" ] \
@@ -99,16 +112,19 @@ check_walk() {
                 [ "${changed[$y]}" = 1 ] && { hit=1; break; }
             done
             [ "$hit" = 1 ] || fail "$name shows the tab bar of $prev: the tab walk is wrong (TAB_PRESSES?)"
-            if [ "$j" = 0 ]; then
+            # Above the band nothing may change after the first step (the
+            # About popup covers the status bar). 01 may differ: the focus
+            # ring was on the Chart check box in older runs.
+            if [ "$j" = 1 ]; then
                 for y in $(seq 0 $((y0 - 1))); do
                     if [ "${noisy[$y]}" = 0 ] && [ "${changed[$y]}" = 1 ]; then
-                        fail "$name: row $y above the tab bar changed (a popup open?)"
+                        fail "$name: row $y above the tab bar differs from $prev (a popup open?)"
                     fi
                 done
             fi
         done
     done
-    echo "screenshots.sh: tab walk ok"
+    echo "screenshots.sh: tab walk ok (${#tabs[@]} tabs)"
 }
 
 for tool in compare identify od; do
@@ -194,15 +210,18 @@ shot() {
     echo "$out/$1"
 }
 
+# All Tab presses come before the calibration: the focus ring then stays
+# on the tab bar, and only the walk changes the pictures (else the ring
+# leaving the Chart check box ends the wait below too early).
 xdotool key Tab space
+for _ in $(seq 2 "$tab_presses"); do
+    xdotool key Tab
+done
 sleep 1
 shot 00-calibration.png
 sleep 2
 shot "01-${tabs[0]}.png"
 mapfile -t quiet_noise < <(rows_changed "$out/00-calibration.png" "$out/01-${tabs[0]}.png")
-for _ in $(seq 2 "$tab_presses"); do
-    xdotool key Tab
-done
 # After the keys, wait until a quiet row (no noise in the calibration)
 # differs from the previous picture: the debug build under Xvfb can take
 # more than a second to draw a tab. At most 15 s; then the picture is
