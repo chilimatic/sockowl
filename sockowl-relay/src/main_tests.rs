@@ -51,7 +51,7 @@ struct HubSide {
     hash: [u8; 32],
     rx: Receiver<Vec<u8>>,
     reader: StreamReader,
-    _peer: TcpStream,
+    peer: TcpStream,
 }
 
 impl HubSide {
@@ -83,7 +83,7 @@ impl HubSide {
             hash,
             rx,
             reader: StreamReader::transport(),
-            _peer: peer,
+            peer,
         }
     }
 
@@ -114,8 +114,12 @@ impl HubSide {
     /// The hub's hello to the relay.
     fn hello(&mut self, relay: &mut Relay, now: Instant) {
         let h = HelloV1::new(&SUPPORTED, &self.hash, None, 0).unwrap();
-        let update = net::write_update(&[h.to_envelope(HelloV1::VERSION).unwrap()]).unwrap();
-        self.ch.queue(&update).unwrap();
+        self.send(relay, &[h.to_envelope(HelloV1::VERSION).unwrap()], now);
+    }
+
+    /// One update of the hub to the relay.
+    fn send(&mut self, relay: &mut Relay, envs: &[net::NetEnvelopeV1], now: Instant) {
+        self.ch.queue(&net::write_update(envs).unwrap()).unwrap();
         for bytes in self.ch.poll_send(now).unwrap() {
             let mut r = StreamReader::transport();
             let (_, m) = r.feed(&bytes, now).unwrap();
@@ -168,7 +172,7 @@ fn a_rekey_loses_no_update() {
         "the new one took over"
     );
     assert_eq!(
-        generation(relay.draining.as_ref().map(|(c, _)| c)),
+        generation(relay.draining.as_ref().map(|(c, ..)| c)),
         Some(1),
         "the old one drains"
     );
@@ -179,30 +183,44 @@ fn a_rekey_loses_no_update() {
         got_a += a.read(t0 + S * i).0;
         got_b += b.read(t0 + S * i).0;
     }
-    assert!(relay.draining.is_none(), "the old session is gone");
+    assert!(
+        relay
+            .draining
+            .as_ref()
+            .is_some_and(|(_, _, flushed)| *flushed),
+        "drained, kept open until the deadline"
+    );
     assert_eq!(
         a.rx.try_recv(),
         Err(mpsc::TryRecvError::Disconnected),
         "its writer was let go"
     );
     assert_eq!((got_a, got_b), (10, 5), "no event lost");
+
+    // Security review round 2: at the deadline the old connection is shut
+    // down, so a hub that reads slowly cannot keep its threads alive.
+    relay.step(t0 + DRAIN_TIMEOUT + S * 2);
+    assert!(relay.draining.is_none(), "the old session is gone");
+    a.peer
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut buf = [0u8; 16];
+    assert_eq!(a.peer.read(&mut buf).unwrap(), 0, "closed by the relay");
 }
 
 /// Review of PR #40: a request to sockowld never makes the main loop wait,
-/// even when sockowld reads nothing; requests over the queue are dropped.
+/// even when sockowld reads nothing; deliveries over the queue are
+/// dropped. Round 2: the head read is never dropped.
 #[test]
 fn a_slow_sockowld_does_not_stop_the_main_loop() {
     let (mut relay, _events) = relay();
-    let (ours, _theirs) = UnixStream::pair().unwrap();
+    let (ours, mut theirs) = UnixStream::pair().unwrap();
     relay.on_event(Event::LocalUp(1, ours));
     let start = Instant::now();
     // Each line is larger than the socket buffer: the writer blocks on the
     // first one, the queue fills, and the rest are dropped.
     for _ in 0..LOCAL_QUEUE + 4 {
-        relay.local_send(Request::DeliverManifest(sockowl_proto::local::Bytes(vec![
-            7;
-            512 * 1024
-        ])));
+        relay.deliver(vec![7; 512 * 1024]);
     }
     assert!(
         start.elapsed() < Duration::from_secs(5),
@@ -210,5 +228,63 @@ fn a_slow_sockowld_does_not_stop_the_main_loop() {
         start.elapsed()
     );
     assert!(relay.dropped_requests >= 2, "{}", relay.dropped_requests);
-    assert!(relay.local.is_some(), "the connection stays");
+    relay.read_head();
+    let out = relay.local.as_ref().unwrap().1.clone();
+    assert!(out.with(|q| q.head && q.lines.len() == LOCAL_QUEUE));
+    // sockowld reads: after the line the writer was writing, the head read
+    // comes first.
+    let mut r = BufReader::new(&mut theirs);
+    let mut line = Vec::new();
+    r.read_until(b'\n', &mut line).unwrap();
+    line.clear();
+    r.read_until(b'\n', &mut line).unwrap();
+    let req: ToDaemon = serde_json::from_slice(&line).unwrap();
+    assert!(
+        matches!(req, ToDaemon::Request(Request::ReadVerifiedHead)),
+        "{req:?}"
+    );
+}
+
+/// Security review round 2: the head read has its own slot; it goes
+/// before the manifest deliveries and is queued once.
+#[test]
+fn the_head_read_is_never_dropped() {
+    let out = LocalOut::default();
+    for i in 0..LOCAL_QUEUE {
+        assert!(out.push(vec![i as u8]), "{i}");
+    }
+    assert!(!out.push(vec![99]), "the queue is full");
+    out.read_head();
+    out.read_head();
+    let head = out.next().unwrap();
+    assert!(head.windows(16).any(|w| w == b"ReadVerifiedHead"));
+    assert_eq!(out.next().unwrap(), [0]);
+    out.close();
+    assert!(out.next().is_none());
+    assert!(!out.push(vec![1]), "closed");
+}
+
+/// Security review round 2: at most MANIFESTS_PER_SECOND manifest
+/// deliveries per second, however many updates the hub sends.
+#[test]
+fn manifest_deliveries_are_limited_per_second() {
+    let t0 = Instant::now();
+    let (mut relay, _events) = relay();
+    let out = LocalOut::default();
+    relay.local = Some((1, out.clone()));
+    let mut hub = HubSide::connect(&mut relay, 1, t0);
+    relay.step(t0);
+    hub.read(t0);
+    hub.hello(&mut relay, t0);
+    let manifest = HubToHostV1::Manifest(sockowl_proto::cbor::Bytes(vec![1, 2, 3]))
+        .to_envelope(1)
+        .unwrap();
+    // Three updates of three manifests each; the relay reads them within
+    // one second.
+    for i in 1..4 {
+        let envs = [manifest.clone(), manifest.clone(), manifest.clone()];
+        hub.send(&mut relay, &envs, t0 + S * i);
+    }
+    assert_eq!(out.with(|q| q.lines.len()), MANIFESTS_PER_SECOND as usize);
+    assert_eq!(relay.dropped_manifests, 9 - u64::from(MANIFESTS_PER_SECOND));
 }

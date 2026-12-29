@@ -460,6 +460,39 @@ fn dropped_items_are_reported_to_the_hub() {
         later.extend(problems(&hub.step(&mut link, &mut pending, t0 + S * i)));
     }
     assert_eq!(later.len(), 1, "{later:?}");
+    assert_eq!(pending.dropped(), 0, "reported");
+}
+
+/// Security review round 2: the count of dropped items stays in Pending
+/// until a problem with it is in an update; a session that ends first
+/// loses nothing.
+#[test]
+fn the_drop_count_survives_a_session_that_ends_before_the_report() {
+    let t0 = Instant::now();
+    let mut pending = Pending::default();
+    for _ in 0..MAX_PENDING + 7 {
+        pending.alert("a".into(), t0);
+    }
+    // A session without the hub's hello sends no problem, then ends.
+    let (mut old, mut old_hub, _) = pair(t0);
+    for i in 1..4 {
+        old_hub.relay_tick(&mut old, &mut pending, t0 + S * i);
+    }
+    drop(old);
+    assert_eq!(pending.dropped(), 7);
+    // The next session reports it.
+    let (mut link, mut hub) = ready(t0);
+    let mut details = Vec::new();
+    for i in 0..5 {
+        for m in hub.step(&mut link, &mut pending, t0 + S * i) {
+            if let HostToHubV1::Problem(p) = m {
+                details.push(p.detail.display().to_string());
+            }
+        }
+    }
+    assert_eq!(details.len(), 1, "{details:?}");
+    assert!(details[0].starts_with("7 "), "{details:?}");
+    assert_eq!(pending.dropped(), 0);
 }
 
 /// Security review M2: the queue has a byte limit too; large items push
@@ -476,7 +509,7 @@ fn pending_items_have_a_byte_limit() {
     }
     assert!(p.bytes() <= MAX_PENDING_BYTES, "{}", p.bytes());
     assert!(p.len() < MAX_PENDING / 10, "{}", p.len());
-    assert_eq!(p.take_dropped() as usize, MAX_PENDING - p.len());
+    assert_eq!(p.dropped() as usize, MAX_PENDING - p.len());
 }
 
 /// Security review L2: NeedSnapshot in every update makes one full update
@@ -637,6 +670,5 @@ fn pending_items_are_bounded() {
         p.alert("a".into(), t0);
     }
     assert_eq!(p.len(), MAX_PENDING);
-    assert_eq!(p.take_dropped(), 10);
-    assert_eq!(p.take_dropped(), 0);
+    assert_eq!(p.dropped(), 10);
 }

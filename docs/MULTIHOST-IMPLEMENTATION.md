@@ -1505,10 +1505,14 @@ network code. They ship together as release 2.
     state and gets every input as an event: one thread reads and one
     writes `sockowld`, one dials, one reads and one writes each hub
     connection. The main loop never waits for a socket (outputs go to the
-    writers through bounded queues; a request to `sockowld` over 8
-    waiting is dropped and counted), so `sockowld` never drops the relay
-    as a slow client (its write timeout is 10 s) and ticks and keepalives
-    go on while a manifest delivery is written.
+    writers through bounded queues; a manifest delivery over 8 waiting is
+    dropped and counted), so `sockowld` never drops the relay as a slow
+    client (its write timeout is 10 s) and ticks and keepalives go on
+    while a manifest delivery is written. The head read is a flag the
+    writer serves first, so it is never dropped and never queued twice.
+    Threads start with `std::thread::Builder`; a thread that cannot start
+    (for example at `TasksMax=`) ends that connection or dial and is
+    tried again later, without a panic.
   - Read-only stream right in `sockowld` (`sockowl/src/daemon.rs`): the
     per-client booleans `light` and `head_only` became `Stream` (`Full`,
     `Light`, `Relay`, `Answers`). `Stream::Relay` gets the hello and a
@@ -1530,7 +1534,10 @@ network code. They ship together as release 2.
     hub's hello. A rekey (`Channel::needs_rekey`) dials a new session
     while the old one carries the updates. The new one takes over once it
     has the hub's hello; the old one then sends what it has queued
-    (`Link::drain`, at most 30 s) and closes, so no update is lost.
+    (`Link::drain`), so no update is lost. The old connection is shut
+    down 30 s after the switch in any case (`DRAIN_TIMEOUT`), so a hub
+    that reads a few bytes now and then cannot keep its two threads alive
+    over many rekeys.
     `clock_warning()` is a log line.
   - Session (the S14 review items): the relay's hello is alone in its
     first update (the other versions are known only after the hub's
@@ -1549,7 +1556,9 @@ network code. They ship together as release 2.
     dropped with a log line. At most 16 384 items and 8 MiB (strings plus
     128 bytes each) wait, also with no hub session; more drop the oldest.
     Drops reach the hub as the new yellow, host-reportable problem
-    `LogIncomplete` with their count, at most every 60 s.
+    `LogIncomplete` with their count, at most every 60 s. The count stays
+    in `Pending` until a problem with it is in an update, so a session
+    that ends first loses nothing.
     `NeedSnapshot` makes a full update, at most one per 30 s
     (`FULL_EVERY`): a hub that asks in every update cannot make the relay
     send the whole tree each second.
@@ -1565,8 +1574,8 @@ network code. They ship together as release 2.
     without the traffic part fails too, nothing goes, the problem says
     so, and one log line is written while it lasts.
   - Hub messages: `Manifest` goes to `sockowld` as `DeliverManifest`
-    (at most 4 per transport update and `MAX_MANIFEST` bytes; more are
-    dropped). `Request` and `Beacon` are dropped: no write passes yet.
+    (at most 4 per second, as `sockowld` checks them, and `MAX_MANIFEST`
+    bytes each; more are dropped). `Request` and `Beacon` are dropped: no write passes yet.
     Everything a hub can cause many times (dropped manifests, writes,
     beacons, replies and errors of `sockowld`) is counted and logged only
     at the counts 1, 2, 4, ..., so a hub cannot flood the journal.
@@ -1600,9 +1609,11 @@ network code. They ship together as release 2.
     whole again after the retry time; a list over `MAX_LIST` goes the
     same way; the queue is bounded by count and bytes; drops reach the
     hub as `LogIncomplete`; `NeedSnapshot` in every update gives one full
-    update per 30 s). In the binary: a rekey loses no log event and the
-    old session drains before it closes; a `sockowld` that reads nothing
-    does not stop the main loop. In `sockowl-fleet`: a credential with
+    update per 30 s; the drop count survives a session that ends before
+    the report). In the binary: a rekey loses no log event, the old
+    session drains and is shut down at its deadline; a `sockowld` that
+    reads nothing does not stop the main loop and still gets the head read
+    first; at most 4 manifest deliveries per second. In `sockowl-fleet`: a credential with
     mode 0440 is read, with a write bit or access for others it is
     refused. In
     `sockowld`: the relay gets the stream without packets, DNS log,

@@ -230,9 +230,11 @@ impl Pending {
         }
     }
 
-    /// Items dropped because the queue was full, since the last call.
-    pub fn take_dropped(&mut self) -> u64 {
-        std::mem::take(&mut self.dropped)
+    /// Items dropped because the queue was full and not reported to the
+    /// hub yet. The count stays here until a `LogIncomplete` problem with
+    /// it is in an update, so a closed session or a rekey loses nothing.
+    pub fn dropped(&self) -> u64 {
+        self.dropped
     }
 
     /// Items waiting.
@@ -279,8 +281,6 @@ pub struct Link {
     full_wanted: bool,
     /// When the last full update for the hub was forced.
     full_forced: Option<Instant>,
-    /// Items dropped from [`Pending`] and not reported to the hub yet.
-    lost: u64,
     /// When the problem of dropped items went out last.
     lost_reported: Option<Instant>,
     notes: Vec<String>,
@@ -314,7 +314,6 @@ impl Link {
             reduced: None,
             full_wanted: false,
             full_forced: None,
-            lost: 0,
             lost_reported: None,
             notes: Vec::new(),
         })
@@ -457,15 +456,14 @@ impl Link {
         {
             r.reported = Some(now);
         }
-        self.lost = self.lost.saturating_add(pending.take_dropped());
-        if self.lost > 0
+        let lost = pending.dropped;
+        if lost > 0
             && self
                 .lost_reported
                 .is_none_or(|t| now.saturating_duration_since(t) >= PROBLEM_EVERY)
         {
             let detail = format!(
-                "{} log events, alerts or listeners dropped: the relay's queue was full",
-                self.lost
+                "{lost} log events, alerts or listeners dropped: the relay's queue was full"
             );
             let p = HostProblem {
                 kind: ProblemKind::LogIncomplete,
@@ -474,7 +472,7 @@ impl Link {
             };
             if add(&HostToHubV1::Problem(p), up, &mut envs, &mut size, false)? {
                 self.notes.push(detail);
-                self.lost = 0;
+                pending.dropped = 0;
                 self.lost_reported = Some(now);
             }
         }
