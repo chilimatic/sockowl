@@ -15,7 +15,7 @@ use sockowl_client::{
     asks,
     conn::{self, Failure},
     conns::{self, Op, Options, Sort, Table},
-    diff, graph, hosts,
+    devices, diff, graph, hosts,
     logs::{self, DnsRow, LogRow},
     procs::{self, IfaceRow, ProcRow},
     rulemenu, rules,
@@ -173,6 +173,7 @@ fn window(args: Args, instance: Option<instance::Instance>) -> Result<(), String
     connect_graph(&ui, &shared, &view, &client);
     connect_procs(&ui, &shared, &view, &client);
     connect_hosts(&ui, &shared, &view, &client);
+    connect_devices(&ui, &shared, &view, &client);
     // A second start, a tray click: the window comes to the front. Both
     // run on other threads and reach the window only through this.
     // True: the event loop took it.
@@ -294,6 +295,8 @@ struct View {
     iface_model: Rc<VecModel<IfaceLine>>,
     hosts: RefCell<procs::Table<hosts::Row>>,
     host_model: Rc<VecModel<HostLine>>,
+    devices: RefCell<procs::Table<devices::Row>>,
+    device_model: Rc<VecModel<DeviceLine>>,
     /// The snapshot count the chart shows; None: draw it at the next
     /// refresh.
     chart_applied: Cell<Option<u64>>,
@@ -341,6 +344,8 @@ impl View {
         ui.set_iface_lines(iface_model.clone().into());
         let host_model = Rc::new(VecModel::default());
         ui.set_host_lines(host_model.clone().into());
+        let device_model = Rc::new(VecModel::default());
+        ui.set_device_lines(device_model.clone().into());
         View {
             table: RefCell::new(Table::default()),
             model,
@@ -367,6 +372,8 @@ impl View {
             iface_model,
             hosts: RefCell::new(procs::Table::default()),
             host_model,
+            devices: RefCell::new(procs::Table::default()),
+            device_model,
             chart_applied: Cell::new(None),
             arm_timer: slint::Timer::default(),
             hidden: Cell::new(true),
@@ -580,6 +587,22 @@ impl View {
         };
         ui.set_host_block_detail(detail.into());
         ui.set_host_can_block(can);
+    }
+
+    /// Shows the selected device, its detail and what Wake and Check
+    /// ports act on.
+    fn show_device_selection(&self, ui: &MainWindow) {
+        let t = self.devices.borrow();
+        let r = t.selected_row();
+        ui.set_device_selected(t.selected().map_or(-1, |i| i as i32));
+        ui.set_device_detail(
+            r.map(|r| r.detail(rules::unix_now()))
+                .unwrap_or_default()
+                .into(),
+        );
+        ui.set_device_wake_text(r.map_or("Wake".into(), |r| r.wake_button()).into());
+        ui.set_device_can_wake(r.is_some_and(|r| r.wake_state().is_ok()));
+        ui.set_device_can_ports(r.is_some_and(|r| r.ports_state().is_ok()));
     }
 
     /// Shows the selected rule and its detail.
@@ -886,8 +909,10 @@ const GRAPH_TAB: i32 = 4;
 const HOSTS_TAB: i32 = 5;
 /// The index of the Log tab in the window's tab bar.
 const LOG_TAB: i32 = 6;
+/// The index of the Devices tab in the window's tab bar.
+const DEVICES_TAB: i32 = 8;
 /// The index of the Questions tab in the window's tab bar.
-const QUESTIONS_TAB: i32 = 8;
+const QUESTIONS_TAB: i32 = 9;
 
 /// Shows the window, out of the tray or minimized, and in front where the
 /// desktop lets it. A window that was hidden or minimized shows something
@@ -1331,6 +1356,73 @@ fn connect_hosts(ui: &MainWindow, shared: &Arc<Shared>, view: &Rc<View>, client:
     });
 }
 
+fn slint_device(r: &devices::Row) -> DeviceLine {
+    let c = r.cells();
+    DeviceLine {
+        ip: c.ip.into(),
+        mac: c.mac.into(),
+        role: c.role.into(),
+        iface: c.iface.into(),
+        seen: c.seen.into(),
+        first: c.first.into(),
+        ports: c.ports.into(),
+        vendor: c.vendor.into(),
+        name: c.name.into(),
+        offline: c.offline,
+    }
+}
+
+/// The Devices tab: selection, the held list, its filter and the three
+/// requests, which only a pointer click on their buttons sends. Wake and
+/// Check ports carry the MAC of the selected row and are checked against
+/// the newest snapshot: the daemon must reach the device the row showed.
+fn connect_devices(ui: &MainWindow, shared: &Arc<Shared>, view: &Rc<View>, client: &Rc<Client>) {
+    let (weak, v) = (ui.as_weak(), view.clone());
+    ui.on_select_device(move |i| {
+        if let Some(ui) = weak.upgrade() {
+            v.devices.borrow_mut().select(i.max(0) as usize);
+            v.show_device_selection(&ui);
+        }
+    });
+    let (weak, v, s) = (ui.as_weak(), view.clone(), shared.clone());
+    ui.on_devices_hover(move |hover| {
+        if let Some(ui) = weak.upgrade() {
+            v.devices.borrow_mut().set_hover(hover);
+            refresh(&ui, &s, &v);
+        }
+    });
+    let (weak, v, s) = (ui.as_weak(), view.clone(), shared.clone());
+    ui.on_device_options_changed(move || {
+        if let Some(ui) = weak.upgrade() {
+            refresh(&ui, &s, &v);
+        }
+    });
+    for wake in [true, false] {
+        let (weak, v, c, s) = (ui.as_weak(), view.clone(), client.clone(), shared.clone());
+        let f = move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let req = match (v.devices.borrow().selected_row(), &s.take().snapshot) {
+                (None, _) => Err("no device selected".into()),
+                (Some(_), None) => Err("no snapshot".into()),
+                (Some(r), Some(snap)) if wake => r.wake(&snap.devices),
+                (Some(r), Some(snap)) => r.check_ports(&snap.devices),
+            };
+            send(&ui, &c, req);
+        };
+        if wake {
+            ui.on_device_wake(f);
+        } else {
+            ui.on_device_ports(f);
+        }
+    }
+    let (weak, c) = (ui.as_weak(), client.clone());
+    ui.on_device_scan(move || {
+        if let Some(ui) = weak.upgrade() {
+            send(&ui, &c, Ok(devices::scan()));
+        }
+    });
+}
+
 fn options(ui: &MainWindow) -> Options {
     Options {
         filter: ui.get_filter().to_string(),
@@ -1546,6 +1638,30 @@ fn refresh(ui: &MainWindow, shared: &Arc<Shared>, view: &View) {
             });
             drop(t);
             view.show_host_selection(ui, Some(&snapshot.rules));
+        }
+    }
+    // The Devices tab costs only while open; it catches up when it opens.
+    if ui.get_current_tab() == DEVICES_TAB {
+        let mut t = view.devices.borrow_mut();
+        t.set_options(Options {
+            filter: ui.get_device_filter().to_string(),
+            ..Options::default()
+        });
+        if t.stale(s.snapshots) {
+            let m = &view.device_model;
+            let new = devices::rows(&snapshot.devices, &t.options().filter, rules::unix_now());
+            t.update(new, s.snapshots, |op| match op {
+                diff::Op::Remove(i) => {
+                    m.remove(i);
+                }
+                diff::Op::Set(i, r) => m.set_row_data(i, slint_device(r)),
+                diff::Op::Push(r) => m.push(slint_device(r)),
+                diff::Op::Reset(rows) => {
+                    m.set_vec(rows.iter().map(slint_device).collect::<Vec<_>>())
+                }
+            });
+            drop(t);
+            view.show_device_selection(ui);
         }
     }
     let mut table = view.table.borrow_mut();
@@ -3131,7 +3247,7 @@ mod tests {
         key(Key::Tab.into());
         key(Key::Tab.into());
         assert_eq!(ui.get_current_tab(), 0);
-        for want in 1..9 {
+        for want in 1..10 {
             key(Key::RightArrow.into());
             key(Key::Return.into());
             assert_eq!(ui.get_current_tab(), want);
@@ -3281,6 +3397,162 @@ mod tests {
         assert!(!ui.get_host_can_remove());
         click("Remove: unknown");
         none_sent("a shadowed entry");
+        ui.hide().unwrap();
+    }
+
+    /// The Devices tab: rows only while open, its filter, the held list,
+    /// Wake and Check ports with the MAC of the selected row (checked
+    /// against the newest snapshot), Scan; no key sends a request.
+    #[test]
+    fn devices_tab() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::platform::PointerEventButton;
+        use sockowl_proto::local::Device;
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = MainWindow::new().unwrap();
+        let view = Rc::new(View::new(&ui));
+        let shared = Shared::new();
+        let client_shared = Shared::new();
+        let client = Rc::new(Client::start(
+            Config::new("/nonexistent/sockowl.sock".into()),
+            client_shared.clone(),
+            || {},
+        ));
+        connect_table(&ui, &shared, &view, &client);
+        connect_devices(&ui, &shared, &view, &client);
+        let none_sent = |why: &str| {
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(client_shared.take().replies.is_empty(), "{why}");
+        };
+        let now = rules::unix_now();
+        let dev = |last: u8, name: &str| Device {
+            mac: [0x02, 0, 0, 0, 0, last],
+            ip: std::net::Ipv4Addr::new(192, 0, 2, last),
+            iface: "eth0".into(),
+            vendor: "Maker".into(),
+            name: name.into(),
+            first_seen: 1_764_000_000,
+            last_seen: now,
+            this_host: false,
+            gateway: last == 1,
+            ipv6: Vec::new(),
+            open_ports: Vec::new(),
+            ports_checked: 0,
+            other_ips: Vec::new(),
+        };
+        let set = |devices: Vec<Device>, n: u64| {
+            let mut s = shared.take();
+            s.phase = Phase::Connected;
+            let mut snap = s.snapshot.take().unwrap_or_else(|| snapshot(Vec::new()));
+            snap.devices = devices;
+            s.snapshot = Some(snap);
+            s.snapshots = n;
+        };
+        let mut no_v4 = dev(3, "tv\u{202e}txt");
+        no_v4.ip = std::net::Ipv4Addr::UNSPECIFIED;
+        no_v4.ipv6 = vec!["2001:db8::3".parse().unwrap()];
+        set(vec![dev(1, "router"), dev(2, "nas"), no_v4.clone()], 1);
+        ui.show().unwrap();
+        refresh(&ui, &shared, &view);
+        assert_eq!(ui.get_device_lines().row_count(), 0, "not the current tab");
+        ui.set_current_tab(DEVICES_TAB);
+        refresh(&ui, &shared, &view);
+        let lines = ui.get_device_lines();
+        assert_eq!(lines.row_count(), 3);
+        assert_eq!(lines.row_data(0).unwrap().role, "router");
+        assert_eq!(lines.row_data(2).unwrap().name, "tv?txt");
+        assert_eq!(lines.row_data(2).unwrap().ip, "2001:db8::3");
+        let click = |label: &str| {
+            ElementHandle::find_by_accessible_label(&ui, label)
+                .next()
+                .unwrap()
+                .mock_single_click(PointerEventButton::Left);
+        };
+        // Nothing selected: Wake and Check ports are off.
+        assert!(!ui.get_device_can_wake() && !ui.get_device_can_ports());
+        click("Wake");
+        click("Check ports");
+        none_sent("buttons off");
+        // A row click selects and sends nothing; the button names the MAC.
+        ui.invoke_select_device(1);
+        none_sent("a click on a row");
+        assert_eq!(ui.get_device_wake_text(), "Wake 02:00:00:00:00:02");
+        assert!(ui.get_device_detail().contains(
+            "Wake acts on: a Wake-on-LAN packet for 02:00:00:00:00:02 to the broadcast address of eth0"
+        ));
+        click("Wake 02:00:00:00:00:02");
+        assert_eq!(
+            sent(&client_shared),
+            Request::WakeDevice([2, 0, 0, 0, 0, 2])
+        );
+        click("Check ports");
+        assert_eq!(
+            sent(&client_shared),
+            Request::CheckPorts([2, 0, 0, 0, 0, 2])
+        );
+        // Keys and accessibility actions send nothing.
+        for k in [" ", "\n"] {
+            ui.window()
+                .dispatch_event(slint::platform::WindowEvent::KeyPressed { text: k.into() });
+        }
+        for label in ["Wake 02:00:00:00:00:02", "Check ports", "Scan now"] {
+            for e in ElementHandle::find_by_accessible_label(&ui, label) {
+                e.invoke_accessible_default_action();
+            }
+        }
+        none_sent("keys and accessibility actions");
+        // No IPv4 address: Wake works, Check ports is off.
+        ui.invoke_select_device(2);
+        assert!(ui.get_device_can_wake() && !ui.get_device_can_ports());
+        click("Check ports");
+        none_sent("no IPv4 address");
+        // The held list: a new snapshot changes no row under the pointer;
+        // the click is checked against the newest snapshot, where the
+        // device has a new address.
+        ui.invoke_select_device(1);
+        ui.invoke_devices_hover(true);
+        let mut moved = dev(2, "nas");
+        moved.ip = std::net::Ipv4Addr::new(192, 0, 2, 99);
+        set(vec![dev(1, "router"), moved, no_v4.clone()], 2);
+        refresh(&ui, &shared, &view);
+        assert_eq!(ui.get_device_lines().row_data(1).unwrap().ip, "192.0.2.2");
+        click("Wake 02:00:00:00:00:02");
+        none_sent("a device that changed");
+        assert!(
+            ui.get_reply().contains("changed since it was shown"),
+            "{}",
+            ui.get_reply()
+        );
+        ui.invoke_devices_hover(false);
+        refresh(&ui, &shared, &view);
+        assert_eq!(ui.get_device_lines().row_data(1).unwrap().ip, "192.0.2.99");
+        assert_eq!(ui.get_device_selected(), -1, "the selection never moves");
+        assert!(!ui.get_device_can_wake());
+        assert_eq!(ui.get_device_wake_text(), "Wake");
+        // The filter is the tab's own; the selection stays on its device.
+        ui.invoke_select_device(0);
+        ui.set_device_filter("ROUTER".into());
+        ui.invoke_device_options_changed();
+        assert_eq!(ui.get_device_lines().row_count(), 1);
+        assert_eq!(ui.get_device_selected(), 0);
+        assert_eq!(ui.get_filter(), "", "not the Connections filter");
+        ui.set_device_filter("".into());
+        ui.invoke_device_options_changed();
+        click("Scan now");
+        assert_eq!(sent(&client_shared), Request::ScanDevices);
+        // Two rows with one MAC: a click on the second selects it; the
+        // daemon keeps one device per MAC, so nothing is sent.
+        let mut twin = dev(1, "twin");
+        twin.ip = std::net::Ipv4Addr::new(198, 51, 100, 1);
+        set(vec![dev(1, "router"), twin], 3);
+        refresh(&ui, &shared, &view);
+        ui.invoke_select_device(1);
+        assert_eq!(ui.get_device_selected(), 1);
+        assert_eq!(ui.get_device_lines().row_data(1).unwrap().name, "twin");
+        assert_eq!(ui.get_device_wake_text(), "Wake: unknown");
+        assert!(!ui.get_device_can_wake() && !ui.get_device_can_ports());
+        click("Wake: unknown");
+        none_sent("two rows with one MAC");
         ui.hide().unwrap();
     }
 }

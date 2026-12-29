@@ -117,6 +117,21 @@ export struct HostLine {
     error: bool,
 }
 
+// One device on a LAN; every text through `display()`.
+export struct DeviceLine {
+    ip: string,
+    mac: string,
+    role: string,
+    iface: string,
+    seen: string,
+    first: string,
+    ports: string,
+    vendor: string,
+    name: string,
+    // Not seen for 15 min: gray.
+    offline: bool,
+}
+
 // One open question; every text through `display()`.
 export struct AskRow {
     // The full exe path: the main label.
@@ -382,6 +397,23 @@ export component MainWindow inherits Window {
     callback host-block();
     callback host-remove();
     callback host-reload();
+    // The Devices tab. Its own filter, as the Log and Usage tabs. Built
+    // only while the tab is open; the pointer over the list holds it.
+    in property <[DeviceLine]> device-lines;
+    in property <int> device-selected: -1;
+    in-out property <string> device-filter;
+    // The selected device in full and what Wake and Check ports act on.
+    in property <string> device-detail;
+    // "Wake e8:1b:...": the button names the MAC the packet is for.
+    in property <string> device-wake-text: "Wake";
+    in property <bool> device-can-wake;
+    in property <bool> device-can-ports;
+    callback select-device(int);
+    callback devices-hover(bool);
+    callback device-options-changed();
+    callback device-scan();
+    callback device-wake();
+    callback device-ports();
 
     // The throughput chart above the tabs: bars as SVG path commands in
     // the view box 120 x 200, download above the middle, upload below.
@@ -2132,6 +2164,181 @@ export component MainWindow inherits Window {
                             text: root.usage-detail;
                             wrap: word-wrap;
                             min-height: 48px;
+                        }
+                    }
+                }
+
+                Tab {
+                    title: "Devices";
+                    VerticalBox {
+                        HorizontalBox {
+                            padding: 0;
+                            LineEdit {
+                                placeholder-text: "Filter (any column)";
+                                text: root.device-filter;
+                                horizontal-stretch: 1;
+                                edited(t) => {
+                                    root.device-filter = t;
+                                    root.device-options-changed();
+                                }
+                            }
+
+                            // Pointer clicks only; no key sends a request.
+                            PointerButton {
+                                text: "Scan now";
+                                enabled: root.connected;
+                                clicked => {
+                                    root.device-scan();
+                                }
+                            }
+                        }
+
+                        if root.device-lines.length == 0 && root.device-filter == "": Text {
+                            text: "No devices found yet. sockowld sends ARP requests to every address of each LAN at start, every 10 min and on Scan now (at most once a minute). It also reads the ARP traffic it hears.";
+                            wrap: word-wrap;
+                        }
+                        VerticalLayout {
+                            vertical-stretch: 1;
+                            opacity: root.connected ? 1.0 : 0.5;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                padding-left: 4px;
+                                padding-right: 16px;
+                                height: 24px;
+                                Head {
+                                    text: "IP";
+                                    width: 120px;
+                                }
+                                Head {
+                                    text: "MAC";
+                                    width: 130px;
+                                }
+                                Head {
+                                    text: "Role";
+                                    width: 70px;
+                                }
+                                Head {
+                                    text: "Iface";
+                                    width: 70px;
+                                }
+                                Head {
+                                    text: "Seen";
+                                    width: 40px;
+                                    horizontal-alignment: right;
+                                }
+                                Head {
+                                    text: "First seen";
+                                    width: 80px;
+                                }
+                                Head {
+                                    text: "Open ports";
+                                    width: 100px;
+                                }
+                                Head {
+                                    text: "Maker";
+                                    horizontal-stretch: 1;
+                                    min-width: 80px;
+                                }
+                                Head {
+                                    text: "Name";
+                                    horizontal-stretch: 1;
+                                    min-width: 80px;
+                                }
+                            }
+
+                            TouchArea {
+                                vertical-stretch: 1;
+                                // The pointer over the list holds it.
+                                changed has-hover => {
+                                    root.devices-hover(self.has-hover);
+                                }
+                                ListView {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    for l[i] in root.device-lines: Rectangle {
+                                        height: 22px;
+                                        background: i == root.device-selected ? Palette.selection-background : transparent;
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            padding-left: 4px;
+                                            opacity: l.offline ? 0.55 : 1.0;
+                                            Cell {
+                                                text: l.ip;
+                                                width: 120px;
+                                            }
+                                            Cell {
+                                                text: l.mac;
+                                                width: 130px;
+                                            }
+                                            Cell {
+                                                text: l.role;
+                                                width: 70px;
+                                            }
+                                            Cell {
+                                                text: l.iface;
+                                                width: 70px;
+                                            }
+                                            Cell {
+                                                text: l.seen;
+                                                width: 40px;
+                                                horizontal-alignment: right;
+                                            }
+                                            Cell {
+                                                text: l.first;
+                                                width: 80px;
+                                            }
+                                            Cell {
+                                                text: l.ports;
+                                                width: 100px;
+                                            }
+                                            Cell {
+                                                text: l.vendor;
+                                                horizontal-stretch: 1;
+                                                min-width: 80px;
+                                            }
+                                            Cell {
+                                                text: l.name;
+                                                horizontal-stretch: 1;
+                                                min-width: 80px;
+                                            }
+                                        }
+
+                                        TouchArea {
+                                            clicked => {
+                                                root.select-device(i);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        HorizontalBox {
+                            padding: 0;
+                            // Pointer clicks only; no key sends a request.
+                            // Wake sends a packet onto the LAN: the button
+                            // names its MAC.
+                            PointerButton {
+                                text: root.device-wake-text;
+                                enabled: root.device-selected >= 0 && root.device-can-wake && root.connected;
+                                clicked => {
+                                    root.device-wake();
+                                }
+                            }
+
+                            PointerButton {
+                                text: "Check ports";
+                                enabled: root.device-selected >= 0 && root.device-can-ports && root.connected;
+                                clicked => {
+                                    root.device-ports();
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: root.device-detail;
+                            wrap: word-wrap;
+                            min-height: 96px;
                         }
                     }
                 }

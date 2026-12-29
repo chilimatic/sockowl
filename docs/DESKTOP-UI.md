@@ -1576,6 +1576,126 @@ against `sockowl-demo --ask`.
   - The terminal UI's empty-tab help text (what `a`, `H`, `r`, `s` do).
   - Keyboard selection of rows; Enter in the field does not send Block.
 
+### U10 – Devices (S)
+
+- Content: the Devices tab; `ScanDevices`, `WakeDevice`, `CheckPorts`
+  (the row in "U9-U12 – The rest").
+- Tests: requests carry the MAC of the selected row.
+- Out of scope: many hosts.
+- As built:
+  - A Devices tab after Usage, in the terminal UI's order: Connections,
+    Processes, Interfaces, Rules, Graph, Hosts, Log, Usage, Devices,
+    Questions (Questions stays last: its title grows with the count). It
+    goes through `changed current-index` like every tab.
+  - `sockowl-client/src/devices.rs` (no Slint): `devices::rows` on the
+    wire `Device` list, in the daemon's order (by interface and address),
+    as `device_rows` and `draw_devices` of the terminal UI: the filter
+    looks at the same fields (address, MAC text, maker, name, interface,
+    IPv6 addresses, open ports), case-insensitive; the address cell is
+    the first IPv6 address of a device without IPv4; "Open ports" is
+    empty before a check, "none" after one that found none; rows not
+    seen for 15 min (`ONLINE_SECS`) are gray. The tab has its own filter
+    field, as Log and Usage.
+  - Cells: IP, MAC, Role, Iface, Seen, First seen, Open ports, Maker,
+    Name. The terminal UI writes "(router)" and "(this host)" after the
+    name; a device chooses its own name (mDNS, reverse DNS), so a device
+    named "printer (router)" would look like the gateway. Here the role
+    is its own column from the daemon's flags, never part of the name,
+    and the name comes last. Every text cell and the detail go through
+    `display()`.
+  - Identity: (MAC, IPv4 address, interface bytes, copy), where copy
+    counts earlier rows with the same three. The daemon keeps one device
+    per MAC, so a snapshot has no two rows with one MAC; when one does
+    (a broken or forged snapshot), each is its own row and a click on the
+    second never selects the first, also after the first goes. A new
+    address or interface is a new row: the selection does not follow it,
+    as the target of Wake and Check ports changed. The diff and the held
+    list are the generic `procs::Table` of U8. Rows are built only while
+    the tab is open and the window shown.
+  - The detail pane: MAC, IPv4 address and the other addresses of the
+    MAC, interface, role, IPv6 addresses, maker, name ("the device
+    chooses it"), first and last seen (UTC), the last port check, and
+    what each button acts on: "Wake acts on: a Wake-on-LAN packet for
+    02:00:00:00:00:02 to the broadcast address of eth0", "Check ports
+    acts on: 26 TCP ports of 192.0.2.2".
+  - Requests, each a `PointerButton`; no key and no accessibility action
+    sends one:
+    - "Scan now": `ScanDevices` (`r`); always on, as in the terminal UI.
+      sockowld allows one a minute and answers why when it refuses.
+    - "Wake 02:00:00:00:00:02": `WakeDevice` with the MAC of the selected
+      row (`w`). Wake sends a packet onto the LAN, so the button names
+      the MAC it is for; it is off without a selection, and the selection
+      never moves to another device.
+    - "Check ports": `CheckPorts` with the MAC of the selected row (`o`);
+      off for a device without an IPv4 address (sockowld refuses it).
+  - Which device the daemon reaches: sockowld finds the device by the MAC
+    alone and wakes through the LAN of its interface, or checks its
+    IPv4 address (`wake_target` and `port_target` in
+    `sockowl/src/devices.rs`, split out of `wake` and `check_ports`
+    without a change in behaviour, so that a test can call them). At the
+    click, `Row::wake` and `Row::check_ports` check the newest snapshot:
+    exactly one device with the MAC, with the address and the interface
+    (byte for byte) the row showed. A device that is gone, listed twice,
+    or moved since the row was shown sends nothing, and the reply says
+    why. A new name or a new time is no new target. Rows that share a MAC
+    show "Wake: unknown", both buttons off, and the detail says why.
+  - Tests: `sockowl-client` `devices::tests` (8): cells against the
+    terminal UI's (router, gray old row, IPv6-only, this host and router);
+    the filter on each field; `display()` of name, interface and maker in
+    cells and detail; `requests_carry_the_mac_of_the_selected_row` (each
+    row, also through a filter); a device without IPv4 (Wake yes, Check
+    ports no); the click against a newest snapshot where the device is
+    gone, moved address, moved interface, other interface bytes, listed
+    twice, and only renamed (sent); rows with one MAC (own selection,
+    nothing sent, the selection stays when the twin goes and never jumps
+    to it, exact duplicates); the held table. In `sockowl`
+    `devices::tests::device_state_matches_the_daemon` builds the daemon's
+    `State` (two LANs, an IPv6-only device, a device on an interface that
+    is not up, a name with U+202E), makes the wire snapshot as `take` and
+    the protocol do, and checks for every window row: the request carries
+    the row's MAC, `wake_target` uses the LAN of the interface the window
+    names, `port_target` refuses exactly where the window does and
+    otherwise checks the row's address, the gray rows match the daemon's
+    online test; `CHECK_PORTS`, `ONLINE_SECS`, `ago` and `mac_text` equal
+    the daemon's; after two devices move, the old rows send nothing and
+    the new rows reach the daemon's devices. With the interface check
+    taken out of `Row::check` the test fails. In `main.rs` `devices_tab`:
+    no rows while the tab is closed, the role column and a sanitized
+    name, buttons off without a selection, a row click sends nothing,
+    Wake and Check ports send the selected MAC, Space, Enter and every
+    accessibility action send nothing, Check ports off without IPv4, the
+    held list keeps its rows and a Wake of a device that moved in the
+    newest snapshot sends nothing, the selection goes with its row, the
+    tab's own filter keeps the selection, Scan now, two rows with one MAC
+    ("Wake: unknown", nothing sent).
+  - Screenshots: `screenshots.sh` walks 10 tabs (`01-connections.png` to
+    `10-questions.png`, `09-devices.png`); the check is unchanged.
+    `keyboard_walk_of_the_screenshot_script` walks 9 steps.
+  - Counts (`cargo test --locked`): `sockowl-client` 128 (120 before);
+    `sockowl` lib 273 (272), with `--features fleet,demo` 282 (281);
+    `sockowl-desktop` 23 (10 lib, 13 `main.rs`; 22 before).
+- Not verified:
+  - How the tab looks on a real screen and the screenshot walk over 10
+    tabs (no Xvfb on this machine; the CI job runs it). `sockowl-demo`
+    has devices (`sockowl/src/demo.rs`), so `09-devices.png` should show
+    rows.
+  - The requests against a real `sockowld`, and no Wake-on-LAN packet
+    was sent: the tests hand each request to a client without a daemon;
+    the daemon side is the `State` test, which never calls `wake` or
+    `check_ports` (they send packets and open TCP connections).
+  - Which interfaces are up is not in the snapshot: Wake of a device on
+    an interface that is down is sent, and sockowld answers "eth9 is not
+    up". The same for a port check that already runs.
+  - The race between the click-time check and the daemon: the request
+    carries only the MAC, so a device that moves after the check is
+    woken through its new interface, or checked at its new address.
+- Deferred:
+  - The terminal UI's port names in the result ("80 http") come as the
+    daemon's reply; the detail pane shows numbers only.
+  - A confirmation step before Wake: the button names the MAC and needs
+    a pointer click on a selected row; say if a second step is wanted.
+  - Keyboard selection of rows.
+
 ### U9-U12 – The rest
 
 | Step | Content | Size | Tests | Out of scope |
