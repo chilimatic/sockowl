@@ -16,7 +16,7 @@ set -eu
 repo=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo"
 
-gui_crates='^(sockowl-desktop|slint|slint-build|i-slint-.*|winit|softbuffer|accesskit.*|wayland-.*|x11.*|xkbcommon.*|yeslogic-fontconfig-sys|fontique|fontdb|zbus.*)$'
+gui_crates='^(sockowl-desktop|ksni|slint|slint-build|i-slint-.*|winit|softbuffer|accesskit.*|wayland-.*|x11.*|xkbcommon.*|yeslogic-fontconfig-sys|fontique|fontdb|zbus.*)$'
 gui_libs='lib(fontconfig|freetype|wayland-[a-z]+|X11|X11-xcb|Xcursor|Xi|Xrandr|xcb|xkbcommon|xkbcommon-x11|EGL|GL|GLX)\.so'
 gui_debs='(libfontconfig|libfreetype|libxkbcommon|libwayland|libx11|libxcb|libxcursor|libxi|libegl|libgl)'
 gui_arch='(fontconfig|freetype2|libxkbcommon|libxkbcommon-x11|wayland|libx11|libxcb|libxcursor|libxi|libglvnd|mesa)'

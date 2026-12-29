@@ -143,6 +143,9 @@ component Head inherits Text {
 
 export component MainWindow inherits Window {
     title: "sockowl";
+    // The window icon; the tray icon is made from it too (U6).
+    out property <image> app-icon: @image-url("../../dist/sockowl-desktop.png");
+    icon: app-icon;
     preferred-width: 900px;
     preferred-height: 560px;
 

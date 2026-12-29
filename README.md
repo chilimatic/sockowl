@@ -413,6 +413,15 @@ Ubuntu).
   them with `sudo apt install ./target/debian/sockowl_*.deb` (and
   `./target/debian/sockowl-desktop_*.deb` for the window).
 
+The desktop window runs once per user: a second start brings the first
+window to the front. Where the desktop shows StatusNotifierItem tray icons
+(KDE, XFCE, Cinnamon; GNOME with the "AppIndicator and KStatusNotifierItem
+Support" extension), it has a tray icon: closing the window hides it, and
+Quit is in the icon's menu. The icon and its menu show counts only, and the
+menu cannot allow or block anything. Other programs of your desktop session
+can read the session bus, and one of them can show a fake sockowl icon; a
+click on it can only open a window that has no access to the socket.
+
 `packaging/check-headless.sh` checks that the `sockowl` package has no GUI
 dependency; CI runs it on the `.deb` files.
 
