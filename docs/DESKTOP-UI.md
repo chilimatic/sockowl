@@ -526,7 +526,8 @@ against `sockowl-demo --ask`.
     backend needs zbus 5 to read the color scheme from the desktop portal
     on the session bus; a peer on that bus can at most stop the window
     from following a dark/light switch. Remove the entry when Slint moves
-    to zbus 6.
+    to zbus 6. Removed in U6: zbus 5.19.1 fixes it (see "U6", "As
+    built").
   - CI time of the `desktop` job: not measured yet (first run on the pull
     request).
 
@@ -1107,7 +1108,7 @@ against `sockowl-demo --ask`.
   - The badge in the release notes of the releases page (`gh release
     create --generate-notes` writes them); the README badge covers (b).
   - A window icon (the window itself sets none; the desktop takes it
-    from the `.desktop` file): with the tray icon in U6.
+    from the `.desktop` file): with the tray icon in U6. Done in U6.
 
 ### U6 – Tray icon and single instance (S)
 
@@ -1115,6 +1116,119 @@ against `sockowl-demo --ask`.
 - Tests: menu items change no state; a second launch raises the first
   window and exits; the window comes back when the tray host goes away.
 - Out of scope: notifications from the tray.
+- As built:
+  - `ksni = "=0.4.0"` (Unlicense) with `default-features = false` and
+    the features `blocking` and `zruntime`: no Tokio. It brings zbus 6
+    (MIT), next to Slint's zbus 5. `Cargo.lock` holds zbus at 6.9.0:
+    6.10 uses zruntime 0.3 and ksni 0.4.0 zruntime 0.2, so there would be
+    two runtimes. ksni and zbus 6 need Rust 1.89, below the MSRV 1.90.
+    RUSTSEC-2026-0724 does not apply to zbus 6.9.0 (fixed from 6.9.0).
+    It is fixed in the 5 series too, from 5.19.1: `Cargo.lock` now has
+    zbus 5.19.1 and zbus_macros 5.19.2 for Slint (MIT, Rust 1.87; Slint
+    1.16.1 needs ^5), and the ignore entry in `deny.toml` is gone.
+    `cargo deny check advisories bans sources` passes;
+    `packaging/check-headless.sh` counts `ksni` as a GUI crate (`zbus.*`
+    was one already).
+  - Threading (the open question): `ksni::blocking` connects to the
+    session bus in `spawn` and then runs the service on a thread of its
+    own; `tray::start` calls `spawn` on one more thread, `tray`, so the
+    window never waits for D-Bus. A click (menu, icon) only passes a
+    `tray::Action` (Open, Questions, Quit, Online) to the window with
+    `slint::invoke_from_event_loop`. `refresh` sends a `tray::Model`
+    (question count, not connected) through a channel when it changed,
+    also while the window is hidden; the `tray` thread takes the newest
+    and calls `Handle::update`.
+  - ksni 0.4 has no `watcher_offline`: `Tray::tray_unavailable` (the
+    watcher went away) and `Tray::tray_available` (it came back). The
+    service stays and registers the icon again. While the tray is
+    unavailable, closing the window ends the program, and a hidden window
+    shows at once.
+  - One order for `Online` (review fix): the host callbacks (a `ksni`
+    thread) and the start and end of the service (the `tray` thread) post
+    under one lock (`tray::Online`). `Online(true)` comes after `spawn`
+    returned, unless the host went away in the meantime; then `false`.
+    When the `tray` thread ends for any reason (`spawn` failed, the
+    service ended and `Handle::update` returns None, the window ended),
+    `Online(false)` comes last, and later host callbacks post nothing.
+  - Raises are spaced (review fix): a tray click or a second start less
+    than 300 ms (`tray::RAISE_GAP`) after the last raise is dropped. A
+    lost tray host always shows the window. A raise re-arms Allow only if
+    the window was hidden or minimized; a shown window re-arms through
+    its focus event. The Questions item re-arms only through a new tab or
+    a new selection. So raises in a loop cannot keep Allow off.
+  - No watcher or no session bus: `spawn` fails, one line on stderr
+    ("no tray icon (...); closing the window quits"), and the window works
+    as before (closing ends it).
+  - Icon: pixmaps (ARGB32), 32 and 64 px, made from the window icon:
+    normal; with an amber dot as attention icon, and status
+    `NeedsAttention`, while a question is open; grey while not connected.
+    Title and tooltip: "sockowl", "sockowl: N open questions", "sockowl:
+    not connected to sockowld". The window icon is new too (the U5
+    deferred item): `icon` of `MainWindow` is `dist/sockowl-desktop.png`,
+    built into the binary.
+  - Menu: "Open sockowl", "N open questions" (only with questions; opens
+    the Questions tab at the first question), "Quit". A left click on the
+    icon opens the window. Opening un-minimizes and shows the window,
+    asks for the focus, refreshes it and re-arms Allow. The Questions
+    item selects the first question; nothing in the tray answers.
+  - With the tray on, a close request hides the window; the event loop
+    runs with `run_event_loop_until_quit`. Quit ends it.
+  - Single instance (`instance.rs`): the lock file
+    `$XDG_RUNTIME_DIR/sockowl-desktop.lock` (mode 0600, opened with
+    `O_NOFOLLOW`, `flock` through `File::try_lock`) and the socket
+    `$XDG_RUNTIME_DIR/sockowl-desktop.sock` (mode 0600). The directory
+    must belong to the user and must not be writable by the group or
+    others. Both ends check that the peer is the same user
+    (`SO_PEERCRED`). The message is `raise`, the answer `ok`, sent only
+    when the window's event loop took the raise; anything else is
+    dropped; the first instance waits at most 1 s for a message.
+    A second start waits at most 3 s for the first one to listen, then
+    exits ("already running; raised its window"). The lock goes with the
+    process, also after a crash; a stale socket is replaced. Without a
+    usable `$XDG_RUNTIME_DIR` or with a lock holder that does not answer:
+    one line on stderr, and the window runs without the lock. `--check`
+    takes no lock.
+  - Not an abstract socket: abstract names are shared by all users of
+    the network namespace, so another user could take the name first
+    and block the window.
+  - Tests: `tray::menu_items_change_no_state` (each menu item and the
+    icon click only pass on Open, Questions or Quit, and the tray's state
+    stays); `tray::availability_has_one_order`; `tray::raises_are_spaced`;
+    `tray::counts_only`; `tray::icon_states`; `tray::pixmaps`;
+    `instance::a_second_start_raises_the_first` (twice; no `ok` when the
+    window did not take it; mode 0600; anything but `raise` reaches
+    nothing);
+    `instance::a_stale_socket_does_not_block`;
+    `instance::a_lock_holder_that_does_not_answer`;
+    `instance::the_directory_must_be_private` (also a symlinked lock
+    file); in `main.rs` `tray_and_second_start_only_show_the_window` (the
+    tray gets the count while hidden, once; Questions, Open and a lost
+    tray host show the window, Allow waits; a raise right after a raise is
+    dropped; Open and Questions of a shown window leave Allow armed;
+    nothing is sent; the window icon decodes).
+  - Checked by hand with a fake StatusNotifierWatcher (Python, in
+    `dbus-run-session`): the icon registers; title "sockowl: 2 open
+    questions", status `NeedsAttention` and two pixmaps read over D-Bus;
+    the watcher goes away (`Online(false)`) and comes back (the icon
+    registers again, `Online(true)`); the window's sender is dropped
+    (`Online(false)` last, nothing after it). Without a watcher and without a
+    session bus: the one stderr line, no action.
+- Not verified:
+  - A real tray host (KDE, XFCE, Cinnamon, GNOME with the extension),
+    the menu through a real host (dbusmenu), and how the icons look.
+  - Raising on a real desktop. On X11 winit asks for the focus. On
+    Wayland winit 0.30 `focus_window` does nothing, and Slint destroys a
+    hidden window and makes a new one on show; whether the compositor
+    puts it in front is up to the compositor.
+- Deferred:
+  - Wayland activation: pass an XDG activation token (from the tray
+    click, which ksni hands over; from `XDG_ACTIVATION_TOKEN` of a second
+    start) to the window. winit 0.30 takes a token only when it creates a
+    window, and Slint passes none. The second start would send the token
+    with `raise`; still only a raise.
+  - An option to turn the tray off, if users ask for one.
+  - The count drawn on the icon itself; now it is in the title, the
+    tooltip and the menu.
 
 ### U7-U12 – The rest
 
@@ -1142,6 +1256,9 @@ against `sockowl-demo --ask`.
   the badge as an alternative to the About widget. Both are done: Help >
   About in a menu bar, and the badge in the README.
 - `ksni` threading model and the `watcher_offline` name: check in U6.
+  Answered in U6 (see "U6", "As built"): blocking API on threads of its
+  own; `tray_unavailable` and `tray_available` instead of
+  `watcher_offline`.
 - Whether Slint can tell a pointer click from an AT-SPI action: yes,
   answered in U3 (see "U3", "As built").
 - Should `sockowld` bound its snapshot size, so `MAX_REPLY_LINE` can be

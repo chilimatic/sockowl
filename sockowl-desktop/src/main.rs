@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
     process::ExitCode,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 
@@ -15,11 +15,11 @@ use sockowl_desktop::{
     asks,
     conn::{self, Failure},
     conns::{self, Op, Options, Sort, Table},
-    diff, graph,
+    diff, graph, instance,
     logs::{self, DnsRow, LogRow},
     rulemenu, rules,
     state::{self, Client, Config, Phase, Shared},
-    usage,
+    tray, usage,
 };
 use sockowl_proto::{local::DEFAULT_SOCKET, rawstr};
 
@@ -33,6 +33,9 @@ Usage: sockowl-desktop [--socket PATH] [--check]
   --socket PATH  the socket of sockowld (default /run/sockowl/sockowl.sock)
   --check        connect, read the hello and the first snapshot, print a
                  summary and exit; opens no window and sends no request
+
+One window per user: a second start raises the window and exits. With a
+tray icon, closing the window hides it; Quit is in the tray menu.
   -h, --help     this text
   -V, --version  the version
 ";
@@ -85,7 +88,19 @@ fn main() -> ExitCode {
     let result = if args.check {
         check(&args)
     } else {
-        window(args)
+        match instance::runtime_dir().and_then(|d| instance::start(&d)) {
+            Ok(instance::Start::Raised) => {
+                eprintln!("sockowl-desktop: already running; raised its window");
+                return ExitCode::SUCCESS;
+            }
+            Ok(instance::Start::First(i)) => window(args, Some(i)),
+            Err(e) => {
+                eprintln!(
+                    "sockowl-desktop: no single-instance lock ({e}); a second start opens a second window"
+                );
+                window(args, None)
+            }
+        }
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -115,7 +130,7 @@ fn check(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
-fn window(args: Args) -> Result<(), String> {
+fn window(args: Args, instance: Option<instance::Instance>) -> Result<(), String> {
     let ui = MainWindow::new().map_err(|e| format!("open the window: {e}"))?;
     // The name of the installed .desktop file (dist/), so the desktop
     // shows its icon for the window. Before the window is shown.
@@ -154,6 +169,46 @@ fn window(args: Args) -> Result<(), String> {
     connect_logs(&ui, &shared, &view, &client);
     connect_usage(&ui, &shared, &view);
     connect_graph(&ui, &shared, &view, &client);
+    // A second start, a tray click: the window comes to the front. Both
+    // run on other threads and reach the window only through this.
+    // True: the event loop took it.
+    let act = {
+        let (weak, s) = (ui.as_weak(), shared.clone());
+        move |a: tray::Action| {
+            let (weak, s) = (weak.clone(), s.clone());
+            slint::invoke_from_event_loop(move || {
+                if let Some(ui) = weak.upgrade() {
+                    VIEW.with(|v| {
+                        if let Some(v) = v.borrow().as_ref() {
+                            on_tray(&ui, &s, v, a);
+                        }
+                    });
+                }
+            })
+            .is_ok()
+        }
+    };
+    if let Some(i) = instance {
+        let act = act.clone();
+        i.serve(move || act(tray::Action::Open));
+    }
+    let icons = ui
+        .get_app_icon()
+        .to_rgba8()
+        .map(|b| tray::Icons::from_rgba(b.as_bytes(), b.width() as usize, b.height() as usize))
+        .unwrap_or_default();
+    *view.tray.borrow_mut() = Some(tray::start(icons, move |a| {
+        act(a);
+    }));
+    // With the tray icon, closing hides the window and the program keeps
+    // running; without it, closing ends the program.
+    let v = view.clone();
+    ui.window().on_close_requested(move || {
+        if !v.tray_on.get() {
+            let _ = slint::quit_event_loop();
+        }
+        slint::CloseRequestResponse::HideWindow
+    });
     // The window gets the focus back, or is no longer covered (a restore
     // from minimized, another window moved away): what is under the
     // pointer may be new to the user, so Allow waits again.
@@ -188,7 +243,11 @@ fn window(args: Args) -> Result<(), String> {
             }
         },
     );
-    let result = ui.run().map_err(|e| format!("window: {e}"));
+    let result = ui
+        .show()
+        .and_then(|()| slint::run_event_loop_until_quit())
+        .map_err(|e| format!("window: {e}"));
+    let _ = ui.hide();
     drop(timer);
     VIEW.with(|v| *v.borrow_mut() = None);
     drop(ui);
@@ -232,6 +291,14 @@ struct View {
     arm_timer: slint::Timer,
     /// The window was hidden or minimized at the last refresh.
     hidden: Cell<bool>,
+    /// Sends what the tray icon shows; None without a tray thread.
+    tray: RefCell<Option<mpsc::Sender<tray::Model>>>,
+    /// The last model sent to the tray.
+    tray_sent: Cell<Option<tray::Model>>,
+    /// A tray host shows the icon: closing the window only hides it.
+    tray_on: Cell<bool>,
+    /// Spaces the raises of a tray click or a second start.
+    raises: RefCell<tray::Raises>,
 }
 
 impl View {
@@ -281,6 +348,19 @@ impl View {
             chart_applied: Cell::new(None),
             arm_timer: slint::Timer::default(),
             hidden: Cell::new(true),
+            tray: RefCell::new(None),
+            tray_sent: Cell::new(None),
+            tray_on: Cell::new(false),
+            raises: RefCell::new(tray::Raises::default()),
+        }
+    }
+
+    /// Sends the tray what it shows, when that changed.
+    fn update_tray(&self, m: tray::Model) {
+        if self.tray_sent.replace(Some(m)) != Some(m)
+            && let Some(tx) = self.tray.borrow().as_ref()
+        {
+            let _ = tx.send(m);
         }
     }
 
@@ -706,6 +786,67 @@ fn slint_log(r: &LogRow) -> LogLine {
 const GRAPH_TAB: i32 = 2;
 /// The index of the Log tab in the window's tab bar.
 const LOG_TAB: i32 = 3;
+/// The index of the Questions tab in the window's tab bar.
+const QUESTIONS_TAB: i32 = 5;
+
+/// Shows the window, out of the tray or minimized, and in front where the
+/// desktop lets it. A window that was hidden or minimized shows something
+/// new under the pointer: Allow waits again. A window that was shown
+/// re-arms only through the focus event, so raises in a loop cannot keep
+/// Allow off. `limited`: drop the raise if the last one was less than
+/// `tray::RAISE_GAP` ago (a click or a second start; not a lost tray host).
+/// False: dropped.
+fn raise(ui: &MainWindow, shared: &Arc<Shared>, view: &View, limited: bool) -> bool {
+    use slint::winit_030::WinitWindowAccessor;
+    if limited && !view.raises.borrow_mut().allow(Instant::now()) {
+        return false;
+    }
+    let w = ui.window();
+    let was_shown = w.is_visible() && !w.is_minimized();
+    w.set_minimized(false);
+    if let Err(e) = ui.show() {
+        eprintln!("sockowl-desktop: show the window: {e}");
+        return false;
+    }
+    // X11 only; on Wayland winit cannot take focus without an
+    // activation token.
+    w.with_winit_window(|w| w.focus_window());
+    refresh(ui, shared, view);
+    if !was_shown {
+        view.rearm(ui);
+    }
+    true
+}
+
+/// A tray click or a second start. Nothing here sends a request.
+fn on_tray(ui: &MainWindow, shared: &Arc<Shared>, view: &View, a: tray::Action) {
+    match a {
+        tray::Action::Open => {
+            raise(ui, shared, view, true);
+        }
+        tray::Action::Questions => {
+            if raise(ui, shared, view, true) {
+                // A new tab re-arms Allow (`layout-changed`), so does a
+                // new selection; the same question again changes nothing.
+                ui.set_current_tab(QUESTIONS_TAB);
+                let now = Instant::now();
+                view.asks.borrow_mut().select(0, now);
+                view.show_ask(ui, now);
+            }
+        }
+        tray::Action::Quit => {
+            let _ = slint::quit_event_loop();
+        }
+        tray::Action::Online(on) => {
+            view.tray_on.set(on);
+            // Never a running program without a window and without an
+            // icon.
+            if !on && !ui.window().is_visible() {
+                raise(ui, shared, view, false);
+            }
+        }
+    }
+}
 
 /// Applies one change of a log table to its model. New lines go on top
 /// row by row, and lines that left the ring go from the end, so the rows
@@ -974,6 +1115,14 @@ fn refresh(ui: &MainWindow, shared: &Arc<Shared>, view: &View) {
     };
     ui.set_connection(rawstr::display(&text).into());
     ui.set_connected(connected);
+    // Also while the window is hidden: then the tray is all the user sees.
+    view.update_tray(tray::Model {
+        questions: match (&s.snapshot, connected) {
+            (Some(snap), true) => snap.questions.len(),
+            _ => 0,
+        },
+        offline: !connected,
+    });
     ui.set_fatal(fatal);
     let mut status = s.notes.items.back().map(|n| n.text()).unwrap_or_default();
     if s.notes.dropped > 0 {
@@ -2297,6 +2446,106 @@ mod tests {
             "host processes"
         );
         none_sent("level");
+        ui.hide().unwrap();
+    }
+
+    /// The tray and a second start only show the window; the tray shows
+    /// counts, also while the window is hidden.
+    #[test]
+    fn tray_and_second_start_only_show_the_window() {
+        use sockowl_proto::local::{AskId, Dest, Prompt, Scope};
+        let prompt = |n: u64| Prompt {
+            id: AskId { boot: 7, n },
+            pid: 100 + n as u32,
+            comm: "curl".into(),
+            exe: "/usr/bin/curl".into(),
+            user: "j".into(),
+            dests: vec![Dest {
+                remote: "1.1.1.1".parse().unwrap(),
+                port: 443,
+                proto: 6,
+                host: None,
+                conns: Vec::new(),
+            }],
+            since: 0,
+            selected: 0,
+            scope: Scope::Program,
+        };
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = MainWindow::new().unwrap();
+        let view = Rc::new(View::new(&ui));
+        let shared = Shared::new();
+        let client_shared = Shared::new();
+        let client = Rc::new(Client::start(
+            Config::new("/nonexistent/sockowl.sock".into()),
+            client_shared.clone(),
+            || {},
+        ));
+        connect_asks(&ui, &view, &client);
+        let (tx, sent) = mpsc::channel();
+        *view.tray.borrow_mut() = Some(tx);
+        {
+            let mut snap = snapshot(Vec::new());
+            snap.questions = vec![prompt(1), prompt(2)];
+            let mut s = shared.take();
+            s.phase = Phase::Connected;
+            s.snapshot = Some(snap);
+            s.snapshots = 1;
+        }
+        // Hidden: no diff, but the tray gets the count, once.
+        refresh(&ui, &shared, &view);
+        assert_eq!(ui.get_asks().row_count(), 0);
+        let m = |questions, offline| tray::Model { questions, offline };
+        assert_eq!(sent.try_recv(), Ok(m(2, false)));
+        refresh(&ui, &shared, &view);
+        assert!(sent.try_recv().is_err());
+        let act = |a| on_tray(&ui, &shared, &view, a);
+        act(tray::Action::Online(true));
+        assert!(view.tray_on.get() && !ui.window().is_visible());
+        let allow_waits = |why: &str| {
+            assert!(ui.window().is_visible(), "{why}: shown");
+            assert!(!ui.get_ask_allow_once(), "{why}: Allow waits");
+        };
+        // "N open questions": the window at the first question.
+        act(tray::Action::Questions);
+        allow_waits("questions");
+        assert_eq!(ui.get_current_tab(), QUESTIONS_TAB);
+        assert_eq!((ui.get_asks().row_count(), ui.get_ask_selected()), (2, 0));
+        // "Open sockowl", a click on the icon, a second start: less than
+        // RAISE_GAP after the last raise it is dropped.
+        ui.hide().unwrap();
+        act(tray::Action::Open);
+        assert!(!ui.window().is_visible(), "a raise right after a raise");
+        std::thread::sleep(tray::RAISE_GAP);
+        act(tray::Action::Open);
+        allow_waits("open");
+        // Raises of a shown window, in a loop, do not keep Allow off.
+        std::thread::sleep(asks::ARM_DELAY + Duration::from_millis(50));
+        view.show_ask(&ui, Instant::now());
+        assert!(ui.get_ask_allow_once());
+        for a in [tray::Action::Open, tray::Action::Questions] {
+            std::thread::sleep(tray::RAISE_GAP);
+            act(a);
+            assert!(ui.get_ask_allow_once(), "{a:?} of a shown window");
+        }
+        // The tray host goes away while the window is hidden: it shows,
+        // even right after a raise.
+        ui.hide().unwrap();
+        act(tray::Action::Online(false));
+        allow_waits("tray host gone");
+        assert!(!view.tray_on.get());
+        // The daemon goes away: the tray turns grey, without a count.
+        shared.take().phase = Phase::NotRunning("gone".into());
+        refresh(&ui, &shared, &view);
+        assert_eq!(sent.try_recv(), Ok(m(0, true)));
+        // Nothing of this sent a request.
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(client_shared.take().replies.is_empty());
+        // The window icon, which the tray icon is made from.
+        let icon = ui.get_app_icon().to_rgba8().unwrap();
+        assert_eq!((icon.width(), icon.height()), (256, 256));
+        let icons = tray::Icons::from_rgba(icon.as_bytes(), 256, 256);
+        assert_eq!(icons.normal.len(), tray::SIZES.len());
         ui.hide().unwrap();
     }
 
