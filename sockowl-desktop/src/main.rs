@@ -15,7 +15,7 @@ use sockowl_client::{
     asks,
     conn::{self, Failure},
     conns::{self, Op, Options, Sort, Table},
-    diff, graph,
+    diff, graph, hosts,
     logs::{self, DnsRow, LogRow},
     procs::{self, IfaceRow, ProcRow},
     rulemenu, rules,
@@ -172,6 +172,7 @@ fn window(args: Args, instance: Option<instance::Instance>) -> Result<(), String
     connect_usage(&ui, &shared, &view);
     connect_graph(&ui, &shared, &view, &client);
     connect_procs(&ui, &shared, &view, &client);
+    connect_hosts(&ui, &shared, &view, &client);
     // A second start, a tray click: the window comes to the front. Both
     // run on other threads and reach the window only through this.
     // True: the event loop took it.
@@ -291,6 +292,8 @@ struct View {
     proc_model: Rc<VecModel<ProcLine>>,
     ifaces: RefCell<procs::Table<IfaceRow>>,
     iface_model: Rc<VecModel<IfaceLine>>,
+    hosts: RefCell<procs::Table<hosts::Row>>,
+    host_model: Rc<VecModel<HostLine>>,
     /// The snapshot count the chart shows; None: draw it at the next
     /// refresh.
     chart_applied: Cell<Option<u64>>,
@@ -336,6 +339,8 @@ impl View {
         ui.set_proc_lines(proc_model.clone().into());
         let iface_model = Rc::new(VecModel::default());
         ui.set_iface_lines(iface_model.clone().into());
+        let host_model = Rc::new(VecModel::default());
+        ui.set_host_lines(host_model.clone().into());
         View {
             table: RefCell::new(Table::default()),
             model,
@@ -360,6 +365,8 @@ impl View {
             proc_model,
             ifaces: RefCell::new(procs::Table::default()),
             iface_model,
+            hosts: RefCell::new(procs::Table::default()),
+            host_model,
             chart_applied: Cell::new(None),
             arm_timer: slint::Timer::default(),
             hidden: Cell::new(true),
@@ -547,6 +554,32 @@ impl View {
         };
         ui.set_iface_detail(detail.into());
         ui.set_iface_history(history.into());
+    }
+
+    /// Shows the selected host block or list, its detail and the Remove
+    /// button, and what Block does with the typed text, against `rules`
+    /// (the newest snapshot's).
+    fn show_host_selection(&self, ui: &MainWindow, rules: Option<&sockowl_proto::local::Rules>) {
+        let t = self.hosts.borrow();
+        let r = t.selected_row();
+        ui.set_host_selected(t.selected().map_or(-1, |i| i as i32));
+        ui.set_host_detail(r.map(|r| r.detail()).unwrap_or_default().into());
+        let unknown = r.is_some_and(|r| r.remove == hosts::Remove::Unknown);
+        ui.set_host_remove_text(if unknown { "Remove: unknown" } else { "Remove" }.into());
+        ui.set_host_can_remove(r.is_some() && !unknown);
+        let text = ui.get_host_input();
+        let (detail, can) = match rules {
+            Some(rules) => (
+                hosts::block_detail(&text, rules),
+                matches!(
+                    hosts::block_state(&text, rules),
+                    hosts::BlockState::Block(_)
+                ),
+            ),
+            None => ("no snapshot".to_string(), false),
+        };
+        ui.set_host_block_detail(detail.into());
+        ui.set_host_can_block(can);
     }
 
     /// Shows the selected rule and its detail.
@@ -849,10 +882,12 @@ const PROCS_TAB: i32 = 1;
 const IFACES_TAB: i32 = 2;
 /// The index of the Graph tab in the window's tab bar.
 const GRAPH_TAB: i32 = 4;
+/// The index of the Hosts tab in the window's tab bar.
+const HOSTS_TAB: i32 = 5;
 /// The index of the Log tab in the window's tab bar.
-const LOG_TAB: i32 = 5;
+const LOG_TAB: i32 = 6;
 /// The index of the Questions tab in the window's tab bar.
-const QUESTIONS_TAB: i32 = 7;
+const QUESTIONS_TAB: i32 = 8;
 
 /// Shows the window, out of the tray or minimized, and in front where the
 /// desktop lets it. A window that was hidden or minimized shows something
@@ -1232,6 +1267,70 @@ fn connect_procs(ui: &MainWindow, shared: &Arc<Shared>, view: &Rc<View>, client:
     }
 }
 
+fn slint_host(r: &hosts::Row) -> HostLine {
+    let c = r.cells();
+    HostLine {
+        kind: c.kind.into(),
+        addrs: c.addrs.into(),
+        hits: c.hits.into(),
+        name: c.name.into(),
+        what: c.what.into(),
+        comment: c.comment.into(),
+        error: c.error,
+    }
+}
+
+/// The Hosts tab: selection, the held list, the typed pattern and the
+/// three requests, which only a pointer click on their buttons sends.
+/// Block and Remove are checked against the newest snapshot's rules.
+fn connect_hosts(ui: &MainWindow, shared: &Arc<Shared>, view: &Rc<View>, client: &Rc<Client>) {
+    let (weak, v, s) = (ui.as_weak(), view.clone(), shared.clone());
+    ui.on_select_host(move |i| {
+        if let Some(ui) = weak.upgrade() {
+            v.hosts.borrow_mut().select(i.max(0) as usize);
+            v.show_host_selection(&ui, s.take().snapshot.as_deref().map(|s| &s.rules));
+        }
+    });
+    let (weak, v, s) = (ui.as_weak(), view.clone(), shared.clone());
+    ui.on_host_input_changed(move || {
+        if let Some(ui) = weak.upgrade() {
+            v.show_host_selection(&ui, s.take().snapshot.as_deref().map(|s| &s.rules));
+        }
+    });
+    let (weak, v, s) = (ui.as_weak(), view.clone(), shared.clone());
+    ui.on_hosts_hover(move |hover| {
+        if let Some(ui) = weak.upgrade() {
+            v.hosts.borrow_mut().set_hover(hover);
+            refresh(&ui, &s, &v);
+        }
+    });
+    let (weak, c, s) = (ui.as_weak(), client.clone(), shared.clone());
+    ui.on_host_block(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let req = match &s.take().snapshot {
+            Some(snap) => hosts::block(&ui.get_host_input(), &snap.rules),
+            None => Err("no snapshot".into()),
+        };
+        send(&ui, &c, req);
+    });
+    let (weak, v, c, s) = (ui.as_weak(), view.clone(), client.clone(), shared.clone());
+    ui.on_host_remove(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let req = match (v.hosts.borrow().selected_row(), &s.take().snapshot) {
+            (None, _) => Err("no host block selected".into()),
+            (Some(_), None) => Err("no snapshot".into()),
+            (Some(r), Some(snap)) => r.remove(&snap.rules),
+        };
+        send(&ui, &c, req);
+    });
+    let (weak, c) = (ui.as_weak(), client.clone());
+    ui.on_host_reload(move || {
+        if let Some(ui) = weak.upgrade() {
+            send(&ui, &c, Ok(hosts::reload()));
+        }
+    });
+}
+
 fn options(ui: &MainWindow) -> Options {
     Options {
         filter: ui.get_filter().to_string(),
@@ -1430,6 +1529,23 @@ fn refresh(ui: &MainWindow, shared: &Arc<Shared>, view: &View) {
             });
             drop(t);
             view.show_iface_selection(ui, Some(snapshot));
+        }
+    }
+    // The Hosts tab costs only while open; it catches up when it opens.
+    if ui.get_current_tab() == HOSTS_TAB {
+        let mut t = view.hosts.borrow_mut();
+        if t.stale(s.snapshots) {
+            let m = &view.host_model;
+            t.update(hosts::rows(&snapshot.rules), s.snapshots, |op| match op {
+                diff::Op::Remove(i) => {
+                    m.remove(i);
+                }
+                diff::Op::Set(i, r) => m.set_row_data(i, slint_host(r)),
+                diff::Op::Push(r) => m.push(slint_host(r)),
+                diff::Op::Reset(rows) => m.set_vec(rows.iter().map(slint_host).collect::<Vec<_>>()),
+            });
+            drop(t);
+            view.show_host_selection(ui, Some(&snapshot.rules));
         }
     }
     let mut table = view.table.borrow_mut();
@@ -2803,6 +2919,7 @@ mod tests {
         ));
         connect_table(&ui, &shared, &view, &client);
         connect_procs(&ui, &shared, &view, &client);
+        connect_hosts(&ui, &shared, &view, &client);
         let none_sent = |why: &str| {
             std::thread::sleep(Duration::from_millis(100));
             assert!(client_shared.take().replies.is_empty(), "{why}");
@@ -3014,10 +3131,156 @@ mod tests {
         key(Key::Tab.into());
         key(Key::Tab.into());
         assert_eq!(ui.get_current_tab(), 0);
-        for want in 1..8 {
+        for want in 1..9 {
             key(Key::RightArrow.into());
             key(Key::Return.into());
             assert_eq!(ui.get_current_tab(), want);
         }
+    }
+
+    /// The Hosts tab: rows only while open, the held list, Block of a
+    /// typed pattern (its `shown()` form, only when sockowld would add
+    /// it), Remove of the selected entry checked at the click, Reload.
+    #[test]
+    fn hosts_tab() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::platform::PointerEventButton;
+        use sockowl_proto::local::{Blocklist, HostBlock};
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = MainWindow::new().unwrap();
+        let view = Rc::new(View::new(&ui));
+        let shared = Shared::new();
+        let client_shared = Shared::new();
+        let client = Rc::new(Client::start(
+            Config::new("/nonexistent/sockowl.sock".into()),
+            client_shared.clone(),
+            || {},
+        ));
+        connect_table(&ui, &shared, &view, &client);
+        connect_hosts(&ui, &shared, &view, &client);
+        let none_sent = |why: &str| {
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(client_shared.take().replies.is_empty(), "{why}");
+        };
+        let host = |id: u32, p: &str| HostBlock {
+            id,
+            pattern: p.into(),
+            comment: "".into(),
+            addrs: Vec::new(),
+            hits: 0,
+        };
+        let set = |hosts: Vec<HostBlock>, n: u64| {
+            let mut s = shared.take();
+            s.phase = Phase::Connected;
+            let mut snap = s.snapshot.take().unwrap_or_else(|| snapshot(Vec::new()));
+            snap.rules.hosts = hosts;
+            snap.rules.blocklists = vec![Blocklist {
+                id: 9,
+                path: "/l\u{202e}txt".into(),
+                comment: "".into(),
+                url: "".into(),
+                count: 3,
+                skipped: 0,
+                error: "".into(),
+                addrs: 0,
+                hits: 0,
+            }];
+            s.snapshot = Some(snap);
+            s.snapshots = n;
+        };
+        set(
+            vec![host(1, "*.example.com"), host(2, "ads.example.net")],
+            1,
+        );
+        ui.show().unwrap();
+        refresh(&ui, &shared, &view);
+        assert_eq!(ui.get_host_lines().row_count(), 0, "not the current tab");
+        ui.set_current_tab(HOSTS_TAB);
+        refresh(&ui, &shared, &view);
+        let lines = ui.get_host_lines();
+        assert_eq!(lines.row_count(), 3);
+        assert_eq!(lines.row_data(2).unwrap().name, "/l?txt");
+        let click = |label: &str| {
+            ElementHandle::find_by_accessible_label(&ui, label)
+                .next()
+                .unwrap()
+                .mock_single_click(PointerEventButton::Left);
+        };
+        // Nothing selected, nothing typed: Remove and Block are off.
+        assert!(!ui.get_host_can_remove() && !ui.get_host_can_block());
+        click("Remove");
+        click("Block host");
+        none_sent("buttons off");
+        // A row click selects and sends nothing; Remove names its id.
+        ui.invoke_select_host(1);
+        none_sent("a click on a row");
+        assert!(ui.get_host_can_remove());
+        assert!(
+            ui.get_host_detail()
+                .contains("Remove acts on: host block ads.example.net")
+        );
+        click("Remove");
+        assert_eq!(sent(&client_shared), Request::RemoveHost(2));
+        // The held list: a new snapshot changes no row under the pointer.
+        ui.invoke_hosts_hover(true);
+        set(
+            vec![host(1, "*.example.com"), host(3, "new.example.org")],
+            2,
+        );
+        refresh(&ui, &shared, &view);
+        assert_eq!(
+            ui.get_host_lines().row_data(1).unwrap().name,
+            "ads.example.net"
+        );
+        // Held, the click is checked against the newest snapshot: id 2 is
+        // gone there, so nothing is sent.
+        click("Remove");
+        none_sent("a removed entry");
+        assert!(ui.get_reply().contains("changed since it was shown"));
+        ui.invoke_hosts_hover(false);
+        refresh(&ui, &shared, &view);
+        assert_eq!(
+            ui.get_host_lines().row_data(1).unwrap().name,
+            "new.example.org"
+        );
+        assert_eq!(ui.get_host_selected(), -1, "the selection never moves");
+        assert!(!ui.get_host_can_remove());
+        // Block: the typed text goes as its shown() form, only when valid
+        // and new.
+        ui.set_host_input("*.EXAMPLE.com".into());
+        ui.invoke_host_input_changed();
+        assert!(!ui.get_host_can_block(), "already blocked");
+        click("Block host");
+        none_sent("already blocked");
+        ui.set_host_input("ads.exa\u{200b}mple.com".into());
+        ui.invoke_host_input_changed();
+        assert!(!ui.get_host_can_block());
+        assert!(ui.get_host_block_detail().contains("ads.exa?mple.com"));
+        ui.set_host_input(" Ads.Example.NET ".into());
+        ui.invoke_host_input_changed();
+        assert!(ui.get_host_can_block());
+        assert_eq!(ui.get_host_block_detail(), "Block acts on: ads.example.net");
+        click("Block host");
+        assert_eq!(
+            sent(&client_shared),
+            Request::BlockHost {
+                pattern: " Ads.Example.NET ".into(),
+                comment: "".into()
+            }
+        );
+        click("Reload block lists");
+        assert_eq!(sent(&client_shared), Request::ReloadBlocklists);
+        // Two host blocks with one id: a click on the second selects the
+        // second; sockowld would remove the first, so Remove is off.
+        set(vec![host(5, "x.com"), host(5, "y.com")], 3);
+        refresh(&ui, &shared, &view);
+        ui.invoke_select_host(1);
+        assert_eq!(ui.get_host_selected(), 1);
+        assert!(ui.get_host_detail().starts_with("host block y.com"));
+        assert_eq!(ui.get_host_remove_text(), "Remove: unknown");
+        assert!(!ui.get_host_can_remove());
+        click("Remove: unknown");
+        none_sent("a shadowed entry");
+        ui.hide().unwrap();
     }
 }

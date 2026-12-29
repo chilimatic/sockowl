@@ -1468,6 +1468,114 @@ against `sockowl-demo --ask`.
   - The rule menu of a process (the terminal UI's `a` in Processes).
   - Keyboard selection of rows.
 
+### U9 – Hosts (S)
+
+- Content: `BlockHost`, `RemoveHost`, `ReloadBlocklists` (the row in
+  "U9-U12 – The rest").
+- Tests: a pattern from untrusted text carries the `shown()` form, not
+  the `display()` form or raw bytes.
+- Out of scope: editing block list files.
+- As built:
+  - A Hosts tab after Graph, in the terminal UI's order: Connections,
+    Processes, Interfaces, Rules, Graph, Hosts, Log, Usage, Questions. It
+    goes through `changed current-index` like every tab.
+  - `sockowl-client/src/hosts.rs` (no Slint): `hosts::rows` on the wire
+    `Rules`, the host blocks and then the lists, as `host_row_ids` and
+    `draw_hosts` of the terminal UI: the first 4 addresses and "+N more"
+    or "none seen yet"; a list shows "N names, M lines skipped" or "not
+    read: why". Red rows, yellow for a list that was not read.
+  - Cells put what the daemon makes first: Kind, Addrs, Hits, then the
+    pattern or path, the addresses and the comment (the terminal UI: Host
+    first). Every text cell and the detail go through `display()`.
+  - Identity: (kind, id, pattern or path bytes, copy), where copy counts
+    earlier entries with the same three; so two entries that share an id
+    (even exact duplicates) are two rows, and a click on the second never
+    selects the first (review fix). The diff and the held list are the generic `procs::Table` of
+    U8: the selection never moves, an entry that goes leaves no
+    selection, and while the pointer is over the list a snapshot changes
+    no row. Rows are built only while the tab is open and the window
+    shown.
+  - Requests, each a `PointerButton`; no key sends one:
+    - "Block host": `BlockHost` of the text typed in the field above the
+      list (the terminal UI's `a`), comment empty as there. The pattern
+      is the `shown()` form of the text (it may be pasted from anywhere),
+      never its `display()` form or its raw bytes
+      (`hosts::block_request`).
+    - "Remove": `RemoveHost` of the selected row (`d`).
+    - "Reload block lists": `ReloadBlocklists` (`r`); always on, as in the
+      terminal UI (sockowld answers when there are no lists).
+    `SaveRules` (`s`) stays in the Rules tab (U2).
+  - Which entry the daemon changes: the window mirrors sockowld and
+    offers a button only when sockowld does what it says:
+    - Block: `rules::host_pattern` normalizes the pattern (trim, final dot
+      off, ASCII lower case) and refuses anything but `[a-z0-9_-]` labels,
+      optionally `*.` in front; `Rules::add_host` then refuses a pattern
+      that equals a stored one byte for byte, then a full table (256).
+      `hosts::block_state` does the same on the `shown()` form, so a
+      pasted name with a zero-width space (`ads.exa?mple.com`) is refused
+      in the window too. Block is off then and the line under the field
+      says why; else it says what Block acts on ("ads.example.net and
+      every name below it" for `*.`).
+    - Remove: `remove_host` in `sockowl/src/monitor/ruleset.rs` finds the
+      id among the lists first, then the hosts, the first of each. A row
+      that another entry shadows (only a hand-edited or broken rules file
+      can give two entries one id) shows "Remove: unknown", off, and the
+      detail says why.
+    - At the click both are checked against the newest snapshot: Block
+      runs `block_state` again; Remove needs the entry that `RemoveHost`
+      reaches in the newest snapshot to be the shown row: the row with
+      the same identity in the newest snapshot must not be shadowed, and
+      the shown row must not have been either. The request carries only the id and a new
+      profile reuses ids, so a changed entry sends nothing and the reply
+      says so.
+  - Tests: `sockowl-client` `hosts::tests` (7): rows and cells against the
+    terminal UI's; `display()` in cells and detail;
+    `a_pattern_carries_the_shown_form` (a text with a zero-width space,
+    combining marks and more than `MAX_DISPLAY_CHARS` characters: the
+    pattern equals `shown()`, differs from `display()` and the raw bytes,
+    and Block is off); `block_state` against `add_host` (normal form,
+    already blocked, bad patterns, the limit); Remove with gone, changed
+    and shared ids; the table's selection and held list;
+    `rows_with_one_id_keep_their_own_selection` (two and three entries
+    with one id: the second stays selected, its Remove is unknown and
+    sends nothing). In `sockowl`
+    `monitor::tests::host_state_matches_the_daemon` cross-checks against a
+    real `Monitor`: for 4 sets of hosts and lists (with shared ids) and 12
+    typed texts, Block means `m.request(BlockHost)` (with the daemon's own
+    `kept` of the wire pattern) adds exactly the named pattern, refused
+    means it adds nothing; for every row, "Remove" means
+    `m.request(RemoveHost(id))` removes exactly that row, "unknown" means
+    it removes another one. With the shadowing check taken out the test
+    fails. In `main.rs` `hosts_tab`: no rows while the tab is closed,
+    buttons off without a selection or text, a row click sends nothing,
+    Remove sends the id, the held list keeps its rows and a Remove of an
+    entry gone in the newest snapshot sends nothing, the selection goes
+    with its row, Block off for an existing pattern and a pasted
+    zero-width space, Block sends the typed text, Reload; two host blocks
+    with one id: a click on the second selects it, Remove reads "Remove:
+    unknown", is off and sends nothing.
+  - Screenshots: `screenshots.sh` walks 9 tabs (`01-connections.png` to
+    `09-questions.png`, `06-hosts.png`); the check is unchanged.
+    `keyboard_walk_of_the_screenshot_script` walks 8 steps.
+  - Counts (`cargo test --locked`): `sockowl-client` 120 (113 before);
+    `sockowl` lib 270 (269), with `--features fleet,demo` 279 (278);
+    `sockowl-desktop` 22 (10 lib, 12 `main.rs`; 21 before).
+- Not verified:
+  - How the tab looks on a real screen and the screenshot walk over 9
+    tabs (no Xvfb on this machine; the CI job runs it). `sockowl-demo`
+    has host blocks and a list (`sockowl/src/demo.rs`), so
+    `06-hosts.png` should show rows.
+  - The requests against a real `sockowld`: the tests hand each request
+    to a client without a daemon; the daemon side is the `Monitor` test.
+  - The race between the click-time check and the daemon: `RemoveHost`
+    carries no hash, so a profile switch after the check can still make
+    the id name another entry.
+- Deferred:
+  - A hash (or the pattern) in `RemoveHost`, as `RemoveRule` has: a
+    protocol change.
+  - The terminal UI's empty-tab help text (what `a`, `H`, `r`, `s` do).
+  - Keyboard selection of rows; Enter in the field does not send Block.
+
 ### U9-U12 – The rest
 
 | Step | Content | Size | Tests | Out of scope |
