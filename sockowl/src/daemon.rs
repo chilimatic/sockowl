@@ -176,10 +176,45 @@ impl Outbox {
     }
 }
 
+/// Which lines a client gets besides the answers to its own requests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stream {
+    /// A UI: everything.
+    Full,
+    /// The notifier: questions and messages only.
+    Light,
+    /// The relay: read only, the stream it sends to the hub. Snapshots
+    /// with flows, the connection log, alerts, listeners and usage; no
+    /// packets, no DNS log, no status lines, no backlog.
+    Relay,
+    /// The aggregator: its hello and its answers, nothing else.
+    Answers,
+}
+
+impl Stream {
+    /// The stream of `peer`; `light` is the hello's flag.
+    fn of(peer: Peer, light: bool) -> Stream {
+        match peer {
+            Peer::Relay => Stream::Relay,
+            Peer::Aggregator => Stream::Answers,
+            Peer::Root | Peer::Group if light => Stream::Light,
+            Peer::Root | Peer::Group => Stream::Full,
+        }
+    }
+
+    /// Whether a line for every client goes to this one.
+    fn gets(self, msg: &ToClient) -> bool {
+        match self {
+            Stream::Full => true,
+            Stream::Light => !matches!(msg, ToClient::Packets(_) | ToClient::Dns(_) | ToClient::Log(_) | ToClient::Usage(_)),
+            Stream::Relay => matches!(msg, ToClient::Snapshot(_) | ToClient::Log(_) | ToClient::Alert(_) | ToClient::Listener(_) | ToClient::Usage(_)),
+            Stream::Answers => false,
+        }
+    }
+}
+
 enum Incoming {
-    /// `head_only`: the client gets its hello and the answers to its own
-    /// requests, nothing else (the relay and the aggregator).
-    Joined { id: u64, out: Arc<Outbox>, light: bool, head_only: bool },
+    Joined { id: u64, out: Arc<Outbox>, stream: Stream },
     /// `user`: the user name of the client's socket peer (SO_PEERCRED).
     Request { id: u64, req: Request, user: Arc<str> },
     Left(u64),
@@ -324,19 +359,21 @@ fn serve<K: Kernel>(engine: &mut Engine<K>, rx: &Receiver<Incoming>, warnings: &
         let mut changed = false;
         for _ in 0..REQUEST_BATCH {
             match next {
-                Ok(Incoming::Joined { id, out, light, head_only }) => {
+                Ok(Incoming::Joined { id, out, stream }) => {
                     let hello = ToClient::Hello {
                         version: proto::VERSION,
                         interval_ms: engine.interval().as_millis() as u64,
                         warnings: warnings.to_vec(),
                     };
-                    if head_only {
-                        out.push(proto::line(&hello).into(), false);
-                    } else {
-                        let backlog = if light { Vec::new() } else { engine.mon.catch_up() };
-                        welcome(&out, light, &hello, engine.mon.snapshot(), &backlog);
+                    match stream {
+                        Stream::Answers => {
+                            out.push(proto::line(&hello).into(), false);
+                        }
+                        // The relay sends only what happens from now on.
+                        Stream::Relay | Stream::Light => welcome(&out, stream, &hello, engine.mon.snapshot(), &[]),
+                        Stream::Full => welcome(&out, stream, &hello, engine.mon.snapshot(), &engine.mon.catch_up()),
                     }
-                    clients.insert(id, Client { out, light, head_only });
+                    clients.insert(id, Client { out, stream });
                 }
                 Ok(Incoming::Request { id, req, user }) => {
                     if let Some((m, fleet_changed)) = fleet_request(fleet, &req, &mut engine.mon) {
@@ -393,20 +430,17 @@ fn serve<K: Kernel>(engine: &mut Engine<K>, rx: &Receiver<Incoming>, warnings: &
 /// A connected UI.
 struct Client {
     out: Arc<Outbox>,
-    /// The notifier: questions and messages only.
-    light: bool,
-    /// The aggregator: only the answers to its own requests.
-    head_only: bool,
+    stream: Stream,
 }
 
 /// The first lines to a new client: the hello, a snapshot, then the
 /// backlog (DNS log, connection log, usage), which a light client never
 /// gets. Later lines come through `send`.
-fn welcome(out: &Outbox, light: bool, hello: &ToClient, snap: proto::Snapshot, backlog: &[ToClient]) {
+fn welcome(out: &Outbox, stream: Stream, hello: &ToClient, snap: proto::Snapshot, backlog: &[ToClient]) {
     out.push(proto::line(hello).into(), false);
-    let snap = if light { snap.light() } else { snap };
+    let snap = if stream == Stream::Light { snap.light() } else { snap };
     out.push(proto::line(&ToClient::Snapshot(Box::new(snap))).into(), true);
-    for m in backlog.iter().filter(|_| !light) {
+    for m in backlog.iter().filter(|m| stream.gets(m)) {
         out.push(proto::line(m).into(), false);
     }
 }
@@ -419,17 +453,17 @@ fn send(clients: &mut HashMap<u64, Client>, to: Option<u64>, msg: &ToClient) {
     }
     let snapshot = matches!(msg, ToClient::Snapshot(_));
     // A light client gets no packets, no DNS log, no connection log and
-    // no usage, and a snapshot with only the questions. Each line is made
-    // once, and only if needed.
+    // no usage, and a snapshot with only the questions; the relay and the
+    // aggregator get less (`Stream::gets`). Each line is made once, and
+    // only if needed.
     let mut full: Option<Arc<str>> = None;
     let mut light: Option<Arc<str>> = None;
     clients.retain(|id, c| {
-        if to.is_some_and(|t| t != *id) || (c.head_only && to.is_none()) {
+        if to.is_some_and(|t| t != *id) || (to.is_none() && !c.stream.gets(msg)) {
             return true;
         }
-        let line = match (c.light, msg) {
-            (true, ToClient::Packets(_) | ToClient::Dns(_) | ToClient::Log(_) | ToClient::Usage(_)) => return true,
-            (true, ToClient::Snapshot(s)) => {
+        let line = match (c.stream, msg) {
+            (Stream::Light, ToClient::Snapshot(s)) => {
                 light.get_or_insert_with(|| proto::line(&ToClient::Snapshot(Box::new(s.light()))).into()).clone()
             }
             _ => full.get_or_insert_with(|| proto::line(msg).into()).clone(),
@@ -625,8 +659,9 @@ impl Conns {
 /// a field of a line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Peer {
-    /// `sockowl-relay`: manifest data and the verified head. Signed
-    /// writes come with step S23.
+    /// `sockowl-relay`: manifest data and the verified head; it reads the
+    /// snapshot and log stream (`Stream::Relay`). Signed writes come with
+    /// step S23.
     Relay,
     /// `sockowl-aggregator`: the verified head only.
     Aggregator,
@@ -718,11 +753,12 @@ fn session(stream: UnixStream, id: u64, peer: Peer, tx: &SyncSender<Incoming>, u
     writer.set_write_timeout(Some(WRITE_TIMEOUT))?;
     let queue = out.clone();
     std::thread::spawn(move || write_lines(writer, &queue));
-    tx.send(Incoming::Joined { id, out, light, head_only: matches!(peer, Peer::Relay | Peer::Aggregator) })?;
+    tx.send(Incoming::Joined { id, out, stream: Stream::of(peer, light) })?;
     while let Some(msg) = read_request(&mut lines, max)? {
         match msg {
             // The relay and the aggregator send only their fleet requests;
-            // the peer uid says who they are.
+            // the peer uid says who they are. The relay reads the stream
+            // (`Stream::Relay`) but changes nothing.
             ToDaemon::Request(req) if !peer.may_send(&req) => bail!("request not allowed for {peer:?}"),
             // A light client (the notifier) answers questions and saves the
             // rules of an "always" answer; nothing else.
@@ -857,8 +893,8 @@ mod tests {
     #[test]
     fn a_light_client_gets_questions_only() {
         let mut clients = HashMap::new();
-        clients.insert(1, Client { out: Arc::new(Outbox::default()), light: false, head_only: false });
-        clients.insert(2, Client { out: Arc::new(Outbox::default()), light: true, head_only: false });
+        clients.insert(1, Client { out: Arc::new(Outbox::default()), stream: Stream::Full });
+        clients.insert(2, Client { out: Arc::new(Outbox::default()), stream: Stream::Light });
         let mut snap = crate::proto::Snapshot {
             collector: crate::collector::Collector::new(1),
             names: Default::default(),
@@ -920,10 +956,10 @@ mod tests {
         let hello = ToClient::Hello { version: proto::VERSION, interval_ms: 1000, warnings: Vec::new() };
         let backlog = [ToClient::Log(vec![entry(1)]), ToClient::Usage(usage.clone())];
         let mut clients = HashMap::new();
-        for (id, light) in [(1, false), (2, true)] {
+        for (id, stream) in [(1, Stream::Full), (2, Stream::Light)] {
             let out = Arc::new(Outbox::default());
-            welcome(&out, light, &hello, snap(), &backlog);
-            clients.insert(id, Client { out, light, head_only: false });
+            welcome(&out, stream, &hello, snap(), &backlog);
+            clients.insert(id, Client { out, stream });
         }
         send(&mut clients, None, &ToClient::Log(vec![entry(2)]));
         send(&mut clients, None, &ToClient::Usage(usage));
@@ -1003,7 +1039,7 @@ mod tests {
         let got = rx
             .iter()
             .map(|m| match m {
-                Incoming::Joined { head_only, .. } => format!("joined head_only={head_only}"),
+                Incoming::Joined { stream, .. } => format!("joined {stream:?}"),
                 Incoming::Request { req, user, .. } => format!("{req:?} {user}").split(['(', ' ', '{']).next().unwrap_or_default().to_string(),
                 Incoming::Left(_) => "left".into(),
             })
@@ -1057,14 +1093,14 @@ mod tests {
         let relay = as_relay;
         let (r, got) = run_session(relay, None, &[hello_line(), head(), manifest(), req_line(add_rules())]);
         assert!(r.unwrap_err().to_string().contains("not allowed for Relay"));
-        assert_eq!(got, ["joined head_only=true", "ReadVerifiedHead", "DeliverManifest", "left"], "AddRules never reaches the monitor");
+        assert_eq!(got, ["joined Relay", "ReadVerifiedHead", "DeliverManifest", "left"], "AddRules never reaches the monitor");
         let (r, _) = run_session(relay, None, &[hello_line(), req_line(Request::SaveRules)]);
         assert!(r.is_err(), "no other request either");
 
         let agg = as_aggregator;
         let (r, got) = run_session(agg, None, &[hello_line(), head(), manifest()]);
         assert!(r.unwrap_err().to_string().contains("not allowed for Aggregator"));
-        assert_eq!(got, ["joined head_only=true", "ReadVerifiedHead", "left"]);
+        assert_eq!(got, ["joined Answers", "ReadVerifiedHead", "left"]);
 
         // The relay name wins over the group it is in.
         let (r, _) = run_session(relay, Some(gid), &[hello_line(), req_line(add_rules())]);
@@ -1072,7 +1108,7 @@ mod tests {
 
         let (r, got) = run_session(as_alice, Some(gid), &[hello_line(), req_line(add_rules()), head(), manifest()]);
         assert!(r.unwrap_err().to_string().contains("not allowed for Group"), "a group member cannot deliver manifests");
-        assert_eq!(got, ["joined head_only=false", "AddRules", "ReadVerifiedHead", "left"]);
+        assert_eq!(got, ["joined Full", "AddRules", "ReadVerifiedHead", "left"]);
     }
 
     /// The name is looked up for each connection, not once at the start:
@@ -1144,24 +1180,107 @@ mod tests {
         assert_eq!(got[1], "DeliverManifest");
         let (r, got) = run_session(as_alice, Some(gid), &[hello_line(), big]);
         assert!(r.unwrap_err().to_string().contains("too long"));
-        assert_eq!(got, ["joined head_only=false", "left"]);
+        assert_eq!(got, ["joined Full", "left"]);
         let too_big = req_line(Request::DeliverManifest(vec![7; sockowl_proto::limits::MAX_MANIFEST * 2]));
         let (r, _) = run_session(relay, None, &[hello_line(), too_big]);
         assert!(r.is_err(), "the relay too has a limit");
     }
 
-    /// The relay and the aggregator get their hello and the answers to their own requests,
+    /// The aggregator gets its hello and the answers to its own requests,
     /// no snapshot and no message for every client.
     #[test]
-    fn the_relay_and_the_aggregator_get_only_their_answers() {
+    fn the_aggregator_gets_only_its_answers() {
         let mut clients = HashMap::new();
-        clients.insert(1, Client { out: Arc::new(Outbox::default()), light: false, head_only: true });
+        clients.insert(1, Client { out: Arc::new(Outbox::default()), stream: Stream::Answers });
         send(&mut clients, None, &ToClient::Status("s".into()));
         send(&mut clients, None, &ToClient::Packets(Vec::new()));
+        send(&mut clients, None, &ToClient::Alert("a".into()));
         send(&mut clients, Some(1), &ToClient::Head(None));
         let c = &clients[&1];
         assert_eq!(c.out.pop().as_deref(), Some("{\"Head\":null}\n"));
         assert!(c.out.state.lock().unwrap().lines.is_empty());
+    }
+
+    /// The relay's read-only stream (S17): the hello and a full snapshot
+    /// (with flows, not the light one) but no backlog, then snapshots, the
+    /// connection log, alerts, listeners and usage as they happen, and its
+    /// own answers. No packets, no DNS log, no status lines.
+    #[test]
+    fn the_relay_reads_the_stream_it_sends_to_the_hub() {
+        assert_eq!(Stream::of(Peer::Relay, true), Stream::Relay, "the hello's light flag does not change the relay");
+        assert_eq!(Stream::of(Peer::Aggregator, false), Stream::Answers);
+        assert_eq!(Stream::of(Peer::Group, true), Stream::Light);
+        let mut snap = crate::proto::Snapshot {
+            collector: crate::collector::Collector::new(1),
+            names: Default::default(),
+            rules: Default::default(),
+            questions: Vec::new(),
+            capture: None,
+            devices: Vec::new(),
+        };
+        snap.rules.default = crate::rules::Action::Deny;
+        let hello = ToClient::Hello { version: proto::VERSION, interval_ms: 1000, warnings: Vec::new() };
+        let out = Arc::new(Outbox::default());
+        welcome(&out, Stream::Relay, &hello, snap.clone(), &[]);
+        let mut clients = HashMap::new();
+        clients.insert(1, Client { out, stream: Stream::Relay });
+        let usage = crate::usage::UsageUpdate { today: "2026-12-29".into(), file: Default::default() };
+        let listener = crate::monitor::listen::NewListener { proto: 6, addr: "0.0.0.0:8080".parse().unwrap(), pid: 1, comm: "nc".into(), exe: String::new() };
+        send(&mut clients, None, &ToClient::Packets(Vec::new()));
+        send(&mut clients, None, &ToClient::Dns(Vec::new()));
+        send(&mut clients, None, &ToClient::Status("s".into()));
+        send(&mut clients, None, &ToClient::Log(Vec::new()));
+        send(&mut clients, None, &ToClient::Alert("a".into()));
+        send(&mut clients, None, &ToClient::Listener(listener));
+        send(&mut clients, None, &ToClient::Usage(usage));
+        send(&mut clients, Some(1), &ToClient::Head(None));
+        send(&mut clients, Some(2), &ToClient::Head(None));
+        send(&mut clients, None, &ToClient::Snapshot(Box::new(snap)));
+        let c = &clients[&1];
+        let lines = std::iter::from_fn(|| {
+            let empty = c.out.state.lock().unwrap().lines.is_empty();
+            if empty { None } else { c.out.pop() }
+        })
+        .collect::<Vec<_>>();
+        let kinds = lines.iter().map(|l| l.split('"').nth(1).unwrap_or_default().to_string()).collect::<Vec<_>>();
+        // The second snapshot replaces the unsent first one.
+        assert_eq!(kinds, ["Hello", "Log", "Alert", "Listener", "Usage", "Head", "Snapshot"], "{lines:?}");
+        assert!(lines[6].contains("\"default\":\"Deny\""), "the full snapshot, not the light one: {}", lines[6]);
+    }
+
+    /// The relay reads but changes nothing: every request but its two fleet
+    /// requests closes the connection before it reaches the monitor.
+    #[test]
+    fn the_relay_may_send_no_rule_ask_or_device_request() {
+        let refused = [
+            add_rules(),
+            Request::SaveRules,
+            Request::ReloadBlocklists,
+            Request::LoadProfile("default".into()),
+            Request::BlockHost { pattern: "example.com".into(), comment: String::new() },
+            Request::RemoveHost(1),
+            Request::StopCapture,
+            Request::ScanDevices,
+            Request::WakeDevice([2, 0, 0, 0, 0, 1]),
+            Request::CheckPorts([2, 0, 0, 0, 0, 1]),
+            Request::SetLimit { exe: "/usr/bin/curl".into(), up_mb: Some(1.0), down_mb: None },
+        ];
+        for req in &refused {
+            assert!(!Peer::Relay.may_send(req), "{req:?}");
+        }
+        assert!(Peer::Relay.may_send(&Request::ReadVerifiedHead));
+        assert!(Peer::Relay.may_send(&Request::DeliverManifest(Vec::new())));
+        // An ask answer, as a raw line: the relay never answers questions.
+        let answer = r#"{"Request":{"Answer":{"question":{"boot":7,"n":3},"exe":"/usr/bin/curl","dest":{"remote":"192.0.2.1","port":443,"proto":6},"scope":"Program","answer":{"Once":{"allow":true}}}}}"#;
+        // SAFETY: no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        for line in [format!("{answer}\n"), req_line(Request::ReloadBlocklists), req_line(Request::ScanDevices)] {
+            let (r, got) = run_session(as_relay, None, &[hello_line(), line.clone()]);
+            assert!(r.is_err(), "{line}");
+            assert_eq!(got, ["joined Relay", "left"], "{line}");
+        }
     }
 
     /// Without a fleet the fleet requests get a clear answer and change

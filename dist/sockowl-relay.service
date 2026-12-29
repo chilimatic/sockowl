@@ -1,0 +1,71 @@
+# sockowl-relay: the fleet relay of a host. It reads sockowld over its
+# socket and keeps one Noise session with the hub (docs/MULTIHOST.md,
+# "Process layout"). sockowld itself never touches the network.
+#
+# Off until the host is in a fleet: it starts only when the pin and the
+# relay's Noise key exist in /etc/sockowl/fleet. Enable it then:
+#   sudo systemctl enable --now sockowl-relay
+# The user sockowl-relay must exist and be in group sockowl (to open the
+# socket of sockowld).
+
+[Unit]
+Description=sockowl fleet relay (host to hub)
+# sockowld sets IPAddressAllow of this unit (the hub addresses of the
+# verified manifest head) at its start; the relay asks it for the head.
+After=sockowld.service
+Wants=sockowld.service
+ConditionPathExists=/etc/sockowl/fleet/fleet.pin
+ConditionPathExists=/etc/sockowl/fleet/relay-noise.key
+
+[Service]
+ExecStart=/usr/local/bin/sockowl-relay
+Restart=on-failure
+RestartSec=5
+User=sockowl-relay
+SupplementaryGroups=sockowl
+# The host's Noise key (root 0600 in /etc/sockowl/fleet), given to this
+# unit only: the relay reads $CREDENTIALS_DIRECTORY/relay-noise.key.
+LoadCredential=relay-noise.key:/etc/sockowl/fleet/relay-noise.key
+# The last sent handshake timestamp per hub key:
+# /var/lib/sockowl-relay/timestamps.
+StateDirectory=sockowl-relay
+StateDirectoryMode=0700
+# No network but the hub: sockowld adds the hub addresses as a runtime
+# IPAddressAllow. Without this line that list would restrict nothing.
+IPAddressDeny=any
+# No capabilities at all.
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+UMask=0077
+# The budget of the design is 30 MB; S19 measures it.
+MemoryMax=128M
+# The main loop, the sockowld reader, a dial, and the reader and writer of
+# up to two hub connections (rekey).
+TasksMax=16
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

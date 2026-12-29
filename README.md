@@ -521,7 +521,10 @@ and `ReadVerifiedHead`, for the fleet relay of a later release.
 `sockowld` knows the relay (user `sockowl-relay`) and a site aggregator
 (user `sockowl-aggregator`) by the user id of the socket peer: these
 users may send only fleet requests, even though they are in group
-`sockowl`. A member of the group cannot send manifest data. Without the
+`sockowl`. The relay reads the snapshots, the connection log, alerts,
+listeners and usage as they happen (no packets, no DNS log); the
+aggregator gets only its answers. A member of the group cannot send
+manifest data. Without the
 cargo feature `fleet` and without `/etc/sockowl/fleet/fleet.pin`
 nothing changes. UI, `sockowl-notify` and `sockowld` must all be of
 this version.

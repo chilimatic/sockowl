@@ -632,6 +632,10 @@ pub enum ProblemKind {
     StoreRolledBack,
     /// The hub's clock is behind those of many members.
     HubClockBehind,
+    /// The host's snapshot is over the size limits of an update: its relay
+    /// sends it without the traffic part (flows and rate history), or not
+    /// at all.
+    SnapshotReduced,
 }
 
 impl ProblemKind {
@@ -648,7 +652,8 @@ impl ProblemKind {
             | ProtocolTooOld
             | ClockSkew
             | Drift
-            | UnknownVersion => Severity::Yellow,
+            | UnknownVersion
+            | SnapshotReduced => Severity::Yellow,
             Offline | MembershipExpired | InvalidSignature | BindingChanged | KeyInTwoSessions
             | ControllerSuspended | Objection | AttestationMissing | ConfirmationMissed | Fork
             | NoHeadBeacon | RulesMismatch | LedgerRolledBack | RecoveryPending
@@ -688,7 +693,7 @@ pub struct HostProblem {
 
 /// The kinds a host may report about itself. The hub finds the others
 /// itself.
-pub const HOST_REPORTABLE: [ProblemKind; 8] = [
+pub const HOST_REPORTABLE: [ProblemKind; 9] = [
     ProblemKind::ClockSkew,
     ProblemKind::Drift,
     ProblemKind::ManifestUndecodable,
@@ -697,6 +702,7 @@ pub const HOST_REPORTABLE: [ProblemKind; 8] = [
     ProblemKind::BadMessage,
     ProblemKind::NoHeadBeacon,
     ProblemKind::LedgerRolledBack,
+    ProblemKind::SnapshotReduced,
 ];
 
 impl HostProblem {
