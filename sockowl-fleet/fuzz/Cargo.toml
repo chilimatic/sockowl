@@ -1,5 +1,5 @@
 # cargo-fuzz targets of sockowl-fleet. Not part of the workspace and not
-# built in CI. Run with: cargo +nightly fuzz run genesis_file
+# built in CI. Run with: cargo +nightly fuzz run genesis_file (or chain_segment)
 [package]
 name = "sockowl-fleet-fuzz"
 version = "0.0.0"
@@ -12,10 +12,18 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 sockowl-fleet = { path = ".." }
+sockowl-proto = { path = "../../sockowl-proto" }
 
 [[bin]]
 name = "genesis_file"
 path = "fuzz_targets/genesis_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "chain_segment"
+path = "fuzz_targets/chain_segment.rs"
 test = false
 doc = false
 bench = false

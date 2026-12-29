@@ -38,6 +38,9 @@ pub struct MemberStatus {
     pub name: String,
     /// `host` or `user`.
     pub kind: String,
+    /// `active`, or `suspended` (no access until a version resumes it).
+    #[serde(default)]
+    pub membership: String,
     /// Sessions open now.
     pub sessions: u64,
     /// Sessions since the start of the hub.

@@ -348,7 +348,9 @@ fn restart_job(list: &str, unit: &str) -> bool {
 fn serve<K: Kernel>(engine: &mut Engine<K>, rx: &Receiver<Incoming>, warnings: &[String], fleet: &mut Fleet) -> anyhow::Result<()> {
     let mut clients: HashMap<u64, Client> = HashMap::new();
     while !STOP.load(Ordering::Relaxed) {
-        fleet_round(fleet);
+        if fleet_round(fleet, &mut engine.mon) {
+            send(&mut clients, None, &engine.snapshot());
+        }
         if HUP.swap(false, Ordering::Relaxed) {
             let msg = engine.mon.reload_blocklists();
             eprintln!("sockowld: SIGHUP: {msg}");
@@ -504,15 +506,22 @@ fn load_fleet<K: Kernel>(_: &mut Monitor<K>, _: &mut Vec<String>) -> Fleet {
     Fleet
 }
 
+/// Each round of the main loop; whether the guard entries changed (a kept
+/// manifest version applied).
 #[cfg(feature = "fleet")]
-fn fleet_round(fleet: &mut Fleet) {
-    if let Some(f) = fleet.as_mut() {
-        f.tick(Instant::now());
-    }
+fn fleet_round<K: Kernel>(fleet: &mut Fleet, mon: &mut Monitor<K>) -> bool {
+    let Some(f) = fleet.as_mut() else {
+        return false;
+    };
+    let now = Instant::now();
+    f.tick(now);
+    f.retry_kept(mon, now)
 }
 
 #[cfg(not(feature = "fleet"))]
-fn fleet_round(_: &mut Fleet) {}
+fn fleet_round<K: Kernel>(_: &mut Fleet, _: &mut Monitor<K>) -> bool {
+    false
+}
 
 /// Answers a fleet request (for the asking client only) and says whether
 /// the snapshot changed. None for every other request.

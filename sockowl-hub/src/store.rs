@@ -3,7 +3,7 @@
 //!
 //! | Partition | Stream id | `seq` | Value |
 //! |---|---|---|---|
-//! | `manifest` | the fleet fingerprint | the manifest `seq` (0: the genesis) | the genesis file as received |
+//! | `manifest` | the fleet fingerprint | the manifest `seq` | 0: the genesis file as received; from 1: the version event, checked before it is stored |
 //! | `timestamps` | the member's Noise key | 0 | the last accepted TAI64N (12 bytes) |
 //! | `confirmed` | the member's Noise key | 0 | the address of its last confirmed session |
 //! | `state` | the member's Noise key | 0 | its last signed state statement (S25) |
@@ -171,7 +171,9 @@ impl HubStore {
         self.store.get(MANIFEST, &Key::new(fleet.0, seq))
     }
 
-    /// Stores manifest version `seq` of `fleet` (the bytes as received).
+    /// Stores manifest version `seq` of `fleet` (the bytes as received:
+    /// the genesis file at 0, a version event after it). Durable before it
+    /// returns, so a version is stored before it becomes the head.
     pub fn put_manifest(&mut self, fleet: &Hash, seq: u64, raw: &[u8]) -> Result<(), StoreError> {
         let mut b = self.store.batch();
         b.put(MANIFEST, &Key::new(fleet.0, seq), raw)?;
