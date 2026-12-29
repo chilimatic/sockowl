@@ -11,16 +11,17 @@ use std::{
 };
 
 use slint::{Model, VecModel};
-use sockowl_desktop::{
+use sockowl_client::{
     asks,
     conn::{self, Failure},
     conns::{self, Op, Options, Sort, Table},
-    diff, graph, instance,
+    diff, graph,
     logs::{self, DnsRow, LogRow},
     rulemenu, rules,
     state::{self, Client, Config, Phase, Shared},
-    tray, usage,
+    usage,
 };
+use sockowl_desktop::{instance, tray};
 use sockowl_proto::{local::DEFAULT_SOCKET, rawstr};
 
 slint::include_modules!();
@@ -1309,7 +1310,7 @@ fn refresh(ui: &MainWindow, shared: &Arc<Shared>, view: &View) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sockowl_desktop::state::Note;
+    use sockowl_client::state::Note;
     use sockowl_proto::{
         RawStr,
         local::{
@@ -1683,7 +1684,7 @@ mod tests {
     fn questions_tab_answers_only_by_pointer_and_only_the_shown_question() {
         use i_slint_backend_testing::{ElementHandle, ElementRoot};
         use slint::platform::{Key, PointerEventButton, WindowEvent};
-        use sockowl_desktop::asks::ALREADY_ANSWERED;
+        use sockowl_client::asks::ALREADY_ANSWERED;
         use sockowl_proto::local::{Answer, AskId, ConnKey, Dest, Prompt, Scope};
         let dest = |remote: &str| Dest {
             remote: remote.parse().unwrap(),

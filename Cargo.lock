@@ -5872,10 +5872,22 @@ dependencies = [
  "ratatui",
  "serde",
  "serde_json",
+ "sockowl-client",
  "sockowl-common",
  "sockowl-fleet",
  "sockowl-proto",
  "toml 1.2.3+spec-1.1.0",
+]
+
+[[package]]
+name = "sockowl-client"
+version = "0.2.1"
+dependencies = [
+ "idna",
+ "rustix 1.1.7",
+ "serde_json",
+ "sockowl-common",
+ "sockowl-proto",
 ]
 
 [[package]]
@@ -5891,12 +5903,11 @@ name = "sockowl-desktop"
 version = "0.2.1"
 dependencies = [
  "i-slint-backend-testing",
- "idna",
  "ksni",
  "rustix 1.1.7",
- "serde_json",
  "slint",
  "slint-build",
+ "sockowl-client",
  "sockowl-proto",
 ]
 

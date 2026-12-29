@@ -1,0 +1,28 @@
+[package]
+name = "sockowl-client"
+version = "0.2.1"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Client logic of sockowl shared by the terminal UI and the desktop: packet decoding, the view model over wire types, the connection to sockowld"
+
+# No aya, no ratatui, no GUI crate: packaging/check-headless.sh checks the
+# default members, and this crate is one of them.
+[dependencies]
+# Punycode form of non-ASCII hostnames.
+idna = "1.1.0"
+# Without features: only the shared constants and structs, no aya.
+sockowl-common = { path = "../sockowl-common" }
+sockowl-proto = { path = "../sockowl-proto" }
+serde_json = "1.0.154"
+
+[dev-dependencies]
+rustix = { version = "1.1.7", default-features = false, features = ["process", "std"] }
+
+[features]
+# Test frames and packet constructors for the tests of the crates that use
+# this one (`sockowl`). Only as a dev-dependency.
+test-util = []
+
+[lib]
+path = "src/lib.rs"

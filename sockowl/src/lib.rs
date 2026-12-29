@@ -29,7 +29,7 @@ mod listupdate;
 mod monitor;
 mod names;
 mod netns;
-mod pfilter;
+use sockowl_client::pfilter;
 mod notify;
 mod probe;
 mod profile;
