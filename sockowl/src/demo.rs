@@ -754,47 +754,69 @@ fn usage_update() -> UsageUpdate {
     UsageUpdate { today: utc(unix_now())[..10].to_string(), file: usage() }
 }
 
-fn serve(stream: UnixStream, state: Arc<Mutex<State>>) -> anyhow::Result<()> {
+/// `head`: the JSON of a verified head (`--head FILE`), the answer to
+/// `ReadVerifiedHead`; without it the demo is in no fleet.
+fn serve(stream: UnixStream, state: Arc<Mutex<State>>, head: Option<Arc<str>>) -> anyhow::Result<()> {
     let mut r = BufReader::new(stream.try_clone()?);
-    let mut w = stream.try_clone()?;
+    // One line at a time: the request thread answers on the same socket.
+    let writer = Arc::new(Mutex::new(stream.try_clone()?));
     let mut line = String::new();
     r.read_line(&mut line)?;
-    // Requests are read and dropped: the demo changes nothing.
+    // Requests are read and dropped: the demo changes nothing. It answers
+    // only `ReadVerifiedHead`, for the relay in the harness tests.
+    let answers = writer.clone();
     std::thread::spawn(move || {
         let mut l = String::new();
         while r.read_line(&mut l).unwrap_or(0) > 0 {
+            let req = serde_json::from_str::<sockowl_proto::local::ToDaemonV4>(&l);
+            if let Ok(sockowl_proto::local::ToDaemonV4::Request(sockowl_proto::local::RequestV4::ReadVerifiedHead)) = req {
+                let answer = format!("{{\"Head\":{}}}\n", head.as_deref().unwrap_or("null"));
+                if answers.lock().unwrap().write_all(answer.as_bytes()).is_err() {
+                    break;
+                }
+            }
             l.clear();
         }
     });
-    let send = |w: &mut UnixStream, m: &ToClient| w.write_all(proto::line(m).as_bytes());
-    send(&mut w, &ToClient::Hello { version: proto::VERSION, interval_ms: 1_000, warnings: Vec::new() })?;
+    let send = |m: &ToClient| writer.lock().unwrap().write_all(proto::line(m).as_bytes());
+    send(&ToClient::Hello { version: proto::VERSION, interval_ms: 1_000, warnings: Vec::new() })?;
     let snap = state.lock().unwrap().snapshot();
-    send(&mut w, &ToClient::Snapshot(Box::new(snap)))?;
-    send(&mut w, &ToClient::Packets(packets()))?;
-    send(&mut w, &ToClient::Dns(dns()))?;
-    send(&mut w, &ToClient::Log(log_entries()))?;
-    send(&mut w, &ToClient::Usage(usage_update()))?;
+    send(&ToClient::Snapshot(Box::new(snap)))?;
+    send(&ToClient::Packets(packets()))?;
+    send(&ToClient::Dns(dns()))?;
+    send(&ToClient::Log(log_entries()))?;
+    send(&ToClient::Usage(usage_update()))?;
     loop {
         std::thread::sleep(Duration::from_secs(1));
         let snap = state.lock().unwrap().snapshot();
-        send(&mut w, &ToClient::Snapshot(Box::new(snap)))?;
+        send(&ToClient::Snapshot(Box::new(snap)))?;
     }
 }
 
 pub fn run() -> anyhow::Result<()> {
+    const USAGE: &str = "usage: sockowl-demo [--ask] [--head FILE] DIR";
     let mut ask = false;
     let mut dir = None;
-    for a in std::env::args().skip(1) {
+    let mut head: Option<Arc<str>> = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
         match a.as_str() {
             "--ask" => ask = true,
+            "--head" => {
+                let file = args.next().context(USAGE)?;
+                let text = std::fs::read_to_string(&file).with_context(|| format!("read {file}"))?;
+                // Only a head that decodes, written again on one line.
+                let parsed: sockowl_proto::local::VerifiedHeadV1 = serde_json::from_str(&text).with_context(|| format!("{file}: not a verified head"))?;
+                head = Some(serde_json::to_string(&parsed)?.into());
+            }
             "-h" | "--help" => {
-                println!("usage: sockowl-demo [--ask] DIR");
+                println!("{USAGE}");
                 return Ok(());
             }
             _ => dir = Some(PathBuf::from(a)),
         }
     }
-    let dir = dir.context("usage: sockowl-demo [--ask] DIR")?;
+    let dir = dir.context(USAGE)?;
     std::fs::create_dir_all(&dir)?;
     let sock = dir.join("demo.sock");
     let _ = std::fs::remove_file(&sock);
@@ -809,8 +831,9 @@ pub fn run() -> anyhow::Result<()> {
     for s in listener.incoming() {
         let s = s?;
         let st = state.clone();
+        let head = head.clone();
         std::thread::spawn(move || {
-            let _ = serve(s, st);
+            let _ = serve(s, st, head);
         });
     }
     Ok(())

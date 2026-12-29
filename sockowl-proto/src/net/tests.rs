@@ -506,6 +506,8 @@ fn problems_have_a_default_severity() {
         ClockSkew,
         Drift,
         UnknownVersion,
+        SnapshotReduced,
+        LogIncomplete,
     ];
     for k in grey {
         assert_eq!(k.default_severity(), Severity::Grey);

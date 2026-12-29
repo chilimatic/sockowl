@@ -1,0 +1,26 @@
+[package]
+name = "sockowl-relay"
+version = "0.2.1"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Fleet relay of sockowl: reads the local sockowld and talks to the hub over Noise"
+
+[dependencies]
+serde_json = "1.0.154"
+sockowl-fleet = { path = "../sockowl-fleet" }
+sockowl-proto = { path = "../sockowl-proto" }
+sockowl-transport = { path = "../sockowl-transport" }
+zeroize = "1.9.2"
+
+[features]
+# The wall clock of the hello and the handshake uses the test clock offset
+# of sockowl-fleet. Tests only.
+test-clock = ["sockowl-transport/test-clock"]
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "sockowl-relay"
+path = "src/main.rs"

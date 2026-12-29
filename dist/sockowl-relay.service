@@ -1,0 +1,90 @@
+# sockowl-relay: the fleet relay of a host. It reads sockowld over its
+# socket and keeps one Noise session with the hub (docs/MULTIHOST.md,
+# "Process layout"). sockowld itself never touches the network.
+#
+# Off until the host is in a fleet: it starts only when the pin and the
+# relay's Noise key exist in /etc/sockowl/fleet. Enable it then:
+#   sudo systemctl enable --now sockowl-relay
+# The user sockowl-relay must exist and be in group sockowl (to open the
+# socket of sockowld).
+
+[Unit]
+Description=sockowl fleet relay (host to hub)
+# sockowld sets IPAddressAllow of this unit (the hub addresses of the
+# verified manifest head) at its start; the relay asks it for the head.
+After=sockowld.service
+Wants=sockowld.service
+ConditionPathExists=/etc/sockowl/fleet/fleet.pin
+ConditionPathExists=/etc/sockowl/fleet/relay-noise.key
+# A relay that fails at start (a bad key file) stops after 5 tries in 5
+# minutes instead of a restart loop.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+ExecStart=/usr/local/bin/sockowl-relay
+Restart=on-failure
+RestartSec=5
+User=sockowl-relay
+SupplementaryGroups=sockowl
+# The host's Noise key (root 0600 in /etc/sockowl/fleet), given to this
+# unit only: the relay reads $CREDENTIALS_DIRECTORY/relay-noise.key (root,
+# mode 0400 with an ACL for the service user; read with the checks of a
+# credential).
+LoadCredential=relay-noise.key:/etc/sockowl/fleet/relay-noise.key
+# The group sockowl is for the socket of sockowld only (/run/sockowl stays
+# reachable). The group may also read the connection log, the usage and
+# device files and /etc/sockowl: hide them. PID 1 reads the credential, so
+# LoadCredential still works. A group for the socket alone is a later step
+# (S19).
+InaccessiblePaths=-/var/log/sockowl -/var/lib/sockowl -/etc/sockowl
+# The last sent handshake timestamp per hub key:
+# /var/lib/sockowl-relay/timestamps.
+StateDirectory=sockowl-relay
+StateDirectoryMode=0700
+# No network but the hub: sockowld adds the hub addresses as a runtime
+# IPAddressAllow. Without this line that list would restrict nothing.
+# IPAddressDeny= and SocketBindDeny= need cgroup v2 with BPF; without it
+# systemd only logs a warning and they do nothing (S19 checks this).
+IPAddressDeny=any
+# The relay only dials; it binds no port.
+SocketBindDeny=any
+# No capabilities at all.
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+PrivateIPC=yes
+RemoveIPC=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+UMask=0077
+# The budget of the design is 30 MB and 1 % of one core; S19 measures it.
+MemoryMax=128M
+CPUQuota=10%
+# The main loop, the sockowld reader, a dial, and the reader and writer of
+# up to two hub connections (rekey).
+TasksMax=16
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

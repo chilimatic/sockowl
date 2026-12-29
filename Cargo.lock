@@ -5899,6 +5899,9 @@ version = "0.2.1"
 dependencies = [
  "anyhow",
  "serde_json",
+ "sockowl-fleet",
+ "sockowl-proto",
+ "sockowl-transport",
 ]
 
 [[package]]
@@ -5911,6 +5914,17 @@ dependencies = [
  "serde_json",
  "zeroize",
  "zstd",
+]
+
+[[package]]
+name = "sockowl-relay"
+version = "0.2.1"
+dependencies = [
+ "serde_json",
+ "sockowl-fleet",
+ "sockowl-proto",
+ "sockowl-transport",
+ "zeroize",
 ]
 
 [[package]]

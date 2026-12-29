@@ -1497,6 +1497,150 @@ network code. They ship together as release 2.
   responder; restart of `sockowld` reconnects; no write passes yet.
 - Proto and versions: uses S14 types.
 - Risks: memory and CPU budget (1 % of one core, 30 MB). Measure in S19.
+- As built:
+  - Crate `sockowl-relay` (in the default members): `src/lib.rs` holds
+    the parts without I/O, `Pending` (what `sockowld` sent and the hub
+    has not got) and `Link` (one hub session over a S13 `Channel`);
+    `src/main.rs` has the sockets and threads. The main loop owns all
+    state and gets every input as an event: one thread reads and one
+    writes `sockowld`, one dials, one reads and one writes each hub
+    connection. The main loop never waits for a socket (outputs go to the
+    writers through bounded queues; a manifest delivery over 8 waiting is
+    dropped and counted), so `sockowld` never drops the relay as a slow
+    client (its write timeout is 10 s) and ticks and keepalives go on
+    while a manifest delivery is written. The head read is a flag the
+    writer serves first, so it is never dropped and never queued twice.
+    Threads start with `std::thread::Builder`; a thread that cannot start
+    (for example at `TasksMax=`) ends that connection or dial and is
+    tried again later, without a panic.
+  - Read-only stream right in `sockowld` (`sockowl/src/daemon.rs`): the
+    per-client booleans `light` and `head_only` became `Stream` (`Full`,
+    `Light`, `Relay`, `Answers`). `Stream::Relay` gets the hello and a
+    full snapshot (with flows) but no backlog, then snapshots, the
+    connection log, alerts, listeners and usage as they happen, and its
+    own answers; no packets, no DNS log, no status lines. The aggregator
+    keeps `Answers` (hello and its answers only). `Peer::may_send` is
+    unchanged: the relay sends only `DeliverManifest` and
+    `ReadVerifiedHead`. The local protocol did not change (no new
+    `VERSION`, no golden file, `sockowl-desktop` untouched).
+  - Head and dial: the relay asks `sockowld` for the head after each
+    connect, every 60 s and after each manifest delivery. It dials the
+    hub addresses of the head in order (TCP connect 3 s each, then the
+    handshake with `FileTimestampStore` in `$STATE_DIRECTORY/timestamps`;
+    an `AlreadyExists` of the store starts the handshake once more). A
+    head with another hub key, address list or port ends the session and
+    dials at once; no head ends nothing but no dial starts. Backoff after
+    a failure: 1 s doubling to 60 s, back to 1 s once a session got the
+    hub's hello. A rekey (`Channel::needs_rekey`) dials a new session
+    while the old one carries the updates. The new one takes over once it
+    has the hub's hello; the old one then sends what it has queued
+    (`Link::drain`), so no update is lost. The old connection is shut
+    down 30 s after the switch in any case (`DRAIN_TIMEOUT`), so a hub
+    that reads a few bytes now and then cannot keep its two threads alive
+    over many rekeys.
+    `clock_warning()` is a log line.
+  - Session (the S14 review items): the relay's hello is alone in its
+    first update (the other versions are known only after the hub's
+    hello). The hub's hello must be the first envelope of its first
+    update (else `NoHello`) and comes within 10 s (`HELLO_TIMEOUT`);
+    after it every envelope decodes only with
+    `HubToHostV1::from_envelope` of the negotiated version, so a second
+    hello is `WrongType` and closes the session. Before message 2 the
+    relay reads only the bytes of message 2 (`StreamReader::response`).
+  - Steady rate: after a tick, once `Channel::queued()` is 0, the relay
+    makes one transport update: at most one snapshot update from the
+    latest snapshot (older ones were replaced), then the usage (only the
+    latest), then log events (`Log` messages of up to 1 024, as many as
+    fit), alerts and listeners in order, while they fit 4 MiB minus
+    64 KiB. Items that do not fit wait; one that fits no update alone is
+    dropped with a log line. At most 16 384 items and 8 MiB (strings plus
+    128 bytes each) wait, also with no hub session; more drop the oldest.
+    Drops reach the hub as the new yellow, host-reportable problem
+    `LogIncomplete` with their count, at most every 60 s. The count stays
+    in `Pending` until a problem with it is in an update, so a session
+    that ends first loses nothing.
+    `NeedSnapshot` makes a full update, at most one per 30 s
+    (`FULL_EVERY`): a hub that asks in every update cannot make the relay
+    send the whole tree each second.
+  - Too large: on any encode error (`TreeTooLarge`, `TooLarge`,
+    `TooMany`, `TableFull`, `StringTooLong` and the rest) the relay sends
+    the snapshot without `collector.flows` and `collector.total_history`
+    and reports `HostProblem` `SnapshotReduced` (new `ProblemKind`,
+    yellow, in `HOST_REPORTABLE`; added to `host-to-hub` v1, which is
+    not released, as in the S14 review). The problem goes at the start
+    and again every 60 s while it lasts; the whole snapshot is tried
+    again after 60 s, so a large host does not cost a full tree
+    conversion each second. The session stays open. If the snapshot
+    without the traffic part fails too, nothing goes, the problem says
+    so, and one log line is written while it lasts.
+  - Hub messages: `Manifest` goes to `sockowld` as `DeliverManifest`
+    (at most 4 per second, as `sockowld` checks them, and `MAX_MANIFEST`
+    bytes each; more are dropped). `Request` and `Beacon` are dropped: no write passes yet.
+    Everything a hub can cause many times (dropped manifests, writes,
+    beacons, replies and errors of `sockowld`) is counted and logged only
+    at the counts 1, 2, 4, ..., so a hub cannot flood the journal.
+  - Unit `dist/sockowl-relay.service`: user `sockowl-relay`,
+    `SupplementaryGroups=sockowl`, `LoadCredential=relay-noise.key`,
+    `StateDirectory=sockowl-relay` (0700), `IPAddressDeny=any`,
+    `SocketBindDeny=any`, `After=sockowld.service`, no capabilities,
+    `ProtectSystem=strict`, `InaccessiblePaths=-/var/log/sockowl
+    -/var/lib/sockowl -/etc/sockowl` (the group `sockowl` could read
+    them; `/run/sockowl` stays), `PrivateIPC=yes`, `RemoveIPC=yes`,
+    `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`, `LimitCORE=0`,
+    `MemoryMax=128M`, `CPUQuota=10%`, `StartLimitIntervalSec=300` with
+    `StartLimitBurst=5`. Off until the host has a fleet config:
+    `ConditionPathExists=` the pin and the relay key, and not enabled by
+    any package.
+  - The key: systemd makes a `LoadCredential=` file root-owned, mode 0400
+    with an ACL for the user (mode 0440 shown), which `keyfile::read_plain`
+    refuses. The relay reads the key in `$CREDENTIALS_DIRECTORY` with the
+    new `keyfile::read_credential` (owner root or the user, no write bits,
+    nothing for others); a `--key PATH` keeps the strict checks.
+  - `sockowl-demo --head FILE` answers `ReadVerifiedHead` with the head
+    in FILE, so the harness needs no root daemon.
+  - Tests: unit tests of `Link` against a hub side in memory (the hello
+    goes first and alone; nothing before the hub's hello; a second hello
+    closes; a first update without a hello closes; no hello in time
+    closes; one snapshot update per tick from the latest snapshot;
+    `NeedSnapshot` gives a full update; log events, alerts, listeners
+    and usage follow in order with ages; more than one `Log` batch per
+    update; a snapshot over 16 MiB of tree
+    strings goes without flows with one yellow problem per 60 s and goes
+    whole again after the retry time; a list over `MAX_LIST` goes the
+    same way; the queue is bounded by count and bytes; drops reach the
+    hub as `LogIncomplete`; `NeedSnapshot` in every update gives one full
+    update per 30 s; the drop count survives a session that ends before
+    the report). In the binary: a rekey loses no log event, the old
+    session drains and is shut down at its deadline; a `sockowld` that
+    reads nothing does not stop the main loop and still gets the head read
+    first; at most 4 manifest deliveries per second. In `sockowl-fleet`: a credential with
+    mode 0440 is read, with a write bit or access for others it is
+    refused. In
+    `sockowld`: the relay gets the stream without packets, DNS log,
+    status or backlog, and the full snapshot; the relay cannot send rule,
+    ask, profile, block list, device or limit requests (raw lines through
+    a real `SO_PEERCRED` session). Harness (`tests/relay.rs`, with the new
+    `stub-hub` binary, the hub side as S18 will do it): the relay gets a
+    session with a full snapshot and the connection log; a restart of the
+    local daemon stops the snapshots and the relay reads it again over the
+    same hub session; a 4 s cut keeps the session; a cut longer than the
+    keepalive time ends it on the hub (`KeepaliveTimeout`) and the relay
+    dials again; a hub restart gives a new session. It ran green with
+    `SOCKOWL_HARNESS_USERNS=1 sockowl-harness/run.sh relay_keeps`.
+  - Deferred: the keepalive test of S16 (deny-all rule, the `CONNS` entry
+    of the hub session dropped, the next push within one keepalive
+    interval) needs the real `sockowld` with its kernel part; it moves to
+    S19 with the other guard tests. A problem has no "gone" message:
+    the hub (S18) shows `SnapshotReduced` while it comes again within
+    about 2 minutes. The offer to reset the stored timestamp after
+    `ClockAhead` (S18 text) is not built: the relay only logs the clock
+    note. Packaging of the user `sockowl-relay` and the unit moves to S19.
+    The relay does not check that `IPAddressDeny=` is in effect (it needs
+    cgroup v2 with BPF; systemd only warns): S19 tests it on the
+    supported systems. A group that opens only the socket of `sockowld`
+    (so `InaccessiblePaths=` is not needed) is an S19 packaging task.
+    The relay does not cut long `exe` and `parent` strings; the byte
+    limit bounds the memory.
 
 ### S18 – Minimal `sockowl-hub` with its store
 
@@ -1563,6 +1707,15 @@ network code. They ship together as release 2.
     and the severity, and drops kinds outside `HOST_REPORTABLE`.
   - One `Decoder` per host session; a reconnect starts with a full
     update.
+- From S17: the relay uses `sockowl_transport::Settings::default()`
+  (tick 1 s, keepalive 10 s); the hub must use the same values. The
+  relay's first update holds only its hello; the hub answers with its
+  own hello in its first update. `sockowl-harness/src/bin/stub-hub.rs`
+  is the hub side of a host session as the tests need it; replace it
+  with the real hub in `tests/relay.rs`. A host reports `SnapshotReduced`
+  again every 60 s while it lasts: show it until it has not come for
+  about 2 minutes. The same for `LogIncomplete` (at most every 60 s, with
+  the count of items dropped since the last report).
 - Tests and acceptance: proposals, heads and timestamps survive a hub
   restart; a key not in the manifest is refused; a value with a changed
   byte fails its tag and is a red problem; a stored key with a wrong
@@ -1594,6 +1747,18 @@ network code. They ship together as release 2.
     `zstd`).
   - Packaging: new system users, units, `/etc/sockowl/fleet/`,
     `/var/lib/sockowl/fleet`, in a separate package or optional part.
+    From S17: the user `sockowl-relay` (in group `sockowl`), the binary
+    and `dist/sockowl-relay.service` (not enabled by default), and
+    `run.sh` already builds `sockowl-relay`. Measure the relay against
+    its `MemoryMax=128M` and `CPUQuota=10%` and lower them. Give the
+    socket of `sockowld` its own group (for example `sockowl-socket`)
+    for the relay, so it is not in `sockowl` and the unit needs no
+    `InaccessiblePaths=`. Check that `IPAddressDeny=` and
+    `SocketBindDeny=` work on every supported system (cgroup v2 with
+    BPF), and make the relay or the install warn where they do not.
+  - From S16 and S17: the keepalive test with the real `sockowld`:
+    deny-all rule, drop the `CONNS` entry of the hub session, the hub's
+    next push arrives within one keepalive interval.
   - README: phase 0 (SSH) as the supported way until phase 2.
 - From the S14 review: measure the memory of a decoder at the tree
   limits (about 120 to 150 MiB, peak 300 to 400 MiB in `apply`) and of
@@ -1799,7 +1964,10 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     write-class.
   - A read-only host still accepts narrowing writes and every removal.
   - The hub checks the signature and role first, then forwards; the
-    relay passes the write unchanged.
+    relay passes the write unchanged. Since S17 the relay drops
+    `HubToHost::Request` (`sockowl-relay/src/main.rs`, `on_net`); pass it
+    to `sockowld` here, and add the signed-write request to the relay's
+    `Peer::may_send`.
 - Tests and acceptance: classification test over every `Request`
   variant and every kind of resulting diff; unsigned or wrongly signed
   writes are refused; a non-narrowing write without the controller key
@@ -1849,7 +2017,8 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   - State statement (`sockowl/state/v1`) about once a minute and after
     every change, with a counter that never goes down (stored).
   - Head beacon (`sockowl/beacon/v1`) once a minute from a running
-    controller client; the hub forwards it to every host.
+    controller client; the hub forwards it to every host. The relay
+    drops `HubToHost::Beacon` since S17; pass it to `sockowld` here.
   - A newer head in a beacon or a write makes the host fetch it first.
   - Check 7 of the signed writes: no beacon of an active controller for
     10 minutes refuses writes.
