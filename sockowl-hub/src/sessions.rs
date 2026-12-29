@@ -39,8 +39,13 @@
 //! # Host sessions
 //!
 //! The relay's hello is the first envelope of its first update, exactly
-//! once ([`HELLO_TIMEOUT`]); the hub answers with its own hello, and the
-//! manifest when the relay's head is not the hub's. After it every
+//! once ([`HELLO_TIMEOUT`]); the hub answers with its own hello. When the
+//! relay's head is not in the hub's chain (or it has none) the genesis
+//! file goes first; then the versions the relay lacks, as segments of at
+//! most [`MAX_SEGMENT_BYTES`] and one per [`SEGMENT_EVERY`], also each new
+//! version the hub appends ([`Hub::append_change`]). A member whose types
+//! are below the floor of the head is shown as `ProtocolTooOld`. A session
+//! of a key that a new version removed ends. After it every
 //! update decodes only with [`net::host_to_hub`] and one
 //! [`UpdateBudget`] per session; [`net::NetError::UpdateRate`] closes it. Each
 //! session has its own [`Decoder`]: a reconnect starts with a full
@@ -68,11 +73,13 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, TcpListener, TcpStream};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use sockowl_fleet::manifest::{Genesis, MemberKind};
+use sockowl_fleet::chain::{Chain, MAX_SEGMENT, MAX_SEGMENT_BYTES, SegmentV1, SigV1};
+use sockowl_fleet::manifest::{Genesis, HubAddr, MemberKind};
+use sockowl_proto::Event;
 use sockowl_proto::Versioned;
 use sockowl_proto::cbor;
 use sockowl_proto::delta::{self, Decoder, DeltaError, Encoder, Snapshot};
@@ -127,6 +134,9 @@ pub const EVICTION_WINDOW: Duration = Duration::from_secs(600);
 /// a replay of its message 1 from many addresses) counts once.
 pub const CLOCK_AHEAD_MEMBERS: usize = 3;
 pub const CLOCK_WINDOW: Duration = Duration::from_secs(600);
+
+/// A host session gets at most one segment of versions this often.
+pub const SEGMENT_EVERY: Duration = Duration::from_secs(1);
 
 /// Longest problem detail the hub keeps, in bytes.
 pub const MAX_DETAIL: usize = 256;
@@ -358,8 +368,13 @@ pub struct Hub {
     limits: Limits,
     genesis: Genesis,
     genesis_file: Vec<u8>,
-    head: ManifestHead,
-    members: HashMap<[u8; 32], Member>,
+    /// The verified chain; `None` in the second field while appends are
+    /// refused (a stored version did not check).
+    chain: Mutex<(Chain, Option<String>)>,
+    /// The `seq` of the head, read by the sessions on each round.
+    seq: AtomicU64,
+    /// The host and user members of the head (not removed), by Noise key.
+    members: Mutex<Arc<HashMap<[u8; 32], Member>>>,
     store: Mutex<HubStore>,
     state: Mutex<State>,
     pending: Arc<Mutex<PendingTable>>,
@@ -431,29 +446,12 @@ impl Hub {
         limits: Limits,
     ) -> Result<Hub, String> {
         settings.check().map_err(|e| e.to_string())?;
-        let m = genesis.manifest();
-        let hub = m
-            .members
-            .iter()
-            .find(|x| x.kind == MemberKind::Hub)
-            .ok_or("the manifest names no hub")?;
+        let (chain, chain_damage) = load_chain(&genesis, &store)?;
+        let hub = chain.state().hub().ok_or("the manifest names no hub")?;
         if hub.noise.0 != *responder.public() {
             return Err("the Noise key is not the hub's key in the manifest".into());
         }
-        let members: HashMap<[u8; 32], Member> = m
-            .members
-            .iter()
-            .filter(|x| matches!(x.kind, MemberKind::Host | MemberKind::User))
-            .map(|x| {
-                (
-                    x.noise.0,
-                    Member {
-                        name: x.name.clone(),
-                        kind: x.kind,
-                    },
-                )
-            })
-            .collect();
+        let members = members_of(&chain);
         let genesis_file = genesis.to_file().map_err(|e| e.to_string())?;
         let now = Instant::now();
         for (k, a) in store.confirmed() {
@@ -461,10 +459,6 @@ impl Hub {
                 responder.confirmed(*a, k, now);
             }
         }
-        let head = ManifestHead {
-            seq: 0,
-            hash: genesis.fingerprint(),
-        };
         let mut state = State {
             sessions: MemberSessions::default(),
             close: HashMap::new(),
@@ -472,24 +466,7 @@ impl Hub {
             problems: BTreeMap::new(),
             members: members
                 .iter()
-                .map(|(k, x)| {
-                    let status = MemberStatus {
-                        name: x.name.as_str().into(),
-                        kind: match x.kind {
-                            MemberKind::Host => "host".into(),
-                            _ => "user".into(),
-                        },
-                        ..MemberStatus::default()
-                    };
-                    (
-                        *k,
-                        Counters {
-                            status,
-                            rate: Rate::new(now),
-                            evicted_at: VecDeque::new(),
-                        },
-                    )
-                })
+                .map(|(k, x)| (*k, Counters::new(x, now)))
                 .collect(),
             total: TotalStatus::default(),
             closed: VecDeque::new(),
@@ -508,14 +485,26 @@ impl Hub {
                 now,
             );
         }
+        if let Some(d) = &chain_damage {
+            report(
+                &mut state,
+                ProblemKind::StoreDamaged,
+                None,
+                RawStr::from(d.as_str()),
+                None,
+                now,
+                now,
+            );
+        }
         Ok(Hub {
             responder,
             settings,
             limits,
             genesis,
             genesis_file,
-            head,
-            members,
+            seq: AtomicU64::new(chain.seq()),
+            chain: Mutex::new((chain, chain_damage)),
+            members: Mutex::new(Arc::new(members)),
             store: Mutex::new(store),
             state: Mutex::new(state),
             pending: Arc::default(),
@@ -527,6 +516,90 @@ impl Hub {
     /// The pinned genesis.
     pub fn genesis(&self) -> &Genesis {
         &self.genesis
+    }
+
+    /// The head of the verified chain.
+    pub fn head(&self) -> ManifestHead {
+        let c = lock(&self.chain);
+        ManifestHead {
+            seq: c.0.seq(),
+            hash: c.0.head(),
+        }
+    }
+
+    /// The hub addresses of the head.
+    pub fn hub_addrs(&self) -> Vec<HubAddr> {
+        lock(&self.chain)
+            .0
+            .state()
+            .hub()
+            .map(|h| h.addrs.clone())
+            .unwrap_or_default()
+    }
+
+    /// The host and user members of the head.
+    fn members(&self) -> Arc<HashMap<[u8; 32], Member>> {
+        lock(&self.members).clone()
+    }
+
+    /// Makes the next version of a signed change (`change`, the signed
+    /// map bytes, and the signatures of the controllers), checks it as a
+    /// member does, stores it and makes it the head. The host sessions
+    /// send it on; sessions of keys it removed end. Returns the new `seq`.
+    pub fn append_change(&self, change: Vec<u8>, sigs: Vec<SigV1>) -> Result<u64, String> {
+        let mut c = lock(&self.chain);
+        if let Some(d) = &c.1 {
+            return Err(format!("the stored chain is damaged ({d}); no new version"));
+        }
+        let ev =
+            c.0.build(change, sigs, wall_ms())
+                .map_err(|e| e.to_string())?;
+        let seq = ev.envelope().seq;
+        lock(&self.store)
+            .put_manifest(&self.genesis.fingerprint(), seq, ev.raw())
+            .map_err(|e| e.to_string())?;
+        c.0.apply(&ev).map_err(|e| e.to_string())?;
+        let members = members_of(&c.0);
+        let now = Instant::now();
+        {
+            let mut st = lock(&self.state);
+            for (k, m) in &members {
+                st.members
+                    .entry(*k)
+                    .or_insert_with(|| Counters::new(m, now));
+            }
+        }
+        *lock(&self.members) = Arc::new(members);
+        self.seq.store(seq, Ordering::SeqCst);
+        Ok(seq)
+    }
+
+    /// The versions from `from` on, as one segment of at most
+    /// [`MAX_SEGMENT_BYTES`] and [`MAX_SEGMENT`] versions, and the `seq` of
+    /// its last version. None when the hub has nothing from `from` on.
+    fn segment(&self, from: u64) -> Result<Option<(Vec<u8>, u64)>, String> {
+        let head = self.seq.load(Ordering::SeqCst);
+        let fleet = self.genesis.fingerprint();
+        let mut evs = Vec::new();
+        let mut size = 0;
+        let mut seq = from.max(1);
+        while seq <= head && evs.len() < MAX_SEGMENT {
+            let raw = lock(&self.store)
+                .manifest(&fleet, seq)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("manifest v{seq} is not in the store"))?;
+            if size + raw.len() + 16 > MAX_SEGMENT_BYTES {
+                break;
+            }
+            size += raw.len() + 16;
+            evs.push(raw);
+            seq += 1;
+        }
+        if evs.is_empty() {
+            return Ok(None);
+        }
+        let bytes = SegmentV1::encode(evs.iter().map(|e| &e[..])).map_err(|e| e.to_string())?;
+        Ok(Some((bytes, seq - 1)))
     }
 
     /// Shows a red problem of the whole fleet that the caller found (for
@@ -548,7 +621,7 @@ impl Hub {
     /// damage problem.
     pub fn reset_timestamp(&self, name: &str) -> Result<(), String> {
         let key = self
-            .members
+            .members()
             .iter()
             .find(|(_, m)| m.name.as_str() == name)
             .map(|(k, _)| *k)
@@ -830,10 +903,10 @@ impl Hub {
             }
         };
         let peer = *incoming.peer();
+        let members = self.members();
         let accepted = {
             let mut store = lock(&self.store);
             let damaged = store.is_damaged(&peer);
-            let members = &self.members;
             incoming.accept(&mut *store, Instant::now(), |k| {
                 members.contains_key(k) && !damaged
             })
@@ -847,7 +920,7 @@ impl Hub {
                 return Err(handshake_reason(&e));
             }
         };
-        let member = self.members.get(&peer).cloned().ok_or("member gone")?;
+        let member = members.get(&peer).cloned().ok_or("member gone")?;
         let msg = frame::prefixed(&m2).map_err(|e| e.to_string())?;
         c.write_all(&msg)
             .map_err(|e| format!("write message 2: {e}"))?;
@@ -866,7 +939,7 @@ impl Hub {
     /// Each member key counts once, from any number of addresses; a key
     /// that is not a member does not count.
     fn clock_ahead(&self, peer: &[u8; 32], src: IpAddr, now: Instant) {
-        if !self.members.contains_key(peer) {
+        if !self.members().contains_key(peer) {
             return;
         }
         let mut st = lock(&self.state);
@@ -990,6 +1063,71 @@ impl Hub {
                 now,
                 now,
             );
+        }
+    }
+}
+
+/// The chain of the pinned genesis with the versions of the store, in
+/// order up to the first that is missing. A stored version that cannot be
+/// read or does not check stops the chain there; it is the second value,
+/// and the hub appends nothing until it is repaired (it would write over
+/// it).
+fn load_chain(genesis: &Genesis, store: &HubStore) -> Result<(Chain, Option<String>), String> {
+    let mut chain = Chain::new(genesis.clone()).map_err(|e| e.to_string())?;
+    let fleet = genesis.fingerprint();
+    loop {
+        let seq = chain.seq() + 1;
+        let raw = match store.manifest(&fleet, seq) {
+            Ok(Some(raw)) => raw,
+            Ok(None) => return Ok((chain, None)),
+            Err(e) if e.is_damage() => {
+                return Ok((chain, Some(format!("stored manifest v{seq}: {e}"))));
+            }
+            Err(e) => return Err(e.to_string()),
+        };
+        let r = Event::decode(raw.to_vec())
+            .map_err(|e| e.to_string())
+            .and_then(|ev| chain.apply(&ev).map_err(|e| e.to_string()));
+        if let Err(e) = r {
+            return Ok((chain, Some(format!("stored manifest v{seq}: {e}"))));
+        }
+    }
+}
+
+/// The host and user members of the head that are not removed, by Noise
+/// key.
+fn members_of(chain: &Chain) -> HashMap<[u8; 32], Member> {
+    chain
+        .state()
+        .members()
+        .filter(|e| !e.is_removed())
+        .map(|e| e.member())
+        .filter(|x| matches!(x.kind, MemberKind::Host | MemberKind::User))
+        .map(|x| {
+            (
+                x.noise.0,
+                Member {
+                    name: x.name.clone(),
+                    kind: x.kind,
+                },
+            )
+        })
+        .collect()
+}
+
+impl Counters {
+    fn new(x: &Member, now: Instant) -> Counters {
+        Counters {
+            status: MemberStatus {
+                name: x.name.as_str().into(),
+                kind: match x.kind {
+                    MemberKind::Host => "host".into(),
+                    _ => "user".into(),
+                },
+                ..MemberStatus::default()
+            },
+            rate: Rate::new(now),
+            evicted_at: VecDeque::new(),
         }
     }
 }
@@ -1277,7 +1415,11 @@ impl Sess<'_> {
         let n = hello::negotiate(&SUPPORTED, required, &peer, &hash)
             .map_err(|e| End::Bad(e.to_string()))?;
         let own =
-            HelloV1::new(&SUPPORTED, &hash, Some(self.hub.head), wall_ms()).map_err(End::Bad)?;
+            HelloV1::new(&SUPPORTED, &hash, Some(self.hub.head()), wall_ms()).map_err(End::Bad)?;
+        let outdated = lock(&self.hub.chain)
+            .0
+            .state()
+            .outdated(peer.versions.iter().map(|(t, v)| (t.as_str(), *v)));
         let env = own
             .to_envelope(HelloV1::VERSION)
             .map_err(|e| End::Bad(e.to_string()))?;
@@ -1291,14 +1433,32 @@ impl Sess<'_> {
             report(
                 &mut st,
                 ProblemKind::ClockSkew,
-                subject,
+                subject.clone(),
                 RawStr::from(format!("clock differs from the hub by {} s", skew / 1000).as_str()),
                 None,
                 now,
                 now,
             );
         } else {
-            st.problems.remove(&(subject, ProblemKind::ClockSkew));
+            st.problems
+                .remove(&(subject.clone(), ProblemKind::ClockSkew));
+        }
+        if outdated.is_empty() {
+            st.problems.remove(&(subject, ProblemKind::ProtocolTooOld));
+        } else {
+            let list: Vec<String> = outdated
+                .iter()
+                .map(|(t, floor, have)| format!("{} v{have} (floor v{floor})", t.as_str()))
+                .collect();
+            report(
+                &mut st,
+                ProblemKind::ProtocolTooOld,
+                subject,
+                RawStr::from(format!("outdated, read-only for: {}", list.join(", ")).as_str()),
+                None,
+                now,
+                now,
+            );
         }
         Ok((peer, n, it.collect()))
     }
@@ -1322,6 +1482,11 @@ impl Sess<'_> {
 
     fn host_inner(&mut self) -> Result<(), End> {
         let mut version = None;
+        // The versions this relay has or was sent, and when the last
+        // segment went.
+        let mut sent: Option<u64> = None;
+        let mut last_segment: Option<Instant> = None;
+        let mut seen = self.hub.seq.load(Ordering::SeqCst);
         let mut budget = UpdateBudget::new(Instant::now());
         let mut decoder = Decoder::new();
         let mut asked_full = false;
@@ -1346,7 +1511,7 @@ impl Sess<'_> {
                 let rest = if version.is_none() {
                     let (peer, n, rest) = self.hello(&u, &HOST_SESSION)?;
                     version = n.version(HostToHubV1::TYPE);
-                    self.host_head(peer.head)?;
+                    sent = Some(self.host_head(peer.head)?);
                     rest
                 } else {
                     net::read_update(&u).map_err(|e| End::Bad(e.to_string()))?
@@ -1370,28 +1535,64 @@ impl Sess<'_> {
                     return Err(End::Bad("no hello in time".into()));
                 }
             }
+            self.still_member(&mut seen)?;
+            if let Some(s) = &mut sent
+                && last_segment.is_none_or(|t| now.saturating_duration_since(t) >= SEGMENT_EVERY)
+                && let Some((bytes, last)) = self.hub.segment(*s + 1).map_err(End::Normal)?
+            {
+                let m = HubToHostV1::Manifest(cbor::Bytes(bytes))
+                    .to_envelope(HubToHostV1::VERSION)
+                    .map_err(|e| End::Bad(e.to_string()))?;
+                self.queue(&[m])?;
+                *s = last;
+                last_segment = Some(now);
+            }
             self.flush(now)?;
         }
     }
 
-    /// The relay's head against the hub's: the manifest goes to it when
-    /// it is not the hub's.
-    fn host_head(&mut self, head: Option<ManifestHead>) -> Result<(), End> {
-        let state = match head {
-            Some(h) if h == self.hub.head => "current",
-            Some(_) => "behind",
-            None => "none",
+    /// Ends the session when a new version removed its key.
+    fn still_member(&self, seen: &mut u64) -> Result<(), End> {
+        let seq = self.hub.seq.load(Ordering::SeqCst);
+        if seq != *seen {
+            *seen = seq;
+            if !self.hub.members().contains_key(&self.key) {
+                return Err(End::Normal("no longer a member of the manifest".into()));
+            }
+        }
+        Ok(())
+    }
+
+    /// The relay's head against the hub's chain. A head that is not in
+    /// the chain (or none) gets the genesis file. Returns the `seq` the
+    /// relay has, from which the versions it lacks are sent.
+    fn host_head(&mut self, head: Option<ManifestHead>) -> Result<u64, End> {
+        let (state, has) = {
+            let c = lock(&self.hub.chain);
+            match head {
+                Some(h) if c.0.hash_at(h.seq) == Some(h.hash) => {
+                    let state = if h.seq == c.0.seq() {
+                        "current"
+                    } else {
+                        "behind"
+                    };
+                    (state, Some(h.seq))
+                }
+                Some(_) => ("behind", None),
+                None => ("none", None),
+            }
         };
         if let Some(c) = lock(&self.hub.state).members.get_mut(&self.key) {
             c.status.head = Some(state.into());
         }
-        if state != "current" {
-            let m = HubToHostV1::Manifest(cbor::Bytes(self.hub.genesis_file.clone()))
-                .to_envelope(HubToHostV1::VERSION)
-                .map_err(|e| End::Bad(e.to_string()))?;
-            self.queue(&[m])?;
+        if let Some(seq) = has {
+            return Ok(seq);
         }
-        Ok(())
+        let m = HubToHostV1::Manifest(cbor::Bytes(self.hub.genesis_file.clone()))
+            .to_envelope(HubToHostV1::VERSION)
+            .map_err(|e| End::Bad(e.to_string()))?;
+        self.queue(&[m])?;
+        Ok(0)
     }
 
     fn host_message(
@@ -1506,15 +1707,22 @@ impl Sess<'_> {
         let mut problems_sent: HashMap<ProblemKey, (Instant, RawStr)> = HashMap::new();
         let mut hello_by = None;
         let mut next_tick = Instant::now();
-        let hosts: HashSet<ActorId> = self
-            .hub
-            .members
-            .values()
-            .filter(|m| m.kind == MemberKind::Host)
-            .map(|m| m.name.clone())
-            .collect();
+        let host_names = |hub: &Hub| -> HashSet<ActorId> {
+            hub.members()
+                .values()
+                .filter(|m| m.kind == MemberKind::Host)
+                .map(|m| m.name.clone())
+                .collect()
+        };
+        let mut hosts = host_names(self.hub);
+        let mut seen = self.hub.seq.load(Ordering::SeqCst);
         loop {
             self.evicted()?;
+            let was = seen;
+            self.still_member(&mut seen)?;
+            if seen != was {
+                hosts = host_names(self.hub);
+            }
             if let Some(u) = self.receive()? {
                 let rest = if version.is_none() {
                     let (_, n, rest) = self.hello(&u, &UI_SESSION)?;

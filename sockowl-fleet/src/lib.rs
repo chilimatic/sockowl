@@ -8,6 +8,8 @@
 //! - [`keys`]: new key pairs, written as new files with the paths of the
 //!   design.
 //! - [`manifest`]: member entries and the static genesis manifest.
+//! - [`chain`]: the manifest chain on top of the genesis: versions that
+//!   only grow, signed by the controllers of their parent, and the floor.
 //! - [`init`]: `sockowl fleet init`: the members file, the controller
 //!   keys, the recovery key and the genesis file.
 //! - [`host`]: the fleet state `sockowld` keeps on a host: the pinned
@@ -20,6 +22,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod chain;
 pub mod clock;
 pub mod host;
 pub mod init;

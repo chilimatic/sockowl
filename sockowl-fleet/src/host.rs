@@ -1,15 +1,24 @@
 //! The fleet state that `sockowld` keeps on a host: the pinned fleet and
-//! the manifest head it verified itself.
+//! the manifest chain it verified itself.
 //!
 //! - The pin: `/etc/sockowl/fleet/fleet.pin`, the fleet fingerprint as 64
 //!   lowercase hex digits. Without this file the host is in no fleet and
 //!   `sockowld` behaves as before. In phase 1 the admin writes it from the
 //!   output of `sockowl fleet init`; `fleet join` (phase 1b) will.
-//! - The head: `/var/lib/sockowl/fleet/head.manifest` (directory root
+//! - The genesis: `/var/lib/sockowl/fleet/head.manifest` (directory root
 //!   0700, file 0600), a genesis file. `sockowld` writes it only after the
 //!   signature, the rules of the manifest and the pinned fleet check.
-//! - A first head can come from `/etc/sockowl/fleet/genesis.manifest`,
+//! - A first genesis can come from `/etc/sockowl/fleet/genesis.manifest`,
 //!   which the admin copies there, or from the relay (`DeliverManifest`).
+//! - The versions after the genesis ([`crate::chain`]): one file per
+//!   version in `/var/lib/sockowl/fleet/chain/` (0700), named by its `seq`
+//!   (20 digits), 0600, the event bytes as received. A version is stored
+//!   only after it checked against the head, and before it becomes the
+//!   head; so the head never goes back, also over a restart.
+//! - The relay delivers a genesis file or a segment of versions
+//!   ([`SegmentV1`]). A version after a gap waits in memory (at most
+//!   [`MAX_PENDING`] versions and [`MAX_PENDING_BYTES`]) until the gap is
+//!   filled; nothing after a gap is applied before it.
 //!
 //! Every file is read only if this process owns it (root for
 //! `sockowld`), it is a regular file and not a symlink, and the group and
@@ -22,13 +31,18 @@ use std::net::IpAddr;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use sockowl_proto::Hash;
+use std::collections::BTreeMap;
+
+use sockowl_proto::cbor::Signed;
+use sockowl_proto::hello::SUPPORTED;
 use sockowl_proto::limits::MAX_MANIFEST;
 use sockowl_proto::local::{Bytes, VerifiedHeadV1};
+use sockowl_proto::{Event, Hash};
 
+use crate::chain::{Chain, ChainError, SegmentV1};
 use crate::keyfile::{self, Replace};
 use crate::keys::{self, HUB_NOISE_KEY, SYSTEM_DIR};
-use crate::manifest::{Genesis, ManifestError, MemberKind, UnpinnedGenesis};
+use crate::manifest::{Genesis, GenesisFileV1, ManifestError, UnpinnedGenesis};
 
 /// The file with the pinned fleet fingerprint, in [`SYSTEM_DIR`].
 pub const PIN_FILE: &str = "fleet.pin";
@@ -39,8 +53,16 @@ pub const SEED_FILE: &str = crate::init::GENESIS_FILE;
 /// The state directory of the fleet on a host. Root only (0700).
 pub const STATE_DIR: &str = "/var/lib/sockowl/fleet";
 
-/// The verified head, in [`STATE_DIR`].
+/// The verified genesis, in [`STATE_DIR`]. (The name is from phase 1,
+/// when the genesis was the head.)
 pub const HEAD_FILE: &str = "head.manifest";
+
+/// The directory of the versions after the genesis, in [`STATE_DIR`].
+pub const CHAIN_DIR: &str = "chain";
+
+/// Versions after a gap kept in memory, and their bytes at most.
+pub const MAX_PENDING: usize = 64;
+pub const MAX_PENDING_BYTES: usize = 4 * MAX_MANIFEST;
 
 /// The TCP port of the hub (and of an aggregator).
 pub const FLEET_PORT: u16 = 7466;
@@ -82,6 +104,8 @@ pub enum HostError {
     /// The manifest is not valid, not signed by its controller, or not the
     /// pinned fleet.
     Manifest(ManifestError),
+    /// A version of the chain was refused.
+    Chain(ChainError),
     /// This host is in no fleet: there is no pin file.
     NoFleet,
     Io {
@@ -99,6 +123,7 @@ impl fmt::Display for HostError {
                 write!(f, "manifest data of {n} bytes, at most {MAX_MANIFEST}")
             }
             HostError::Manifest(e) => e.fmt(f),
+            HostError::Chain(e) => e.fmt(f),
             HostError::NoFleet => f.write_str("this host is in no fleet"),
             HostError::Io { path, err } => write!(f, "{}: {err}", path.display()),
         }
@@ -113,28 +138,45 @@ impl From<ManifestError> for HostError {
     }
 }
 
-/// What a delivery did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Delivered {
-    /// The manifest is the head already.
-    Unchanged,
-    /// The manifest is the new head and is stored.
-    NewHead,
+impl From<ChainError> for HostError {
+    fn from(e: ChainError) -> Self {
+        HostError::Chain(e)
+    }
 }
 
-/// The fleet of this host: the pinned fingerprint and the verified head.
+/// What a delivery did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Delivered {
+    /// Nothing new: the head has it already.
+    Unchanged,
+    /// A new head, stored. `refused`: a later version of the same
+    /// delivery that was refused, with the reason.
+    NewHead { refused: Option<String> },
+    /// Versions after a gap wait; the head needs version `need` first.
+    Gap { need: u64 },
+}
+
+/// The fleet of this host: the pinned fingerprint and the verified chain.
 #[derive(Debug)]
 pub struct HostFleet {
     paths: HostPaths,
     pin: Hash,
-    head: Option<Genesis>,
+    chain: Option<Chain>,
+    /// Versions after a gap, by `seq`, and their bytes.
+    pending: BTreeMap<u64, Event>,
+    pending_bytes: usize,
+    /// The version this build cannot read: the chain stops there.
+    stuck: Option<String>,
     hub_machine: bool,
 }
 
 impl HostFleet {
-    /// Reads the pin and the head. `Ok(None)`: there is no pin file, so
-    /// this host is in no fleet. A stored head or a seed that does not
-    /// check is skipped with a message; the host then waits for the relay.
+    /// Reads the pin, the genesis and the stored versions. `Ok(None)`:
+    /// there is no pin file, so this host is in no fleet. A stored
+    /// genesis or a seed that does not check is skipped with a message;
+    /// the host then waits for the relay. The stored versions are applied
+    /// in order up to the first that is missing or does not check (a
+    /// message).
     pub fn load(paths: HostPaths) -> Result<Option<(HostFleet, Vec<String>)>, HostError> {
         let pin_path = paths.config.join(PIN_FILE);
         let pin = match read_own(&pin_path, MAX_PIN_FILE) {
@@ -147,14 +189,17 @@ impl HostFleet {
         let mut fleet = HostFleet {
             paths,
             pin,
-            head: None,
+            chain: None,
+            pending: BTreeMap::new(),
+            pending_bytes: 0,
+            stuck: None,
             hub_machine,
         };
         let mut notes = Vec::new();
         let stored = fleet.paths.state.join(HEAD_FILE);
         let seed = fleet.paths.config.join(SEED_FILE);
         for (path, store) in [(stored, false), (seed, true)] {
-            if fleet.head.is_some() {
+            if fleet.chain.is_some() {
                 break;
             }
             let bytes = match read_own(&path, MAX_MANIFEST) {
@@ -167,19 +212,25 @@ impl HostFleet {
             };
             match fleet.check(&bytes) {
                 Ok(g) => {
-                    // A verified seed is the head even when it cannot be
+                    // A verified seed is the genesis even when it cannot be
                     // stored: the next start reads the seed again.
-                    if store && let Err(e) = fleet.store(&g) {
+                    if store && let Err(e) = fleet.store_genesis(&g) {
                         notes.push(format!("fleet: head not stored: {e}"));
                     }
-                    fleet.head = Some(g);
+                    fleet.chain = Some(Chain::new(g)?);
                 }
                 Err(e) => notes.push(format!("fleet: skipped {}: {e}", path.display())),
             }
         }
-        if fleet.head.is_none() {
-            notes.push("fleet: no verified manifest yet; waiting for the relay".into());
+        match &mut fleet.chain {
+            None => notes.push("fleet: no verified manifest yet; waiting for the relay".into()),
+            Some(chain) => {
+                if let Some(n) = load_versions(&fleet.paths.state, chain) {
+                    notes.push(n);
+                }
+            }
         }
+        notes.extend(fleet.outdated());
         Ok(Some((fleet, notes)))
     }
 
@@ -188,7 +239,7 @@ impl HostFleet {
         self.pin
     }
 
-    /// Checks manifest data and pins it; stores nothing.
+    /// Checks a genesis file and pins it; stores nothing.
     fn check(&self, bytes: &[u8]) -> Result<Genesis, HostError> {
         if bytes.len() > MAX_MANIFEST {
             return Err(HostError::TooLarge(bytes.len()));
@@ -196,23 +247,147 @@ impl HostFleet {
         Ok(UnpinnedGenesis::from_file(bytes)?.pin(&self.pin)?)
     }
 
-    /// Manifest data from the relay or the seed: checks the signature, the
-    /// rules and the pinned fleet, then stores it as the head. Data that
-    /// does not check changes nothing.
+    /// Manifest data from the relay or the seed: a genesis file or a
+    /// segment of versions. Each part is checked (signatures, the rules,
+    /// the pinned fleet, the head it extends) and stored before it becomes
+    /// the head; data that does not check changes nothing. A segment is
+    /// applied in order up to its first refused version.
     pub fn deliver(&mut self, bytes: &[u8]) -> Result<Delivered, HostError> {
-        let g = self.check(bytes)?;
-        // In phase 1 the head is the genesis, whose hash is the pin: a
-        // genesis that passes the pin has the same signed bytes.
-        if self.head.as_ref().is_some_and(|h| h.raw() == g.raw()) {
-            return Ok(Delivered::Unchanged);
+        if bytes.len() > MAX_MANIFEST {
+            return Err(HostError::TooLarge(bytes.len()));
         }
-        self.store(&g)?;
-        self.head = Some(g);
-        Ok(Delivered::NewHead)
+        let before = self.chain.as_ref().map(|c| (c.seq(), c.head()));
+        let refused = if Signed::<GenesisFileV1>::decode(bytes.to_vec()).is_ok() {
+            let g = self.check(bytes)?;
+            if self.chain.is_none() {
+                self.store_genesis(&g)?;
+                self.chain = Some(Chain::new(g)?);
+                self.drain().err()
+            } else {
+                // The genesis is pinned: the same bytes as the one held.
+                None
+            }
+        } else {
+            let mut refused = None;
+            for ev in SegmentV1::decode(bytes)? {
+                if let Err(e) = self.offer(ev) {
+                    refused = Some(e);
+                    break;
+                }
+            }
+            refused
+        };
+        let after = self.chain.as_ref().map(|c| (c.seq(), c.head()));
+        if after != before {
+            return Ok(Delivered::NewHead {
+                refused: refused.map(|e| e.to_string()),
+            });
+        }
+        if let Some(e) = refused {
+            return Err(e);
+        }
+        match (&self.chain, self.pending.is_empty()) {
+            (Some(c), false) => Ok(Delivered::Gap { need: c.seq() + 1 }),
+            (None, false) => Ok(Delivered::Gap { need: 0 }),
+            _ => Ok(Delivered::Unchanged),
+        }
     }
 
-    /// Writes a verified manifest as the stored head.
-    fn store(&self, g: &Genesis) -> Result<(), HostError> {
+    /// One version of a delivery: applied if it is the next one, kept if
+    /// it comes after a gap, dropped if the chain has it.
+    fn offer(&mut self, ev: Event) -> Result<(), HostError> {
+        let Some(chain) = &self.chain else {
+            self.keep(ev);
+            return Ok(());
+        };
+        let seq = ev.envelope().seq;
+        if seq <= chain.seq() {
+            if chain.hash_at(seq) == Some(ev.hash()) {
+                return Ok(());
+            }
+            return Err(ChainError::Conflict { seq }.into());
+        }
+        if seq > chain.seq() + 1 {
+            self.keep(ev);
+            return Ok(());
+        }
+        self.append(&ev)?;
+        self.drain()
+    }
+
+    /// Keeps a version after a gap, within the bounds; over them the
+    /// highest `seq` goes first.
+    fn keep(&mut self, ev: Event) {
+        let seq = ev.envelope().seq;
+        if self.pending.contains_key(&seq) {
+            return;
+        }
+        self.pending_bytes += ev.raw().len();
+        self.pending.insert(seq, ev);
+        while self.pending.len() > MAX_PENDING || self.pending_bytes > MAX_PENDING_BYTES {
+            if let Some((_, e)) = self.pending.pop_last() {
+                self.pending_bytes -= e.raw().len();
+            }
+        }
+    }
+
+    /// Applies the kept versions that now follow the head.
+    fn drain(&mut self) -> Result<(), HostError> {
+        loop {
+            let Some(head) = self.chain.as_ref().map(Chain::seq) else {
+                return Ok(());
+            };
+            let Some(entry) = self.pending.first_entry() else {
+                return Ok(());
+            };
+            let seq = *entry.key();
+            if seq > head + 1 {
+                return Ok(());
+            }
+            let ev = entry.remove();
+            self.pending_bytes -= ev.raw().len();
+            if seq == head + 1 {
+                self.append(&ev)?;
+            } else if self.chain.as_ref().and_then(|c| c.hash_at(seq)) != Some(ev.hash()) {
+                return Err(ChainError::Conflict { seq }.into());
+            }
+        }
+    }
+
+    /// Checks the next version, stores it, then makes it the head. A
+    /// version this build cannot read stops the chain there.
+    fn append(&mut self, ev: &Event) -> Result<(), HostError> {
+        let Some(chain) = &mut self.chain else {
+            return Ok(());
+        };
+        let p = match chain.prepare(ev) {
+            Ok(p) => p,
+            Err(e) => {
+                if let ChainError::Undecodable { .. } = &e {
+                    self.stuck = Some(e.to_string());
+                }
+                return Err(e.into());
+            }
+        };
+        let dir = self.paths.state.join(CHAIN_DIR);
+        keys::make_dir(&self.paths.state)
+            .and_then(|()| keys::make_dir(&dir))
+            .map_err(|e| HostError::Unsafe {
+                path: dir.clone(),
+                why: e.to_string(),
+            })?;
+        let path = dir.join(version_file(p.seq()));
+        keyfile::write_file(&path, ev.raw(), 0o600, Replace::Yes).map_err(|e| HostError::Io {
+            path,
+            err: io::Error::other(e.to_string()),
+        })?;
+        chain.commit(p);
+        self.stuck = None;
+        Ok(())
+    }
+
+    /// Writes a verified genesis as the stored one.
+    fn store_genesis(&self, g: &Genesis) -> Result<(), HostError> {
         let file = g.to_file()?;
         keys::make_dir(&self.paths.state).map_err(|e| HostError::Unsafe {
             path: self.paths.state.clone(),
@@ -225,19 +400,43 @@ impl HostFleet {
         })
     }
 
+    /// The verified chain; None before the first verified genesis.
+    pub fn chain(&self) -> Option<&Chain> {
+        self.chain.as_ref()
+    }
+
+    /// Why the chain stops at a version this build cannot read.
+    pub fn stuck(&self) -> Option<&str> {
+        self.stuck.as_deref()
+    }
+
+    /// Messages for each type this build writes below the floor of the
+    /// head: it is outdated and read-only for that type.
+    pub fn outdated(&self) -> Vec<String> {
+        let Some(c) = &self.chain else {
+            return Vec::new();
+        };
+        c.state()
+            .outdated(SUPPORTED.iter().map(|s| (s.name, s.highest)))
+            .into_iter()
+            .map(|(t, floor, have)| {
+                format!(
+                    "fleet: this build is outdated for {} (floor v{floor}, it writes v{have}): read-only for that type until it is updated",
+                    t.as_str()
+                )
+            })
+            .collect()
+    }
+
     /// The verified head, as the relay reads it. None before the first
     /// verified manifest.
     pub fn verified_head(&self) -> Option<VerifiedHeadV1> {
-        let g = self.head.as_ref()?;
-        let hub = g
-            .manifest()
-            .members
-            .iter()
-            .find(|m| m.kind == MemberKind::Hub)?;
+        let c = self.chain.as_ref()?;
+        let hub = c.state().hub()?;
         Some(VerifiedHeadV1 {
             fleet: self.pin,
-            head: g.fingerprint(),
-            rev: 0,
+            head: c.head(),
+            rev: c.seq(),
             hub_noise: Bytes(hub.noise.0.to_vec()),
             hub_addrs: hub.addrs.iter().map(|a| a.0).collect(),
             port: FLEET_PORT,
@@ -256,10 +455,49 @@ impl HostFleet {
     /// machine (it has `hub-noise.key`), else none. Only from a verified
     /// head.
     pub fn local_ports(&self) -> Vec<u16> {
-        if self.hub_machine && self.head.is_some() {
+        if self.hub_machine && self.chain.is_some() {
             vec![FLEET_PORT]
         } else {
             Vec::new()
+        }
+    }
+}
+
+/// The file name of version `seq` in [`CHAIN_DIR`].
+fn version_file(seq: u64) -> String {
+    format!("{seq:020}.version")
+}
+
+/// Applies the stored versions after the head of `chain` in order; a
+/// message if one is there but cannot be read or does not check.
+fn load_versions(state: &Path, chain: &mut Chain) -> Option<String> {
+    let dir = state.join(CHAIN_DIR);
+    loop {
+        let path = dir.join(version_file(chain.seq() + 1));
+        let bytes = match read_own(&path, MAX_MANIFEST) {
+            Ok(b) => b,
+            // No chain directory (or no state directory) yet: nothing stored.
+            Err(HostError::Io { err, .. })
+                if err.kind() == io::ErrorKind::NotFound
+                    || err.raw_os_error() == Some(libc::ENOTDIR) =>
+            {
+                return None;
+            }
+            Err(e) => {
+                return Some(format!(
+                    "fleet: stored chain stops at {}: {e}",
+                    path.display()
+                ));
+            }
+        };
+        let r = Event::decode(bytes)
+            .map_err(ChainError::from)
+            .and_then(|ev| chain.apply(&ev));
+        if let Err(e) = r {
+            return Some(format!(
+                "fleet: stored chain stops at {}: {e}",
+                path.display()
+            ));
         }
     }
 }
@@ -331,6 +569,7 @@ fn read_own(path: &Path, max: usize) -> Result<Vec<u8>, HostError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chain::tests::chain3;
     use crate::keys::tests::{TempDir, mode};
     use crate::manifest::tests::genesis;
 
@@ -472,7 +711,10 @@ mod tests {
         ));
         assert!(other.verified_head().is_none());
         // The real one.
-        assert_eq!(fleet.deliver(&file).unwrap(), Delivered::NewHead);
+        assert_eq!(
+            fleet.deliver(&file).unwrap(),
+            Delivered::NewHead { refused: None }
+        );
         assert_eq!(fleet.deliver(&file).unwrap(), Delivered::Unchanged);
         assert_eq!(fleet.hub_addrs().len(), 2);
         assert_eq!(fs::read(p.state.join(HEAD_FILE)).unwrap(), file);
@@ -574,5 +816,231 @@ mod tests {
                 assert!(fleet.verified_head().is_none());
             }
         }
+    }
+
+    fn loaded(p: &HostPaths) -> HostFleet {
+        HostFleet::load(p.clone()).unwrap().unwrap().0
+    }
+
+    fn segment(evs: &[Event]) -> Vec<u8> {
+        SegmentV1::encode(evs.iter().map(|e| e.raw())).unwrap()
+    }
+
+    #[test]
+    fn a_segment_becomes_the_stored_head() {
+        let t = TempDir::new("host-chain");
+        let p = paths(&t);
+        let g = genesis();
+        write_pin(&p, &g.fingerprint());
+        fs::write(p.config.join(SEED_FILE), g.to_file().unwrap()).unwrap();
+        let (c, evs) = chain3();
+        let mut fleet = loaded(&p);
+        assert_eq!(
+            fleet.deliver(&segment(&evs)).unwrap(),
+            Delivered::NewHead { refused: None }
+        );
+        let head = fleet.verified_head().unwrap();
+        assert_eq!((head.head, head.rev), (c.head(), 3));
+        // The hub moved in version 2: the guard entries follow.
+        assert_eq!(
+            fleet.hub_addrs(),
+            ["198.51.100.7".parse::<IpAddr>().unwrap()]
+        );
+        assert_eq!(mode(&p.state.join(CHAIN_DIR)), 0o700);
+        assert_eq!(mode(&p.state.join(CHAIN_DIR).join(version_file(1))), 0o600);
+        // The same again, or a part of it: nothing new.
+        assert_eq!(fleet.deliver(&segment(&evs)).unwrap(), Delivered::Unchanged);
+        assert_eq!(
+            fleet.deliver(&segment(&evs[1..2])).unwrap(),
+            Delivered::Unchanged
+        );
+        assert_eq!(
+            fleet.deliver(&g.to_file().unwrap()).unwrap(),
+            Delivered::Unchanged
+        );
+        // A restart reads the stored chain.
+        let again = loaded(&p);
+        assert_eq!(again.verified_head(), Some(head));
+    }
+
+    #[test]
+    fn a_gap_is_filled_before_anything_is_applied() {
+        let t = TempDir::new("host-gap");
+        let p = paths(&t);
+        let g = genesis();
+        write_pin(&p, &g.fingerprint());
+        let (c, evs) = chain3();
+        let mut fleet = loaded(&p);
+        // Versions before the genesis: kept.
+        assert_eq!(
+            fleet.deliver(&segment(&evs[2..])).unwrap(),
+            Delivered::Gap { need: 0 }
+        );
+        assert!(fleet.verified_head().is_none());
+        assert_eq!(
+            fleet.deliver(&g.to_file().unwrap()).unwrap(),
+            Delivered::NewHead { refused: None }
+        );
+        assert_eq!(fleet.verified_head().unwrap().rev, 0, "v3 waits for v1, v2");
+        assert!(!p.state.join(CHAIN_DIR).join(version_file(3)).exists());
+        assert_eq!(
+            fleet.deliver(&segment(&evs[1..2])).unwrap(),
+            Delivered::Gap { need: 1 }
+        );
+        assert_eq!(fleet.verified_head().unwrap().rev, 0);
+        // Version 1 fills the gap: 1, 2 and 3 apply in order.
+        assert_eq!(
+            fleet.deliver(&segment(&evs[..1])).unwrap(),
+            Delivered::NewHead { refused: None }
+        );
+        assert_eq!(fleet.verified_head().unwrap().head, c.head());
+    }
+
+    #[test]
+    fn rollback_and_another_chain_are_refused() {
+        let t = TempDir::new("host-rollback");
+        let p = paths(&t);
+        let g = genesis();
+        write_pin(&p, &g.fingerprint());
+        fs::write(p.config.join(SEED_FILE), g.to_file().unwrap()).unwrap();
+        let (c, evs) = chain3();
+        let mut fleet = loaded(&p);
+        fleet.deliver(&segment(&evs)).unwrap();
+        // Another version 2 on our version 1.
+        let mut short = Chain::new(genesis()).unwrap();
+        short.apply(&evs[0]).unwrap();
+        let ch = crate::chain::tests::change(
+            &short,
+            77,
+            &["web7"],
+            vec![crate::chain::Diff::MemberAdded(
+                crate::chain::MemberAddedV1 {
+                    member: crate::chain::tests::host("web7", 0x40),
+                },
+            )],
+        );
+        let alt = crate::chain::tests::version(&short, &ch).unwrap();
+        assert!(matches!(
+            fleet.deliver(&segment(&[alt])),
+            Err(HostError::Chain(ChainError::Conflict { seq: 2 }))
+        ));
+        assert_eq!(fleet.verified_head().unwrap().head, c.head());
+        // A stored version file that was changed stops the chain there at
+        // the next start; nothing after it is applied.
+        let f = p.state.join(CHAIN_DIR).join(version_file(2));
+        let mut b = fs::read(&f).unwrap();
+        let n = b.len();
+        b[n - 70] ^= 1;
+        fs::write(&f, b).unwrap();
+        let (again, notes) = HostFleet::load(p).unwrap().unwrap();
+        assert_eq!(again.verified_head().unwrap().rev, 1);
+        assert!(
+            notes.iter().any(|n| n.contains("stored chain stops")),
+            "{notes:?}"
+        );
+    }
+
+    #[test]
+    fn a_partly_refused_segment_keeps_its_good_versions() {
+        let t = TempDir::new("host-partial");
+        let p = paths(&t);
+        let g = genesis();
+        write_pin(&p, &g.fingerprint());
+        fs::write(p.config.join(SEED_FILE), g.to_file().unwrap()).unwrap();
+        let (_, evs) = chain3();
+        let mut env = evs[2].envelope().clone();
+        env.causation = Some(Hash([5; 32]));
+        let bad = Event::encode(env).unwrap();
+        let mut fleet = loaded(&p);
+        match fleet
+            .deliver(&segment(&[evs[0].clone(), evs[1].clone(), bad]))
+            .unwrap()
+        {
+            Delivered::NewHead { refused: Some(why) } => assert!(why.contains("v3"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(fleet.verified_head().unwrap().rev, 2);
+        assert!(!p.state.join(CHAIN_DIR).join(version_file(3)).exists());
+    }
+
+    #[test]
+    fn a_version_this_build_cannot_read_stops_the_chain() {
+        let t = TempDir::new("host-stuck");
+        let p = paths(&t);
+        let g = genesis();
+        write_pin(&p, &g.fingerprint());
+        fs::write(p.config.join(SEED_FILE), g.to_file().unwrap()).unwrap();
+        let (_, evs) = chain3();
+        let mut env = evs[0].envelope().clone();
+        env.version = 2;
+        let newer = Event::encode(env).unwrap();
+        let mut fleet = loaded(&p);
+        assert!(matches!(
+            fleet.deliver(&segment(&[newer])),
+            Err(HostError::Chain(ChainError::Undecodable { seq: 1, .. }))
+        ));
+        assert!(fleet.stuck().unwrap().contains("cannot read manifest v1"));
+        assert_eq!(fleet.verified_head().unwrap().rev, 0);
+        // The real version 1 (a fixed build) moves on.
+        fleet.deliver(&segment(&evs[..1])).unwrap();
+        assert!(fleet.stuck().is_none());
+    }
+
+    #[test]
+    fn the_pending_versions_are_bounded() {
+        let t = TempDir::new("host-pending");
+        let p = paths(&t);
+        let g = genesis();
+        write_pin(&p, &g.fingerprint());
+        let mut fleet = loaded(&p);
+        let (_, evs) = chain3();
+        for seq in 2..(MAX_PENDING as u64 + 20) {
+            let mut env = evs[2].envelope().clone();
+            env.seq = seq;
+            fleet
+                .deliver(&segment(&[Event::encode(env).unwrap()]))
+                .unwrap();
+        }
+        assert_eq!(fleet.pending.len(), MAX_PENDING);
+        assert_eq!(*fleet.pending.keys().next().unwrap(), 2, "the lowest stay");
+        assert!(fleet.pending_bytes <= MAX_PENDING_BYTES);
+    }
+
+    #[test]
+    fn an_outdated_build_is_named() {
+        let t = TempDir::new("host-outdated");
+        let p = paths(&t);
+        let g = genesis();
+        write_pin(&p, &g.fingerprint());
+        fs::write(p.config.join(SEED_FILE), g.to_file().unwrap()).unwrap();
+        let (mut c, evs) = chain3();
+        let mut fleet = loaded(&p);
+        fleet.deliver(&segment(&evs)).unwrap();
+        assert!(
+            fleet.outdated().is_empty(),
+            "floor v1, this build writes v1"
+        );
+        let ch = crate::chain::tests::change(
+            &c,
+            90,
+            &[],
+            vec![crate::chain::Diff::FloorRaised(
+                crate::chain::FloorRaisedV1 {
+                    floor: [(
+                        sockowl_proto::hello::TypeName::new("sockowl/net/host-to-hub").unwrap(),
+                        u16::MAX,
+                    )]
+                    .into(),
+                },
+            )],
+        );
+        let v4 = crate::chain::tests::version(&c, &ch).unwrap();
+        c.apply(&v4).unwrap();
+        fleet.deliver(&segment(&[v4])).unwrap();
+        let out = fleet.outdated();
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(out[0].contains("sockowl/net/host-to-hub"), "{out:?}");
+        let (_, notes) = HostFleet::load(p).unwrap().unwrap();
+        assert!(notes.iter().any(|n| n.contains("outdated")), "{notes:?}");
     }
 }

@@ -24,11 +24,11 @@
 //! }
 //! ```
 //!
-//! In phase 1 the genesis is the whole manifest (the allowlist of the
-//! minimal hub). Changes, the chain and registration come in phase 1b as
-//! change structures (`{ctx, fleet, id, expiry, pre, diff}`) on top of
-//! it; the state they hold (attestations, suspensions, objections,
-//! removed keys) is not part of the genesis.
+//! In phase 1 the genesis was the whole manifest (the allowlist of the
+//! minimal hub). From phase 1b the chain of [`crate::chain`] grows on top
+//! of it with change structures (`{ctx, fleet, id, expiry, pre, diff}`);
+//! the state they hold (member states, the floor, removed keys, later
+//! attestations, suspensions and objections) is not part of the genesis.
 
 use serde::de::{self, Deserializer, Visitor};
 use serde::{Deserialize, Serialize, Serializer};
@@ -299,7 +299,7 @@ impl From<CborError> for ManifestError {
     }
 }
 
-fn invalid<T>(msg: String) -> Result<T, ManifestError> {
+pub(crate) fn invalid<T>(msg: String) -> Result<T, ManifestError> {
     Err(ManifestError::Invalid(msg))
 }
 
@@ -354,7 +354,7 @@ fn check_addr(a: &HubAddr, what: &str) -> Result<(), ManifestError> {
 }
 
 /// Checks which fields a member may use, and its keys.
-fn check_member(m: &MemberV1) -> Result<(), ManifestError> {
+pub(crate) fn check_member(m: &MemberV1) -> Result<(), ManifestError> {
     let who = format!("member {}", m.name.as_str());
     let has = |k: &Option<Key32>| k.is_some();
     // Which of host_key, request_key, controller_key and data_key must be
@@ -430,43 +430,28 @@ fn check_member(m: &MemberV1) -> Result<(), ManifestError> {
     Ok(())
 }
 
-/// Checks every rule of a genesis except the signature.
-pub fn check_genesis(g: &GenesisV1) -> Result<(), ManifestError> {
-    if g.ctx != Context::Genesis {
-        return Err(SignError::WrongContext.into());
-    }
-    if g.fleet != Hash::ZERO {
-        return Err(SignError::WrongFleet.into());
-    }
-    if g.members.is_empty() || g.members.len() > MAX_MEMBERS {
-        return invalid(format!("1 to {MAX_MEMBERS} members"));
-    }
-    if !g.members.is_sorted_by(|a, b| a.name < b.name) {
-        return invalid("members must be sorted by name, names unique".into());
-    }
-    check_ed25519(KeyKind::Recovery, &g.recovery, "recovery key")?;
-    let mut keys = BTreeSet::from([g.recovery]);
-    for m in &g.members {
-        check_member(m)?;
-        let own = [
-            Some(m.noise),
-            m.host_key,
-            m.request_key,
-            m.controller_key,
-            m.data_key,
-        ];
-        for k in own.into_iter().flatten() {
-            if !keys.insert(k) {
-                return invalid(format!(
-                    "member {}: key {} is used twice",
-                    m.name.as_str(),
-                    k.hex()
-                ));
-            }
-        }
-    }
-    let by_name = |n: &ActorId| g.members.iter().find(|m| &m.name == n);
-    for m in &g.members {
+/// Every key of a member: its Noise key and the keys it has of host,
+/// request, controller and data key.
+pub(crate) fn member_keys(m: &MemberV1) -> impl Iterator<Item = Key32> {
+    [
+        Some(m.noise),
+        m.host_key,
+        m.request_key,
+        m.controller_key,
+        m.data_key,
+    ]
+    .into_iter()
+    .flatten()
+}
+
+/// Checks the names that members give of each other: the aggregator of
+/// a host is a forwarder, and a forwarder forwards hosts. `members` are
+/// the members in force (in the chain: not removed).
+pub(crate) fn check_refs(members: &[&MemberV1]) -> Result<(), ManifestError> {
+    let names: std::collections::BTreeMap<&ActorId, &MemberV1> =
+        members.iter().map(|m| (&m.name, *m)).collect();
+    let by_name = |n: &ActorId| names.get(n);
+    for m in members {
         if let Some(a) = &m.aggregator
             && by_name(a).is_none_or(|x| x.role != Role::Forwarder)
         {
@@ -486,6 +471,39 @@ pub fn check_genesis(g: &GenesisV1) -> Result<(), ManifestError> {
             }
         }
     }
+    Ok(())
+}
+
+/// Checks every rule of a genesis except the signature.
+pub fn check_genesis(g: &GenesisV1) -> Result<(), ManifestError> {
+    if g.ctx != Context::Genesis {
+        return Err(SignError::WrongContext.into());
+    }
+    if g.fleet != Hash::ZERO {
+        return Err(SignError::WrongFleet.into());
+    }
+    if g.members.is_empty() || g.members.len() > MAX_MEMBERS {
+        return invalid(format!("1 to {MAX_MEMBERS} members"));
+    }
+    if !g.members.is_sorted_by(|a, b| a.name < b.name) {
+        return invalid("members must be sorted by name, names unique".into());
+    }
+    check_ed25519(KeyKind::Recovery, &g.recovery, "recovery key")?;
+    let mut keys = BTreeSet::from([g.recovery]);
+    for m in &g.members {
+        check_member(m)?;
+        for k in member_keys(m) {
+            if !keys.insert(k) {
+                return invalid(format!(
+                    "member {}: key {} is used twice",
+                    m.name.as_str(),
+                    k.hex()
+                ));
+            }
+        }
+    }
+    let all: Vec<&MemberV1> = g.members.iter().collect();
+    check_refs(&all)?;
     let count = |f: &dyn Fn(&MemberV1) -> bool| g.members.iter().filter(|m| f(m)).count();
     if count(&|m| m.role == Role::Control) != 1 {
         return invalid("the genesis names exactly one controller".into());

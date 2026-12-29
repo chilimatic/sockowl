@@ -1073,3 +1073,211 @@ fn a_deferred_host_goes_before_problems_due_at_every_tick() {
     drop((host, ui));
     stop(hub, flag);
 }
+
+// The manifest chain (S20) -----------------------------------------------
+
+use crate::store::MANIFEST;
+use sockowl_fleet::chain::{
+    ChangeV1, Diff, DiffItemV1, FloorRaisedV1, MemberAddedV1, MemberChangedV1, MemberOp,
+    sign_change,
+};
+use sockowl_fleet::sign::Context;
+use sockowl_proto::hello::TypeName;
+
+/// A third host, added by a version.
+const HOST3: u8 = 0x0c;
+
+/// A change on the hub's head, signed by the controller: `pre` names the
+/// members as they are now.
+fn signed(hub: &Hub, n: u8, names: &[&str], diff: Vec<Diff>) -> (Vec<u8>, Vec<SigV1>) {
+    let c = lock(&hub.chain);
+    let pre = names
+        .iter()
+        .map(|x| {
+            let id = ActorId::new(x).unwrap();
+            let h = c.0.state().member(&id).map(|e| e.hash().unwrap());
+            (id, h)
+        })
+        .collect();
+    let change = ChangeV1 {
+        ctx: Context::Manifest,
+        fleet: genesis().fingerprint(),
+        id: sockowl_proto::Hash([n; 32]),
+        expiry: u64::MAX,
+        pre,
+        diff: diff.iter().map(|d| DiffItemV1::new(d).unwrap()).collect(),
+    };
+    sign_change(
+        &change,
+        &[&SecretKey::new(KeyKind::Controller, &secret(0x03)).unwrap()],
+    )
+    .unwrap()
+}
+
+fn add_web3(hub: &Hub) -> u64 {
+    let mut web3 = member("web3", MemberKind::Host, Role::None, xk(HOST3));
+    web3.host_key = Some(edk(KeyKind::Host, 0x0d));
+    let (raw, sigs) = signed(
+        hub,
+        1,
+        &["web3"],
+        vec![Diff::MemberAdded(MemberAddedV1 { member: web3 })],
+    );
+    hub.append_change(raw, sigs).unwrap()
+}
+
+/// The versions in the manifest messages, by `seq`.
+fn versions(updates: &[Vec<NetEnvelopeV1>]) -> Vec<u64> {
+    hub_messages(updates)
+        .iter()
+        .filter_map(|m| match m {
+            HubToHostV1::Manifest(b) => SegmentV1::decode(&b.0).ok(),
+            _ => None,
+        })
+        .flatten()
+        .map(|e| e.envelope().seq)
+        .collect()
+}
+
+#[test]
+fn hosts_get_the_versions_they_lack_and_new_ones() {
+    let t = TempDir::new("sess-chain");
+    let dir = t.0.join("store");
+    let hub = hub_at(&dir, Limits::default());
+    assert_eq!(add_web3(&hub), 1);
+    let (addr, flag) = listen(&hub);
+    // A relay without a head gets the genesis, then version 1.
+    let mut c = Client::connect(addr, HOST).unwrap();
+    c.hello(None);
+    let got = c.pump_until("the genesis and v1", |g| versions(g) == [1]);
+    let first = hub_messages(&got)
+        .into_iter()
+        .find(|m| matches!(m, HubToHostV1::Manifest(_)))
+        .unwrap();
+    assert_eq!(
+        first,
+        HubToHostV1::Manifest(cbor::Bytes(genesis().to_file().unwrap()))
+    );
+    let h = HelloV1::from_envelope(&got[0][0], HelloV1::VERSION).unwrap();
+    assert_eq!(h.head, Some(hub.head()));
+    assert_eq!(hub.head().seq, 1);
+    // The added host may connect now; web2 has a session.
+    Client::connect(addr, HOST3).unwrap();
+    let mut web2 = Client::connect(addr, HOST2).unwrap();
+    web2.hello(None);
+    web2.pump_until("web2 gets v1", |g| versions(g) == [1]);
+    // A new version goes to the open session; it removes web2, whose
+    // session ends and whose key is refused from now on.
+    let (raw, sigs) = signed(
+        &hub,
+        2,
+        &["web2"],
+        vec![Diff::MemberChanged(MemberChangedV1 {
+            name: ActorId::new("web2").unwrap(),
+            entry: None,
+            op: Some(MemberOp::Remove),
+        })],
+    );
+    assert_eq!(hub.append_change(raw.clone(), sigs.clone()).unwrap(), 2);
+    c.pump_until("v2 to the open session", |g| versions(g) == [2]);
+    let why = web2.pump_until_closed();
+    assert!(!why.is_empty());
+    assert!(Client::connect(addr, HOST2).is_err());
+    // The same change again is refused (applied already).
+    assert!(hub.append_change(raw, sigs).is_err());
+    let head = hub.head();
+    drop(c);
+    stop(hub, flag);
+
+    // After a restart the hub has the chain; a relay at v1 gets v2 only,
+    // without the genesis.
+    let hub = hub_at(&dir, Limits::default());
+    assert_eq!(hub.head(), head);
+    let (addr, flag) = listen(&hub);
+    let v1 = {
+        let c = lock(&hub.chain);
+        ManifestHead {
+            seq: 1,
+            hash: c.0.hash_at(1).unwrap(),
+        }
+    };
+    let mut c = Client::connect(addr, HOST).unwrap();
+    c.hello(Some(v1));
+    let got = c.pump_until("v2", |g| versions(g) == [2]);
+    let n = hub_messages(&got)
+        .iter()
+        .filter(|m| matches!(m, HubToHostV1::Manifest(_)))
+        .count();
+    assert_eq!(n, 1, "no genesis");
+    c.pump_until_status(&hub, "behind", |s| {
+        member_status(s, "web1").head.as_deref() == Some("behind")
+    });
+    drop(c);
+    stop(hub, flag);
+}
+
+#[test]
+fn a_damaged_stored_version_stops_the_chain_and_new_versions() {
+    let t = TempDir::new("sess-chain-damage");
+    let dir = t.0.join("store");
+    {
+        let hub = hub_at(&dir, Limits::default());
+        add_web3(&hub);
+    }
+    {
+        let (store, _) = HubStore::open(&dir, &secret(0x40)).unwrap();
+        store
+            .raw_for_tests()
+            .flip_for_tests(MANIFEST, &Key::new(genesis().fingerprint().0, 1), 60)
+            .unwrap();
+    }
+    let hub = hub_at(&dir, Limits::default());
+    assert_eq!(hub.head().seq, 0);
+    let s = hub.status(Instant::now());
+    assert!(
+        s.problems
+            .iter()
+            .any(|p| p.kind == "StoreDamaged" && p.detail.contains("v1")),
+        "{s:?}"
+    );
+    let mut web3 = member("web4", MemberKind::Host, Role::None, xk(0x0e));
+    web3.host_key = Some(edk(KeyKind::Host, 0x0f));
+    let (raw, sigs) = signed(
+        &hub,
+        3,
+        &["web4"],
+        vec![Diff::MemberAdded(MemberAddedV1 { member: web3 })],
+    );
+    let e = hub.append_change(raw, sigs).unwrap_err();
+    assert!(e.contains("damaged"), "{e}");
+}
+
+#[test]
+fn a_member_below_the_floor_is_shown_outdated() {
+    let t = TempDir::new("sess-floor");
+    let hub = hub_at(&t.0.join("store"), Limits::default());
+    let (raw, sigs) = signed(
+        &hub,
+        4,
+        &[],
+        vec![Diff::FloorRaised(FloorRaisedV1 {
+            floor: [(TypeName::new(HostToHubV1::TYPE).unwrap(), 2)].into(),
+        })],
+    );
+    hub.append_change(raw, sigs).unwrap();
+    let (addr, flag) = listen(&hub);
+    let mut c = Client::connect(addr, HOST).unwrap();
+    c.hello(None);
+    let s = c.pump_until_status(&hub, "ProtocolTooOld", |s| {
+        s.problems.iter().any(|p| p.kind == "ProtocolTooOld")
+    });
+    let p = s
+        .problems
+        .iter()
+        .find(|p| p.kind == "ProtocolTooOld")
+        .unwrap();
+    assert_eq!(p.subject.as_deref(), Some("web1"));
+    assert!(p.detail.contains(HostToHubV1::TYPE), "{p:?}");
+    drop(c);
+    stop(hub, flag);
+}

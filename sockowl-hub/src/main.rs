@@ -42,7 +42,7 @@ use std::sync::Arc;
 
 use sockowl_fleet::host::{FLEET_PORT, PIN_FILE, SEED_FILE};
 use sockowl_fleet::keys::{HUB_DISK_KEY, HUB_NOISE_KEY, SYSTEM_DIR};
-use sockowl_fleet::manifest::{Genesis, MemberKind, UnpinnedGenesis};
+use sockowl_fleet::manifest::{Genesis, UnpinnedGenesis};
 use sockowl_fleet::{KeyKind, Secret, keyfile};
 use sockowl_hub::metrics::{self, AdminReply, AdminRequest, DEFAULT_ADMIN_SOCKET};
 use sockowl_hub::sessions::{Hub, Limits};
@@ -338,22 +338,6 @@ fn run(args: Args) -> Result<(), String> {
     let mut notes = Vec::new();
     let (genesis, manifest_damage) = load_genesis(&args, &pin, &mut store, &mut notes)?;
     let responder = Responder::new(StaticKey::new(noise).map_err(|e| e.to_string())?);
-    let listen = if args.listen.is_empty() {
-        genesis
-            .manifest()
-            .members
-            .iter()
-            .find(|m| m.kind == MemberKind::Hub)
-            .map(|m| {
-                m.addrs
-                    .iter()
-                    .map(|a| SocketAddr::new(a.0, FLEET_PORT))
-                    .collect()
-            })
-            .unwrap_or_default()
-    } else {
-        args.listen.clone()
-    };
     let hub = Arc::new(Hub::new(
         responder,
         genesis,
@@ -362,6 +346,16 @@ fn run(args: Args) -> Result<(), String> {
         Settings::default(),
         Limits::default(),
     )?);
+    // The hub addresses of the head of the stored chain. A version that
+    // moves the hub needs a restart of the hub to listen there.
+    let listen: Vec<SocketAddr> = if args.listen.is_empty() {
+        hub.hub_addrs()
+            .iter()
+            .map(|a| SocketAddr::new(a.0, FLEET_PORT))
+            .collect()
+    } else {
+        args.listen.clone()
+    };
     for n in notes {
         eprintln!("{n}");
     }

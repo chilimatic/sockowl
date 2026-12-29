@@ -2155,6 +2155,12 @@ network code. They ship together as release 2.
     same state): `MemoryMax=` is the only bound now. With many UIs the
     per-UI encoders cost the most (see the table); phase 2 (S37, S38)
     should share them.
+    Known limit: the hub keeps `MemoryMax=2G` (owner decision). At the
+    largest snapshot the protocol allows, one encoder per pair of UI and
+    host needs about 62 MiB, so about 30 such viewers reach 2 GiB, and
+    systemd then kills the hub. These numbers come only from the demo
+    host and the harness, not from a real system. S37 and S38 share the
+    encoders and remove this limit.
   - The relay does not reset the timestamp by itself: only the admin
     command, as the design says.
   - The harness measures a debug build; the release relay is lighter.
@@ -2186,6 +2192,133 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   (diff types: member-added, member-changed, floor-raised).
 - Risks: the chain is forever. Every decoder and upcaster stays in every
   build.
+- As built:
+  - New module `sockowl_fleet::chain`. The genesis is version 0; its hash
+    is the fleet fingerprint. Every later version is one event of the
+    stream `manifest`: an `EnvelopeV1` of type `sockowl/manifest/version`
+    v1, `seq` the version number, `prev` the hash of the version before
+    (zero for version 1, as for every first event; version 1 is tied to
+    the genesis by the `fleet` of its change), `causation` the change id,
+    `sig` null. The hub builds the envelope and does not sign it; nothing
+    in it is trusted. The head is the hash of the newest version
+    (`VerifiedHeadV1.head`, with `rev` the `seq`).
+  - Body `VersionV1 {change, sigs}`: the signed bytes of one change and
+    the signatures, sorted by key. Change `ChangeV1 {ctx, fleet, id,
+    expiry, pre, diff}` with the context `sockowl/manifest/v1`, as in the
+    design. `pre` maps each member name the diff reads or changes to the
+    hash of its entry, or null for a member that must not exist yet. The
+    entry hash is BLAKE3 of `sockowl/manifest/entry` v1 `{member, state}`
+    (the entry and its folded state word), so a suspension that was
+    resumed cannot be replayed with old preconditions. Each `diff` item is
+    `{type, version, body}`, so a type or version a build does not know is
+    "cannot read manifest vN" (`ChainError::Undecodable`), never a broken
+    change.
+  - Checks of each version against the fold of its parent
+    (`Chain::prepare`, then `commit`; nothing changes before all pass):
+    it extends the head (`seq` + 1 and `prev`); a version at a `seq` the
+    member has, with another hash, is refused (`Conflict`: a rollback, a
+    second chain, or a fork, which S32 handles); the change has this
+    fleet, was never applied (change ids are kept), and its expiry is not
+    before the envelope time; exactly one valid signature of each
+    controller whose state word may sign, and no other key (the recovery
+    key signs nothing here, S34); the preconditions hold and name every
+    member the diff changes; the result has one hub, at least one
+    controller that may sign, no key used twice (keys of removed members
+    stay used forever), and valid names of aggregators and forwarded
+    hosts.
+  - Diff types (all `sockowl/manifest/<name>` v1, golden files in
+    `sockowl-fleet/testdata/sockowl/manifest/`): `member-added` (a host
+    or user; its word goes Invited, Pending, Active through the S06
+    Member machine; the signatures of all controllers are the approval);
+    `member-changed` (a new entry, an event, or both; only `capture`,
+    `binding`, `valid_until`, `aggregator`, `forwards` and `addrs` may
+    change; events `suspend`, `resume`, `remove` through the Member
+    machine; never for a controller, no event for the hub);
+    `floor-raised` (per type the lowest version members may still write;
+    each entry must be above the current floor of its type, so a lower or
+    equal floor refuses the version).
+  - Floor: `ManifestState::outdated` lists the types a member writes below
+    their floor. `sockowld` logs them at start and after each new head
+    (against the types of `hello::SUPPORTED`; S21 adds the ledger types).
+    The hub compares the floor with the versions in each member's hello
+    and shows `ProtocolTooOld` for that member, with the types.
+  - Delivery: the relay passes bytes as before; they are a genesis file
+    or a segment `sockowl/manifest/segment` v1 (1 to 1 024 version events,
+    at most 1 MiB). `sockowl_fleet::host` applies a version only after it
+    checked, writes it first to
+    `/var/lib/sockowl/fleet/chain/<seq, 20 digits>.version` (0600, the
+    directory 0700), then makes it the head; so the head never goes back,
+    also over a restart. At start the stored versions are applied in
+    order up to the first one that is missing or does not check (a start
+    message). A version after a gap waits in memory (at most 64 versions
+    and 4 MiB; the highest `seq` is dropped first) and is applied only
+    when the gap is filled. A segment is applied up to its first refused
+    version; the reply names the new head and the refusal. A version this
+    build cannot read stops the chain there. `sockowld` updates the guard
+    entries and the relay's `IPAddressAllow` after each new head, so a
+    version that moves the hub moves them; the relay ends its session and
+    dials the new hub when it reads the new head.
+  - Hub: it loads the stored versions at start (partition `manifest`:
+    `seq` 0 the genesis file, from 1 the version events) and checks each
+    as a member does. A stored version that does not check stops the
+    chain there and is a red `StoreDamaged`; then the hub appends no new
+    version, because it would write over it. `Hub::append_change` builds
+    the next version of a signed change, checks it, stores it (one
+    durable batch) and makes it the head. The host and user members come
+    from the head: a new member can connect at once, a session of a
+    removed key ends, and the host list of a UI follows. Host sessions: a
+    relay whose head is not in the hub's chain (or that has none) gets the
+    genesis file; then the versions it lacks, at most one segment per
+    second, and each new version.
+  - Tests (`sockowl-fleet`: 14 in `chain`, 7 new in `host`; `sockowl-hub`:
+    3 new; `sockowld`: 1 new): golden 3-version chain (a host added; the
+    hub moved and a host suspended; a floor raised) that replays to the
+    same head; a rollback, a replayed change, another version at a known
+    `seq` and a second chain are refused; a wrong parent; a gap is kept
+    and applied only after it is filled; a lower or equal floor is
+    refused; outdated types; every signature rule; preconditions; the
+    member state machine (resume of an active member, suspend twice,
+    remove then change, a removed key used again); fields that never
+    change; unknown diff types and versions; a changed stored version
+    stops the chain at the next start; a partly refused segment keeps its
+    good versions; random, truncated and bit-flipped segments never
+    panic; the hub sends what a relay lacks and each new version, keeps
+    its chain over a restart, refuses a removed key, stops at a damaged
+    stored version and shows an outdated member; in `sockowld` a version
+    that moves the hub moves the guard entries and the relay addresses,
+    and the genesis sent again changes nothing. New fuzz target
+    `chain_segment` in `sockowl-fleet/fuzz` (segment, events, body,
+    change and the checks against the golden genesis), added to the CI
+    fuzz job. No new dependency and no new local protocol version.
+  - Deferred:
+    - Nothing makes a signed change yet outside the tests: the UI sends
+      proposals and signatures in S29 (`UiToHub::Proposal`, `Signature`),
+      and `fleet write` comes in S24. `Hub::append_change` is the hub
+      side; no admin request calls it yet.
+    - Forks: two different versions on one parent are refused as
+      `Conflict`. The rules for orders that are not a fork, the fork proof
+      and freezing are S32.
+    - A member that lost a version on the way (the relay drops a delivery
+      over its queue of 8, or `sockowld` answers "busy") keeps the later
+      versions and waits until the gap is filled. The hub sends again from
+      the relay's hello only after a reconnect. The state statements of
+      S25 carry the host's head and let the hub send again without one.
+    - The read-only rule for an outdated member is shown, not enforced:
+      there is no fleet write yet (S23 refuses them).
+    - Expiry is checked only against the time of the envelope, which the
+      hub sets. The hub's own check before it builds a version is S29.
+    - Controllers are not added, suspended or removed by a version (S29,
+      S31), and the hub key never changes (only its addresses). The
+      recovery key cannot sign a version (S34).
+    - The hub listens on the hub addresses of the head at its start. A
+      version that moves the hub needs a restart of the hub to listen on
+      the new addresses.
+    - The S16 follow-up "a hub move changes `IPAddressAllow` without a
+      relay restart" is covered by the unit test above. The live check
+      needs root and systemd (owner).
+  - Owner: the diff types, their rules and the entry hash are in a
+    forever stream. Please review them before merge, as the member field
+    list of S15.
 
 ### S21 – Host ledger, revision and replay
 
