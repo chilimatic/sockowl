@@ -65,6 +65,7 @@ fn flow(n: u32, remote: [u8; 4], rate: f64, comm: &str, exe: &str) -> Flow {
 
 fn snapshot(flows: Vec<Flow>) -> Snapshot {
     Snapshot {
+        exe_paths: BTreeMap::new(),
         collector: Collector {
             flows,
             ifaces: BTreeMap::new(),
@@ -349,14 +350,17 @@ fn labels_are_sanitized_and_cut() {
     assert!(d.starts_with("process   ↑ 10B/s"), "{d}");
     assert!(d.contains(&rawstr::display(&shown(&evil))), "{d}");
     assert!(!d.contains('\u{2028}') && !d.contains('\u{202e}'));
-    assert!(d.ends_with("Block acts on: program /usr/bin/e?vil"), "{d}");
-    // The request carries the shown() form of the whole exe.
-    assert_eq!(
-        t.block(&sample().rules),
-        Ok(Request::ToggleBlock(BlockTarget::Exe(
-            "/usr/bin/e?vil".into()
-        )))
+    // A path with a control character has no exact path: no rule can
+    // name it, so nothing is sent.
+    assert!(
+        d.ends_with("the Processes tab blocks one process's program"),
+        "{d}"
     );
+    assert!(
+        d.contains("Block: unknown for program /usr/bin/e?vil"),
+        "{d}"
+    );
+    assert!(t.block(&s).unwrap_err().contains("not known"));
 }
 
 fn shown(s: &str) -> String {
@@ -369,19 +373,19 @@ fn block_from_a_node() {
     t.update(&sample(), 1, |_| {});
     let at = |t: &Table, label: &str| t.rows().iter().position(|r| r.text == label).unwrap();
     // Nothing selected: nothing to send.
-    assert_eq!(t.block(&sample().rules), Err("no node selected".into()));
+    assert_eq!(t.block(&sample()), Err("no node selected".into()));
     t.select(0);
-    assert!(t.block(&sample().rules).is_err(), "this host");
+    assert!(t.block(&sample()).is_err(), "this host");
     t.select(at(&t, "firefox"));
     assert_eq!(
-        t.block(&sample().rules),
+        t.block(&sample()),
         Ok(Request::ToggleBlock(BlockTarget::Exe(
             "/usr/lib/firefox/firefox".into()
         )))
     );
     t.select(at(&t, "www.example.com"));
     assert_eq!(
-        t.block(&sample().rules),
+        t.block(&sample()),
         Ok(Request::BlockHost {
             pattern: "www.example.com".into(),
             comment: "".into()
@@ -389,7 +393,7 @@ fn block_from_a_node() {
     );
     t.select(at(&t, "9.9.9.9"));
     assert_eq!(
-        t.block(&sample().rules),
+        t.block(&sample()),
         Ok(Request::ToggleBlock(BlockTarget::Net(
             "9.9.9.9".parse().unwrap(),
             32
@@ -408,7 +412,7 @@ fn block_from_a_node() {
     t.update(&s, 3, |_| {});
     assert_eq!(t.selected(), None);
     assert_eq!(t.detail(), "");
-    assert_eq!(t.block(&sample().rules), Err("no node selected".into()));
+    assert_eq!(t.block(&sample()), Err("no node selected".into()));
     // Names off: the remote end is its address.
     t.set_options(Options {
         show_hosts: false,
@@ -417,7 +421,7 @@ fn block_from_a_node() {
     t.update(&s, 4, |_| {});
     t.select(at(&t, "1.1.1.1"));
     assert!(matches!(
-        t.block(&sample().rules),
+        t.block(&sample()),
         Ok(Request::ToggleBlock(BlockTarget::Net(..)))
     ));
 }
@@ -432,7 +436,7 @@ fn one_label_with_two_exes_blocks_nothing() {
     t.update(&s, 1, |_| {});
     t.select(1);
     assert_eq!(t.rows()[1].text, "python");
-    assert!(t.block(&sample().rules).is_err());
+    assert!(t.block(&sample()).is_err());
     assert!(
         t.detail()
             .ends_with("Block: nothing to block for this node")
@@ -466,7 +470,7 @@ fn levels_and_virtual_flows() {
         .unwrap();
     t.select(d);
     assert_eq!(
-        t.block(&sample().rules),
+        t.block(&sample()),
         Ok(Request::BlockHost {
             pattern: "*.example.com".into(),
             comment: "".into()
@@ -480,7 +484,7 @@ fn levels_and_virtual_flows() {
     t.update(&s, 1, |_| {});
     assert_eq!(t.rows()[1].text, "host processes");
     t.select(1);
-    assert!(t.block(&sample().rules).is_err());
+    assert!(t.block(&sample()).is_err());
     assert!(t.detail().starts_with("container "));
     assert_eq!(domain("news.bbc.co.uk."), "bbc.co.uk");
     assert_eq!(domain("localhost"), "localhost");
@@ -630,25 +634,21 @@ fn block_says_unblock_when_a_block_exists_and_checks_at_click_time() {
         t.detail()
     );
     assert_eq!(
-        t.block(&s.rules),
+        t.block(&s),
         Ok(Request::ToggleBlock(BlockTarget::Exe(
             "/usr/lib/firefox/firefox".into()
         )))
     );
     // The rule went before the click: Unblock would add a block; refused.
-    assert!(
-        t.block(&sample().rules)
-            .unwrap_err()
-            .contains("changed since")
-    );
+    assert!(t.block(&sample()).unwrap_err().contains("changed since"));
     // The address: only a /24, so Block blocks.
     t.select(at(&t, "9.9.9.9"));
     assert_eq!(t.block_state(), BlockState::Block);
     assert!(t.detail().ends_with("Block acts on: address 9.9.9.9/32"));
-    assert!(t.block(&s.rules).is_ok());
+    assert!(t.block(&s).is_ok());
     // A /32 rule came before the click: Block would lift it; refused.
-    let mut later = s.rules.clone();
-    later.rules.push(deny(Match {
+    let mut later = s.clone();
+    later.rules.rules.push(deny(Match {
         net: Some(("9.9.9.9".parse().unwrap(), 32)),
         ..NO_MATCH
     }));
@@ -661,11 +661,11 @@ fn block_says_unblock_when_a_block_exists_and_checks_at_click_time() {
         t.detail()
             .ends_with("Block: hostname www.example.com is already blocked")
     );
-    assert!(t.block(&s.rules).is_err());
+    assert!(t.block(&s).is_err());
     // After the next snapshot without the host block it says Block again.
     t.update(&sample(), 2, |_| {});
     assert_eq!(t.block_state(), BlockState::Block);
-    assert!(t.block(&sample().rules).is_ok());
+    assert!(t.block(&sample()).is_ok());
 }
 
 #[test]
@@ -688,7 +688,7 @@ fn a_name_shaped_like_an_address_is_not_that_address() {
         assert_eq!(texts, ["this host", "curl", "9.9.9.9", "name 9.9.9.9"]);
         assert_eq!(t.rows()[2].kind, Kind::Remote);
         assert_eq!(t.rows()[3].kind, Kind::Name);
-        let rules = sample().rules;
+        let rules = sample();
         t.select(2);
         assert_eq!(
             t.block(&rules),
@@ -709,9 +709,10 @@ fn a_name_shaped_like_an_address_is_not_that_address() {
     }
 }
 
-/// An exe block whose rule names a path that only shows like the exe:
-/// the daemon matches exactly, so the window claims neither Block nor
-/// Unblock (see `procs::Found`).
+/// An exe node knows only the shown path: its block names the exact path
+/// of the snapshot (`procs::exact_exe`), and the state is that of the
+/// exact path, as the daemon matches it. Two files that show the same:
+/// unknown, nothing sent.
 #[test]
 fn exe_block_state_uses_the_daemons_exact_match() {
     let rule = |exe: &str| Rule {
@@ -731,23 +732,19 @@ fn exe_block_state_uses_the_daemons_exact_match() {
         until: None,
         origin: Origin::Local { user: "j".into() },
     };
-    let mut s = snapshot(vec![flow(
-        1,
-        [9, 9, 9, 9],
-        1.0,
-        "curl",
-        "/usr/bin/cu\u{200b}rl",
-    )]);
+    let raw = "/usr/bin/cu\u{200b}rl";
+    let mut s = snapshot(vec![flow(1, [9, 9, 9, 9], 1.0, "curl", raw)]);
+    s.exe_paths.insert(1, raw.into());
     let target = Target::Exe("/usr/bin/cu?rl".into());
-    assert_eq!(BlockState::of(&target, &s.rules), BlockState::Block);
-    for exe in ["/usr/bin/cu\u{200b}rl", "/usr/bin/cu?rl"] {
-        s.rules.rules = vec![rule(exe)];
-        assert_eq!(
-            BlockState::of(&target, &s.rules),
-            BlockState::Unknown,
-            "{exe:?}"
-        );
-    }
+    assert_eq!(BlockState::of(&target, &s), BlockState::Block);
+    s.rules.rules = vec![rule(raw)];
+    assert_eq!(BlockState::of(&target, &s), BlockState::Unblock);
+    s.rules.rules = vec![rule("/usr/bin/cu?rl")];
+    assert_eq!(
+        BlockState::of(&target, &s),
+        BlockState::Block,
+        "another file"
+    );
     let mut t = Table::default();
     t.update(&s, 1, |_| {});
     let i = t
@@ -756,6 +753,20 @@ fn exe_block_state_uses_the_daemons_exact_match() {
         .position(|r| r.kind == Kind::Process)
         .unwrap();
     t.select(i);
+    assert_eq!(t.block_state(), BlockState::Block);
+    assert_eq!(
+        t.block(&s),
+        Ok(Request::ToggleBlock(BlockTarget::Exe(raw.into())))
+    );
+    // A second file that shows the same: the node cannot name one.
+    let mut two = s.clone();
+    two.collector
+        .flows
+        .push(flow(2, [8, 8, 8, 8], 1.0, "curl", "/usr/bin/cu\u{feff}rl"));
+    two.exe_paths.insert(2, "/usr/bin/cu\u{feff}rl".into());
+    assert_eq!(BlockState::of(&target, &two), BlockState::Unknown);
+    assert!(t.block(&two).is_err());
+    t.update(&two, 2, |_| {});
     assert_eq!(t.block_state(), BlockState::Unknown);
     assert!(
         t.detail()
@@ -763,10 +774,10 @@ fn exe_block_state_uses_the_daemons_exact_match() {
         "{}",
         t.detail()
     );
-    assert!(t.block(&s.rules).unwrap_err().contains("cannot tell"));
+    assert!(t.block(&two).unwrap_err().contains("not known"));
     s.rules.rules = vec![rule("/usr/bin/curl")];
     assert_eq!(
-        BlockState::of(&Target::Exe("/usr/bin/curl".into()), &s.rules),
+        BlockState::of(&Target::Exe("/usr/bin/curl".into()), &s),
         BlockState::Unblock
     );
 }

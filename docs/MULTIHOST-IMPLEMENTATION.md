@@ -2673,13 +2673,16 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     `connections.log.1` and `usage-history.json`) are set to 0600 at the
     start, never through a symlink (review F-9). The rules file write
     now also syncs the directory.
-  - Local protocol: `VERSION` 21; `RequestV5` (`RestartKeepRules`,
-    `OpenLedger`, root only: the group may not send them),
-    `ToDaemonV5`, `SnapshotV5` with `ledger: Option<LedgerStatusV1
-    {revision, key, problem}>`, `ToClientV6` (and `ReplyV4` for the old
-    `ToClientV5`), upcasts from the old versions with no ledger, golden
-    files `request/v5`, `snapshot/v5`, `to-client/v6`. The relay sends
-    the hub the snapshot as v4 (`From<SnapshotV5> for SnapshotV4`).
+  - Local protocol: `VERSION` 22 (U13 took 21 and merged first);
+    `RequestV6` (the requests of U13's `RequestV5` and `RestartKeepRules`,
+    `OpenLedger`, root only: the group may not send them), `ToDaemonV6`,
+    `SnapshotV6` (U13's `SnapshotV5` with its `exe_paths`, and `ledger:
+    Option<LedgerStatusV1 {revision, key, problem}>`), `ToClientV7` (and
+    `ReplyV5` for U13's `ToClientV6`), upcasts from the old versions with
+    no ledger, golden files `request/v6`, `snapshot/v6`, `to-client/v7`;
+    U13's files of version 21 are unchanged. The relay sends the hub the
+    snapshot as v4 (`From<SnapshotV6> for SnapshotV4`, through
+    `SnapshotV5`: no ledger, no exe paths).
   - `RestartKeepRules`: the reply goes out, `sockowld` stops as for a
     restart (pins and rules stay) and exits with 75, and
     `Restart=on-failure` starts it again. `fleet enable` checks with

@@ -83,6 +83,10 @@ pub struct Prompt {
     /// socket) or was gone before sockowl could read it. Then rules cannot
     /// name the program: only the port and destination scopes work.
     pub exe: String,
+    /// The exact path of `exe` (`ProcDetails::path`): the rule of an
+    /// answer names it. None if no rule can name the file; only the
+    /// monitor knows it (a UI's copy has None).
+    pub path: Option<String>,
     pub user: String,
     pub dests: Vec<Dest>,
     pub since: Instant,
@@ -92,9 +96,10 @@ pub struct Prompt {
 }
 
 impl Prompt {
-    fn same_program(&self, exe: &str, pid: u32) -> bool {
-        // Without an exe the pid is all that identifies the process.
-        if exe.is_empty() { self.exe.is_empty() && self.pid == pid } else { self.exe == exe }
+    fn same_program(&self, exe: &str, path: Option<&str>, pid: u32) -> bool {
+        // Without an exe the pid is all that identifies the process. Two
+        // files that show the same path are two programs.
+        if exe.is_empty() { self.exe.is_empty() && self.pid == pid } else { self.exe == exe && self.path.as_deref() == path }
     }
 
     pub fn conns(&self) -> usize {
@@ -190,7 +195,7 @@ impl Asks {
     pub fn add(&mut self, key: ConnKey, info: Prompt, host: Option<String>) -> Added {
         let (remote, port, proto) = (remote(&key), key.remote_port, key.proto);
         let new_dest = || Dest { remote, port, proto, host: host.clone(), conns: vec![key] };
-        if let Some(q) = self.pending.iter_mut().find(|q| q.same_program(&info.exe, info.pid)) {
+        if let Some(q) = self.pending.iter_mut().find(|q| q.same_program(&info.exe, info.path.as_deref(), info.pid)) {
             let full = q.dests.len() >= MAX_DESTS;
             match q.dests.iter_mut().find(|d| d.remote == remote && d.port == port && d.proto == proto) {
                 Some(d) => {
@@ -277,6 +282,7 @@ impl From<sockowl_proto::local::Prompt> for Prompt {
             pid: w.pid,
             comm: w.comm.shown(),
             exe: w.exe.shown(),
+            path: None,
             user: w.user.shown(),
             dests: w
                 .dests
@@ -314,6 +320,7 @@ mod tests {
             pid,
             comm: "firefox".into(),
             exe: exe.into(),
+            path: (!exe.is_empty()).then(|| exe.into()),
             user: "j".into(),
             dests: Vec::new(),
             since,

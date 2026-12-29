@@ -36,8 +36,13 @@ pub struct ProcDetails {
     /// kernel hooks record the name of the thread that made the socket,
     /// for example "DNS Resolver #3" of firefox.
     pub name: String,
-    /// Path of the running binary, from /proc/<pid>/exe.
+    /// Path of the running binary, from /proc/<pid>/exe, in its shown
+    /// form (`text::sanitize`): zero-width and bidi characters are `?`.
     pub exe: String,
+    /// The exact path of the binary, as rules and limits name it: None if
+    /// no rule can name it (not UTF-8, a control character, no path).
+    /// Requests carry it; it is never shown.
+    pub path: Option<String>,
     /// User name for the uid, or the uid as a number.
     pub user: String,
     /// systemd unit or scope from the cgroup path, e.g. `sshd.service`.
@@ -405,28 +410,46 @@ pub fn normalize(a: SocketAddr) -> SocketAddr {
     }
 }
 
-/// Exe, user and unit per pid, read once per process. Entries of exited
-/// processes are dropped, so a reused pid is read again.
+/// Exe, user and unit per process, read once per process. A process is
+/// its pid and its start time: an entry goes when the pid no longer runs
+/// the process it was read for (exited, or the pid reused), so a reused
+/// pid is read again and never keeps the old exe.
 #[derive(Default)]
 pub struct ProcCache {
-    by_pid: HashMap<u32, Option<ProcDetails>>,
+    by_pid: HashMap<u32, Cached>,
     users: Option<HashMap<u32, String>>,
-    /// Shown exe path -> real path, for paths with zero-width or bidi
-    /// characters (`?` in the shown path). Rules need the real path.
-    raw_exes: HashMap<String, String>,
+}
+
+struct Cached {
+    /// Start time of the process read (`RawDetails::start`). None: not
+    /// known, so the entry goes at the next prune and the pid is read again.
+    start: Option<u64>,
+    details: Option<ProcDetails>,
 }
 
 impl ProcCache {
-    /// Forgets processes that are gone.
-    pub fn prune(&mut self, alive: impl Fn(u32) -> bool) {
-        self.by_pid.retain(|pid, _| alive(*pid));
+    /// Forgets processes that are gone: `start_of` gives the start time
+    /// of the process that has the pid now ([`start_time`]), None when
+    /// none has.
+    pub fn prune(&mut self, start_of: impl Fn(u32) -> Option<u64>) {
+        self.by_pid.retain(|pid, e| e.start.is_some() && start_of(*pid) == e.start);
     }
 
-    /// The real path of the program shown as `exe`: the shown path hides
-    /// zero-width and bidi characters as `?`. A rule from the UI must name
-    /// the real file, or it never matches.
-    pub fn raw_exe(&self, exe: &str) -> String {
-        self.raw_exes.get(exe).cloned().unwrap_or_else(|| exe.to_string())
+    /// True when the cache holds an entry for `pid` that is not of the
+    /// process that has the pid now (`start_of`, as [`start_time`]): the
+    /// pid was reused since the entry was read, or its start was not known.
+    pub fn is_stale(&self, pid: u32, start_of: impl Fn(u32) -> Option<u64>) -> bool {
+        self.by_pid.get(&pid).is_some_and(|e| e.start.is_none() || start_of(pid) != e.start)
+    }
+
+    /// [`ProcCache::fill`] after a check of the start time of the cached
+    /// entry, for a path between ticks (a question): a pid reused since
+    /// the last prune is read again, never shown with the old exe.
+    pub fn fill_fresh(&mut self, owner: &mut Owner, read: impl FnOnce(u32) -> Option<RawDetails>, start_of: impl Fn(u32) -> Option<u64>) {
+        if self.is_stale(owner.pid, start_of) {
+            self.by_pid.remove(&owner.pid);
+        }
+        self.fill(owner, read);
     }
 
     /// Fills `owner.details` (and `uid` if unknown) from the cache, reading
@@ -436,24 +459,21 @@ impl ProcCache {
             return;
         }
         let users = self.users.get_or_insert_with(read_users);
-        let raw_exes = &mut self.raw_exes;
         let entry = self.by_pid.entry(owner.pid).or_insert_with(|| {
-            read(owner.pid).map(|r| {
-                let exe = crate::text::sanitize(&r.exe);
-                // A path with control characters cannot be a rule at all.
-                if exe != r.exe && !r.exe.chars().any(char::is_control) {
-                    raw_exes.insert(exe.clone(), r.exe.clone());
-                }
-                ProcDetails {
+            let raw = read(owner.pid);
+            Cached {
+                start: raw.as_ref().and_then(|r| r.start),
+                details: raw.map(|r| ProcDetails {
                     name: crate::text::sanitize(&r.name),
                     user: users.get(&r.uid).cloned().unwrap_or_else(|| r.uid.to_string()),
                     unit: unit_of(&r.cgroup).to_string(),
-                    exe,
+                    exe: crate::text::sanitize(&r.exe),
+                    path: exact_path(&r),
                     cgroup: crate::text::sanitize(&r.cgroup),
-                }
-            })
+                }),
+            }
         });
-        owner.details = entry.clone();
+        owner.details = entry.details.clone();
         if let Some(d) = &owner.details
             && !d.name.is_empty()
         {
@@ -462,13 +482,43 @@ impl ProcCache {
     }
 }
 
+/// The exact exe path of `r`, if a rule can name it: an absolute path
+/// under `MAX_EXE_PATH` bytes that was valid UTF-8 and has no control
+/// character (`Match::check` refuses the others).
+fn exact_path(r: &RawDetails) -> Option<String> {
+    (r.exe_utf8 && r.exe.starts_with('/') && r.exe.len() < sockowl_common::MAX_EXE_PATH && !r.exe.chars().any(char::is_control))
+        .then(|| r.exe.clone())
+}
+
+/// The start time of the process with `pid` (field 22 of
+/// /proc/<pid>/stat, clock ticks since boot): with the pid, it names one
+/// process. None when no process has the pid.
+pub fn start_time(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat_start(&stat)
+}
+
+/// Field 22 of a /proc/<pid>/stat line. The name (field 2) is in
+/// parentheses and can hold spaces and ')': the fields after it start
+/// after the last ')'.
+fn stat_start(stat: &str) -> Option<u64> {
+    let rest = &stat[stat.rfind(')')? + 1..];
+    rest.split_ascii_whitespace().nth(19)?.parse().ok()
+}
+
 /// What /proc says about a process, before formatting.
 pub struct RawDetails {
     /// /proc/<pid>/comm: the main thread's name.
     pub name: String,
     pub exe: String,
+    /// The link was valid UTF-8, so `exe` holds its exact bytes (else
+    /// U+FFFD stands for the bytes that are not).
+    pub exe_utf8: bool,
     pub uid: u32,
     pub cgroup: String,
+    /// [`start_time`] of the process, read before its exe: the cache
+    /// keeps the details only while the pid runs that process.
+    pub start: Option<u64>,
 }
 
 /// Reads exe, owner uid and cgroup v2 path of a process.
@@ -476,12 +526,24 @@ pub fn read_details(pid: u32) -> Option<RawDetails> {
     use std::os::unix::fs::MetadataExt;
     let dir = Path::new("/proc").join(pid.to_string());
     let uid = std::fs::metadata(&dir).ok()?.uid();
+    let start = start_time(pid);
     // Kernel threads have no exe; keep them with an empty path.
-    let exe = std::fs::read_link(dir.join("exe")).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let (exe, exe_utf8) = match std::fs::read_link(dir.join("exe")) {
+        Ok(p) => match p.into_os_string().into_string() {
+            Ok(s) => (s, true),
+            Err(os) => (os.to_string_lossy().into_owned(), false),
+        },
+        Err(_) => (String::new(), true),
+    };
     let cgroup = std::fs::read_to_string(dir.join("cgroup")).unwrap_or_default();
     let cgroup = cgroup.lines().find_map(|l| l.strip_prefix("0::")).unwrap_or("").to_string();
     let name = std::fs::read_to_string(dir.join("comm")).unwrap_or_default().trim_end().to_string();
-    Some(RawDetails { name, exe, uid, cgroup })
+    // The pid was reused while it was read: the parts may be of two
+    // processes. None: the owner gets no details now and is read again.
+    if start.is_none() || start_time(pid) != start {
+        return None;
+    }
+    Some(RawDetails { name, exe, exe_utf8, uid, cgroup, start })
 }
 
 /// The most specific systemd unit or scope in a cgroup path:
@@ -775,7 +837,7 @@ mod tests {
     fn proc_cache_reads_each_pid_once() {
         let mut cache = ProcCache { users: Some(HashMap::from([(1000, "j".to_string())])), ..Default::default() };
         let raw =
-            || Some(RawDetails { name: "curl".into(), exe: "/usr/bin/curl".into(), uid: 1000, cgroup: "/user.slice/s.scope".into() });
+            || Some(RawDetails { name: "curl".into(), exe: "/usr/bin/curl".into(), exe_utf8: true, uid: 1000, cgroup: "/user.slice/s.scope".into(), start: Some(5) });
         // The kernel recorded the name of a thread.
         let mut a = Owner::new(7, "DNS Resolver #3");
         cache.fill(&mut a, |_| raw());
@@ -785,27 +847,93 @@ mod tests {
         let mut b = Owner::new(7, "other");
         cache.fill(&mut b, |_| unreachable!("cached"));
         assert_eq!((b.details.as_ref(), b.comm.as_str()), (a.details.as_ref(), "curl"));
+        // Still the same process: kept.
+        cache.prune(|_| Some(5));
+        cache.fill(&mut Owner::new(7, "x"), |_| unreachable!("cached"));
         // Process gone: the pid is read again when it shows up next.
-        cache.prune(|_| false);
+        cache.prune(|_| None);
         let mut c = Owner::new(7, "new");
         cache.fill(&mut c, |_| None);
         assert_eq!(c.details, None);
+        // Not readable: read again after the next prune.
+        cache.prune(|_| Some(5));
+        let mut d = Owner::new(7, "new");
+        cache.fill(&mut d, |_| raw());
+        assert!(d.details.is_some());
+    }
+
+    /// The pid is reused by another program before the old entry is
+    /// pruned: the new start time drops the entry, so the new process's
+    /// exe is read, never the old one kept.
+    #[test]
+    fn a_reused_pid_never_keeps_the_old_exe() {
+        let mut cache = ProcCache { users: Some(HashMap::new()), ..Default::default() };
+        let raw = |exe: &str, start| Some(RawDetails { name: "x".into(), exe: exe.into(), exe_utf8: true, uid: 0, cgroup: String::new(), start: Some(start) });
+        let mut a = Owner::new(7, "x");
+        cache.fill(&mut a, |_| raw("/usr/bin/curl", 100));
+        cache.prune(|_| Some(200));
+        let mut b = Owner::new(7, "x");
+        cache.fill(&mut b, |_| raw("/usr/bin/evil", 200));
+        let d = b.details.unwrap();
+        assert_eq!((d.exe.as_str(), d.path.as_deref()), ("/usr/bin/evil", Some("/usr/bin/evil")));
+    }
+
+    /// A question between ticks: the pid was reused after the last
+    /// prune, so the cached entry is of another process and is read again.
+    #[test]
+    fn a_fresh_fill_reads_a_reused_pid_again() {
+        let mut cache = ProcCache { users: Some(HashMap::new()), ..Default::default() };
+        let raw = |exe: &str, start| Some(RawDetails { name: "x".into(), exe: exe.into(), exe_utf8: true, uid: 0, cgroup: String::new(), start: Some(start) });
+        cache.fill(&mut Owner::new(7, "x"), |_| raw("/usr/bin/curl", 100));
+        assert!(!cache.is_stale(7, |_| Some(100)));
+        assert!(!cache.is_stale(8, |_| None), "no entry");
+        let mut same = Owner::new(7, "x");
+        cache.fill_fresh(&mut same, |_| unreachable!("same process"), |_| Some(100));
+        assert_eq!(same.details.unwrap().exe, "/usr/bin/curl");
+        assert!(cache.is_stale(7, |_| Some(200)));
+        assert!(cache.is_stale(7, |_| None), "gone");
+        let mut b = Owner::new(7, "x");
+        cache.fill_fresh(&mut b, |_| raw("/usr/bin/evil", 200), |_| Some(200));
+        assert_eq!(b.details.unwrap().path.as_deref(), Some("/usr/bin/evil"));
+    }
+
+    #[test]
+    fn read_details_of_this_process() {
+        let d = read_details(std::process::id()).unwrap();
+        assert_eq!(d.start, start_time(std::process::id()));
+        assert!(d.exe_utf8 && d.exe.starts_with('/'));
+        assert!(read_details(u32::MAX).is_none());
+    }
+
+    #[test]
+    fn start_time_is_field_22_after_the_name() {
+        let line = "42 (a) b (c) S 1 42 42 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 98765 1000 10";
+        assert_eq!(stat_start(line), Some(98765));
+        assert_eq!(stat_start("42 (x"), None);
+        assert!(start_time(std::process::id()).is_some(), "this process");
     }
 
     #[test]
     fn hidden_characters_keep_the_real_exe_for_rules() {
         let mut cache = ProcCache { users: Some(HashMap::new()), ..Default::default() };
+        let mut fill = |pid, exe: &str, exe_utf8| {
+            let mut o = Owner::new(pid, "x");
+            cache.fill(&mut o, |_| Some(RawDetails { name: "x".into(), exe: exe.into(), exe_utf8, uid: 0, cgroup: String::new(), start: Some(1) }));
+            let d = o.details.unwrap();
+            (d.exe, d.path)
+        };
         let real = "/tmp/cu\u{200b}rl";
-        let mut a = Owner::new(9, "curl");
-        cache.fill(&mut a, |_| Some(RawDetails { name: "curl".into(), exe: real.into(), uid: 0, cgroup: String::new() }));
-        let shown = a.details.unwrap().exe;
-        assert_eq!(shown, "/tmp/cu?rl", "shown without the zero-width space");
-        assert_eq!(cache.raw_exe(&shown), real, "rules get the real path");
-        assert_eq!(cache.raw_exe("/usr/bin/curl"), "/usr/bin/curl", "plain paths stay");
-        // Control characters: no rule can name the file, nothing is kept.
-        let mut b = Owner::new(10, "x");
-        cache.fill(&mut b, |_| Some(RawDetails { name: "x".into(), exe: "/tmp/x\u{1b}".into(), uid: 0, cgroup: String::new() }));
-        assert_eq!(cache.raw_exe("/tmp/x?"), "/tmp/x?");
+        assert_eq!(fill(9, real, true), ("/tmp/cu?rl".into(), Some(real.into())), "shown with ?, the exact path for rules");
+        assert_eq!(fill(10, "/tmp/cu?rl", true), ("/tmp/cu?rl".into(), Some("/tmp/cu?rl".into())), "a literal ? is its own file");
+        assert_eq!(fill(11, "/usr/bin/curl", true), ("/usr/bin/curl".into(), Some("/usr/bin/curl".into())));
+        // No rule can name these files: no exact path.
+        assert_eq!(fill(12, "/tmp/x\u{1b}", true).1, None, "control character");
+        assert_eq!(fill(13, "/tmp/\u{fffd}", false).1, None, "not UTF-8");
+        assert_eq!(fill(14, "", true).1, None, "kernel thread");
+        let long = format!("/{}", "a".repeat(sockowl_common::MAX_EXE_PATH - 1));
+        assert_eq!(fill(15, &long, true).1, None, "too long for a rule");
+        assert_eq!(fill(16, &long[1..], true).1, None, "relative");
+        assert!(fill(17, &long[..sockowl_common::MAX_EXE_PATH - 1], true).1.is_some(), "the longest a rule takes");
     }
 
     #[test]

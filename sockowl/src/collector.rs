@@ -436,7 +436,7 @@ impl From<wire::Owner> for Owner {
             pid: w.pid,
             comm: w.comm.shown(),
             uid: w.uid,
-            details: w.details.map(|d| ProcDetails { name: d.name.shown(), exe: d.exe.shown(), user: d.user.shown(), unit: d.unit.shown(), cgroup: d.cgroup.shown() }),
+            details: w.details.map(|d| ProcDetails { name: d.name.shown(), exe: d.exe.shown(), path: None, user: d.user.shown(), unit: d.unit.shown(), cgroup: d.cgroup.shown() }),
             container: w.container.map(|c| c.shown()),
         }
     }

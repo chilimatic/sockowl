@@ -1008,7 +1008,11 @@ fn read_request(r: &mut BufReader<UnixStream>, max: u64) -> anyhow::Result<Optio
     if buf.last() != Some(&b'\n') {
         bail!("line too long or cut off");
     }
-    let msg: sockowl_proto::local::ToDaemonV5 = serde_json::from_slice(&buf).context("malformed line")?;
+    let msg: sockowl_proto::local::ToDaemonV6 = serde_json::from_slice(&buf).context("malformed line")?;
+    // Fail closed: no lossy exe path reaches the rules.
+    if let sockowl_proto::local::ToDaemonV6::Request(r) = &msg {
+        proto::check_exact_exes(r).map_err(anyhow::Error::msg)?;
+    }
     Ok(Some(msg.into()))
 }
 
@@ -1159,6 +1163,7 @@ mod tests {
             questions: Vec::new(),
             capture: None,
             devices: Vec::new(),
+            exe_paths: Default::default(),
         };
         snap.rules.default = crate::rules::Action::Deny;
         send(&mut clients, None, &ToClient::Snapshot(Box::new(snap)));
@@ -1193,6 +1198,7 @@ mod tests {
             questions: Vec::new(),
             capture: None,
             devices: Vec::new(),
+            exe_paths: Default::default(),
         };
         let entry = |port| crate::connlog::Entry {
             time: "2026-12-26T10:00:00Z".into(),
@@ -1254,6 +1260,43 @@ mod tests {
         assert!(!out.push("p".into(), false), "closed");
     }
 
+    /// An exe path in a request is the exact path: one that is not UTF-8
+    /// closes the connection, never becomes a rule for the U+FFFD file.
+    #[test]
+    fn requests_with_an_exe_that_is_not_utf8_are_refused() {
+        use sockowl_proto::{RawStr, local as w};
+        let bad = || RawStr::from_bytes(b"/usr/bin/x\xffy".to_vec());
+        let good = || RawStr::from("/usr/bin/cu\u{200b}rl");
+        let m = |exe| w::Match { net: None, proto: None, ports: None, exe: Some(exe), dir: None };
+        let reqs = |e: fn() -> RawStr| {
+            [
+                w::RequestV6::ToggleBlock(w::BlockTarget::Exe(e())),
+                w::RequestV6::ToggleBlock(w::BlockTarget::Quic(e())),
+                w::RequestV6::SetLimit { exe: e(), up_mb: Some(1.0), down_mb: Some(1.0) },
+                w::RequestV6::StartCapture { target: w::Target::Process { pid: 7, comm: "x".into(), exe: e() }, replace: None },
+                w::RequestV6::AddRules {
+                    action: w::Action::Allow,
+                    rules: vec![(m(good()), "".into()), (m(e()), "".into())],
+                    time: w::RuleTime::Always,
+                    place: w::Place::Bottom,
+                    source: w::RuleSource::Local,
+                },
+            ]
+        };
+        for (e, ok) in [(bad as fn() -> RawStr, false), (good, true)] {
+            for req in reqs(e) {
+                let (a, b) = UnixStream::pair().unwrap();
+                let mut r = BufReader::new(b);
+                (&a).write_all(proto::line(&w::ToDaemonV6::Request(req.clone())).as_bytes()).unwrap();
+                let got = read_request(&mut r, proto::MAX_REQUEST_LINE);
+                assert_eq!(got.is_ok(), ok, "{req:?}: {got:?}");
+                if !ok {
+                    assert!(got.unwrap_err().to_string().contains("not UTF-8"));
+                }
+            }
+        }
+    }
+
     #[test]
     fn request_lines_are_limited_and_checked() {
         let (a, b) = UnixStream::pair().unwrap();
@@ -1307,11 +1350,11 @@ mod tests {
     }
 
     fn req_line(r: Request) -> String {
-        proto::line(&sockowl_proto::local::ToDaemonV5::from(ToDaemon::Request(r)))
+        proto::line(&sockowl_proto::local::ToDaemonV6::from(ToDaemon::Request(r)))
     }
 
     fn hello_line() -> String {
-        proto::line(&sockowl_proto::local::ToDaemonV5::from(ToDaemon::Hello { version: proto::VERSION, light: false }))
+        proto::line(&sockowl_proto::local::ToDaemonV6::from(ToDaemon::Hello { version: proto::VERSION, light: false }))
     }
 
     fn add_rules() -> Request {
@@ -1493,6 +1536,7 @@ mod tests {
             questions: Vec::new(),
             capture: None,
             devices: Vec::new(),
+            exe_paths: Default::default(),
         };
         snap.rules.default = crate::rules::Action::Deny;
         let hello = ToClient::Hello { version: proto::VERSION, interval_ms: 1000, warnings: Vec::new() };
@@ -1535,7 +1579,7 @@ mod tests {
             Request::LoadProfile("default".into()),
             Request::BlockHost { pattern: "example.com".into(), comment: String::new() },
             Request::RemoveHost(1),
-            Request::StopCapture,
+            Request::StopCapture { id: 1 },
             Request::ScanDevices,
             Request::WakeDevice([2, 0, 0, 0, 0, 1]),
             Request::CheckPorts([2, 0, 0, 0, 0, 1]),
@@ -1746,7 +1790,7 @@ mod tests {
     /// light or full group session is refused before the main loop.
     #[test]
     fn root_requests_pass_a_light_root_session_only() {
-        let light = proto::line(&sockowl_proto::local::ToDaemonV5::from(ToDaemon::Hello { version: proto::VERSION, light: true }));
+        let light = proto::line(&sockowl_proto::local::ToDaemonV6::from(ToDaemon::Hello { version: proto::VERSION, light: true }));
         let run = |peer: Peer, hello: &str| {
             let (a, b) = UnixStream::pair().unwrap();
             let (tx, rx) = mpsc::sync_channel(REQUEST_QUEUE);

@@ -19,6 +19,7 @@ use std::{
 
 fn empty() -> Snapshot {
     Snapshot {
+        exe_paths: BTreeMap::new(),
         collector: Collector {
             flows: Vec::new(),
             ifaces: BTreeMap::new(),
@@ -1073,7 +1074,7 @@ fn a_block_from_a_log_line_round_trips_with_the_terminal_ui_fields() {
     let mut t: Table<LogRow> = Table::default();
     t.update(&shared.take().log, |_| {});
     t.select(0);
-    let req = logs::block(t.selected_row().unwrap(), Block::Host).unwrap();
+    let req = logs::block(t.selected_row().unwrap(), Block::Host, None).unwrap();
     c.send(req.clone());
     let sent = f.hellos.recv_timeout(Duration::from_secs(5)).unwrap();
     let Ok(ToDaemon::Request(got)) = serde_json::from_str::<ToDaemon>(&sent) else {

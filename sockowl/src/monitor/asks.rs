@@ -91,7 +91,8 @@ impl<K: Kernel> Monitor<K> {
         };
         let mut owner = Owner::new(pid, &comm);
         if pid != 0 {
-            self.procs.fill(&mut owner, read_details);
+            // Between ticks: a pid reused since the last prune is read again.
+            self.procs.fill_fresh(&mut owner, read_details, self.start_of);
         }
         let d = owner.details.unwrap_or_default();
         let info = ask::Prompt {
@@ -100,6 +101,7 @@ impl<K: Kernel> Monitor<K> {
             pid,
             comm,
             exe: if container.is_some() { String::new() } else { d.exe },
+            path: if container.is_some() { None } else { d.path },
             user: d.user,
             dests: Vec::new(),
             since: now,
@@ -152,9 +154,16 @@ impl<K: Kernel> Monitor<K> {
                 format!("{} {comm} to {target}:{} once", if allow { "allowed" } else { "denied" }, d.port)
             }
             Answer::Rule { allow, time } => {
-                let Some(m) = p.rule_match().map(|m| self.real_exe(m)) else {
+                let Some(mut m) = p.rule_match() else {
                     return "process unknown: pick port or destination scope with ←→, or o/x for once".into();
                 };
+                // The rule names the exact file, never the shown path.
+                if m.exe.is_some() {
+                    match &p.path {
+                        Some(path) => m.exe = Some(path.clone()),
+                        None => return "no rule can name this program file (its path is not UTF-8 or has control characters): answer once".into(),
+                    }
+                }
                 let action = if allow { rules::Action::Allow } else { rules::Action::Deny };
                 let label = format!("{action} {m}");
                 let origin = rules::Origin::Ask { user: user.to_string() };
@@ -179,9 +188,12 @@ impl<K: Kernel> Monitor<K> {
     pub(crate) fn drop_decided_asks(&mut self) {
         let rules = &self.rules;
         for p in self.asks.pending.iter_mut() {
-            let exe = p.exe.clone();
+            // The exact path, as the kernel matches: a rule for another
+            // file that shows like it decides nothing here.
+            let path = p.path.clone();
             p.drop_decided(|d| {
-                rules.first_match(d.proto, std::net::SocketAddr::new(d.remote, d.port), &exe, rules::Dir::Out).is_some()
+                let remote = std::net::SocketAddr::new(d.remote, d.port);
+                rules.first_match_exact(d.proto, remote, path.as_deref(), rules::Dir::Out).is_some()
             });
         }
         self.asks.pending.retain(|p| !p.dests.is_empty());

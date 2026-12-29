@@ -318,6 +318,7 @@ mod tests {
             pid: 42,
             comm: "curl".into(),
             exe: exe.into(),
+            path: None,
             user: "j".into(),
             dests: (0..dests)
                 .map(|i| Dest {

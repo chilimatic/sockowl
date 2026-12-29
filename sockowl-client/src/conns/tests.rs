@@ -96,6 +96,7 @@ fn sample() -> Snapshot {
         Some(owner(9, "nginx", "/usr/sbin/nginx")),
     );
     Snapshot {
+        exe_paths: BTreeMap::new(),
         collector: Collector {
             flows: vec![curl, firefox, none, veth],
             ifaces: BTreeMap::new(),
