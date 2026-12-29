@@ -10,9 +10,10 @@ publish = false
 [dependencies]
 anyhow = { workspace = true }
 serde_json = "1.0.154"
-sockowl-fleet = { path = "../sockowl-fleet" }
 sockowl-proto = { path = "../sockowl-proto" }
-sockowl-transport = { path = "../sockowl-transport" }
+
+[dev-dependencies]
+sockowl-fleet = { path = "../sockowl-fleet" }
 
 [lib]
 path = "src/lib.rs"
@@ -20,8 +21,3 @@ path = "src/lib.rs"
 [[bin]]
 name = "udp-echo"
 path = "src/bin/udp-echo.rs"
-
-# The hub side of the relay tests (S17), until the minimal hub (S18).
-[[bin]]
-name = "stub-hub"
-path = "src/bin/stub-hub.rs"

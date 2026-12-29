@@ -517,6 +517,7 @@ fn problems_have_a_default_severity() {
     }
     assert_eq!(Offline.default_severity(), Severity::Red);
     assert_eq!(BadMessage.default_severity(), Severity::Red);
+    assert_eq!(StoreDamaged.default_severity(), Severity::Red);
     let p = ProblemV1::new(ClockSkew, None, 5, "70 s".into());
     assert_eq!(p.severity, Severity::Yellow);
 }

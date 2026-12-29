@@ -428,8 +428,24 @@ code was a throwaway program and is not in the repository.
   to 1000 events.
 - The benchmark used ChaCha20-Poly1305 with 96-bit nonces. The store now
   uses XChaCha20-Poly1305 (see "Storage"), which adds one HChaCha20 block
-  per value, small next to the cost of `SyncAll`. Step S18 measures it
-  again and records the numbers here.
+  per value, small next to the cost of `SyncAll`.
+- S18 measured the store as built (`sockowl-fleet/src/store.rs`,
+  XChaCha20-Poly1305, keys of 40 bytes, deterministic CBOR checked on
+  every write and read) on 2026-12-29, same machine and file system,
+  200 000 events of about 300 bytes, median of 3 runs. The test is in
+  the repository: `cargo test --release -p sockowl-fleet
+  store::tests::benchmark -- --ignored --nocapture`, with `TMPDIR` on the
+  disk to measure (not on tmpfs).
+
+| Setup (S18, XChaCha20-Poly1305) | Writes per second | p99 commit | Scan per second |
+|---|---|---|---|
+| batch 100, `SyncAll` | 37 089 | 6.7 ms | 437 364 |
+| batch 1000, `SyncAll` | 106 240 | 107 ms | 450 143 |
+
+- The p99 commit of batch 1000 is higher than in the first run (107 ms
+  instead of 22 ms); the writes per second are not lower. The hub of
+  phase 1 writes small batches (timestamps, addresses); S36 checks the
+  commit time again with telemetry batches.
 
 ## State machines, transactions and invariants
 
@@ -1647,6 +1663,7 @@ cause is gone:
 | Drift (local changes since the baseline) | yellow, with who and when, and a diff view |
 | Snapshot of a host over the update limits | yellow; the relay sends it without flows |
 | Log of a host incomplete (the relay's queue was full) | yellow, with the count of dropped events |
+| A value in the hub store fails its check (tag or format) | red, with the member or the fleet; a member with a damaged timestamp is refused until `sockowl-hub reset-timestamp` |
 
 - The problems are shown in three places: on the node in the fleet graph,
   in a Problems list (one line per problem, newest first), and as an alert

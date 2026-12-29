@@ -38,7 +38,24 @@ enum Cmd {
     /// members file of the controller.
     #[command(subcommand)]
     Keygen(Keygen),
+    /// Print the fleet metrics of the hub on this machine: sessions,
+    /// handshakes, updates, bytes per member, and the active problems
+    /// (run as root or as the hub user).
+    Status {
+        /// The admin socket of sockowl-hub.
+        #[arg(long, value_name = "PATH", default_value = HUB_ADMIN_SOCKET)]
+        socket: PathBuf,
+        /// Print the answer of the hub as one JSON line.
+        #[arg(long)]
+        json: bool,
+    },
 }
+
+/// The admin socket of `sockowl-hub` (`sockowl_hub::metrics::DEFAULT_ADMIN_SOCKET`).
+const HUB_ADMIN_SOCKET: &str = "/run/sockowl-hub/admin.sock";
+
+/// Longest answer of the hub.
+const MAX_STATUS: u64 = 64 * 1024 * 1024;
 
 #[derive(Subcommand)]
 enum Keygen {
@@ -90,6 +107,7 @@ pub fn run() -> anyhow::Result<()> {
             print_member(&name, MemberKind::Hub, &p, &dir);
             Ok(())
         }
+        Cmd::Status { socket, json } => run_status(&socket, json),
         Cmd::Keygen(Keygen::User { name, dir }) => {
             let dir = user_dir(dir)?;
             let p = keys::user_keys(&dir)?;
@@ -176,4 +194,86 @@ fn run_init(members: &Path, dir: Option<PathBuf>, recovery_file: Option<PathBuf>
     }
     println!("Recovery public key: {}", out.recovery_public.hex());
     Ok(())
+}
+
+/// Asks the hub for its status and prints it. Every string is shown with
+/// control and format characters replaced: names and problem details
+/// come from the members.
+fn run_status(socket: &Path, json: bool) -> anyhow::Result<()> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let mut s = std::os::unix::net::UnixStream::connect(socket).with_context(|| format!("connect {} (is sockowl-hub running?)", socket.display()))?;
+    let timeout = Some(std::time::Duration::from_secs(10));
+    s.set_read_timeout(timeout)?;
+    s.set_write_timeout(timeout)?;
+    s.write_all(b"{\"Status\":{}}\n")?;
+    let mut line = String::new();
+    BufReader::new(s.take(MAX_STATUS)).read_line(&mut line)?;
+    let v: serde_json::Value = serde_json::from_str(&line).context("the hub's answer is not JSON")?;
+    if let Some(e) = v.get("Error") {
+        bail!("the hub refused: {}", show(&e["message"]));
+    }
+    let st = v.get("Status").context("the hub's answer has no status")?;
+    if json {
+        println!("{st}");
+        return Ok(());
+    }
+    print!("{}", status_text(st));
+    Ok(())
+}
+
+/// A JSON value as one line of text, with control characters replaced.
+fn show(v: &serde_json::Value) -> String {
+    let s = match v {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Null => "-".into(),
+        other => other.to_string(),
+    };
+    sockowl_proto::rawstr::sanitize(&s)
+}
+
+fn status_text(st: &serde_json::Value) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(out, "Fleet {}, hub up {} s", show(&st["fleet"]), show(&st["uptime_s"]));
+    let _ = writeln!(out, "\nTotal:");
+    if let Some(t) = st["total"].as_object() {
+        for (k, v) in t {
+            let _ = writeln!(out, "  {:<20} {}", sockowl_proto::rawstr::sanitize(k), show(v));
+        }
+    }
+    let cols = ["name", "kind", "sessions", "handshakes", "refused", "evictions", "bad_messages", "updates", "update_lag_ms", "log_events", "dropped", "bytes_per_second", "head", "last_beacon_s"];
+    let _ = writeln!(out, "\nMembers:");
+    let _ = writeln!(out, "  {}", cols.join("  "));
+    for m in st["members"].as_array().map(Vec::as_slice).unwrap_or_default() {
+        let row: Vec<String> = cols.iter().map(|c| show(&m[*c])).collect();
+        let _ = writeln!(out, "  {}", row.join("  "));
+    }
+    let problems = st["problems"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let _ = writeln!(out, "\nProblems: {}", problems.len());
+    for p in problems {
+        let _ = writeln!(out, "  {} {} {} since {} s: {}", show(&p["severity"]), show(&p["kind"]), show(&p["subject"]), show(&p["age_s"]), show(&p["detail"]));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_text_escapes_member_strings() {
+        let st = serde_json::json!({
+            "fleet": "ab",
+            "uptime_s": 5,
+            "total": {"sessions_open": 1},
+            "members": [{"name": "web1\u{1b}[31m", "kind": "host", "sessions": 1, "head": null}],
+            "problems": [{"kind": "SnapshotReduced", "severity": "Yellow", "subject": "web1", "age_s": 60, "detail": "a\nb"}],
+            "closed": [],
+        });
+        let t = status_text(&st);
+        assert!(t.contains("web1?[31m  host  1"), "{t}");
+        assert!(t.contains("Yellow SnapshotReduced web1 since 60 s: a?b"), "{t}");
+        assert!(!t.contains('\u{1b}'));
+        assert!(t.contains("sessions_open"));
+    }
 }

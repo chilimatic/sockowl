@@ -1,0 +1,95 @@
+# sockowl-hub: the minimal fleet hub (docs/MULTIHOST.md, "The minimal
+# hub"). It accepts the Noise sessions of the relays and the UIs, checks
+# each key against the pinned genesis manifest and keeps its store
+# encrypted with the hub disk key. It needs a synchronized clock (NTP):
+# with a clock behind, it refuses the hosts and shows "hub clock behind".
+#
+# Off until this machine is the hub of a fleet: it starts only when the
+# pin, the genesis manifest and the hub keys exist in /etc/sockowl/fleet
+# (`sockowl fleet keygen hub --disk-plain` on a LUKS volume, then the pin
+# and the genesis of `sockowl fleet init`). Enable it then:
+#   sudo systemctl enable --now sockowl-hub
+# The user sockowl-hub must exist (no groups needed).
+#
+# A disk key with a passphrase: add
+#   LoadCredentialEncrypted=hub-disk.pass:...  (or LoadCredential=)
+# and append `--disk-passphrase-file ${CREDENTIALS_DIRECTORY}/hub-disk.pass`
+# to ExecStart. A prompt at boot is a later packaging step (S19).
+
+[Unit]
+Description=sockowl fleet hub
+After=network-online.target time-sync.target
+Wants=network-online.target
+ConditionPathExists=/etc/sockowl/fleet/fleet.pin
+ConditionPathExists=/etc/sockowl/fleet/genesis.manifest
+ConditionPathExists=/etc/sockowl/fleet/hub-noise.key
+ConditionPathExists=/etc/sockowl/fleet/hub-disk.key
+# A hub that fails at start (a bad key file, a damaged store) stops after
+# 5 tries in 5 minutes instead of a restart loop.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+ExecStart=/usr/local/bin/sockowl-hub
+Restart=on-failure
+RestartSec=5
+User=sockowl-hub
+# The fleet files (root 0600 in /etc/sockowl/fleet), given to this unit
+# only: the hub reads them in $CREDENTIALS_DIRECTORY with the checks of a
+# credential.
+LoadCredential=fleet.pin:/etc/sockowl/fleet/fleet.pin
+LoadCredential=genesis.manifest:/etc/sockowl/fleet/genesis.manifest
+LoadCredential=hub-noise.key:/etc/sockowl/fleet/hub-noise.key
+LoadCredential=hub-disk.key:/etc/sockowl/fleet/hub-disk.key
+# The rest of /etc/sockowl/fleet and the host's sockowl files are not
+# for the hub. PID 1 reads the credentials, so LoadCredential still works.
+InaccessiblePaths=-/etc/sockowl -/var/lib/sockowl -/var/log/sockowl -/run/sockowl
+# The encrypted store: /var/lib/sockowl-hub/store.
+StateDirectory=sockowl-hub
+StateDirectoryMode=0700
+# ui.sock (0666, Noise on top) for local UIs; admin.sock (0600) for
+# `sockowl fleet status` (root) and `sockowl-hub reset-timestamp`.
+RuntimeDirectory=sockowl-hub
+RuntimeDirectoryMode=0755
+# The hub binds TCP 7466 on the addresses of the manifest and nothing else.
+SocketBindAllow=tcp:7466
+SocketBindDeny=any
+# No capabilities at all: 7466 is not a privileged port.
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+PrivateIPC=yes
+RemoveIPC=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+UMask=0077
+# A core dump would hold the hub Noise key and the disk key.
+LimitCORE=0
+# One thread per connection: the listeners, the admin socket, 2 fjall
+# workers, up to 256 connections before the handshake and 2 sessions per
+# member. S19 measures the memory of the decoders and sets MemoryMax=.
+TasksMax=4096
+CPUQuota=200%
+
+[Install]
+WantedBy=multi-user.target

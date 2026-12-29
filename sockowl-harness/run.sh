@@ -12,8 +12,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export AYA_BUILD_SKIP="${AYA_BUILD_SKIP:-1}"
 
-cargo build --locked -p sockowl --features demo --bins
+cargo build --locked -p sockowl --features demo,fleet --bins
 cargo build --locked -p sockowl-relay --bins
+cargo build --locked -p sockowl-hub --bins
 cargo build --locked -p sockowl-harness --bins
 # Build the tests first as a plain command: inside the process
 # substitution below, set -e does not see a failed build.

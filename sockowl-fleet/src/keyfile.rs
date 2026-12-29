@@ -348,7 +348,22 @@ pub(crate) fn write_locked_with(
 /// Reads a passphrase key file of `kind`.
 pub fn read_locked(path: &Path, kind: KeyKind, passphrase: &[u8]) -> Result<Secret, KeyFileError> {
     let data = read_secret_file(path, LOCKED_LEN)?;
-    check_head(&data, LOCKED_MAGIC, LOCKED_LEN, kind)?;
+    open_locked(&data, kind, passphrase)
+}
+
+/// [`read_locked`] for a key file that systemd passed with
+/// `LoadCredential=`, with the checks of [`read_credential`].
+pub fn read_locked_credential(
+    path: &Path,
+    kind: KeyKind,
+    passphrase: &[u8],
+) -> Result<Secret, KeyFileError> {
+    let data = read_file_checked(path, LOCKED_LEN, euid(), Check::Credential)?;
+    open_locked(&data, kind, passphrase)
+}
+
+fn open_locked(data: &[u8], kind: KeyKind, passphrase: &[u8]) -> Result<Secret, KeyFileError> {
+    check_head(data, LOCKED_MAGIC, LOCKED_LEN, kind)?;
     // The length is checked, so these slices have their sizes.
     let be = |at: usize| u32::from_be_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]);
     let cost = Cost {
@@ -758,6 +773,26 @@ mod tests {
         assert!(matches!(
             read_credential(&p, KeyKind::Controller),
             Err(KeyFileError::NeedsPassphrase)
+        ));
+    }
+
+    #[test]
+    fn a_locked_credential_needs_its_passphrase() {
+        let d = TempDir::new("cred-locked");
+        let p = d.0.join("hub-disk.key");
+        let pass = b"correct horse battery";
+        write_locked_with(&p, KeyKind::Disk, &secret(), pass, MIN_COST, Replace::Yes).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o440)).unwrap();
+        let back = read_locked_credential(&p, KeyKind::Disk, pass).unwrap();
+        assert_eq!(back.expose(), secret().expose());
+        assert!(matches!(
+            read_locked_credential(&p, KeyKind::Disk, b"wrong passphrase!"),
+            Err(KeyFileError::BadPassphrase)
+        ));
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(matches!(
+            read_locked_credential(&p, KeyKind::Disk, pass),
+            Err(KeyFileError::OpenToOthers { .. })
         ));
     }
 
