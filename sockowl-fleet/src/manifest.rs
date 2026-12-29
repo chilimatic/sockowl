@@ -320,14 +320,33 @@ fn check_x25519(key: &Key32, what: &str) -> Result<(), ManifestError> {
 }
 
 /// Checks one hub address: a single unicast address, one form only.
+///
+/// Loopback (127.0.0.0/8, `::1`) is refused: on every host it names the
+/// host itself, so a guard entry and the relay's `IPAddressAllow` would
+/// open the local machine, not the hub. Link-local (169.254.0.0/16,
+/// `fe80::/10`) is refused too: it is only valid with an interface, which
+/// the manifest cannot carry, and it names a different machine on each
+/// link.
 fn check_addr(a: &HubAddr, what: &str) -> Result<(), ManifestError> {
     let bad = match a.0 {
-        IpAddr::V4(v) => v.is_unspecified() || v.is_multicast() || v.is_broadcast(),
-        IpAddr::V6(v) => v.is_unspecified() || v.is_multicast() || v.to_ipv4_mapped().is_some(),
+        IpAddr::V4(v) => {
+            v.is_unspecified()
+                || v.is_multicast()
+                || v.is_broadcast()
+                || v.is_loopback()
+                || v.is_link_local()
+        }
+        IpAddr::V6(v) => {
+            v.is_unspecified()
+                || v.is_multicast()
+                || v.to_ipv4_mapped().is_some()
+                || v.is_loopback()
+                || v.is_unicast_link_local()
+        }
     };
     if bad {
         return invalid(format!(
-            "{what}: {} is not a unicast address (write IPv4 as IPv4)",
+            "{what}: {} is not a global or private unicast address (no loopback, no link-local; write IPv4 as IPv4)",
             a.0
         ));
     }
@@ -647,7 +666,7 @@ pub(crate) mod tests {
     }
 
     /// Fixed members from fixed seeds: a controller, a hub, two hosts.
-    fn members() -> Vec<MemberV1> {
+    pub(crate) fn members() -> Vec<MemberV1> {
         let mut ctl = empty("laptop-j", MemberKind::User, Role::Control, xk(0x01));
         ctl.capture = true;
         ctl.request_key = Some(edk(KeyKind::Request, 0x02));
@@ -667,7 +686,7 @@ pub(crate) mod tests {
 
     const ISSUED: u64 = 1_798_329_600_000;
 
-    fn genesis() -> Genesis {
+    pub(crate) fn genesis() -> Genesis {
         Genesis::sign(
             ISSUED,
             edk(KeyKind::Recovery, 0x0a),
@@ -889,6 +908,26 @@ pub(crate) mod tests {
             ),
             (
                 Box::new(|g| g.members[1].addrs = vec![HubAddr("0.0.0.0".parse().unwrap())]),
+                "unicast",
+            ),
+            (
+                Box::new(|g| g.members[1].addrs = vec![HubAddr("127.0.0.1".parse().unwrap())]),
+                "unicast",
+            ),
+            (
+                Box::new(|g| g.members[1].addrs = vec![HubAddr("127.8.9.1".parse().unwrap())]),
+                "unicast",
+            ),
+            (
+                Box::new(|g| g.members[1].addrs = vec![HubAddr("::1".parse().unwrap())]),
+                "unicast",
+            ),
+            (
+                Box::new(|g| g.members[1].addrs = vec![HubAddr("169.254.1.1".parse().unwrap())]),
+                "unicast",
+            ),
+            (
+                Box::new(|g| g.members[1].addrs = vec![HubAddr("fe80::1".parse().unwrap())]),
                 "unicast",
             ),
             (

@@ -88,7 +88,7 @@ impl<K: Kernel> Monitor<K> {
     /// MAX_FLEET_GUARD entries. They win over DNS resolvers when GUARD is
     /// full; the message then says how many resolvers are not guarded. On
     /// an error the guard stays as it was.
-    #[cfg_attr(not(test), expect(dead_code, reason = "S16 sets the fleet entries from the verified manifest"))]
+    #[cfg_attr(not(any(test, feature = "fleet")), expect(dead_code, reason = "sockowld sets the fleet entries only with the cargo feature fleet"))]
     pub(crate) fn set_fleet_guard(&mut self, out: &[rules::GuardEndpoint], ports: &[u16]) -> anyhow::Result<Option<String>> {
         if out.len() + ports.len() > MAX_FLEET_GUARD {
             anyhow::bail!("{} fleet guard entries, at most {MAX_FLEET_GUARD}", out.len() + ports.len());
