@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["sockowl", "sockowl-client", "sockowl-common", "sockowl-desktop", "sockowl-ebpf", "sockowl-fleet", "sockowl-harness", "sockowl-proto", "sockowl-relay", "sockowl-transport"]
-default-members = ["sockowl", "sockowl-client", "sockowl-common", "sockowl-fleet", "sockowl-proto", "sockowl-relay", "sockowl-transport"]
+members = ["sockowl", "sockowl-client", "sockowl-common", "sockowl-desktop", "sockowl-ebpf", "sockowl-fleet", "sockowl-harness", "sockowl-hub", "sockowl-proto", "sockowl-relay", "sockowl-transport"]
+default-members = ["sockowl", "sockowl-client", "sockowl-common", "sockowl-fleet", "sockowl-hub", "sockowl-proto", "sockowl-relay", "sockowl-transport"]
 exclude = ["sockowl-fleet/fuzz", "sockowl-proto/fuzz", "sockowl-transport/fuzz"]
 
 [workspace.package]

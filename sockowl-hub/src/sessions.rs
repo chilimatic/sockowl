@@ -1,0 +1,1758 @@
+//! Noise sessions of relays and UIs.
+//!
+//! # Connections and threads
+//!
+//! The hub accepts TCP connections on port 7466 (relays and remote UIs)
+//! and connections on a unix socket (local UIs); both carry the same
+//! Noise session. Each connection gets one thread, which reads with a
+//! short timeout and writes the ticks of its [`Channel`]. A thread that
+//! cannot start ends its connection, without a panic.
+//!
+//! Before the end of the handshake (key confirmation) a connection holds
+//! a pending slot. TCP: at most [`Limits::pending_total`] in total and
+//! [`Limits::pending_per_source`] per source (an IPv4 address or an IPv6
+//! /64). The last [`Limits::pending_reserved`] slots are only for sources
+//! in the responder's confirmed table (members that had a session from
+//! there), and an unknown source also counts against
+//! [`Limits::pending_per_net`] per IPv4 /24 or IPv6 /48. So idle
+//! connections from many unknown networks cannot lock the members out.
+//! The unix socket has its own table: [`Limits::unix_pending_total`] and
+//! [`Limits::unix_pending_per_uid`] per peer uid (`SO_PEERCRED`, the
+//! full 32-bit uid), and the last [`Limits::unix_pending_reserved`] of
+//! its slots are only for uids whose [`unix_source`] is in the
+//! confirmed table. That source is the uid's own /64 for the transport's
+//! rate limits. A connection over a cap is closed at once. A pending connection
+//! must send message 1 within the accept timeout of the transport (3 s)
+//! and confirm within the handshake timeout (5 s), so a full cap frees
+//! itself. After confirmation the sessions are bounded by the members of
+//! the manifest and [`MemberSessions`] (2 per key).
+//!
+//! # Members
+//!
+//! Message 1 is accepted only for a Noise key of a host or user member of
+//! the manifest whose stored timestamp is not damaged. The responder's
+//! rate limits and the TAI64N check of the hub store (durable before
+//! message 2) come first. When a session is confirmed, the hub tells the
+//! responder's rate limiter and stores the address, so a restart seeds
+//! the confirmed table again.
+//!
+//! # Host sessions
+//!
+//! The relay's hello is the first envelope of its first update, exactly
+//! once ([`HELLO_TIMEOUT`]); the hub answers with its own hello, and the
+//! manifest when the relay's head is not the hub's. After it every
+//! update decodes only with [`net::host_to_hub`] and one
+//! [`UpdateBudget`] per session; [`net::NetError::UpdateRate`] closes it. Each
+//! session has its own [`Decoder`]: a reconnect starts with a full
+//! update. At most [`Limits::updates_per_tick`] snapshot updates are
+//! applied per tick; more wait in the socket until the next tick. A gap
+//! asks the relay for a full snapshot. A host's problem becomes a
+//! [`ProblemV1`] only through [`HostProblem::into_problem`]; it is shown
+//! until it has not come again for [`HOST_PROBLEM_HOLD`] (a problem has
+//! no "gone" message).
+//!
+//! # UI sessions
+//!
+//! A user member subscribes to hosts. At each tick, once its channel has
+//! sent what it had, the hub encodes the latest snapshot of each
+//! subscribed host that changed with one [`Encoder`] per host and UI
+//! (a full update first) and sends it with the active problems in one
+//! update of at most [`Limits::ui_update_bytes`] ([`UI_UPDATE_BYTES`]).
+//! A host that does not fit goes first at the next tick, as a full
+//! update; one that does not fit even alone is skipped, counted as
+//! dropped and shown as `SnapshotReduced`. Each problem goes again every
+//! [`PROBLEM_REPEAT`] while it is active, so a UI can show it the same
+//! way.
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, TcpListener, TcpStream};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+use sockowl_fleet::manifest::{Genesis, MemberKind};
+use sockowl_proto::Versioned;
+use sockowl_proto::cbor;
+use sockowl_proto::delta::{self, Decoder, DeltaError, Encoder, Snapshot};
+use sockowl_proto::event::ActorId;
+use sockowl_proto::hello::{
+    self, HOST_SESSION, HelloV1, MAX_CLOCK_SKEW_MS, ManifestHead, SUPPORTED, UI_SESSION,
+};
+use sockowl_proto::limits::MAX_UPDATE;
+use sockowl_proto::net::{
+    self, HostToHubV1, HubToHostV1, HubToUiV1, NetEnvelopeV1, ProblemKind, ProblemV1, UiToHubV1,
+    UpdateBudget,
+};
+use sockowl_proto::rawstr::RawStr;
+use sockowl_transport::frame::{self, FrameError};
+use sockowl_transport::{
+    Channel, HandshakeError, MemberSessions, Responder, SessionId, Settings, StreamReader, Tai64N,
+    TimestampStore,
+};
+
+use crate::metrics::{MemberStatus, ProblemStatus, Rate, StatusV1, TotalStatus};
+use crate::store::{Damage, HubStore};
+
+/// Longest time from key confirmation to the peer's hello.
+pub const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A host problem is shown until it has not come again for this long.
+/// Relays send `SnapshotReduced` and `LogIncomplete` every 60 s while
+/// they last.
+pub const HOST_PROBLEM_HOLD: Duration = Duration::from_secs(120);
+
+/// How long a problem the hub found itself (a bad message, a key in two
+/// sessions, the hub clock) is shown after it was last seen.
+pub const HUB_PROBLEM_HOLD: Duration = Duration::from_secs(600);
+
+/// A UI gets each active problem again this often.
+pub const PROBLEM_REPEAT: Duration = Duration::from_secs(60);
+
+/// A host with no session for this long is shown offline (only after it
+/// had one since the start of the hub).
+pub const OFFLINE_AFTER: Duration = Duration::from_secs(30);
+
+/// Most bytes of one update to a UI; the rest waits for the next tick.
+pub const UI_UPDATE_BYTES: usize = MAX_UPDATE - 64 * 1024;
+
+/// Evictions of one key within [`EVICTION_WINDOW`] that make the problem
+/// "key in two sessions".
+pub const EVICTIONS_SUSPICIOUS: usize = 3;
+pub const EVICTION_WINDOW: Duration = Duration::from_secs(600);
+
+/// Member keys refused with `ClockAhead` within [`CLOCK_WINDOW`] that
+/// make the problem "hub clock behind". One member with a fast clock (or
+/// a replay of its message 1 from many addresses) counts once.
+pub const CLOCK_AHEAD_MEMBERS: usize = 3;
+pub const CLOCK_WINDOW: Duration = Duration::from_secs(600);
+
+/// Longest problem detail the hub keeps, in bytes.
+pub const MAX_DETAIL: usize = 256;
+
+/// Longest age a host may give a problem (30 days).
+const MAX_PROBLEM_AGE: Duration = Duration::from_secs(30 * 24 * 3600);
+
+/// The read timeout of a connection: how often its thread looks at the
+/// timers when nothing comes.
+const POLL: Duration = Duration::from_millis(100);
+
+/// Longest a write to a peer may block.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Bytes read from the socket at once.
+const READ_CHUNK: usize = 64 * 1024;
+
+/// Reasons of recent session ends kept for the status.
+const CLOSED_KEPT: usize = 16;
+
+/// The caps of the hub.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Limits {
+    /// TCP connections before key confirmation, in total.
+    pub pending_total: usize,
+    /// Of [`Self::pending_total`], the slots only a source in the
+    /// responder's confirmed table may take.
+    pub pending_reserved: usize,
+    /// TCP connections before key confirmation per source (an IPv4
+    /// address or an IPv6 /64).
+    pub pending_per_source: usize,
+    /// TCP connections before key confirmation from unknown sources per
+    /// network (an IPv4 /24 or an IPv6 /48).
+    pub pending_per_net: usize,
+    /// Unix socket connections before key confirmation, in total.
+    pub unix_pending_total: usize,
+    /// Of [`Self::unix_pending_total`], the slots only a uid whose
+    /// [`unix_source`] is in the responder's confirmed table may take.
+    pub unix_pending_reserved: usize,
+    /// Unix socket connections before key confirmation per peer uid.
+    pub unix_pending_per_uid: usize,
+    /// Snapshot updates applied per host session and tick.
+    pub updates_per_tick: u32,
+    /// Most bytes of one update to a UI.
+    pub ui_update_bytes: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits {
+            pending_total: 256,
+            pending_reserved: 64,
+            pending_per_source: 8,
+            pending_per_net: 32,
+            unix_pending_total: 32,
+            unix_pending_reserved: 8,
+            unix_pending_per_uid: 4,
+            updates_per_tick: 4,
+            ui_update_bytes: UI_UPDATE_BYTES,
+        }
+    }
+}
+
+/// What the hub knows of a member from the manifest.
+#[derive(Debug, Clone)]
+pub struct Member {
+    pub name: ActorId,
+    pub kind: MemberKind,
+}
+
+/// The source key of the pending caps: an IPv4 address or an IPv6 /64.
+fn source_key(src: IpAddr) -> IpAddr {
+    match src {
+        IpAddr::V4(_) => src,
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => {
+                let s = v6.segments();
+                IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+            }
+        },
+    }
+}
+
+/// The network of a source for [`Limits::pending_per_net`]: an IPv4 /24
+/// or an IPv6 /48.
+fn net_key(src: IpAddr) -> IpAddr {
+    match source_key(src) {
+        IpAddr::V4(v4) => IpAddr::V4(Ipv4Addr::from(u32::from(v4) & 0xffff_ff00)),
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], 0, 0, 0, 0, 0))
+        }
+    }
+}
+
+/// The source of a unix socket connection of `uid` for the transport's
+/// rate limits and the confirmed table: `2001:db8:<uid high 16
+/// bits>:<uid low 16 bits>::`, so every uid has its own /64 (the
+/// transport counts IPv6 per /64). 2001:db8::/32 is the documentation
+/// prefix (RFC 3849) and never the source of a TCP connection;
+/// [`Hub::serve_tcp`] refuses it anyway, so a TCP peer cannot share the
+/// bucket or the confirmed entry of a local uid.
+pub fn unix_source(uid: u32) -> IpAddr {
+    let [a, b, c, d] = uid.to_be_bytes();
+    IpAddr::V6(Ipv6Addr::new(
+        0x2001,
+        0x0db8,
+        u16::from_be_bytes([a, b]),
+        u16::from_be_bytes([c, d]),
+        0,
+        0,
+        0,
+        0,
+    ))
+}
+
+/// True for a TCP source in the range of [`unix_source`]
+/// (2001:db8::/32).
+fn is_unix_range(src: IpAddr) -> bool {
+    matches!(src, IpAddr::V6(v6) if v6.segments()[..2] == [0x2001, 0x0db8])
+}
+
+#[derive(Debug, Default)]
+struct PendingTable {
+    total: usize,
+    per: HashMap<IpAddr, usize>,
+    nets: HashMap<IpAddr, usize>,
+    refused: u64,
+}
+
+fn decrement(m: &mut HashMap<IpAddr, usize>, k: &IpAddr) {
+    if let Some(n) = m.get_mut(k) {
+        *n = n.saturating_sub(1);
+        if *n == 0 {
+            m.remove(k);
+        }
+    }
+}
+
+/// A pending slot; released on drop.
+struct PendingSlot {
+    table: Arc<Mutex<PendingTable>>,
+    key: IpAddr,
+    /// The network it counts against (TCP only).
+    net: Option<IpAddr>,
+    held: bool,
+}
+
+impl PendingSlot {
+    fn release(&mut self) {
+        if !self.held {
+            return;
+        }
+        self.held = false;
+        let mut t = lock(&self.table);
+        t.total = t.total.saturating_sub(1);
+        decrement(&mut t.per, &self.key);
+        if let Some(net) = &self.net {
+            decrement(&mut t.nets, net);
+        }
+    }
+}
+
+impl Drop for PendingSlot {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    // No state here has an invariant that a panic in another thread
+    // could break half way: counters and maps of whole values.
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// An active problem.
+#[derive(Debug, Clone)]
+struct Active {
+    severity_kind: ProblemKind,
+    detail: RawStr,
+    since: Instant,
+    last: Instant,
+    /// Shown until `last + hold`; None: until it is cleared.
+    hold: Option<Duration>,
+    /// The hub found it itself; a host's report never replaces it.
+    from_hub: bool,
+}
+
+type ProblemKey = (Option<ActorId>, ProblemKind);
+
+/// The latest snapshot of a host.
+#[derive(Debug, Default)]
+struct HostView {
+    latest: Option<Arc<Snapshot>>,
+    /// Counts the snapshots; a UI sends a host again when it changed.
+    generation: u64,
+    received: Option<Instant>,
+    age_ms: u64,
+    open: u64,
+    last_end: Option<Instant>,
+}
+
+/// The counters of a member.
+#[derive(Debug, Clone)]
+struct Counters {
+    status: MemberStatus,
+    rate: Rate,
+    evicted_at: VecDeque<Instant>,
+}
+
+#[derive(Debug)]
+struct State {
+    sessions: MemberSessions,
+    close: HashMap<SessionId, Arc<AtomicBool>>,
+    hosts: HashMap<ActorId, HostView>,
+    problems: BTreeMap<ProblemKey, Active>,
+    members: HashMap<[u8; 32], Counters>,
+    total: TotalStatus,
+    closed: VecDeque<String>,
+    /// Members refused with `ClockAhead`: when, and their key.
+    clock_ahead: VecDeque<(Instant, [u8; 32])>,
+}
+
+/// The hub. See the module documentation.
+pub struct Hub {
+    responder: Responder,
+    settings: Settings,
+    limits: Limits,
+    genesis: Genesis,
+    genesis_file: Vec<u8>,
+    head: ManifestHead,
+    members: HashMap<[u8; 32], Member>,
+    store: Mutex<HubStore>,
+    state: Mutex<State>,
+    pending: Arc<Mutex<PendingTable>>,
+    unix_pending: Arc<Mutex<PendingTable>>,
+    started: Instant,
+}
+
+impl std::fmt::Debug for Hub {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hub")
+            .field("fleet", &self.genesis.fingerprint())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why a session ended.
+#[derive(Debug)]
+enum End {
+    /// The peer broke a rule: a red problem for the member.
+    Bad(String),
+    /// The connection or the timers ended it.
+    Normal(String),
+}
+
+impl End {
+    fn text(&self) -> &str {
+        match self {
+            End::Bad(s) | End::Normal(s) => s,
+        }
+    }
+}
+
+fn frame_end(e: FrameError) -> End {
+    match e {
+        FrameError::KeepaliveTimeout
+        | FrameError::Expired
+        | FrameError::Closed
+        | FrameError::Timeout
+        | FrameError::UpdateTimeout
+        | FrameError::Handshake(HandshakeError::Timeout) => End::Normal(e.to_string()),
+        _ => End::Bad(e.to_string()),
+    }
+}
+
+fn wall_ms() -> u64 {
+    sockowl_fleet::clock::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// A detail of at most [`MAX_DETAIL`] bytes.
+fn short(d: RawStr) -> RawStr {
+    let mut b = d.into_bytes();
+    b.truncate(MAX_DETAIL);
+    RawStr::from_bytes(b)
+}
+
+impl Hub {
+    /// A hub with its Noise responder, the pinned genesis and its store.
+    /// `damage` are the damaged entries the store found at open; each is a
+    /// red problem. The confirmed table of the rate limiter is seeded from
+    /// the stored addresses.
+    pub fn new(
+        responder: Responder,
+        genesis: Genesis,
+        store: HubStore,
+        damage: &[Damage],
+        settings: Settings,
+        limits: Limits,
+    ) -> Result<Hub, String> {
+        settings.check().map_err(|e| e.to_string())?;
+        let m = genesis.manifest();
+        let hub = m
+            .members
+            .iter()
+            .find(|x| x.kind == MemberKind::Hub)
+            .ok_or("the manifest names no hub")?;
+        if hub.noise.0 != *responder.public() {
+            return Err("the Noise key is not the hub's key in the manifest".into());
+        }
+        let members: HashMap<[u8; 32], Member> = m
+            .members
+            .iter()
+            .filter(|x| matches!(x.kind, MemberKind::Host | MemberKind::User))
+            .map(|x| {
+                (
+                    x.noise.0,
+                    Member {
+                        name: x.name.clone(),
+                        kind: x.kind,
+                    },
+                )
+            })
+            .collect();
+        let genesis_file = genesis.to_file().map_err(|e| e.to_string())?;
+        let now = Instant::now();
+        for (k, a) in store.confirmed() {
+            if members.contains_key(k) {
+                responder.confirmed(*a, k, now);
+            }
+        }
+        let head = ManifestHead {
+            seq: 0,
+            hash: genesis.fingerprint(),
+        };
+        let mut state = State {
+            sessions: MemberSessions::default(),
+            close: HashMap::new(),
+            hosts: HashMap::new(),
+            problems: BTreeMap::new(),
+            members: members
+                .iter()
+                .map(|(k, x)| {
+                    let status = MemberStatus {
+                        name: x.name.as_str().into(),
+                        kind: match x.kind {
+                            MemberKind::Host => "host".into(),
+                            _ => "user".into(),
+                        },
+                        ..MemberStatus::default()
+                    };
+                    (
+                        *k,
+                        Counters {
+                            status,
+                            rate: Rate::new(now),
+                            evicted_at: VecDeque::new(),
+                        },
+                    )
+                })
+                .collect(),
+            total: TotalStatus::default(),
+            closed: VecDeque::new(),
+            clock_ahead: VecDeque::new(),
+        };
+        let name_of = |k: &[u8; 32]| members.get(k).map(|x| x.name.clone());
+        for d in damage {
+            let subject = d.stream.as_ref().and_then(name_of);
+            report(
+                &mut state,
+                ProblemKind::StoreDamaged,
+                subject,
+                RawStr::from(format!("{}: {}", d.partition, d.why).as_str()),
+                None,
+                now,
+                now,
+            );
+        }
+        Ok(Hub {
+            responder,
+            settings,
+            limits,
+            genesis,
+            genesis_file,
+            head,
+            members,
+            store: Mutex::new(store),
+            state: Mutex::new(state),
+            pending: Arc::default(),
+            unix_pending: Arc::default(),
+            started: now,
+        })
+    }
+
+    /// The pinned genesis.
+    pub fn genesis(&self) -> &Genesis {
+        &self.genesis
+    }
+
+    /// Shows a red problem of the whole fleet that the caller found (for
+    /// example a damaged manifest in the store).
+    pub fn report_fleet_problem(&self, kind: ProblemKind, detail: &str) {
+        let now = Instant::now();
+        report(
+            &mut lock(&self.state),
+            kind,
+            None,
+            RawStr::from(detail),
+            None,
+            now,
+            now,
+        );
+    }
+
+    /// Forgets the stored timestamp of the member `name` and clears its
+    /// damage problem.
+    pub fn reset_timestamp(&self, name: &str) -> Result<(), String> {
+        let key = self
+            .members
+            .iter()
+            .find(|(_, m)| m.name.as_str() == name)
+            .map(|(k, _)| *k)
+            .ok_or_else(|| format!("no host or user member {name:?}"))?;
+        lock(&self.store).reset(&key).map_err(|e| e.to_string())?;
+        let id = ActorId::new(name).map_err(|e| e.to_string())?;
+        lock(&self.state)
+            .problems
+            .retain(|(s, k), _| !(*k == ProblemKind::StoreDamaged && s.as_ref() == Some(&id)));
+        eprintln!("sockowl-hub: the stored timestamp of {name} was reset");
+        Ok(())
+    }
+
+    /// Takes a pending slot for a TCP connection from `src`, or None if
+    /// a cap is full. An unknown source may not take the reserved slots
+    /// and counts against the cap of its network.
+    fn admit(&self, src: IpAddr, now: Instant) -> Option<PendingSlot> {
+        let key = source_key(src);
+        let confirmed = self.responder.is_confirmed_source(src, now);
+        let net = (!confirmed).then(|| net_key(src));
+        let l = &self.limits;
+        let mut t = lock(&self.pending);
+        let n = t.per.get(&key).copied().unwrap_or(0);
+        let total_cap = if confirmed {
+            l.pending_total
+        } else {
+            l.pending_total.saturating_sub(l.pending_reserved)
+        };
+        let net_full =
+            net.is_some_and(|k| t.nets.get(&k).copied().unwrap_or(0) >= l.pending_per_net);
+        if t.total >= total_cap || n >= l.pending_per_source || net_full {
+            t.refused = t.refused.saturating_add(1);
+            return None;
+        }
+        t.total += 1;
+        t.per.insert(key, n + 1);
+        if let Some(k) = net {
+            *t.nets.entry(k).or_insert(0) += 1;
+        }
+        Some(PendingSlot {
+            table: self.pending.clone(),
+            key,
+            net,
+            held: true,
+        })
+    }
+
+    /// Takes a pending slot of the unix socket for the peer `uid`. A uid
+    /// that is not in the confirmed table may not take the reserved
+    /// slots.
+    fn admit_unix(&self, uid: u32, now: Instant) -> Option<PendingSlot> {
+        let key = unix_source(uid);
+        let l = &self.limits;
+        let total_cap = if self.responder.is_confirmed_source(key, now) {
+            l.unix_pending_total
+        } else {
+            l.unix_pending_total.saturating_sub(l.unix_pending_reserved)
+        };
+        let mut t = lock(&self.unix_pending);
+        let n = t.per.get(&key).copied().unwrap_or(0);
+        if t.total >= total_cap || n >= l.unix_pending_per_uid {
+            t.refused = t.refused.saturating_add(1);
+            return None;
+        }
+        t.total += 1;
+        t.per.insert(key, n + 1);
+        Some(PendingSlot {
+            table: self.unix_pending.clone(),
+            key,
+            net: None,
+            held: true,
+        })
+    }
+
+    /// The metrics and the active problems.
+    pub fn status(&self, now: Instant) -> StatusV1 {
+        let (pending, pending_refused) = {
+            let t = lock(&self.pending);
+            let u = lock(&self.unix_pending);
+            (
+                (t.total + u.total) as u64,
+                t.refused.saturating_add(u.refused),
+            )
+        };
+        let (store_bytes, proposals) = {
+            let s = lock(&self.store);
+            (
+                s.disk_space(),
+                s.proposals().map(|p| p.len() as u64).unwrap_or(0),
+            )
+        };
+        let mut st = lock(&self.state);
+        let problems = active_problems(&mut st, now)
+            .into_iter()
+            .map(|p| ProblemStatus {
+                kind: format!("{:?}", p.kind),
+                severity: format!("{:?}", p.severity),
+                subject: p.subject.map(|s| s.as_str().to_owned()),
+                age_s: p.age_ms / 1000,
+                detail: p.detail.shown(),
+            })
+            .collect();
+        let mut members: Vec<MemberStatus> = st
+            .members
+            .values_mut()
+            .map(|c| {
+                let mut m = c.status.clone();
+                m.bytes_per_second = c.rate.per_second(now);
+                m
+            })
+            .collect();
+        members.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut total = st.total.clone();
+        total.sessions_open = members.iter().map(|m| m.sessions).sum();
+        total.rate_refused = self.responder.rate_refused();
+        total.busy_refused = self.responder.busy_refused();
+        total.pending = pending;
+        total.pending_refused = pending_refused;
+        total.store_bytes = store_bytes;
+        total.proposals_pending = proposals;
+        StatusV1 {
+            fleet: self.genesis.fingerprint().to_string(),
+            uptime_s: now.saturating_duration_since(self.started).as_secs(),
+            total,
+            members,
+            problems,
+            closed: st.closed.iter().cloned().collect(),
+        }
+    }
+
+    /// Accepts TCP connections until the listener fails.
+    pub fn serve_tcp(self: &Arc<Hub>, listener: TcpListener) {
+        for c in listener.incoming() {
+            let s = match c {
+                Ok(s) => s,
+                Err(e) => {
+                    // Out of file descriptors or a reset before accept:
+                    // wait a little, so the loop does not spin.
+                    if e.kind() != ErrorKind::ConnectionAborted {
+                        std::thread::sleep(POLL);
+                    }
+                    continue;
+                }
+            };
+            let Ok(src) = s.peer_addr().map(|a| a.ip()) else {
+                continue;
+            };
+            self.start_tcp(s, src);
+        }
+    }
+
+    /// Accepts connections of local UIs on a unix socket. Each peer uid
+    /// has its own pending cap and, as [`unix_source`], its own source for
+    /// the rate limits.
+    pub fn serve_unix(self: &Arc<Hub>, listener: UnixListener) {
+        for c in listener.incoming() {
+            match c {
+                Ok(s) => self.start_unix(s),
+                Err(_) => std::thread::sleep(POLL),
+            }
+        }
+    }
+
+    fn start_tcp(self: &Arc<Hub>, s: TcpStream, src: IpAddr) {
+        let slot = if is_unix_range(src) {
+            None
+        } else {
+            self.admit(src, Instant::now())
+        };
+        match slot {
+            Some(slot) => self.start_connection(Conn::Tcp(s), src, slot),
+            None => {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+        }
+    }
+
+    fn start_unix(self: &Arc<Hub>, s: UnixStream) {
+        let Ok(cred) = rustix::net::sockopt::socket_peercred(&s) else {
+            let _ = s.shutdown(Shutdown::Both);
+            return;
+        };
+        let uid = cred.uid.as_raw();
+        match self.admit_unix(uid, Instant::now()) {
+            Some(slot) => self.start_connection(Conn::Unix(s), unix_source(uid), slot),
+            None => {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+        }
+    }
+
+    fn start_connection(self: &Arc<Hub>, c: Conn, src: IpAddr, slot: PendingSlot) {
+        let accepted = Instant::now();
+        let hub = self.clone();
+        let started = std::thread::Builder::new()
+            .name("hub-conn".into())
+            .spawn(move || hub.connection(c, src, slot, accepted));
+        if let Err(e) = started {
+            // The connection and its slot were moved into the closure and
+            // are dropped with it.
+            eprintln!("sockowl-hub: cannot start a connection thread: {e}");
+        }
+    }
+
+    fn connection(
+        self: Arc<Hub>,
+        mut c: Conn,
+        src: IpAddr,
+        mut slot: PendingSlot,
+        accepted: Instant,
+    ) {
+        let r = c.setup().map_err(|e| e.to_string());
+        let r = r.and_then(|()| self.handshake(&mut c, src, accepted));
+        let (key, member, channel, spare) = match r {
+            Ok(x) => x,
+            Err(why) => {
+                // Counted before the close, so the count is there when
+                // the peer sees the close.
+                {
+                    let mut st = lock(&self.state);
+                    let n = st.total.refused.entry(why).or_insert(0);
+                    *n = n.saturating_add(1);
+                }
+                c.shutdown();
+                return;
+            }
+        };
+        let mut sess = Sess {
+            hub: &self,
+            conn: c,
+            src,
+            key,
+            member,
+            channel,
+            reader: StreamReader::transport(),
+            spare,
+            id: None,
+            close: Arc::new(AtomicBool::new(false)),
+            slot: Some(&mut slot),
+        };
+        let end = sess.run();
+        // Ended before the close, so the peer that sees the close also
+        // sees the counters and the problem.
+        let (key, member, id) = (sess.key, sess.member.clone(), sess.id);
+        self.ended(&key, &member, id, &end);
+        sess.conn.shutdown();
+    }
+
+    /// Reads message 1, checks it and the member, stores the timestamp and
+    /// sends message 2. The error is the reason for the metrics.
+    fn handshake(
+        &self,
+        c: &mut Conn,
+        src: IpAddr,
+        accepted: Instant,
+    ) -> Result<([u8; 32], Member, Channel, Vec<u8>), String> {
+        let mut reader = StreamReader::initiation(accepted);
+        let mut spare = Vec::new();
+        let m1 = loop {
+            match next_message(c, &mut reader, &mut spare) {
+                Ok(Some(m)) => break m,
+                Ok(None) => continue,
+                Err(e) => return Err(format!("before message 1: {}", e.text())),
+            }
+        };
+        let now = Instant::now();
+        let incoming = {
+            let store = lock(&self.store);
+            self.responder
+                .read_initiation(&m1, src, now, Tai64N::now(), &*store)
+        };
+        let incoming = match incoming {
+            Ok(i) => i,
+            Err(e) => {
+                if let HandshakeError::ClockAhead(peer) = &e {
+                    self.clock_ahead(peer, src, now);
+                }
+                return Err(handshake_reason(&e));
+            }
+        };
+        let peer = *incoming.peer();
+        let accepted = {
+            let mut store = lock(&self.store);
+            let damaged = store.is_damaged(&peer);
+            let members = &self.members;
+            incoming.accept(&mut *store, Instant::now(), |k| {
+                members.contains_key(k) && !damaged
+            })
+        };
+        let (m2, session) = match accepted {
+            Ok(x) => x,
+            Err(e) => {
+                if let Some(c) = lock(&self.state).members.get_mut(&peer) {
+                    c.status.refused = c.status.refused.saturating_add(1);
+                }
+                return Err(handshake_reason(&e));
+            }
+        };
+        let member = self.members.get(&peer).cloned().ok_or("member gone")?;
+        let msg = frame::prefixed(&m2).map_err(|e| e.to_string())?;
+        c.write_all(&msg)
+            .map_err(|e| format!("write message 2: {e}"))?;
+        let channel = Channel::new(session, self.settings.clone(), Instant::now())
+            .map_err(|e| e.to_string())?;
+        if let Some(x) = lock(&self.state).members.get_mut(&peer) {
+            x.status.handshakes = x.status.handshakes.saturating_add(1);
+        }
+        let mut st = lock(&self.state);
+        st.total.handshakes = st.total.handshakes.saturating_add(1);
+        Ok((peer, member, channel, spare))
+    }
+
+    /// A message 1 of `peer` refused with `ClockAhead` from `src`: many
+    /// members in a short time show the red problem "hub clock behind".
+    /// Each member key counts once, from any number of addresses; a key
+    /// that is not a member does not count.
+    fn clock_ahead(&self, peer: &[u8; 32], src: IpAddr, now: Instant) {
+        if !self.members.contains_key(peer) {
+            return;
+        }
+        let mut st = lock(&self.state);
+        st.clock_ahead
+            .retain(|(t, k)| now.saturating_duration_since(*t) < CLOCK_WINDOW && k != peer);
+        st.clock_ahead.push_back((now, *peer));
+        // At most one entry per member key.
+        if st.clock_ahead.len() >= CLOCK_AHEAD_MEMBERS {
+            let n = st.clock_ahead.len();
+            report(
+                &mut st,
+                ProblemKind::HubClockBehind,
+                None,
+                RawStr::from(
+                    format!(
+                        "{n} members refused with a clock ahead of the hub, the last from {}",
+                        source_key(src)
+                    )
+                    .as_str(),
+                ),
+                Some(HUB_PROBLEM_HOLD),
+                now,
+                now,
+            );
+        }
+    }
+
+    /// The session of `key` is confirmed: tell the rate limiter, store the
+    /// address, add it to the member sessions (and close the one it
+    /// evicts).
+    fn confirmed(
+        &self,
+        key: &[u8; 32],
+        member: &Member,
+        src: IpAddr,
+        close: Arc<AtomicBool>,
+    ) -> SessionId {
+        let now = Instant::now();
+        self.responder.confirmed(src, key, now);
+        if let Err(e) = lock(&self.store).put_confirmed(key, src) {
+            eprintln!("sockowl-hub: store: {e}");
+        }
+        let mut st = lock(&self.state);
+        let (id, evicted) = st.sessions.add(key);
+        st.close.insert(id, close);
+        st.total.sessions_total = st.total.sessions_total.saturating_add(1);
+        if let Some(c) = st.members.get_mut(key) {
+            c.status.sessions = c.status.sessions.saturating_add(1);
+            c.status.sessions_total = c.status.sessions_total.saturating_add(1);
+        }
+        if member.kind == MemberKind::Host {
+            let h = st.hosts.entry(member.name.clone()).or_default();
+            h.open = h.open.saturating_add(1);
+        }
+        if let Some(old) = evicted {
+            if let Some(f) = st.close.remove(&old) {
+                f.store(true, Ordering::Relaxed);
+            }
+            let mut many = None;
+            if let Some(c) = st.members.get_mut(key) {
+                c.status.evictions = c.status.evictions.saturating_add(1);
+                c.evicted_at
+                    .retain(|t| now.saturating_duration_since(*t) < EVICTION_WINDOW);
+                c.evicted_at.push_back(now);
+                while c.evicted_at.len() > EVICTIONS_SUSPICIOUS {
+                    c.evicted_at.pop_front();
+                }
+                if c.evicted_at.len() >= EVICTIONS_SUSPICIOUS {
+                    many = Some(c.evicted_at.len());
+                }
+            }
+            if let Some(n) = many {
+                report(
+                    &mut st,
+                    ProblemKind::KeyInTwoSessions,
+                    Some(member.name.clone()),
+                    RawStr::from(
+                        format!("{n} sessions of this key closed by newer ones within 10 minutes; the key is probably used on two machines").as_str(),
+                    ),
+                    Some(HUB_PROBLEM_HOLD),
+                    now,
+                    now,
+                );
+            }
+        }
+        id
+    }
+
+    fn ended(&self, key: &[u8; 32], member: &Member, id: Option<SessionId>, end: &End) {
+        let now = Instant::now();
+        let mut st = lock(&self.state);
+        let why = format!("{}: {}", member.name.as_str(), end.text());
+        st.closed.push_back(why);
+        while st.closed.len() > CLOSED_KEPT {
+            st.closed.pop_front();
+        }
+        if let Some(id) = id {
+            st.sessions.remove(key, id);
+            st.close.remove(&id);
+            if let Some(c) = st.members.get_mut(key) {
+                c.status.sessions = c.status.sessions.saturating_sub(1);
+            }
+            if member.kind == MemberKind::Host
+                && let Some(h) = st.hosts.get_mut(&member.name)
+            {
+                h.open = h.open.saturating_sub(1);
+                h.last_end = Some(now);
+            }
+        }
+        if let End::Bad(why) = end {
+            st.total.bad_messages = st.total.bad_messages.saturating_add(1);
+            if let Some(c) = st.members.get_mut(key) {
+                c.status.bad_messages = c.status.bad_messages.saturating_add(1);
+            }
+            report(
+                &mut st,
+                ProblemKind::BadMessage,
+                Some(member.name.clone()),
+                RawStr::from(why.as_str()),
+                Some(HUB_PROBLEM_HOLD),
+                now,
+                now,
+            );
+        }
+    }
+}
+
+/// The metric name of a refused handshake.
+fn handshake_reason(e: &HandshakeError) -> String {
+    match e {
+        HandshakeError::Store(_) => "timestamp store".into(),
+        e => e.to_string(),
+    }
+}
+
+/// Records a problem the hub found. `since` is when it started; `now`
+/// when it was seen.
+fn report(
+    st: &mut State,
+    kind: ProblemKind,
+    subject: Option<ActorId>,
+    detail: RawStr,
+    hold: Option<Duration>,
+    since: Instant,
+    now: Instant,
+) {
+    put_problem(st, (subject, kind), detail, hold, since, now, true);
+}
+
+/// Records a problem a host reported, unless the hub has the same problem
+/// about it: a host may not change or shorten what the hub shows.
+fn report_host(st: &mut State, p: ProblemV1, since: Instant, now: Instant) {
+    let key = (p.subject, p.kind);
+    if st.problems.get(&key).is_some_and(|a| a.from_hub) {
+        return;
+    }
+    put_problem(
+        st,
+        key,
+        p.detail,
+        Some(HOST_PROBLEM_HOLD),
+        since,
+        now,
+        false,
+    );
+}
+
+fn put_problem(
+    st: &mut State,
+    key: ProblemKey,
+    detail: RawStr,
+    hold: Option<Duration>,
+    since: Instant,
+    now: Instant,
+    from_hub: bool,
+) {
+    let detail = short(detail);
+    let kind = key.1;
+    st.problems
+        .entry(key)
+        .and_modify(|a| {
+            a.last = now;
+            a.detail = detail.clone();
+            a.hold = hold;
+            a.from_hub = from_hub;
+        })
+        .or_insert(Active {
+            severity_kind: kind,
+            detail,
+            since,
+            last: now,
+            hold,
+            from_hub,
+        });
+}
+
+/// The active problems at `now`, oldest first; expired ones are dropped.
+/// Hosts with no session for [`OFFLINE_AFTER`] are shown offline.
+fn active_problems(st: &mut State, now: Instant) -> Vec<ProblemV1> {
+    st.problems.retain(|_, a| {
+        a.hold
+            .is_none_or(|h| now.saturating_duration_since(a.last) <= h)
+    });
+    let mut out: Vec<(Instant, ProblemV1)> = st
+        .problems
+        .iter()
+        .map(|((subject, _), a)| {
+            let age = now.saturating_duration_since(a.since).as_millis();
+            (
+                a.since,
+                ProblemV1::new(
+                    a.severity_kind,
+                    subject.clone(),
+                    u64::try_from(age).unwrap_or(u64::MAX),
+                    a.detail.clone(),
+                ),
+            )
+        })
+        .collect();
+    for (name, h) in &st.hosts {
+        if h.open == 0
+            && let Some(t) = h.last_end
+            && now.saturating_duration_since(t) >= OFFLINE_AFTER
+        {
+            let age =
+                u64::try_from(now.saturating_duration_since(t).as_millis()).unwrap_or(u64::MAX);
+            out.push((
+                t,
+                ProblemV1::new(
+                    ProblemKind::Offline,
+                    Some(name.clone()),
+                    age,
+                    RawStr::default(),
+                ),
+            ));
+        }
+    }
+    out.sort_by_key(|(t, _)| *t);
+    out.into_iter().map(|(_, p)| p).collect()
+}
+
+/// A connection: TCP or a local unix socket.
+enum Conn {
+    Tcp(TcpStream),
+    Unix(UnixStream),
+}
+
+impl Conn {
+    fn setup(&self) -> io::Result<()> {
+        match self {
+            Conn::Tcp(s) => {
+                s.set_nodelay(true)?;
+                s.set_read_timeout(Some(POLL))?;
+                s.set_write_timeout(Some(WRITE_TIMEOUT))
+            }
+            Conn::Unix(s) => {
+                s.set_read_timeout(Some(POLL))?;
+                s.set_write_timeout(Some(WRITE_TIMEOUT))
+            }
+        }
+    }
+
+    fn shutdown(&self) {
+        let _ = match self {
+            Conn::Tcp(s) => s.shutdown(Shutdown::Both),
+            Conn::Unix(s) => s.shutdown(Shutdown::Both),
+        };
+    }
+
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Conn::Tcp(s) => s.read(buf),
+            Conn::Unix(s) => s.read(buf),
+        }
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        match self {
+            Conn::Tcp(s) => s.write_all(buf),
+            Conn::Unix(s) => s.write_all(buf),
+        }
+    }
+}
+
+/// The next message of the stream, or None when no byte came within the
+/// read timeout. `spare` keeps the bytes after a message; it never holds
+/// more than one read.
+fn next_message(
+    c: &mut Conn,
+    r: &mut StreamReader,
+    spare: &mut Vec<u8>,
+) -> Result<Option<Vec<u8>>, End> {
+    if !spare.is_empty() {
+        let (n, m) = r.feed(spare, Instant::now()).map_err(frame_end)?;
+        spare.drain(..n);
+        if m.is_some() {
+            return Ok(m);
+        }
+    }
+    let mut buf = [0u8; READ_CHUNK];
+    match c.read(&mut buf) {
+        Ok(0) => Err(End::Normal("the peer closed the connection".into())),
+        Ok(n) => {
+            let (used, m) = r.feed(&buf[..n], Instant::now()).map_err(frame_end)?;
+            spare.extend_from_slice(&buf[used..n]);
+            Ok(m)
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+            ) =>
+        {
+            r.check(Instant::now()).map_err(frame_end)?;
+            Ok(None)
+        }
+        Err(e) => Err(End::Normal(format!("read: {e}"))),
+    }
+}
+
+/// What a UI gets of one host.
+struct Subscription {
+    encoder: Encoder,
+    sent: u64,
+    /// It did not fit in the last update: it goes first in the next.
+    deferred: bool,
+}
+
+/// One confirmed or unconfirmed session.
+struct Sess<'a> {
+    hub: &'a Hub,
+    conn: Conn,
+    src: IpAddr,
+    key: [u8; 32],
+    member: Member,
+    channel: Channel,
+    reader: StreamReader,
+    spare: Vec<u8>,
+    id: Option<SessionId>,
+    close: Arc<AtomicBool>,
+    slot: Option<&'a mut PendingSlot>,
+}
+
+impl Sess<'_> {
+    fn run(&mut self) -> End {
+        match self.member.kind {
+            MemberKind::Host => self.host(),
+            _ => self.ui(),
+        }
+    }
+
+    /// Writes what the channel sends now.
+    fn flush(&mut self, now: Instant) -> Result<(), End> {
+        for w in self.channel.poll_send(now).map_err(frame_end)? {
+            self.conn
+                .write_all(&w)
+                .map_err(|e| End::Normal(format!("write: {e}")))?;
+        }
+        Ok(())
+    }
+
+    /// The next complete update from the peer, or None. Confirms the
+    /// session on the first transport message.
+    fn receive(&mut self) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, End> {
+        let Some(m) = next_message(&mut self.conn, &mut self.reader, &mut self.spare)? else {
+            return Ok(None);
+        };
+        let now = Instant::now();
+        let len = m.len() as u64 + frame::LEN_PREFIX as u64;
+        let u = self.channel.receive(&m, now).map_err(frame_end)?;
+        if self.id.is_none() && self.channel.session().is_confirmed() {
+            if let Some(s) = self.slot.take() {
+                s.release();
+            }
+            self.id =
+                Some(
+                    self.hub
+                        .confirmed(&self.key, &self.member, self.src, self.close.clone()),
+                );
+        }
+        if let Some(c) = lock(&self.hub.state).members.get_mut(&self.key) {
+            c.status.bytes = c.status.bytes.saturating_add(len);
+            c.rate.add(len, now);
+        }
+        Ok(u)
+    }
+
+    fn evicted(&self) -> Result<(), End> {
+        if self.close.load(Ordering::Relaxed) {
+            Err(End::Normal("a newer session of the same key".into()))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Reads the peer's hello from the first update and queues the hub's.
+    fn hello(
+        &mut self,
+        update: &[u8],
+        required: &[&'static str],
+    ) -> Result<(HelloV1, hello::Negotiated, Vec<NetEnvelopeV1>), End> {
+        let envs = net::read_update(update).map_err(|e| End::Bad(e.to_string()))?;
+        let mut it = envs.into_iter();
+        let first = it.next().ok_or(End::Bad("empty update".into()))?;
+        let peer = HelloV1::from_envelope(&first, HelloV1::VERSION)
+            .map_err(|e| End::Bad(format!("the first envelope is no hello: {e}")))?;
+        let hash = *self.channel.session().handshake_hash();
+        let n = hello::negotiate(&SUPPORTED, required, &peer, &hash)
+            .map_err(|e| End::Bad(e.to_string()))?;
+        let own =
+            HelloV1::new(&SUPPORTED, &hash, Some(self.hub.head), wall_ms()).map_err(End::Bad)?;
+        let env = own
+            .to_envelope(HelloV1::VERSION)
+            .map_err(|e| End::Bad(e.to_string()))?;
+        self.queue(&[env])?;
+        let now = Instant::now();
+        let mut st = lock(&self.hub.state);
+        st.total.hellos = st.total.hellos.saturating_add(1);
+        let skew = peer.skew_ms(wall_ms());
+        let subject = Some(self.member.name.clone());
+        if skew > MAX_CLOCK_SKEW_MS {
+            report(
+                &mut st,
+                ProblemKind::ClockSkew,
+                subject,
+                RawStr::from(format!("clock differs from the hub by {} s", skew / 1000).as_str()),
+                None,
+                now,
+                now,
+            );
+        } else {
+            st.problems.remove(&(subject, ProblemKind::ClockSkew));
+        }
+        Ok((peer, n, it.collect()))
+    }
+
+    fn queue(&mut self, envs: &[NetEnvelopeV1]) -> Result<(), End> {
+        let u = net::write_update(envs).map_err(|e| End::Bad(e.to_string()))?;
+        match self.channel.queue(&u) {
+            Ok(()) => Ok(()),
+            // The peer reads too slowly: it gets this later or asks again.
+            Err(FrameError::QueueFull) => Ok(()),
+            Err(e) => Err(frame_end(e)),
+        }
+    }
+
+    fn host(&mut self) -> End {
+        match self.host_inner() {
+            Ok(()) => End::Normal("ended".into()),
+            Err(e) => e,
+        }
+    }
+
+    fn host_inner(&mut self) -> Result<(), End> {
+        let mut version = None;
+        let mut budget = UpdateBudget::new(Instant::now());
+        let mut decoder = Decoder::new();
+        let mut asked_full = false;
+        let mut hello_by = None;
+        let mut tick_start = Instant::now();
+        let mut applied = 0u32;
+        loop {
+            self.evicted()?;
+            let now = Instant::now();
+            if now.saturating_duration_since(tick_start) >= self.hub.settings.tick {
+                tick_start = now;
+                applied = 0;
+            }
+            if applied >= self.hub.limits.updates_per_tick {
+                // Enough work for this tick: the rest waits in the socket.
+                self.channel.check(now).map_err(frame_end)?;
+                self.flush(now)?;
+                std::thread::sleep(POLL);
+                continue;
+            }
+            if let Some(u) = self.receive()? {
+                let rest = if version.is_none() {
+                    let (peer, n, rest) = self.hello(&u, &HOST_SESSION)?;
+                    version = n.version(HostToHubV1::TYPE);
+                    self.host_head(peer.head)?;
+                    rest
+                } else {
+                    net::read_update(&u).map_err(|e| End::Bad(e.to_string()))?
+                };
+                if !rest.is_empty() {
+                    let v = version.ok_or(End::Bad("no version".into()))?;
+                    let msgs = net::host_to_hub(&rest, v, &mut budget, Instant::now())
+                        .map_err(|e| End::Bad(e.to_string()))?;
+                    for m in msgs {
+                        if matches!(m, HostToHubV1::Update(_)) {
+                            applied += 1;
+                        }
+                        self.host_message(m, &mut decoder, &mut asked_full)?;
+                    }
+                }
+            }
+            let now = Instant::now();
+            if self.id.is_some() && version.is_none() {
+                let start = *hello_by.get_or_insert(now);
+                if now.saturating_duration_since(start) > HELLO_TIMEOUT {
+                    return Err(End::Bad("no hello in time".into()));
+                }
+            }
+            self.flush(now)?;
+        }
+    }
+
+    /// The relay's head against the hub's: the manifest goes to it when
+    /// it is not the hub's.
+    fn host_head(&mut self, head: Option<ManifestHead>) -> Result<(), End> {
+        let state = match head {
+            Some(h) if h == self.hub.head => "current",
+            Some(_) => "behind",
+            None => "none",
+        };
+        if let Some(c) = lock(&self.hub.state).members.get_mut(&self.key) {
+            c.status.head = Some(state.into());
+        }
+        if state != "current" {
+            let m = HubToHostV1::Manifest(cbor::Bytes(self.hub.genesis_file.clone()))
+                .to_envelope(HubToHostV1::VERSION)
+                .map_err(|e| End::Bad(e.to_string()))?;
+            self.queue(&[m])?;
+        }
+        Ok(())
+    }
+
+    fn host_message(
+        &mut self,
+        m: HostToHubV1,
+        decoder: &mut Decoder,
+        asked_full: &mut bool,
+    ) -> Result<(), End> {
+        let now = Instant::now();
+        let name = self.member.name.clone();
+        match m {
+            HostToHubV1::Update(up) => match decoder.apply(&up) {
+                Ok(snap) => {
+                    *asked_full = false;
+                    let mut st = lock(&self.hub.state);
+                    st.total.updates = st.total.updates.saturating_add(1);
+                    st.total.full = st.total.full.saturating_add(u64::from(up.full));
+                    if let Some(c) = st.members.get_mut(&self.key) {
+                        c.status.updates = c.status.updates.saturating_add(1);
+                        c.status.full = c.status.full.saturating_add(u64::from(up.full));
+                        c.status.update_lag_ms = Some(up.age_ms);
+                    }
+                    let h = st.hosts.entry(name).or_default();
+                    h.latest = Some(Arc::new(snap));
+                    h.generation = h.generation.wrapping_add(1);
+                    h.received = Some(now);
+                    h.age_ms = up.age_ms;
+                }
+                Err(DeltaError::Gap | DeltaError::NeedFull) => {
+                    if !*asked_full {
+                        *asked_full = true;
+                        let need = HubToHostV1::NeedSnapshot
+                            .to_envelope(HubToHostV1::VERSION)
+                            .map_err(|e| End::Bad(e.to_string()))?;
+                        self.queue(&[need])?;
+                    }
+                }
+                Err(e) => return Err(End::Bad(format!("update: {e}"))),
+            },
+            HostToHubV1::Problem(p) => {
+                let age = Duration::from_millis(p.age_ms).min(MAX_PROBLEM_AGE);
+                if let Some(p) = p.into_problem(name) {
+                    let since = now.checked_sub(age).unwrap_or(now);
+                    let mut st = lock(&self.hub.state);
+                    let since = st
+                        .problems
+                        .get(&(p.subject.clone(), p.kind))
+                        .map_or(since, |a| a.since);
+                    report_host(&mut st, p, since, now);
+                } else {
+                    self.count_dropped(1);
+                }
+            }
+            HostToHubV1::Log(l) => {
+                let n = l.len() as u64;
+                let mut st = lock(&self.hub.state);
+                st.total.log_events = st.total.log_events.saturating_add(n);
+                if let Some(c) = st.members.get_mut(&self.key) {
+                    c.status.log_events = c.status.log_events.saturating_add(n);
+                }
+            }
+            HostToHubV1::Alert(_) => {
+                if let Some(c) = lock(&self.hub.state).members.get_mut(&self.key) {
+                    c.status.alerts = c.status.alerts.saturating_add(1);
+                }
+            }
+            HostToHubV1::Listener(_) => {
+                if let Some(c) = lock(&self.hub.state).members.get_mut(&self.key) {
+                    c.status.listeners = c.status.listeners.saturating_add(1);
+                }
+            }
+            HostToHubV1::Usage(_) | HostToHubV1::Ack(_) | HostToHubV1::State(_) => {
+                self.count_dropped(1);
+            }
+        }
+        Ok(())
+    }
+
+    fn count_dropped(&self, n: u64) {
+        let mut st = lock(&self.hub.state);
+        st.total.dropped = st.total.dropped.saturating_add(n);
+        if let Some(c) = st.members.get_mut(&self.key) {
+            c.status.dropped = c.status.dropped.saturating_add(n);
+        }
+    }
+
+    /// A snapshot of `host` that cannot go to this UI: counted as dropped
+    /// and shown as `SnapshotReduced` of that host.
+    fn too_big(&self, host: &ActorId, why: &str, now: Instant) {
+        self.count_dropped(1);
+        report(
+            &mut lock(&self.hub.state),
+            ProblemKind::SnapshotReduced,
+            Some(host.clone()),
+            RawStr::from(format!("not sent to {}: {why}", self.member.name.as_str()).as_str()),
+            Some(HOST_PROBLEM_HOLD),
+            now,
+            now,
+        );
+    }
+
+    fn ui(&mut self) -> End {
+        match self.ui_inner() {
+            Ok(()) => End::Normal("ended".into()),
+            Err(e) => e,
+        }
+    }
+
+    fn ui_inner(&mut self) -> Result<(), End> {
+        let mut version = None;
+        let mut subs: BTreeMap<ActorId, Subscription> = BTreeMap::new();
+        let mut problems_sent: HashMap<ProblemKey, (Instant, RawStr)> = HashMap::new();
+        let mut hello_by = None;
+        let mut next_tick = Instant::now();
+        let hosts: HashSet<ActorId> = self
+            .hub
+            .members
+            .values()
+            .filter(|m| m.kind == MemberKind::Host)
+            .map(|m| m.name.clone())
+            .collect();
+        loop {
+            self.evicted()?;
+            if let Some(u) = self.receive()? {
+                let rest = if version.is_none() {
+                    let (_, n, rest) = self.hello(&u, &UI_SESSION)?;
+                    version = Some((
+                        n.version(UiToHubV1::TYPE)
+                            .ok_or(End::Bad("no version".into()))?,
+                        n.version(HubToUiV1::TYPE)
+                            .ok_or(End::Bad("no version".into()))?,
+                    ));
+                    rest
+                } else {
+                    net::read_update(&u).map_err(|e| End::Bad(e.to_string()))?
+                };
+                if let Some((v, _)) = version {
+                    for e in &rest {
+                        let m =
+                            UiToHubV1::from_envelope(e, v).map_err(|e| End::Bad(e.to_string()))?;
+                        self.ui_message(m, &mut subs, &hosts)?;
+                    }
+                }
+            }
+            let now = Instant::now();
+            match version {
+                None if self.id.is_some() => {
+                    let start = *hello_by.get_or_insert(now);
+                    if now.saturating_duration_since(start) > HELLO_TIMEOUT {
+                        return Err(End::Bad("no hello in time".into()));
+                    }
+                }
+                Some((_, out)) if now >= next_tick && self.channel.queued() == 0 => {
+                    next_tick = now + self.hub.settings.tick;
+                    self.ui_tick(out, &mut subs, &mut problems_sent, now)?;
+                }
+                _ => {}
+            }
+            self.flush(now)?;
+        }
+    }
+
+    fn ui_message(
+        &mut self,
+        m: UiToHubV1,
+        subs: &mut BTreeMap<ActorId, Subscription>,
+        hosts: &HashSet<ActorId>,
+    ) -> Result<(), End> {
+        match m {
+            UiToHubV1::Subscribe(list) => {
+                for h in list {
+                    if hosts.contains(&h) && !subs.contains_key(&h) {
+                        let encoder = Encoder::new(delta::Settings::default())
+                            .map_err(|e| End::Bad(e.to_string()))?;
+                        subs.insert(
+                            h,
+                            Subscription {
+                                encoder,
+                                sent: 0,
+                                deferred: false,
+                            },
+                        );
+                    }
+                }
+            }
+            UiToHubV1::Unsubscribe(list) => {
+                for h in list {
+                    subs.remove(&h);
+                }
+            }
+            UiToHubV1::NeedSnapshot(h) => {
+                if let Some(s) = subs.get_mut(&h) {
+                    s.encoder.force_full();
+                    s.sent = 0;
+                }
+            }
+            UiToHubV1::Write(_)
+            | UiToHubV1::Proposal(_)
+            | UiToHubV1::Signature(_)
+            | UiToHubV1::Beacon(_)
+            | UiToHubV1::Attestation(_) => self.count_dropped(1),
+        }
+        Ok(())
+    }
+
+    /// One update to the UI: the problems that are new, changed or due
+    /// again, then the hosts whose snapshot changed, while they fit.
+    fn ui_tick(
+        &mut self,
+        version: u16,
+        subs: &mut BTreeMap<ActorId, Subscription>,
+        sent: &mut HashMap<ProblemKey, (Instant, RawStr)>,
+        now: Instant,
+    ) -> Result<(), End> {
+        let limit = self.hub.limits.ui_update_bytes;
+        let (problems, latest) = {
+            let mut st = lock(&self.hub.state);
+            let problems = active_problems(&mut st, now);
+            let latest: Vec<(ActorId, u64, Arc<Snapshot>, u64)> = subs
+                .iter()
+                .filter_map(|(h, s)| {
+                    let v = st.hosts.get(h)?;
+                    let snap = v.latest.clone()?;
+                    (v.generation != s.sent).then(|| {
+                        let since = v.received.map_or(0, |r| {
+                            u64::try_from(now.saturating_duration_since(r).as_millis())
+                                .unwrap_or(u64::MAX)
+                        });
+                        (
+                            h.clone(),
+                            v.generation,
+                            snap,
+                            v.age_ms.saturating_add(since),
+                        )
+                    })
+                })
+                .collect();
+            (problems, latest)
+        };
+        // Hosts that did not fit last time go first, before the problems:
+        // a problem due at every tick cannot keep them out.
+        let (deferred, later): (Vec<_>, Vec<_>) = latest
+            .into_iter()
+            .partition(|(h, ..)| subs.get(h).is_some_and(|s| s.deferred));
+        let mut envs = Vec::new();
+        let mut size = 0usize;
+        for (h, generation, snap, age_ms) in deferred {
+            if let Some(s) = subs.get_mut(&h) {
+                self.put_host(
+                    version,
+                    (h, s),
+                    generation,
+                    &snap,
+                    age_ms,
+                    &mut envs,
+                    &mut size,
+                    now,
+                )?;
+            }
+        }
+        let keys: HashSet<ProblemKey> = problems
+            .iter()
+            .map(|p| (p.subject.clone(), p.kind))
+            .collect();
+        sent.retain(|k, _| keys.contains(k));
+        for p in problems {
+            let k = (p.subject.clone(), p.kind);
+            let due = sent.get(&k).is_none_or(|(t, d)| {
+                now.saturating_duration_since(*t) >= PROBLEM_REPEAT || *d != p.detail
+            });
+            if !due {
+                continue;
+            }
+            let detail = p.detail.clone();
+            let e = HubToUiV1::Problem(p)
+                .to_envelope(version)
+                .map_err(|e| End::Bad(e.to_string()))?;
+            let next = size.saturating_add(e.body.0.len() + 64);
+            if next > limit {
+                break;
+            }
+            size = next;
+            envs.push(e);
+            sent.insert(k, (now, detail));
+        }
+        for (h, generation, snap, age_ms) in later {
+            if let Some(s) = subs.get_mut(&h) {
+                self.put_host(
+                    version,
+                    (h, s),
+                    generation,
+                    &snap,
+                    age_ms,
+                    &mut envs,
+                    &mut size,
+                    now,
+                )?;
+            }
+        }
+        if !envs.is_empty() {
+            self.queue(&envs)?;
+        }
+        Ok(())
+    }
+
+    /// Adds the update of one subscribed host to `envs` if it fits in
+    /// `size` of the update limit. One that does not fit is not sent and
+    /// the next one of that host is a full update: it is deferred to the
+    /// front of the next update, or skipped and shown as too big when it
+    /// does not fit even alone.
+    #[allow(clippy::too_many_arguments)]
+    fn put_host(
+        &self,
+        version: u16,
+        (h, s): (ActorId, &mut Subscription),
+        generation: u64,
+        snap: &Snapshot,
+        age_ms: u64,
+        envs: &mut Vec<NetEnvelopeV1>,
+        size: &mut usize,
+        now: Instant,
+    ) -> Result<(), End> {
+        let update = match s.encoder.encode(snap, age_ms, now) {
+            Ok(u) => u,
+            Err(e) => {
+                // Over the limits of an update: skip this snapshot.
+                s.sent = generation;
+                s.deferred = false;
+                self.too_big(&h, &e.to_string(), now);
+                return Ok(());
+            }
+        };
+        let bound = update.wire_len_bound();
+        if size.saturating_add(bound) > self.hub.limits.ui_update_bytes {
+            s.encoder.force_full();
+            if envs.is_empty() {
+                // It does not fit even alone: skip this snapshot.
+                s.sent = generation;
+                s.deferred = false;
+                self.too_big(
+                    &h,
+                    &format!("{bound} bytes over the update limit to a UI"),
+                    now,
+                );
+            } else {
+                // Only deferred hosts or problems are before it: it goes
+                // first next time, and smaller ones may still fit now.
+                s.deferred = true;
+            }
+            return Ok(());
+        }
+        let e = HubToUiV1::Host { host: h, update }
+            .to_envelope(version)
+            .map_err(|e| End::Bad(e.to_string()))?;
+        *size = size.saturating_add(bound);
+        envs.push(e);
+        s.sent = generation;
+        s.deferred = false;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1723,6 +1723,186 @@ network code. They ship together as release 2.
 - Proto and versions: uses S14 types.
 - Risks: the hub decodes data from every host. Limits and fuzz targets
   from S14 apply; `cargo fuzz` runs on each PR from S19.
+- As built:
+  - Store `sockowl-fleet/src/store.rs`: fjall 3.1.13 (no default
+    features, so no LZ4: the values are encrypted and do not compress).
+    `Store::open` makes the directory with mode 0700, or refuses one that
+    is a symlink, not owned by this user or open to the group or others;
+    fjall's lock file refuses a second process. A key is the 32-byte
+    stream id and the big-endian `u64` `seq` (40 bytes); a stored key of
+    another length is the error `BadKey`. A value is deterministic CBOR
+    (checked on every write and every read), at most `MAX_UPDATE`
+    bytes, sealed with XChaCha20-Poly1305 (random 24-byte nonce in
+    front, tag after it); the associated data is the partition name with
+    its length byte, then the key. `StoreKey::derive` is BLAKE3
+    `derive_key` with `HUB_STORE_CONTEXT` (`sockowl hub store v1`);
+    `HUB_MODEL_MAC_CONTEXT` is a second subkey. `Batch::commit` is one
+    fjall batch with `PersistMode::SyncAll`. A damaged entry (`Tag`,
+    `BadKey`, `Size`, `Cbor`; `StoreError::is_damage`) is returned as
+    the error of that entry, and a scan goes on after it. Two test hooks
+    (`insert_raw_for_tests`, `flip_for_tests`, `#[doc(hidden)]`) write
+    damaged entries.
+  - The storage benchmark ran again with XChaCha20-Poly1305 (an ignored
+    test, `store::tests::benchmark`); the numbers are in the design
+    ("Storage benchmark").
+  - Crate `sockowl-hub` (default member): `store.rs`, `sessions.rs`,
+    `metrics.rs` in a library, `main.rs` with the sockets.
+    - Hub store (`store.rs`), partitions `manifest` (stream: the fleet
+      fingerprint, `seq` the manifest `seq`, value: the genesis file as
+      received), `timestamps`, `confirmed`, `state`, `beacons` (stream:
+      the member's Noise key, `seq` 0) and `proposals` (stream: the
+      proposal id). The timestamps are read into memory at open;
+      `TimestampStore::store` commits one batch before it returns. A
+      timestamp that fails its check (a wrong tag, a sealed value too
+      short, CBOR, or a TAI64N of a wrong length; `StoreError::Size` now
+      carries its key) marks its member: the hub refuses
+      that member's handshakes (`NotMember`) and shows the new red
+      problem `StoreDamaged` (in `ProblemKind`, not host-reportable,
+      added to the unreleased `hub-to-ui` v1 like `SnapshotReduced`),
+      because an unknown last timestamp would allow a replay. The reset
+      clears it. A stored manifest that fails is `StoreDamaged` for the
+      fleet; the hub then uses the seed file and does not write over the
+      stored value. The `state`, `beacons` and `proposals` partitions
+      have their functions and tests, but nothing fills them yet.
+    - Start: `fleet.pin`, `genesis.manifest`, `hub-noise.key` and
+      `hub-disk.key` from `--config DIR` (files of this user; keys with
+      the strict checks), else from `$CREDENTIALS_DIRECTORY` (keys with
+      `keyfile::read_credential`), else `/etc/sockowl/fleet`. A disk key
+      with a passphrase needs `--disk-passphrase-file` (new
+      `keyfile::read_locked_credential` for a credential). The genesis
+      comes from the store, else from the seed file (then stored), and
+      must be the pinned fleet; the hub's Noise key must be the hub's key
+      in it. The hub listens on the hub addresses of the manifest, port
+      7466 (or `--listen`), on `ui.sock` (mode 0666, Noise on top; the
+      source for the caps and rate limits is `::1`) and on `admin.sock`
+      (mode 0600). The confirmed table of the responder is seeded from
+      the stored address of each member; a confirmed session writes its
+      address when it changed.
+    - Connections (`sessions.rs`): one thread per connection
+      (`std::thread::Builder`; a thread that cannot start ends its
+      connection). Before key confirmation a TCP connection holds a
+      pending slot: at most 256 in total and 8 per source (an IPv4
+      address or an IPv6 /64). The last 64 slots are only for sources in
+      the responder's confirmed table (new
+      `Responder::is_confirmed_source`), and an unknown source also
+      counts against 32 per IPv4 /24 or IPv6 /48; so idle connections
+      from many unknown networks cannot lock the members out. The unix
+      socket has its own table: 32 in total and 4 per peer uid
+      (`SO_PEERCRED`, the full 32-bit uid); the last 8 are only for uids
+      whose source is in the confirmed table, so a user with a subuid
+      range cannot fill them all. A unix connection's source for the
+      transport's rate limits and the confirmed table is
+      `unix_source(uid)` = `2001:db8:<uid high 16 bits>:<uid low 16
+      bits>::`, so each uid has its own /64 (the transport counts IPv6
+      per /64). 2001:db8::/32 is the documentation prefix; the hub
+      refuses TCP sources in it. Over a cap the
+      connection is closed at once and counted. Message 1 must come
+      within the accept timeout (3 s) and the confirmation within the
+      handshake timeout (5 s), so full caps free themselves. Only host and user members get in. A host key
+      always gets a host session, a user key a UI session. The third
+      session of a key closes its oldest (`MemberSessions`); 3 such
+      evictions within 10 minutes show the red problem
+      `KeyInTwoSessions` ("the key is probably used on two machines")
+      and count in the metric `evictions`. `ClockAhead` of 3 distinct
+      member keys within 10 minutes shows `HubClockBehind` (the detail
+      names the last source); one member from many addresses, or a
+      replay of its message 1, counts once. `HandshakeError::ClockAhead`
+      now carries the initiator's public key (message 1 decrypted with
+      it), so keys that are not members do not count. A fleet with
+      fewer than 3 host and user members never shows it.
+    - Host sessions: the hello first and once (10 s after confirmation),
+      the hub's hello back (head `seq` 0 and the fingerprint) and the
+      genesis file as `HubToHost::Manifest` when the relay's head is not
+      the hub's. Then `net::host_to_hub` with one `UpdateBudget` per
+      session and one `Decoder` per session; at most 4 snapshot updates
+      per tick (more wait in the socket, so TCP slows the relay); a gap
+      sends one `NeedSnapshot` until a full update comes. A clock skew
+      over 60 s in the hello is `ClockSkew` until a hello without it.
+      Host problems only through `HostProblem::into_problem`; each is
+      shown until it has not come for 120 s (`HOST_PROBLEM_HOLD`),
+      details cut to 256 bytes. A host's report never replaces a problem
+      the hub found about it (for example its own `BadMessage` or
+      `ClockSkew`), so a host cannot shorten the hold. A session that ends on a bad message
+      (any `NetError`, a protocol `DeltaError`, a hello error, a frame
+      error other than a timeout) is the red `BadMessage` for 10
+      minutes. A host that had a session and has none for 30 s is
+      `Offline`. Settings: `Settings::default()`, as the relay.
+    - UI sessions: `Subscribe` takes only host names of the manifest.
+      At each tick, once the channel has sent what it had, the hub sends
+      in one update of at most 4 MiB minus 64 KiB: the hosts deferred at
+      the last tick, the active problems that are new, changed or 60 s
+      old (`PROBLEM_REPEAT`), then each other subscribed host whose
+      snapshot changed, encoded with one `Encoder` per host and UI (full
+      first; `NeedSnapshot` forces a full one). A host that does not fit
+      is deferred: it goes before the problems at the next tick, as a
+      full update, so problems due at every tick cannot keep it out; the
+      hosts after it still go if they fit. A host that
+      does not fit even alone, or a snapshot over the update limits, is
+      skipped, counted as dropped and shown as `SnapshotReduced` of that
+      host.
+    - Metrics (`metrics.rs`, `StatusV1`): per member sessions,
+      handshakes, refused, evictions, bad messages, updates (full),
+      update lag (the age of the last update), log events, alerts,
+      listeners, dropped, bytes and bytes per second, head (`current`,
+      `behind`, `none`), last beacon (always none); in total also
+      refused handshakes by reason, rate and budget refusals, pending
+      connections and refusals, open proposals, store bytes, the active
+      problems and the last 16 session ends. The admin socket (root or
+      the hub user, `SO_PEERCRED`) answers `{"Status":{}}` and
+      `{"ResetTimestamp":{"member":"NAME"}}`, one JSON line each.
+      `sockowl fleet status [--socket PATH] [--json]` prints the status
+      with every string sanitized; `sockowl-hub reset-timestamp MEMBER`
+      is the admin command of the reset.
+  - Unit `dist/sockowl-hub.service`: user `sockowl-hub`, no
+    capabilities, `LoadCredential=` of the four fleet files,
+    `StateDirectory=sockowl-hub` (0700), `RuntimeDirectory=sockowl-hub`
+    (0755, for `ui.sock`), `SocketBindAllow=tcp:7466` with
+    `SocketBindDeny=any`, `InaccessiblePaths=` of the host's sockowl
+    files, `ProtectSystem=strict`, `PrivateIPC=yes`, `LimitCORE=0`,
+    `UMask=0077`, `TasksMax=4096`, `LimitNOFILE=16384`;
+    `ConditionPathExists=` the four fleet files.
+  - Harness: `stub-hub` is gone; `tests/relay.rs` runs the real hub
+    with a static genesis of the hub, `h1` (the relay's key) and a
+    controller, and reads its status on `admin.sock`. It also removes
+    the seed file before the hub restart (the hub starts from its store)
+    and runs `sockowl fleet status` at the end; `run.sh` builds
+    `sockowl-hub` and `sockowl` with the feature `fleet`. It ran green
+    with `SOCKOWL_HARNESS_USERNS=1 sockowl-harness/run.sh`.
+  - Tests in `sockowl-hub`: a host session gets the hello and the
+    manifest, its update and problems count, a gap gives `NeedSnapshot`;
+    a second hello and a first update without a hello close the session
+    (`BadMessage`); a key not in the manifest is refused and nothing is
+    stored for it; timestamps and the confirmed table survive a restart
+    and a replayed message 1 is refused before and after it; a changed
+    byte of a stored timestamp is a red `StoreDamaged` and refuses the
+    member until the reset; a stored key of a wrong format is refused;
+    another disk key reads nothing; both pending caps fill and a new
+    source gets in after the accept timeout; a third session evicts the
+    oldest; a UI gets the subscribed host (a full update that decodes to
+    the host's snapshot) and its problem; host problems hold for
+    120 s and offline hosts show; the clock problem; IPv6 sources share
+    their /64; the Noise key must be the hub's.
+  - Deferred:
+    - Signed writes, proposals, signatures, beacons, attestations, acks
+      and state statements are counted as dropped and not forwarded
+      (S23 to S29 add them; the store partitions for them exist).
+    - Log events, alerts, listeners and usage of a host are counted but
+      no `HubToUi` v1 message carries them: a new `hub-to-ui` version
+      (S37 or S38).
+    - The relay's offer to reset its stored timestamp after
+      `ClockAhead` (S17 deferred it here) is still not built; the hub
+      has its own reset. Moves to S19.
+    - A prompt for the disk key passphrase at boot
+      (`systemd-ask-password`) and the packaging of the user
+      `sockowl-hub` and the unit: S19.
+    - "Store rolled back" (a host that sees the hub accept an older
+      timestamp than it last sent) needs the host side: S21.
+    - The hub encodes each changed host once per subscribed UI per tick;
+      with many UIs that costs CPU and one tree per host and UI. S19
+      measures it with the decoder memory.
+    - Head lag is only `current`, `behind` or `none` (from the hello);
+      the time since the last beacon and the age of open proposals need
+      S25 and S29.
 
 ### S19 – Phase 1 acceptance, packaging and CI
 
@@ -1759,6 +1939,17 @@ network code. They ship together as release 2.
   - From S16 and S17: the keepalive test with the real `sockowld`:
     deny-all rule, drop the `CONNS` entry of the hub session, the hub's
     next push arrives within one keepalive interval.
+  - From S18: package the user `sockowl-hub` and
+    `dist/sockowl-hub.service` (not enabled by default), with a prompt
+    for a disk key passphrase at boot (`systemd-ask-password`) or the
+    documented plain key on LUKS. Measure the hub (threads, the decoders,
+    one encoder per host and UI) and set `MemoryMax=` and a lower
+    `TasksMax=` in its unit. The relay offers the reset of its stored
+    timestamp when the hub refuses it with `ClockAhead` (from S17, not
+    built in S18). The replay test after a hub restart can use the real
+    hub of `tests/relay.rs`. Bind `ui.sock` with mode 0660 and the group
+    `sockowl-ui` (made by the package; local users who may run a UI are
+    added to it), in place of 0666 in S18.
   - README: phase 0 (SSH) as the supported way until phase 2.
 - From the S14 review: measure the memory of a decoder at the tree
   limits (about 120 to 150 MiB, peak 300 to 400 MiB in `apply`) and of
@@ -1886,6 +2077,11 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     signed an event belongs to the host in `ledger/<host>`. Every reader
     of a per-actor stream (alive, telemetry, audit) applies the same
     rule (from the S05 review, PR #17).
+- From S18: the hub store of S18 (`sockowl-fleet/src/store.rs`) is the
+  store of the ledger: one partition, the same keys and sealing, with a
+  store key from the host ledger key. The host side of "store rolled
+  back" (the hub accepts an older TAI64N than the relay last sent) fits
+  here too.
 - Tests and acceptance: replaying a ledger gives the host's rule-set
   hash; the end of a timed rule raises no counter; a learned rule and a
   local ask answer are `local` entries; invariant 4 on the ledger; no
@@ -2023,6 +2219,11 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   - Check 7 of the signed writes: no beacon of an active controller for
     10 minutes refuses writes.
   - Head lag over 5 minutes is a yellow problem.
+- From S18: the hub counts `HostToHub::State` and `UiToHub::Beacon` as
+  dropped; store them with `HubStore::put_state` and
+  `put_beacon_counter` (partitions `state` and `beacons`), and fill the
+  metrics `last_beacon_s` and a head lag in time (S18 shows only
+  `current`, `behind` or `none`).
 - Tests and acceptance: a write with a stale head is refused; a write
   without a beacon for 10 minutes is refused; a held-back head shows
   "head lags".
@@ -2121,6 +2322,10 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   - Proposal expiry 7 days; a host without answer red after 7 days.
   - Different orders on the same parent are not a fork: apply in
     proposal id order.
+- From S18: store open proposals with `HubStore::put_proposal`
+  (partition `proposals`, keyed by the proposal id) and give the metric
+  `oldest_proposal_s` its value; `UiToHub::Proposal` and `Signature`
+  are counted as dropped until then.
 - Tests and acceptance: rebase keeps signatures only while the
   preconditions hold; a proposal expires after 7 days; a host without
   answer is red after 7 days; different orders are not a fork.
@@ -2350,6 +2555,9 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   - `UiToHub` read requests for history and diffs.
   - `sockowl-hub backup` and restore; on restore, the manifest head is
     taken from the members if it is newer than the backup.
+- From S18: `hub-to-ui` v1 has no message for log events, alerts,
+  listeners and usage; the hub counts them and drops them. Add them to
+  `hub-to-ui` v2 here (or in S38 if the TUI needs them first).
 - Tests and acceptance: backup and restore never roll back the manifest
   head; the hub uses at most 10 % of one core for 50 hosts (harness).
 - Proto and versions: `sockowl/net/ui-to-hub` v2, `hub-to-ui` v2.

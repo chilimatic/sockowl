@@ -12,6 +12,8 @@
 //!   keys, the recovery key and the genesis file.
 //! - [`host`]: the fleet state `sockowld` keeps on a host: the pinned
 //!   fleet and the manifest head it verified itself.
+//! - [`store`]: the encrypted event store on fjall (the hub store; the
+//!   host ledger of step S21).
 //! - [`clock`]: the wall clock, with a test offset under the feature
 //!   `test-clock`.
 //! - [`show_path`]: how a path is shown in every signing prompt.
@@ -25,6 +27,7 @@ pub mod keyfile;
 pub mod keys;
 pub mod manifest;
 pub mod sign;
+pub mod store;
 
 pub use keyfile::{KeyFileError, Secret};
 pub use sign::{Context, KeyKind, PublicKey, SecretKey, SignError, SignedMap};

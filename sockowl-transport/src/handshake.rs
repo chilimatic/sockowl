@@ -223,8 +223,9 @@ impl Versioned for ResponseV1 {
     const VERSION: u16 = FORMAT_VERSION as u16;
 }
 
-/// Why a handshake or a session step failed. No variant carries key
-/// material or attacker bytes.
+/// Why a handshake or a session step failed. No variant carries secret
+/// key material or unchecked attacker bytes; `ClockAhead` carries the
+/// initiator's public key, which the Noise decryption authenticated.
 #[derive(Debug)]
 pub enum HandshakeError {
     /// The source address started too many handshakes.
@@ -243,8 +244,11 @@ pub enum HandshakeError {
     /// The timestamp is not greater than the last one of this initiator.
     Replay,
     /// The timestamp is more than [`MAX_FUTURE_SKEW`] ahead of the
-    /// responder clock. The clock of one side is wrong.
-    ClockAhead,
+    /// responder clock. The clock of one side is wrong. It carries the
+    /// initiator static public key: message 1 decrypted with it (the
+    /// `ss` mix), so the sender holds its private key. The responder can
+    /// count only members.
+    ClockAhead([u8; 32]),
     /// The initiator static key is zero or of low order.
     WeakKey,
     /// The membership check refused the initiator key.
@@ -274,7 +278,7 @@ impl fmt::Display for HandshakeError {
             HandshakeError::Decrypt => f.write_str("handshake message did not decrypt"),
             HandshakeError::BadTimestamp => f.write_str("invalid TAI64N timestamp"),
             HandshakeError::Replay => f.write_str("timestamp not newer than the last one"),
-            HandshakeError::ClockAhead => f.write_str("timestamp too far ahead of this clock"),
+            HandshakeError::ClockAhead(_) => f.write_str("timestamp too far ahead of this clock"),
             HandshakeError::WeakKey => f.write_str("weak initiator static key"),
             HandshakeError::NotMember => f.write_str("initiator key is not a member"),
             HandshakeError::Timeout => f.write_str("handshake timed out"),
@@ -867,15 +871,15 @@ impl Responder {
             .read_message(init.noise, &mut payload[..])
             .map_err(|_| HandshakeError::Decrypt)?;
         let ts = Tai64N::from_bytes(payload.get(..n).ok_or(HandshakeError::Internal)?)?;
-        if ts > wall.plus_secs(MAX_FUTURE_SKEW) {
-            return Err(HandshakeError::ClockAhead);
-        }
         let peer: [u8; 32] = hs
             .get_remote_static()
             .and_then(|s| s.try_into().ok())
             .ok_or(HandshakeError::Internal)?;
         if is_low_order(&peer) {
             return Err(HandshakeError::WeakKey);
+        }
+        if ts > wall.plus_secs(MAX_FUTURE_SKEW) {
+            return Err(HandshakeError::ClockAhead(peer));
         }
         check_newer(store, &peer, ts)?;
         Ok(Incoming {
@@ -891,6 +895,12 @@ impl Responder {
     /// [`Session::peer`]). See [`RateLimiter`].
     pub fn confirmed(&self, src: IpAddr, member: &[u8; 32], now: Instant) {
         self.limiter().confirmed(src, member, now);
+    }
+
+    /// True if `src` completed a confirmed session within
+    /// [`RATE_CONFIRMED_TTL`] (see [`Self::confirmed`]). Takes no token.
+    pub fn is_confirmed_source(&self, src: IpAddr, now: Instant) -> bool {
+        self.limiter().is_confirmed(src, now)
     }
 
     /// Message 1 refused by the rate limit per source so far.
@@ -1316,6 +1326,14 @@ impl RateLimiter {
             self.refused += 1;
             None
         }
+    }
+
+    /// True if `src` is in the confirmed table and its entry is not older
+    /// than [`RATE_CONFIRMED_TTL`]. Takes no token.
+    pub fn is_confirmed(&self, src: IpAddr, now: Instant) -> bool {
+        self.confirmed
+            .get(&RateLimiter::key(src))
+            .is_some_and(|c| now.saturating_duration_since(c.at) <= RATE_CONFIRMED_TTL)
     }
 
     /// True if `src` may start a handshake now; takes one token.

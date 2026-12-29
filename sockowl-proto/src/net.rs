@@ -640,6 +640,10 @@ pub enum ProblemKind {
     /// was full (the hub was not reachable, or the host makes more than
     /// the session carries).
     LogIncomplete,
+    /// A value of the hub's store fails its tag or its format check: the
+    /// store was changed or damaged. The subject is the member the value
+    /// belongs to, or None for the fleet (the manifest).
+    StoreDamaged,
 }
 
 impl ProblemKind {
@@ -662,7 +666,8 @@ impl ProblemKind {
             Offline | MembershipExpired | InvalidSignature | BindingChanged | KeyInTwoSessions
             | ControllerSuspended | Objection | AttestationMissing | ConfirmationMissed | Fork
             | NoHeadBeacon | RulesMismatch | LedgerRolledBack | RecoveryPending
-            | ManifestUndecodable | BadMessage | StoreRolledBack | HubClockBehind => Severity::Red,
+            | ManifestUndecodable | BadMessage | StoreRolledBack | HubClockBehind
+            | StoreDamaged => Severity::Red,
         }
     }
 }
