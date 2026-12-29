@@ -24,9 +24,16 @@
 //!   [`MAX_PENDING_BYTES`]) until the gap is filled; nothing after a gap is
 //!   applied before it. A kept version that does not check when its turn
 //!   comes is dropped, and the other kept ones for its `seq` are tried.
+//!   For a full `seq`, a new version whose `prev` fits nothing kept (nor
+//!   the head) is dropped, and a fitting one replaces the first one that does
+//!   not fit, else the oldest. This bounds memory; a relay or hub that
+//!   sends many fitting fakes can still push the real one out, as it can
+//!   withhold it anyway (it comes again after a reconnect).
 //! - A version whose time is more than [`MAX_FUTURE_MS`] ahead of this
-//!   clock is not applied (it would hold the chain to that time: the
-//!   times of versions only grow).
+//!   clock is not applied yet (it would hold the chain to that time: the
+//!   times of versions only grow). It is kept and tried again by
+//!   [`HostFleet::retry`] and with each delivery, so it applies once this
+//!   clock reaches it (the hub clock was ahead, or this clock is behind).
 //!
 //! Every file is read only if this process owns it (root for
 //! `sockowld`), it is a regular file and not a symlink, and the group and
@@ -47,6 +54,7 @@ use sockowl_proto::limits::MAX_MANIFEST;
 use sockowl_proto::local::{Bytes, VerifiedHeadV1};
 use sockowl_proto::{Event, Hash};
 
+pub use crate::chain::MAX_FUTURE_MS;
 use crate::chain::{Chain, ChainError, SegmentV1, VERSION_TYPE};
 use crate::keyfile::{self, Replace};
 use crate::keys::{self, HUB_NOISE_KEY, SYSTEM_DIR};
@@ -75,9 +83,6 @@ pub const MAX_PENDING_BYTES: usize = 4 * MAX_MANIFEST;
 /// Different versions kept for one `seq` after a gap. A later one
 /// replaces the oldest, so junk cannot hold the place of the real one.
 pub const MAX_CANDIDATES: usize = 4;
-
-/// Most a version's time may be ahead of this clock when it comes.
-pub const MAX_FUTURE_MS: u64 = 3600 * 1000;
 
 /// The TCP port of the hub (and of an aggregator).
 pub const FLEET_PORT: u16 = 7466;
@@ -184,6 +189,8 @@ pub struct HostFleet {
     pending_bytes: usize,
     /// Why the last kept version was dropped, for the delivery reply.
     dropped: Option<HostError>,
+    /// This clock, ms since the Unix epoch (a fixed one in tests).
+    clock: fn() -> u64,
     /// The version this build cannot read: the chain stops there.
     stuck: Option<String>,
     hub_machine: bool,
@@ -213,6 +220,7 @@ impl HostFleet {
             pending_count: 0,
             pending_bytes: 0,
             dropped: None,
+            clock: wall_ms,
             stuck: None,
             hub_machine,
         };
@@ -278,6 +286,8 @@ impl HostFleet {
             return Err(HostError::TooLarge(bytes.len()));
         }
         let before = self.chain.as_ref().map(|c| (c.seq(), c.head()));
+        // Kept versions whose time has come.
+        self.drain();
         let refused = if Signed::<GenesisFileV1>::decode(bytes.to_vec()).is_ok() {
             let g = self.check(bytes)?;
             if self.chain.is_none() {
@@ -292,9 +302,12 @@ impl HostFleet {
         } else {
             let mut refused = None;
             for ev in SegmentV1::decode(bytes)? {
-                if let Err(e) = self.offer(ev) {
+                if refused.is_some() {
+                    // After a refused version: kept, in case it comes
+                    // again (or its time comes).
+                    self.keep(ev);
+                } else if let Err(e) = self.offer(ev) {
                     refused = Some(e);
-                    break;
                 }
             }
             refused
@@ -334,9 +347,42 @@ impl HostFleet {
             self.keep(ev);
             return Ok(());
         }
+        if let Some(e) = self.ahead(&ev) {
+            // Its time may come: kept, tried again later.
+            self.keep(ev);
+            return Err(e);
+        }
         self.append(&ev)?;
         self.drain();
         Ok(())
+    }
+
+    /// Why `ev` is not applied yet: its time is more than [`MAX_FUTURE_MS`]
+    /// ahead of this clock.
+    fn ahead(&self, ev: &Event) -> Option<HostError> {
+        let now = (self.clock)();
+        let at = ev.envelope().issued_at;
+        (at > now.saturating_add(MAX_FUTURE_MS)).then(|| {
+            ChainError::Invalid {
+                seq: ev.envelope().seq,
+                why: format!(
+                    "its time is {} s ahead of this clock (the hub clock is ahead, or this one is behind); kept, tried again later",
+                    (at - now) / 1000
+                ),
+            }
+            .into()
+        })
+    }
+
+    /// Tries the kept versions again (for versions whose time was ahead of
+    /// this clock). Returns the new head if one was applied, with the
+    /// reason of a refused kept version.
+    pub fn retry(&mut self) -> Option<Delivered> {
+        let before = self.chain.as_ref().map(|c| (c.seq(), c.head()));
+        self.drain();
+        let after = self.chain.as_ref().map(|c| (c.seq(), c.head()));
+        let refused = self.dropped.take().map(|e| e.to_string());
+        (after != before).then_some(Delivered::NewHead { refused })
     }
 
     /// Keeps a version after a gap, within the bounds. Only an event that
@@ -351,15 +397,36 @@ impl HostFleet {
         {
             return;
         }
-        let list = self.pending.entry(e.seq).or_default();
+        // Whether the `prev` of a version at `seq` can fit: the head's for
+        // the next one, the hash of a kept version before it, or anything
+        // when nothing before it is known yet.
+        let parent_ok = |pending: &BTreeMap<u64, Vec<Event>>, x: &Event| {
+            let e = x.envelope();
+            if let Some(c) = self.chain.as_ref().filter(|c| e.seq == c.seq() + 1) {
+                return e.prev == if e.seq == 1 { Hash::ZERO } else { c.head() };
+            }
+            pending
+                .get(&e.seq.wrapping_sub(1))
+                .is_none_or(|l| l.iter().any(|p| p.hash() == e.prev))
+        };
+        let list = self.pending.get(&e.seq).map_or(&[][..], |l| &l[..]);
         if list.iter().any(|x| x.hash() == ev.hash()) {
             return;
         }
         if list.len() >= MAX_CANDIDATES {
-            let old = list.remove(0);
-            self.pending_count -= 1;
-            self.pending_bytes -= old.raw().len();
+            if !parent_ok(&self.pending, &ev) {
+                return;
+            }
+            let at = list
+                .iter()
+                .position(|x| !parent_ok(&self.pending, x))
+                .unwrap_or(0);
+            if let Some(old) = self.pending.get_mut(&e.seq).map(|l| l.remove(at)) {
+                self.pending_count -= 1;
+                self.pending_bytes -= old.raw().len();
+            }
         }
+        let list = self.pending.entry(e.seq).or_default();
         self.pending_count += 1;
         self.pending_bytes += ev.raw().len();
         list.push(ev);
@@ -406,11 +473,27 @@ impl HostFleet {
                 }
                 continue;
             }
+            let mut later = Vec::new();
+            let mut applied = false;
             for ev in list {
+                if self.ahead(&ev).is_some() {
+                    later.push(ev);
+                    continue;
+                }
                 match self.append(&ev) {
-                    Ok(()) => break,
+                    Ok(()) => {
+                        applied = true;
+                        break;
+                    }
                     Err(e) => self.dropped = Some(e),
                 }
+            }
+            if !applied && !later.is_empty() {
+                // Their time has not come: kept, and nothing after them.
+                for ev in later {
+                    self.keep(ev);
+                }
+                return;
             }
         }
     }
@@ -421,17 +504,6 @@ impl HostFleet {
         let Some(chain) = &mut self.chain else {
             return Ok(());
         };
-        let now = crate::clock::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-        let at = ev.envelope().issued_at;
-        if at > now.saturating_add(MAX_FUTURE_MS) {
-            return Err(ChainError::Invalid {
-                seq: ev.envelope().seq,
-                why: format!("its time is {} s ahead of this clock", (at - now) / 1000),
-            }
-            .into());
-        }
         let p = match chain.prepare(ev) {
             Ok(p) => p,
             Err(e) => {
@@ -548,6 +620,13 @@ impl HostFleet {
             Vec::new()
         }
     }
+}
+
+/// This clock, ms since the Unix epoch.
+fn wall_ms() -> u64 {
+    crate::clock::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 /// The file name of version `seq` in [`CHAIN_DIR`].
@@ -1162,29 +1241,77 @@ mod tests {
         assert_eq!(fleet.verified_head().unwrap().rev, 3);
     }
 
+    static NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    fn test_now() -> u64 {
+        NOW.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     #[test]
-    fn a_version_far_ahead_of_this_clock_is_not_applied() {
+    fn a_version_far_ahead_of_this_clock_waits_for_its_time() {
         let t = TempDir::new("host-future");
         let p = paths(&t);
         let g = genesis();
         write_pin(&p, &g.fingerprint());
         fs::write(p.config.join(SEED_FILE), g.to_file().unwrap()).unwrap();
-        let c = Chain::new(genesis()).unwrap();
-        let ch = crate::chain::tests::diffs(&c, 1);
-        let now = crate::clock::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
-        let far = crate::chain::tests::version_at(&c, &ch, now + MAX_FUTURE_MS + 60_000).unwrap();
+        let (c, evs) = chain3();
         let mut fleet = loaded(&p);
+        fleet.clock = test_now;
+        // This clock is 2 h behind version 1.
+        let v1 = evs[0].envelope().issued_at;
+        NOW.store(v1 - 2 * MAX_FUTURE_MS, std::sync::atomic::Ordering::SeqCst);
         assert!(matches!(
-            fleet.deliver(&segment(&[far])),
+            fleet.deliver(&segment(&evs)),
             Err(HostError::Chain(ChainError::Invalid { why, .. })) if why.contains("ahead")
         ));
         assert_eq!(fleet.verified_head().unwrap().rev, 0);
-        let near = crate::chain::tests::version_at(&c, &ch, now).unwrap();
-        fleet.deliver(&segment(&[near])).unwrap();
-        assert_eq!(fleet.verified_head().unwrap().rev, 1);
+        assert_eq!(fleet.pending_count, 3, "kept, all three");
+        // Not yet.
+        assert_eq!(fleet.retry(), None);
+        // The clock reaches it: a retry applies all three, without a new
+        // delivery from the hub.
+        let v3 = evs[2].envelope().issued_at;
+        NOW.store(v1 - MAX_FUTURE_MS, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(fleet.retry(), Some(Delivered::NewHead { refused: None }));
+        assert_eq!(fleet.verified_head().unwrap().rev, 1, "v2 is still ahead");
+        NOW.store(v3 - MAX_FUTURE_MS, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(fleet.retry(), Some(Delivered::NewHead { refused: None }));
+        assert_eq!(fleet.verified_head().unwrap().head, c.head());
+        assert!(fleet.pending.is_empty());
+    }
+
+    #[test]
+    fn a_full_seq_keeps_the_versions_that_fit() {
+        let t = TempDir::new("host-fit");
+        let p = paths(&t);
+        let g = genesis();
+        write_pin(&p, &g.fingerprint());
+        fs::write(p.config.join(SEED_FILE), g.to_file().unwrap()).unwrap();
+        let (c, evs) = chain3();
+        let mut fleet = loaded(&p);
+        // Version 2 is kept: version 3 fits on it.
+        fleet.deliver(&segment(&evs[1..2])).unwrap();
+        fleet.deliver(&segment(&evs[2..])).unwrap();
+        // Fakes for seq 3 whose prev fits nothing kept: dropped once the
+        // seq is full, and they never push the real one out.
+        for n in 0..(2 * MAX_CANDIDATES as u8) {
+            let mut env = evs[2].envelope().clone();
+            env.prev = Hash([n + 1; 32]);
+            fleet
+                .deliver(&segment(&[Event::encode(env).unwrap()]))
+                .unwrap();
+        }
+        assert_eq!(fleet.pending[&3].len(), MAX_CANDIDATES);
+        assert!(fleet.pending[&3].iter().any(|e| e.hash() == evs[2].hash()));
+        // A fitting fake replaces a fake that does not fit first.
+        let mut env = evs[2].envelope().clone();
+        env.causation = Some(Hash([5; 32]));
+        fleet
+            .deliver(&segment(&[Event::encode(env).unwrap()]))
+            .unwrap();
+        assert!(fleet.pending[&3].iter().any(|e| e.hash() == evs[2].hash()));
+        fleet.deliver(&segment(&evs[..1])).unwrap();
+        assert_eq!(fleet.verified_head().unwrap().head, c.head());
     }
 
     #[test]

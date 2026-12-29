@@ -2238,8 +2238,18 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     expired before the head's time can never be applied later, also by a
     hub that sets a time in the past. A host does not apply a version
     whose time is more than 1 hour ahead of its own clock
-    (`host::MAX_FUTURE_MS`; it would hold the chain to that time); it
-    gets it again later. Stored versions are not checked against the
+    (`chain::MAX_FUTURE_MS`; it would hold the chain to that time). It
+    keeps it (and the rest of its segment), tries it again with each
+    delivery and every minute (`sockowld`, `RETRY_KEPT`), and applies it
+    once its clock reaches that time; the reply says "the hub clock is
+    ahead, or this one is behind". Stored versions are not checked
+    against the clock. The hub does not write such a time: it refuses a
+    new version (red `HubClockBehind`) while the head's time is more than
+    1 hour ahead of its clock, and (a `ClockSkew` problem of the fleet)
+    while its clock is more than 30 minutes ahead of the median member
+    clock. It estimates each member's clock from the member's last hello
+    plus the time since, so a hub clock that jumps after the hellos is
+    found too. Before any hello it cannot tell, and writes with its own
     clock.
   - Diff types (all `sockowl/manifest/<name>` v1, golden files in
     `sockowl-fleet/testdata/sockowl/manifest/`): `member-added` (a host
@@ -2274,9 +2284,14 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     version at that `seq` still needs the controllers' signatures. A
     version after a gap waits in memory (only an event of the stream
     `manifest`, of the version type and without a signature of its own;
-    at most 64 versions, 4 per `seq`, and 4 MiB; a later different one
-    for a full `seq` replaces the oldest; over the bounds the highest
-    `seq` is dropped first) and is applied only when the gap is filled.
+    at most 64 versions, 4 per `seq`, and 4 MiB; for a full `seq` a new
+    version whose `prev` fits neither the head nor a kept version before
+    it is dropped, and one that fits replaces the first kept one that
+    does not fit, else the oldest; over the bounds the highest `seq` is
+    dropped first) and is applied only when the gap is filled. This
+    bounds memory only: a relay or hub that sends many fakes with a
+    fitting `prev` can still push the real version out, as it can
+    withhold it anyway; it comes again after a reconnect.
     When its turn comes, the kept versions for that `seq` are tried in
     order; one that does not check is dropped, and the reply names the
     refusal, but the delivery that filled the gap does not fail. A
@@ -2308,14 +2323,17 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     is not in the hub's chain (or that has none) gets the genesis file;
     then the versions it lacks, at most one segment per second, and each
     new version. Only a segment (or genesis file) that went into the send
-    queue counts as sent; on a full queue it goes again later. A stored
+    queue counts as sent; on a full queue it goes again later. The hub
+    reads and encodes a segment (or the genesis file) only when the send
+    queue has room for it, so a peer that does not read costs no store
+    reads. A stored
     version that can never fit in a segment is a red `StoreDamaged` and
     ends the session. A relay head that is not in the hub's chain (ahead
     of the hub, or another hash at a `seq` the hub has) is a red `Fork`
     of that member ("the hub may be rolled back"); the member's head is
     only its word, so it does not stop the hub's appends.
-  - Tests (`sockowl-fleet`: 17 in `chain`, 10 new in `host`;
-    `sockowl-hub`: 6 new; `sockowld`: 1 new): golden 3-version chain (a host added; the
+  - Tests (`sockowl-fleet`: 17 in `chain`, 11 new in `host`;
+    `sockowl-hub`: 8 new; `sockowld`: 2 new): golden 3-version chain (a host added; the
     hub moved and a host suspended; a floor raised) that replays to the
     same head; a rollback, a replayed change, another version at a known
     `seq` and a second chain are refused; a wrong parent; a gap is kept
@@ -2335,7 +2353,12 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     another stream is not kept; a version far ahead of the host clock;
     the stuck message is marked not verified; a suspended member is ended
     and refused until resumed; a stored version too large for a segment;
-    a relay head ahead of the hub; a floor above this build. In `sockowld` a version
+    a relay head ahead of the hub; a floor above this build. Round 2
+    added: a version ahead of the host clock is kept and applies on a
+    retry once its time comes (also in `sockowld`); a full `seq` keeps
+    the versions that fit; the hub refuses a new version while the head
+    is far ahead of its clock or its clock is far ahead of most members.
+    In `sockowld` a version
     that moves the hub moves the guard entries and the relay addresses,
     and the genesis sent again changes nothing. New fuzz target
     `chain_segment` in `sockowl-fleet/fuzz` (segment, events, body,
@@ -2378,7 +2401,18 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
       than a test can fill with versions. The rule is in
       `Sess::try_queue`. The start-of-session check (L1) has no
       deterministic test either: the window is between the handshake and
-      the first loop of the session thread.
+      the first loop of the session thread. The room check before a
+      segment (round 2, N2) has no test for the same reason.
+    - Review round 2, N4: the hub accepts only Active members. S30, which
+      makes members expire, must accept Expiring members too (they keep
+      access in the renewal window; a `TODO(S30)` marks the filter in
+      `members_of`).
+    - Review round 2, N5: a suspended host gets no manifest versions (no
+      access at all, owner decision). If a version moves the hub during
+      the suspension, the host still points to the old hub after its
+      resume and needs the new head copied by hand: `fleet apply --file`
+      (S34, out-of-band delivery). S31 (suspension) decides whether a
+      suspended host gets a manifest-only feed instead.
     - Controllers are not added, suspended or removed by a version (S29,
       S31), and the hub key never changes (only its addresses). The
       recovery key cannot sign a version (S34).
@@ -2389,19 +2423,7 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
       relay restart" is covered by the unit test above. The live check
       needs root and systemd (owner).
   - Owner: the diff types, their rules and the entry hash are in a
-    forever stream (the diff types are approved for now, see the owner
-    decisions below). Still open for the stream format, from review
-    round 1:
-    - Time and expiry (M4): versions carry growing times (not before the
-      parent's) and the expiry is compared only with the envelope time.
-      Chosen as the conservative rule that every stored version keeps.
-      Hosts do not apply a version more than 1 hour ahead of their clock
-      (not a chain rule). Please approve or change before merge: a later
-      rule cannot refuse stored versions.
-    - Floor bound (L7): not a chain rule. The hub refuses a floor above
-      the highest version it knows, or of a type it does not know. Please
-      confirm that this is enough until S23 enforces the floor.
-    - Size (M1): one version has at most 1 MiB less 4 160 bytes.
+    forever stream. One version has at most 1 MiB less 4 160 bytes (M1).
   - Owner decisions (2026-12-29):
     - The v1 diff types and their rules are approved for now.
     - No interim or unsigned change path: every change is signed by the
@@ -2414,6 +2436,17 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
       session at once. They stay visible but flagged as suspended (hub
       status, problems and log; the UIs show the problem), so the admin
       sees why they are out.
+    - The time rule of M4 is approved: growing `issued_at`, the expiry
+      compared only with the envelope time, the host limit of 1 hour
+      ahead of its clock. The hub clock checks of review round 2 (N1)
+      add to it and do not change it.
+    - The hub-side floor bound (L7) is enough until S23.
+    - Suspended members reuse `MembershipExpired` until S29, on the
+      condition that the behaviour is the one a kind of its own would
+      give: refused, sessions ended, visible and flagged red, cleared on
+      resume. A test checks each of these, and that a UI session gets
+      the red problem with the member as subject and "suspended" in the
+      detail.
 
 ### S21 – Host ledger, revision and replay
 

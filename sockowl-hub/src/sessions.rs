@@ -86,7 +86,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use sockowl_fleet::chain::{
-    Chain, ChangeV1, Diff, MAX_SEGMENT, MAX_SEGMENT_BYTES, SegmentV1, SigV1,
+    Chain, ChangeV1, Diff, MAX_FUTURE_MS, MAX_SEGMENT, MAX_SEGMENT_BYTES, SegmentV1, SigV1,
 };
 use sockowl_fleet::manifest::{Genesis, HubAddr, MemberKind};
 use sockowl_proto::Event;
@@ -112,6 +112,10 @@ use sockowl_transport::{
 
 use crate::metrics::{MemberStatus, ProblemStatus, Rate, StatusV1, TotalStatus};
 use crate::store::{Damage, HubStore};
+
+/// Room for the envelope and update around a manifest delivery in the
+/// send queue.
+const UPDATE_ROOM: usize = 1024;
 
 /// Longest time from key confirmation to the peer's hello.
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -370,6 +374,9 @@ struct State {
     closed: VecDeque<String>,
     /// Members refused with `ClockAhead`: when, and their key.
     clock_ahead: VecDeque<(Instant, [u8; 32])>,
+    /// The clock of each member in its last hello, and when it came: the
+    /// member's clock now is that plus the time since.
+    member_clocks: HashMap<[u8; 32], (u64, Instant)>,
 }
 
 /// The hub. See the module documentation.
@@ -482,6 +489,7 @@ impl Hub {
             total: TotalStatus::default(),
             closed: VecDeque::new(),
             clock_ahead: VecDeque::new(),
+            member_clocks: HashMap::new(),
         };
         flag_suspended(&mut state, &chain, now);
         let name_of = |k: &[u8; 32]| members.get(k).map(|x| x.name.clone());
@@ -577,7 +585,50 @@ impl Hub {
         if let Some(d) = &c.1 {
             return Err(format!("the stored chain is damaged ({d}); no new version"));
         }
-        let at = wall_ms().max(c.0.state().issued_at());
+        let wall = wall_ms();
+        let head_at = c.0.state().issued_at();
+        let now = Instant::now();
+        if head_at > wall.saturating_add(MAX_FUTURE_MS) {
+            // Times only grow: a version now would carry the head's time,
+            // which hosts do not apply yet.
+            let e = format!(
+                "the head's time is {} s ahead of the hub clock (it was ahead when the head was made, or it is behind now): no new manifest version",
+                (head_at - wall) / 1000
+            );
+            report(
+                &mut lock(&self.state),
+                ProblemKind::HubClockBehind,
+                None,
+                RawStr::from(e.as_str()),
+                None,
+                now,
+                now,
+            );
+            return Err(e);
+        }
+        {
+            let mut st = lock(&self.state);
+            if let Some(lead) = clock_lead(&st, wall, now)
+                && lead > MAX_FUTURE_MS / 2
+            {
+                let e = format!(
+                    "the hub clock is {} s ahead of most members: no new manifest version until it is right",
+                    lead / 1000
+                );
+                report(
+                    &mut st,
+                    ProblemKind::ClockSkew,
+                    None,
+                    RawStr::from(e.as_str()),
+                    None,
+                    now,
+                    now,
+                );
+                return Err(e);
+            }
+            st.problems.remove(&(None, ProblemKind::ClockSkew));
+        }
+        let at = wall.max(head_at);
         let ev = c.0.build(change, sigs, at).map_err(|e| e.to_string())?;
         let p = c.0.prepare(&ev).map_err(|e| e.to_string())?;
         let seq = p.seq();
@@ -1133,6 +1184,26 @@ fn load_chain(genesis: &Genesis, store: &HubStore) -> Result<(Chain, Option<Stri
     }
 }
 
+/// How far the hub clock (`wall`) is ahead of the median clock of the
+/// members, from their last hellos; None before any hello. A clock
+/// behind a member's counts as 0.
+fn clock_lead(st: &State, wall: u64, now: Instant) -> Option<u64> {
+    let mut leads: Vec<u64> = st
+        .member_clocks
+        .values()
+        .map(|(ms, at)| {
+            let since =
+                u64::try_from(now.saturating_duration_since(*at).as_millis()).unwrap_or(u64::MAX);
+            wall.saturating_sub(ms.saturating_add(since))
+        })
+        .collect();
+    if leads.is_empty() {
+        return None;
+    }
+    leads.sort_unstable();
+    Some(leads[leads.len() / 2])
+}
+
 /// Refuses a change that raises a floor above the highest version this
 /// build knows for the type, or for a type it does not know.
 fn check_floor(change: &[u8]) -> Result<(), String> {
@@ -1219,6 +1290,9 @@ fn members_of(chain: &Chain) -> HashMap<[u8; 32], Member> {
     chain
         .state()
         .members()
+        // TODO(S30): Expiring members keep their access in the renewal
+        // window (SIGN_STATES = ACTIVE | EXPIRING); S30, which makes
+        // members expire, must accept Membership::Expiring here too.
         .filter(|e| e.word().membership() == Membership::Active)
         .map(|e| e.member())
         .filter(|x| matches!(x.kind, MemberKind::Host | MemberKind::User))
@@ -1546,6 +1620,7 @@ impl Sess<'_> {
         let now = Instant::now();
         let mut st = lock(&self.hub.state);
         st.total.hellos = st.total.hellos.saturating_add(1);
+        st.member_clocks.insert(self.key, (peer.clock_ms, now));
         let skew = peer.skew_ms(wall_ms());
         let subject = Some(self.member.name.clone());
         if skew > MAX_CLOCK_SKEW_MS {
@@ -1665,13 +1740,21 @@ impl Sess<'_> {
                 }
             }
             self.still_member(&mut seen)?;
-            if genesis_owed {
+            // No store read or encoding while the send queue has no room
+            // for the result: a peer that does not read costs nothing.
+            let room = self
+                .hub
+                .settings
+                .max_queued
+                .saturating_sub(self.channel.queued());
+            if genesis_owed && room >= self.hub.genesis_file.len() + UPDATE_ROOM {
                 let m = HubToHostV1::Manifest(cbor::Bytes(self.hub.genesis_file.clone()))
                     .to_envelope(HubToHostV1::VERSION)
                     .map_err(|e| End::Bad(e.to_string()))?;
                 genesis_owed = !self.try_queue(&[m])?;
             }
             if !genesis_owed
+                && room >= MAX_SEGMENT_BYTES + UPDATE_ROOM
                 && let Some(s) = &mut sent
                 && last_segment.is_none_or(|t| now.saturating_duration_since(t) >= SEGMENT_EVERY)
             {

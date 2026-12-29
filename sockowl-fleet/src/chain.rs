@@ -90,6 +90,10 @@ pub const VERSION_TYPE: &str = "sockowl/manifest/version";
 /// Most diff items in one change.
 pub const MAX_DIFF: usize = 256;
 
+/// Most a version's time may be ahead of a clock: a host does not apply
+/// such a version yet, and the hub does not write one.
+pub const MAX_FUTURE_MS: u64 = 3600 * 1000;
+
 /// Most bytes of one encoded version event: with the segment around it,
 /// one version always fits in a segment of [`MAX_SEGMENT_BYTES`].
 pub const MAX_VERSION_BYTES: usize = MAX_SEGMENT_BYTES - 64;

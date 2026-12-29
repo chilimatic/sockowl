@@ -44,6 +44,10 @@ const MAX_ALLOW_RETRY: Duration = Duration::from_secs(600);
 /// At most one log line about deliveries per this time.
 const LOG_EVERY: Duration = Duration::from_secs(1);
 
+/// How often the kept versions are tried again: one whose time was ahead
+/// of this clock applies once its time has come, without a new delivery.
+pub(crate) const RETRY_KEPT: Duration = Duration::from_secs(60);
+
 /// Sets the addresses of the relay unit; `Err` with the reason.
 pub(crate) type Runner = Box<dyn FnMut(&[IpAddr]) -> Result<(), String> + Send>;
 
@@ -116,6 +120,8 @@ pub(crate) struct DaemonFleet {
     /// A "busy" reply went out since the last checked delivery: more
     /// deliveries over the limit are dropped without a reply.
     busy_sent: bool,
+    /// The last try of the kept versions.
+    kept_tried: Instant,
 }
 
 impl DaemonFleet {
@@ -137,6 +143,7 @@ impl DaemonFleet {
                     logged: None,
                     skipped: 0,
                     busy_sent: false,
+                    kept_tried: now,
                 }),
                 notes,
             ),
@@ -205,6 +212,28 @@ impl DaemonFleet {
             }
         }
         self.sync_allow(now);
+    }
+
+    /// Every `RETRY_KEPT`: tries the kept versions again and puts a new
+    /// head in force. Whether the head changed.
+    pub(crate) fn retry_kept<K: Kernel>(&mut self, mon: &mut Monitor<K>, now: Instant) -> bool {
+        if now.saturating_duration_since(self.kept_tried) < RETRY_KEPT {
+            return false;
+        }
+        self.kept_tried = now;
+        let Some(Delivered::NewHead { refused }) = self.host.retry() else {
+            return false;
+        };
+        let rev = self.host.verified_head().map_or(0, |h| h.rev);
+        let mut msg = format!("kept manifest versions applied: fleet {} v{rev}", self.host.pin());
+        if let Some(why) = refused {
+            msg = format!("{msg}; refused: {why}");
+        }
+        for m in self.apply(mon, now).into_iter().chain(self.host.outdated()) {
+            msg = format!("{msg}; {m}");
+        }
+        eprintln!("sockowld: {msg}");
+        true
     }
 
     /// A delivery log line, at most one per `LOG_EVERY`.
@@ -610,6 +639,45 @@ pub(crate) mod tests {
         let (msg, changed) = deliver(&mut fleet, &mut m, g.to_file().unwrap());
         assert!(!changed && msg.ends_with(" unchanged"), "{msg}");
         assert_eq!(m.snapshot().rules.fleet_guard, out(&["198.51.100.7"]));
+    }
+
+    /// A version whose time is far ahead of this clock is kept, not
+    /// applied; the kept versions are tried again only every `RETRY_KEPT`.
+    #[test]
+    fn a_version_ahead_of_this_clock_is_kept_for_later() {
+        use sockowl_fleet::chain::{sign_change, Chain, ChangeV1, Diff, DiffItemV1, MemberChangedV1, SegmentV1};
+        use sockowl_fleet::sign::Context;
+        let d = Dir::new("ahead");
+        let g = genesis(&["192.0.2.10"]);
+        let (allow, _) = runner(Arc::default());
+        let t0 = now();
+        let mut fleet = DaemonFleet::load(paths(&d.0, &g), allow, t0).0.unwrap();
+        let (mut m, _) = crate::monitor::tests::monitor();
+        let Some((Some(ToClient::Reply { .. }), true)) = fleet.request(&Request::DeliverManifest(g.to_file().unwrap()), &mut m, t0) else { panic!() };
+        let chain = Chain::new(g.clone()).unwrap();
+        let hub = chain.state().member(&ActorId::new("hub").unwrap()).unwrap();
+        let mut moved = hub.member().clone();
+        moved.addrs = vec![HubAddr("198.51.100.7".parse().unwrap())];
+        let change = ChangeV1 {
+            ctx: Context::Manifest,
+            fleet: g.fingerprint(),
+            id: Hash([1; 32]),
+            expiry: u64::MAX,
+            pre: [(moved.name.clone(), Some(hub.hash().unwrap()))].into(),
+            diff: vec![DiffItemV1::new(&Diff::MemberChanged(MemberChangedV1 { name: moved.name.clone(), entry: Some(moved), op: None })).unwrap()],
+        };
+        let key = SecretKey::new(KeyKind::Controller, &Secret::from_bytes([3; 32])).unwrap();
+        let (raw, sigs) = sign_change(&change, &[&key]).unwrap();
+        let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        let v1 = chain.build(raw, sigs, wall + 2 * sockowl_fleet::host::MAX_FUTURE_MS).unwrap();
+        let seg = Request::DeliverManifest(SegmentV1::encode([v1.raw()]).unwrap());
+        let Some((Some(ToClient::Reply { msg, .. }), false)) = fleet.request(&seg, &mut m, t0) else { panic!() };
+        assert!(msg.contains("ahead of this clock") && msg.contains("tried again later"), "{msg}");
+        assert_eq!(m.snapshot().rules.fleet_guard, out(&["192.0.2.10"]));
+        assert!(!fleet.retry_kept(&mut m, t0 + RETRY_KEPT / 2), "not tried yet");
+        assert!(!fleet.retry_kept(&mut m, t0 + RETRY_KEPT), "tried: still ahead");
+        let Some((Some(ToClient::Head(Some(h))), _)) = fleet.request(&Request::ReadVerifiedHead, &mut m, t0) else { panic!() };
+        assert_eq!(h.rev, 0);
     }
 
     /// Deliveries are limited by time, not by rounds of the main loop: a

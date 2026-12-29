@@ -1327,6 +1327,20 @@ fn a_suspended_member_is_refused_until_it_is_resumed() {
     assert_eq!(p.subject.as_deref(), Some("web2"));
     assert_eq!(p.severity, "Red");
     assert!(p.detail.contains("suspended"), "{p:?}");
+    // A UI gets it as a red problem of web2.
+    let mut ui = Client::connect(addr, USER).unwrap();
+    ui.hello(None);
+    let is_flag = |m: &HubToUiV1| {
+        matches!(m, HubToUiV1::Problem(p)
+            if p.kind == ProblemKind::MembershipExpired
+                && p.severity == sockowl_proto::net::Severity::Red
+                && p.subject.as_ref().map(|s| s.as_str()) == Some("web2")
+                && p.detail.shown().contains("suspended"))
+    };
+    ui.pump_until("the suspended flag", |g| {
+        ui_messages(g).iter().flatten().any(is_flag)
+    });
+    drop(ui);
     // Resumed: it may connect again, and the flag is gone.
     assert_eq!(web2_op(&hub, 6, MemberOp::Resume), 2);
     Client::connect(addr, HOST2).unwrap();
@@ -1393,4 +1407,82 @@ fn a_relay_ahead_of_the_hub_is_a_red_problem() {
     });
     drop(c);
     stop(hub, flag);
+}
+
+#[test]
+fn a_head_far_ahead_of_the_hub_clock_stops_new_versions() {
+    let t = TempDir::new("sess-head-ahead");
+    let hub = hub_at(&t.0.join("store"), Limits::default());
+    // A version made while the hub clock was 2 h ahead.
+    let mut web3 = member("web3", MemberKind::Host, Role::None, xk(HOST3));
+    web3.host_key = Some(edk(KeyKind::Host, 0x0d));
+    let (raw, sigs) = signed(
+        &hub,
+        1,
+        &["web3"],
+        vec![Diff::MemberAdded(MemberAddedV1 { member: web3 })],
+    );
+    {
+        let mut c = lock(&hub.chain);
+        let ev = c.0.build(raw, sigs, wall_ms() + 2 * MAX_FUTURE_MS).unwrap();
+        c.0.apply(&ev).unwrap();
+    }
+    let (raw, sigs) = signed(
+        &hub,
+        2,
+        &[],
+        vec![Diff::FloorRaised(FloorRaisedV1 {
+            floor: [(TypeName::new(HostToHubV1::TYPE).unwrap(), 1)].into(),
+        })],
+    );
+    let e = hub.append_change(raw, sigs).unwrap_err();
+    assert!(e.contains("ahead of the hub clock"), "{e}");
+    assert_eq!(hub.head().seq, 1, "nothing written");
+    let s = hub.status(Instant::now());
+    assert!(
+        s.problems
+            .iter()
+            .any(|p| p.kind == "HubClockBehind" && p.severity == "Red"),
+        "{s:?}"
+    );
+}
+
+#[test]
+fn a_hub_clock_ahead_of_most_members_stops_new_versions() {
+    let t = TempDir::new("sess-hub-ahead");
+    let hub = hub_at(&t.0.join("store"), Limits::default());
+    let now = Instant::now();
+    let behind = wall_ms() - MAX_FUTURE_MS;
+    {
+        let mut st = lock(&hub.state);
+        st.member_clocks.insert(xk(HOST).0, (behind, now));
+        st.member_clocks.insert(xk(HOST2).0, (behind, now));
+        st.member_clocks.insert(xk(USER).0, (wall_ms(), now));
+    }
+    let mut web3 = member("web3", MemberKind::Host, Role::None, xk(HOST3));
+    web3.host_key = Some(edk(KeyKind::Host, 0x0d));
+    let (raw, sigs) = signed(
+        &hub,
+        1,
+        &["web3"],
+        vec![Diff::MemberAdded(MemberAddedV1 { member: web3 })],
+    );
+    let e = hub.append_change(raw.clone(), sigs.clone()).unwrap_err();
+    assert!(e.contains("ahead of most members"), "{e}");
+    assert_eq!(hub.head().seq, 0);
+    let s = hub.status(Instant::now());
+    assert!(
+        s.problems
+            .iter()
+            .any(|p| p.kind == "ClockSkew" && p.subject.is_none()),
+        "{s:?}"
+    );
+    // The members' clocks agree again: the version is written and the
+    // problem is gone.
+    lock(&hub.state)
+        .member_clocks
+        .insert(xk(HOST2).0, (wall_ms(), now));
+    assert_eq!(hub.append_change(raw, sigs).unwrap(), 1);
+    let s = hub.status(Instant::now());
+    assert!(!s.problems.iter().any(|p| p.kind == "ClockSkew"), "{s:?}");
 }
