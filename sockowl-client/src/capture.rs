@@ -284,27 +284,34 @@ pub fn iface_target(r: &IfaceRow, s: &Snapshot) -> Result<Request, String> {
 }
 
 /// `StartCapture` of a process row (Enter in Processes). sockowld
-/// captures the flows whose owner has the pid, and new ones as they come.
-/// A pid can be reused: the newest snapshot must have flows of the pid,
-/// all with the process the row shows; else nothing is sent.
+/// captures the flows whose owner has the pid, and new ones as they come
+/// (`process_flows`). A pid can be reused: the newest snapshot must have
+/// flows of the pid, and the program of each one must be the row's.
+///
+/// The program is the exe from `/proc/<pid>/exe` (`ProcDetails`), never
+/// the label: the kernel records the name of the thread that opened a
+/// socket, so one program has flows with many labels ("firefox", "DNS
+/// Resolver #3"). A flow whose details are not known yet is skipped. A
+/// row without an exe is sent only while no flow of the pid has one: an
+/// exe that showed up since may be another program.
 pub fn process_target(r: &ProcRow, s: &Snapshot) -> Result<Request, String> {
     let pid: u32 = r
         .pid
         .parse()
         .map_err(|_| "owner unknown: capture its connections instead".to_string())?;
-    let flows: Vec<_> = s
+    let owners: Vec<_> = s
         .collector
         .flows
         .iter()
-        .filter(|f| f.owner.as_ref().is_some_and(|o| o.pid == pid))
+        .filter_map(|f| f.owner.as_ref().filter(|o| o.pid == pid))
         .collect();
-    if flows.is_empty() {
+    if owners.is_empty() {
         return Err(format!("pid {pid} has no flows now: nothing sent"));
     }
-    if flows
+    let mut exes = owners
         .iter()
-        .any(|f| conns::row(f, s, false).process != r.process)
-    {
+        .filter_map(|o| o.details.as_ref().map(|d| d.exe.shown()));
+    if exes.any(|e| e != r.exe) {
         return Err(format!(
             "pid {pid} now belongs to another program: nothing sent"
         ));
@@ -371,14 +378,28 @@ pub fn follow(ring: &Ring<RawPacket>, n: u64) -> Result<StreamView, String> {
             Piece::Data { client, bytes } => {
                 let side = if *client { Side::Client } else { Side::Server };
                 for l in stream::text(bytes).split('\n') {
-                    if chars >= STREAM_CHARS || lines.len() >= STREAM_LINES {
-                        cut = true;
-                        break 'pieces;
+                    // A long line goes on in rows of at most
+                    // `MAX_DISPLAY_CHARS`, so `display()` never cuts out
+                    // its middle. `text` gives ASCII only: a char is a
+                    // byte.
+                    let l = l.replace('\t', "    ");
+                    let l = l.as_bytes();
+                    let mut start = 0;
+                    loop {
+                        if chars >= STREAM_CHARS || lines.len() >= STREAM_LINES {
+                            cut = true;
+                            break 'pieces;
+                        }
+                        let end = l.len().min(start + rawstr::MAX_DISPLAY_CHARS);
+                        let end = end.min(start + STREAM_CHARS - chars);
+                        chars += end - start + 1;
+                        let row = String::from_utf8_lossy(&l[start..end]);
+                        lines.push((side, rawstr::display(&row)));
+                        start = end;
+                        if start >= l.len() {
+                            break;
+                        }
                     }
-                    let l: String = l.replace('\t', "    ");
-                    let l: String = l.chars().take(STREAM_CHARS - chars).collect();
-                    chars += l.chars().count() + 1;
-                    lines.push((side, rawstr::display(&l)));
                 }
             }
             Piece::Missing { client, bytes } => {

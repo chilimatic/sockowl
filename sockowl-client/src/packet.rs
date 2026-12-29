@@ -83,8 +83,9 @@ impl Captured {
         }
     }
 
-    /// Decodes a packet from the socket. The daemon's data is cut to
-    /// [`MAX_FRAME`] bytes: the window never keeps more per packet.
+    /// Decodes a packet from the socket. The data is cut to
+    /// [`MAX_FRAME`] bytes, as the reader's ring already cuts it
+    /// (`State::apply`).
     pub fn from_wire(p: &WirePacket) -> Self {
         let data = &p.data.0;
         Captured::from_raw(RawPacket {

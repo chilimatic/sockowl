@@ -1562,9 +1562,11 @@ fn connect_capture(ui: &MainWindow, shared: &Arc<Shared>, view: &Rc<View>, clien
     let (weak, v, s) = (ui.as_weak(), view.clone(), shared.clone());
     ui.on_capture_save(move || {
         let Some(ui) = weak.upgrade() else { return };
-        let saved = capture::save_dir().and_then(|dir| {
-            capture::save(&s.take().packets, v.capture_filter.borrow().as_ref(), &dir)
-        });
+        // A copy, taken under the lock: the reader goes on while the file
+        // is written.
+        let ring = s.take().packets.clone();
+        let saved = capture::save_dir()
+            .and_then(|dir| capture::save(&ring, v.capture_filter.borrow().as_ref(), &dir));
         let text = match saved {
             Ok((path, n)) => format!("saved {n} packets to {}", path.display()),
             Err(e) => e,
@@ -1578,7 +1580,10 @@ fn connect_capture(ui: &MainWindow, shared: &Arc<Shared>, view: &Rc<View>, clien
             ui.set_reply("no packet selected".into());
             return;
         };
-        match capture::follow(&s.take().packets, n) {
+        // A copy, taken under the lock: the reader goes on while every
+        // packet is decoded.
+        let ring = s.take().packets.clone();
+        match capture::follow(&ring, n) {
             Ok(view) => {
                 v.stream_model.set_vec(
                     view.lines
@@ -3867,6 +3872,18 @@ mod tests {
             running: true,
             dropped: 0,
         };
+        // A flow of pid 40001 whose details name this exe.
+        let curl = |comm: &str, exe: &str| {
+            let mut f = flow(40001, 1.0, comm);
+            f.owner.as_mut().unwrap().details = Some(sockowl_proto::local::ProcDetails {
+                name: "curl".into(),
+                exe: exe.into(),
+                user: "j".into(),
+                unit: "".into(),
+                cgroup: "".into(),
+            });
+            f
+        };
         let set = |flows: Vec<Flow>, capture: Option<CaptureInfo>, n: u64| {
             let mut s = shared.take();
             s.phase = Phase::Connected;
@@ -3886,7 +3903,7 @@ mod tests {
             s.snapshot = Some(snap);
             s.snapshots = n;
         };
-        set(vec![flow(40001, 1.0, "curl")], Some(info(1)), 1);
+        set(vec![curl("curl", "/usr/bin/curl")], Some(info(1)), 1);
         shared.take().packets.extend((0..3).map(|_| syn()));
         ui.show().unwrap();
         refresh(&ui, &shared, &view);
@@ -3982,7 +3999,7 @@ mod tests {
         // Stop: the shown capture only.
         click("Stop capture");
         assert_eq!(sent(&client_shared), Request::StopCapture);
-        set(vec![flow(40001, 1.0, "curl")], Some(info(2)), 2);
+        set(vec![curl("curl", "/usr/bin/curl")], Some(info(2)), 2);
         click("Stop capture");
         none_sent("another client's capture");
         assert!(
@@ -4014,8 +4031,23 @@ mod tests {
                 comm: "curl".into()
             })
         );
+        // A flow of a thread with another name: the same program.
+        set(
+            vec![curl("curl", "/usr/bin/curl"), {
+                let mut f = curl("worker", "/usr/bin/curl");
+                f.key.local_port = 40002;
+                f
+            }],
+            Some(info(2)),
+            2,
+        );
+        ui.invoke_capture_proc();
+        assert!(matches!(
+            sent(&client_shared),
+            Request::StartCapture(Target::Process { pid: 40001, .. })
+        ));
         // The pid now belongs to another program in the newest snapshot.
-        set(vec![flow(40001, 1.0, "other")], Some(info(2)), 2);
+        set(vec![curl("curl", "/usr/bin/other")], Some(info(2)), 2);
         ui.invoke_capture_proc();
         none_sent("a reused pid");
         assert!(

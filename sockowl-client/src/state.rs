@@ -247,6 +247,12 @@ impl State {
             ToClient::Usage(u) => self.merge_usage(u),
             ToClient::Packets(mut p) => {
                 cut(&mut p);
+                // Bounded per packet too: a frame is at most `MAX_FRAME`
+                // bytes; more comes only from a broken or forged daemon.
+                for x in &mut p {
+                    x.data.0.truncate(crate::packet::MAX_FRAME);
+                    x.data.0.shrink_to_fit();
+                }
                 self.packets.extend(p)
             }
             ToClient::Log(mut l) => {

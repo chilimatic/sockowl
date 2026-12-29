@@ -319,12 +319,20 @@ fn start_checks_the_newest_snapshot() {
     );
     // The pid now belongs to another program, or has no flows.
     let mut reused = s.clone();
-    reused.collector.flows[1].owner.as_mut().unwrap().comm = "evil".into();
+    let o = reused.collector.flows[1].owner.as_mut().unwrap();
+    o.details.as_mut().unwrap().exe = "/usr/bin/evil".into();
     assert!(
         process_target(curl, &reused)
             .unwrap_err()
             .contains("another program")
     );
+    // Another program with the same label is another program too.
+    let mut same_label = s.clone();
+    same_label
+        .collector
+        .flows
+        .push(flow(9, 7, 1.0, "curl", "/tmp/curl", 2));
+    assert!(process_target(curl, &same_label).is_err());
     let mut gone = s.clone();
     gone.collector
         .flows
@@ -372,6 +380,54 @@ fn start_checks_the_newest_snapshot() {
     assert!(conn_target(c, &closed).is_err());
 }
 
+/// One program, many thread labels: the kernel records the thread that
+/// opened the socket. Every row of the pid starts the capture; only
+/// another exe refuses. Flows without details yet are skipped.
+#[test]
+fn a_process_with_thread_labels_can_be_captured() {
+    let all = Options {
+        show_virtual: true,
+        ..Options::default()
+    };
+    let ff = "/usr/lib/firefox/firefox";
+    let mut s = snap(vec![
+        flow(1, 8, 3.0, "firefox", ff, 2),
+        flow(2, 8, 2.0, "DNS Resolver #3", ff, 2),
+        flow(3, 8, 1.0, "Socket Thread", ff, 2),
+        // Details not read yet.
+        flow(4, 8, 0.5, "Socket Thread", "", 2),
+    ]);
+    let rows = proc_rows(&s, &all);
+    assert_eq!(rows.len(), 3, "one row per label");
+    for r in &rows {
+        assert_eq!(
+            process_target(r, &s),
+            Ok(Request::StartCapture(Target::Process {
+                pid: 8,
+                comm: r.process.as_str().into()
+            })),
+            "{r:?}"
+        );
+    }
+    // A row without an exe: sent while no flow of the pid has one.
+    let mut fresh = snap(vec![flow(4, 9, 1.0, "app", "", 2)]);
+    let row = proc_rows(&fresh, &all).remove(0);
+    assert_eq!(row.exe, "");
+    assert!(process_target(&row, &fresh).is_ok());
+    fresh
+        .collector
+        .flows
+        .push(flow(5, 9, 1.0, "app", "/usr/bin/other", 2));
+    assert!(process_target(&row, &fresh).is_err());
+    // The pid reused by another exe, while one label stays the same.
+    s.collector.flows[0] = flow(1, 8, 3.0, "firefox", "/tmp/evil", 2);
+    assert!(
+        process_target(&rows[0], &s)
+            .unwrap_err()
+            .contains("another program")
+    );
+}
+
 #[test]
 fn follow_shows_the_stream_bounded_and_sanitized() {
     let frames = [
@@ -416,20 +472,20 @@ fn follow_shows_the_stream_bounded_and_sanitized() {
     assert!(chars <= STREAM_CHARS + 200, "{chars}");
     assert_eq!(v.lines.last().unwrap().0, Side::Note);
     assert!(v.lines.last().unwrap().1.starts_with("[cut:"));
-    // One long line is cut too.
+    // One long line goes on in a second row: nothing of it is hidden.
+    let mut long = vec![b'a'; 1400];
+    long[700] = b'M';
     let v = follow(
-        &ring(vec![
-            of(&frames[0]),
-            of(&tcp_frame(true, 101, 0x18, &[b'a'; 1400])),
-        ]),
+        &ring(vec![of(&frames[0]), of(&tcp_frame(true, 101, 0x18, &long))]),
         0,
     )
     .unwrap();
-    assert!(
-        v.lines
-            .iter()
-            .all(|(_, l)| l.chars().count() <= rawstr::MAX_DISPLAY_CHARS)
+    let rows: Vec<&str> = v.lines.iter().map(|(_, l)| l.as_str()).collect();
+    assert_eq!(
+        rows.iter().map(|l| l.len()).collect::<Vec<_>>(),
+        [rawstr::MAX_DISPLAY_CHARS, 1400 - rawstr::MAX_DISPLAY_CHARS]
     );
+    assert_eq!(rows.concat(), String::from_utf8(long).unwrap());
 }
 
 fn tmpdir(name: &str) -> PathBuf {
