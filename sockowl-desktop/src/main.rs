@@ -2315,4 +2315,40 @@ mod tests {
         assert!(parse(["--rules".to_string()].into_iter()).is_err());
         assert!(parse(["--socket".to_string()].into_iter()).is_err());
     }
+    /// The Slint royalty-free license: the AboutSlint widget in an About
+    /// dialog reached from the top level menu (Help > About).
+    #[test]
+    fn help_menu_opens_about_with_the_slint_credit() {
+        use i_slint_backend_testing::{ElementHandle, ElementRoot};
+        use slint::platform::{Key, PointerEventButton, WindowEvent};
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = MainWindow::new().unwrap();
+        ui.show().unwrap();
+        let find = |name: &str| {
+            ElementHandle::query_descendants(&ui.root_element())
+                .match_type_name(name)
+                .find_all()
+        };
+        assert!(find("AboutSlint").is_empty());
+        let help = find("MenuBarItem");
+        assert_eq!(help.len(), 1);
+        help[0].mock_single_click(PointerEventButton::Left);
+        assert_eq!(
+            ElementHandle::find_by_accessible_label(&ui, "About sockowl-desktop").count(),
+            1
+        );
+        // The item by keyboard: in the testing backend a pointer click
+        // does not reach the menu's popup window.
+        for key in [Key::DownArrow, Key::Return] {
+            ui.window()
+                .dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+            ui.window()
+                .dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+        }
+        assert_eq!(find("AboutSlint").len(), 1);
+        assert_eq!(
+            ElementHandle::find_by_accessible_label(&ui, "Close").count(),
+            1
+        );
+    }
 }

@@ -305,6 +305,22 @@ export component MainWindow inherits Window {
     in property <string> chart-up-label;
     callback chart-changed();
 
+    // The Slint royalty-free license wants the AboutSlint widget in an
+    // About dialog "accessible from the top level menu": Help > About.
+    // The About button in the status bar opens the same popup.
+    MenuBar {
+        Menu {
+            title: "Help";
+            MenuItem {
+                title: "About sockowl-desktop";
+                activated => {
+                    about.show();
+                    root.layout-changed();
+                }
+            }
+        }
+    }
+
     about := PopupWindow {
         x: (root.width - self.width) / 2;
         y: 40px;

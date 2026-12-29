@@ -5,84 +5,200 @@
 # and the script never uses the display or the Wayland session it was
 # started from.
 #
-# Needs: Xvfb, xdotool, ImageMagick (import, compare).
+# Needs: Xvfb, xdotool, ImageMagick 6 or 7 (import, compare, identify,
+# convert or magick).
 # Usage: sockowl-desktop/screenshots.sh [OUT_DIR]   (from the workspace root)
-#   OUT_DIR defaults to target/desktop-screenshots.
-# Output: one PNG per tab, 01-connections.png to 06-questions.png.
+#          OUT_DIR defaults to target/desktop-screenshots.
+#        sockowl-desktop/screenshots.sh --check DIR
+#          only the walk check (below) on the pictures in DIR.
+# Output: one PNG per tab, 01-connections.png to 06-questions.png, and
+# 00-calibration.png for the check.
+#
+# The check: the demo's rates change every second, so whole pictures
+# always differ. 00-calibration.png and 01-connections.png show the same
+# tab 2 s apart: rows that differ there are noise (rates, sort order).
+# The tab bar is the first band of rows from the top that is still in both
+# but changes from 01 to 02; no row above it may be noise. Each tab
+# picture must differ from every earlier one in that band, and the rows
+# above it (menu bar, status bar) must not change. An open About popup (it
+# covers the status bar), a key that did not reach the tab bar, or a tab
+# that came back fails.
 set -euo pipefail
+
+tabs=(connections rules graph log usage questions)
+# Rows of the tab bar band at most; Slint's tab bar is about 30 px high.
+band_max=48
+
+work=$(mktemp -d)
+pids=()
+cleanup() {
+    for p in "${pids[@]}"; do kill "$p" 2>/dev/null || true; done
+    rm -rf "$work"
+}
+trap cleanup EXIT
+
+fail() {
+    echo "screenshots.sh: $*" >&2
+    exit 1
+}
+
+# One line per row of two pictures of the same size: 1 if a pixel of the
+# row differs, else 0.
+rows_changed() {
+    local d="$work/diff.png" h
+    rm -f "$d"
+    # compare exits 1 when the pictures differ: the normal case.
+    compare -fuzz 0 -metric AE "$1" "$2" -compose src \
+        -highlight-color white -lowlight-color black "$d" 2>/dev/null || true
+    [ -s "$d" ] || fail "cannot compare $1 and $2 (not the same size?)"
+    h=$(identify -format '%h' "$d")
+    # The mean of each row, 16 bit: one white pixel in 1280 is still > 0.
+    "$convert" "$d" -colorspace gray -scale "1x$h!" -depth 16 gray:- \
+        | od -An -v -tu2 -w2 | awk '{ print ($1 > 0) ? 1 : 0 }'
+}
+
+check_walk() {
+    local dir=$1 y y0=-1 y1 i j name prev hit
+    local -a noisy switched changed names
+    for i in "${!tabs[@]}"; do
+        names[i]=$(printf '%s/%02d-%s.png' "$dir" $((i + 1)) "${tabs[$i]}")
+        [ -f "${names[$i]}" ] || fail "missing ${names[$i]}"
+    done
+    mapfile -t noisy < <(rows_changed "$dir/00-calibration.png" "${names[0]}")
+    mapfile -t switched < <(rows_changed "${names[0]}" "${names[1]}")
+    for y in "${!noisy[@]}"; do
+        if [ "${noisy[$y]}" = 0 ] && [ "${switched[$y]}" = 1 ]; then
+            y0=$y
+            break
+        fi
+    done
+    [ "$y0" -ge 0 ] || fail "no tab bar found: ${names[1]} shows the same tab as ${names[0]}"
+    # Noise belongs below the tab bar (the table). Noise above it: the
+    # chart is still on, or the "tab bar" found is noise itself.
+    for y in $(seq 0 "$y0"); do
+        [ "${noisy[$y]}" = 0 ] || fail "row $y above the tab bar (row $y0) changes by itself: chart still on, or no tab change from ${names[0]} to ${names[1]}"
+    done
+    y1=$y0
+    while [ $((y1 + 1)) -lt "${#noisy[@]}" ] && [ $((y1 + 1 - y0)) -lt "$band_max" ] \
+        && [ "${noisy[$((y1 + 1))]}" = 0 ]; do
+        y1=$((y1 + 1))
+    done
+    echo "screenshots.sh: tab bar band: rows $y0 to $y1"
+    for i in $(seq 1 $((${#tabs[@]} - 1))); do
+        name=${names[$i]}
+        for j in $(seq 0 $((i - 1))); do
+            prev=${names[$j]}
+            mapfile -t changed < <(rows_changed "$prev" "$name")
+            hit=0
+            for y in $(seq "$y0" "$y1"); do
+                [ "${changed[$y]}" = 1 ] && { hit=1; break; }
+            done
+            [ "$hit" = 1 ] || fail "$name shows the tab bar of $prev: the tab walk is wrong (TAB_PRESSES?)"
+            if [ "$j" = 0 ]; then
+                for y in $(seq 0 $((y0 - 1))); do
+                    if [ "${noisy[$y]}" = 0 ] && [ "${changed[$y]}" = 1 ]; then
+                        fail "$name: row $y above the tab bar changed (a popup open?)"
+                    fi
+                done
+            fi
+        done
+    done
+    echo "screenshots.sh: tab walk ok"
+}
+
+for tool in compare identify od; do
+    command -v "$tool" >/dev/null || fail "$tool not found"
+done
+# ImageMagick 7 warns on convert; Ubuntu's ImageMagick 6 has no magick.
+convert=convert
+command -v magick >/dev/null && convert=magick
+
+if [ "${1:-}" = --check ]; then
+    [ -n "${2:-}" ] || fail "--check needs a directory"
+    check_walk "$2"
+    exit 0
+fi
 
 out=${1:-target/desktop-screenshots}
 target=${CARGO_TARGET_DIR:-target}
-# Tab presses from the start until the tab bar has the focus: the Chart
-# check box, the About button, then the tab bar (Slint puts the tab bar
-# before the tab contents in the focus chain).
+# Tab presses from the start: the first reaches the Chart check box (Space
+# turns the chart off, so it adds no noise above the tab bar), then the
+# About button, then the tab bar (Slint puts the tab bar before the tab
+# contents in the focus chain; the menu bar has no Tab stop).
 tab_presses=${TAB_PRESSES:-3}
-tabs=(connections rules graph log usage questions)
 
-for tool in Xvfb xdotool import compare; do
-    command -v "$tool" >/dev/null || { echo "screenshots.sh: $tool not found" >&2; exit 1; }
+for tool in Xvfb xdotool import; do
+    command -v "$tool" >/dev/null || fail "$tool not found"
 done
 
 cargo build --locked -p sockowl --features demo --bin sockowl-demo
 cargo build --locked -p sockowl-desktop
 mkdir -p "$out"
 
-dir=$(mktemp -d)
-pids=()
-cleanup() {
-    for p in "${pids[@]}"; do kill "$p" 2>/dev/null || true; done
-    rm -rf "$dir"
-}
-trap cleanup EXIT
-
 # Xvfb picks a free display number and writes it to fd 3.
-exec 3> "$dir/display"
+exec 3> "$work/display"
 Xvfb -displayfd 3 -nolisten tcp -screen 0 1280x800x24 &
 pids+=($!)
 exec 3>&-
 for _ in $(seq 1 100); do
-    [ -s "$dir/display" ] && break
+    [ -s "$work/display" ] && break
     sleep 0.1
 done
-[ -s "$dir/display" ] || { echo "screenshots.sh: Xvfb did not start" >&2; exit 1; }
-export DISPLAY=":$(cat "$dir/display")"
+[ -s "$work/display" ] || fail "Xvfb did not start"
+export DISPLAY=":$(cat "$work/display")"
 # Never the session's own display or compositor.
 unset WAYLAND_DISPLAY XAUTHORITY
 export WINIT_UNIX_BACKEND=x11
 
-"$target/debug/sockowl-demo" --ask "$dir" &
+"$target/debug/sockowl-demo" --ask "$work" &
 pids+=($!)
 for _ in $(seq 1 100); do
-    [ -S "$dir/demo.sock" ] && break
+    [ -S "$work/demo.sock" ] && break
     sleep 0.1
 done
 
-"$target/debug/sockowl-desktop" --socket "$dir/demo.sock" &
-pids+=($!)
-win=$(timeout 30 xdotool search --sync --onlyvisible --name '^sockowl$' | head -n1)
-[ -n "$win" ] || { echo "screenshots.sh: no window within 30 s" >&2; exit 1; }
+"$target/debug/sockowl-desktop" --socket "$work/demo.sock" > "$work/app.log" 2>&1 &
+app=$!
+pids+=("$app")
+# Stops at once when the window process died (a missing library, a
+# panic), not after the 30 s: with its exit status and the end of its log.
+alive() {
+    kill -0 "$app" 2>/dev/null && return 0
+    local status=0
+    wait "$app" || status=$?
+    echo "screenshots.sh: sockowl-desktop exited with status $status; the end of its output:" >&2
+    tail -n 30 "$work/app.log" >&2
+    exit 1
+}
+win=
+for _ in $(seq 1 300); do
+    alive
+    win=$(xdotool search --onlyvisible --name '^sockowl$' 2>/dev/null | head -n1 || true)
+    [ -n "$win" ] && break
+    sleep 0.1
+done
+[ -n "$win" ] || fail "no window within 30 s"
 xdotool windowmove "$win" 0 0 windowsize "$win" 1280 800 windowfocus --sync "$win"
-# The first snapshot and the chart need a moment.
+# The first snapshot needs a moment.
 sleep 3
 
 shot() {
+    alive
     import -window "$win" "$out/$1"
     echo "$out/$1"
 }
 
+xdotool key Tab space
+sleep 1
+shot 00-calibration.png
+sleep 2
 shot "01-${tabs[0]}.png"
-for _ in $(seq 1 "$tab_presses"); do
+for _ in $(seq 2 "$tab_presses"); do
     xdotool key Tab
 done
 for i in $(seq 1 $((${#tabs[@]} - 1))); do
     xdotool key Right Return
     sleep 1
-    name=$(printf '%02d-%s.png' $((i + 1)) "${tabs[$i]}")
-    shot "$name"
-    prev=$(printf '%02d-%s.png' "$i" "${tabs[$((i - 1))]}")
-    # compare exits 1 when the images differ: that is the expected case.
-    if compare -metric AE "$out/$prev" "$out/$name" null: 2>/dev/null; then
-        echo "screenshots.sh: $name equals $prev: the tab did not change (TAB_PRESSES=$tab_presses)" >&2
-        exit 1
-    fi
+    shot "$(printf '%02d-%s.png' $((i + 1)) "${tabs[$i]}")"
 done
+check_walk "$out"

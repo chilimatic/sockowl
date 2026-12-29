@@ -56,11 +56,16 @@ jobs:
       # Only fontconfig is linked at build time. The X11, Wayland and
       # xkbcommon libraries are loaded at run time (dlopen): they are
       # package dependencies (packaging/deb/build.sh), not build
-      # libraries. Xvfb, xdotool and ImageMagick are for the screenshots.
+      # libraries. The screenshots run the window, so they need them: the
+      # same list as the Depends of the sockowl-desktop .deb. Xvfb,
+      # xdotool and ImageMagick take the pictures.
       - name: Install build libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libfontconfig-dev xvfb xdotool imagemagick
+          sudo apt-get install -y --no-install-recommends libfontconfig-dev \
+            libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libx11-6 libx11-xcb1 \
+            libxcb1 libxcursor1 libxi6 \
+            xvfb xdotool imagemagick
       - run: cargo clippy --locked -p sockowl-desktop --all-targets -- -D warnings
       - run: cargo test --locked -p sockowl-desktop
       - run: cargo deny --locked check advisories bans sources

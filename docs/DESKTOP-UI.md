@@ -1005,10 +1005,32 @@ against `sockowl-demo --ask`.
     (`-displayfd`, no TCP), unsets `WAYLAND_DISPLAY` and `XAUTHORITY`,
     runs `sockowl-demo --ask` and the window, and saves one PNG per tab
     with ImageMagick `import`. It changes tabs with the keyboard (Tab
-    `TAB_PRESSES` times, default 3: the Chart check box, About, then the
-    tab bar; then Right and Return per tab) and fails when two following
-    pictures are equal. The `desktop` CI job runs it and uploads the
-    artifact `desktop-screenshots`.
+    `TAB_PRESSES` times, default 3: the Chart check box, where Space
+    turns the chart off, then About, then the tab bar; then Right and
+    Return per tab). The `desktop` CI job runs it and uploads the
+    artifact `desktop-screenshots`. The job installs the run-time
+    libraries of the `.deb` (`libxkbcommon0`, `libxkbcommon-x11-0`,
+    `libwayland-client0`, `libx11-6`, `libx11-xcb1`, `libxcb1`,
+    `libxcursor1`, `libxi6`): the first CI run panicked without
+    `libxkbcommon-x11`. The script stops at once when the window process
+    exits, before the window appears or before any picture, and prints
+    its exit status and the last 30 lines of its output (stdout and
+    stderr go to a log file).
+  - The walk check (review fix): whole pictures always differ, because
+    the demo's rates change every second, so comparing them proves
+    nothing. The script takes two pictures of Connections 2 s apart
+    (`00-calibration.png`, `01-connections.png`); rows that differ there
+    are noise. The tab bar band is the first run of rows (at most 48)
+    from the top that is still in both but changes from Connections to
+    Rules; no row above it may be noise (else the chart is still on or
+    no tab changed). Each tab picture must differ from every earlier one
+    in that band, and no quiet row above the band may differ from
+    Connections (the About popup covers the status bar). Any fault
+    stops the script. `screenshots.sh --check DIR` runs only this check.
+    Tested on made-up pictures (ImageMagick, 1280 x 800): a correct walk
+    passes; a popup over every picture, a walk that never leaves
+    Connections, a tab that comes back, and a popup opened in the middle
+    of a correct walk each fail with their own message.
   - Slint license, checked against `LICENSES/` of the `slint` 1.16.1
     crate (the same files are in `i-slint-core`): the crate is
     `GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR
@@ -1021,16 +1043,29 @@ against `sockowl-demo --ask`.
     Slint alone, use in embedded systems, or an application that
     exposes Slint's API; none applies. The license does not ask for its
     text in the package; the license notices in the source must stay.
-  - Doubt about (a): the window has no menu. The About dialog opens from
-    the About button in the status bar, not from a menu. Whether that
-    is "the top level menu" is for the owner (or SixtyFPS) to decide.
-    Option (b) alone satisfies the license, so the badge on the README
-    or the releases page removes the doubt. The license choice is not
-    changed here.
+  - Both conditions are met (owner's decision, 2026-12-29). The badge
+    (b) alone meets the license, whatever the place of the About dialog:
+    - (a) The window has a menu bar with Help > "About sockowl-desktop".
+      It opens the same About popup as the status bar button, with
+      `AboutSlint`. Like the button it calls `layout-changed`, so Allow
+      waits again. The menu bar items have no accessible action and no
+      Tab stop, so AT-SPI cannot open the menu and `TAB_PRESSES` of the
+      screenshot script stays 3. Test
+      `help_menu_opens_about_with_the_slint_credit`: no `AboutSlint`
+      before; a click on Help, then Down and Return in the menu (in the
+      testing backend a pointer click does not reach the menu's popup
+      window), opens the popup with `AboutSlint` and Close.
+    - (b) The README ("Prebuilt releases", next to the download links)
+      shows the "Made with Slint" badge, linked to slint.dev. The image
+      is loaded from the Slint repository
+      (`logo/MadeWithSlint-logo-whitebg.png` on `master`, the file the
+      license names), not copied into this repository.
 - Not verified:
   - The screenshots: this machine has no Xvfb, so the script never ran
-    (only `bash -n`). `TAB_PRESSES=3` follows the focus chain of the
-    Slint source, not a test. The first CI run shows whether it works.
+    against the window (the check ran on made-up pictures).
+    `TAB_PRESSES=3` and Space on the Chart check box follow the focus
+    chain of the Slint source, not a test. The first CI run shows
+    whether it works; a wrong walk fails the job.
     No pictures are committed; the README has no desktop screenshots
     yet.
   - `makepkg` of the split package: it builds from the committed tree
@@ -1045,7 +1080,8 @@ against `sockowl-demo --ask`.
 - Deferred:
   - Desktop screenshots in the README, from the CI artifact, after the
     owner looks at them.
-  - The Slint badge (option (b) above), if the owner wants it.
+  - The badge in the release notes of the releases page (`gh release
+    create --generate-notes` writes them); the README badge covers (b).
   - A window icon (the window itself sets none; the desktop takes it
     from the `.desktop` file): with the tray icon in U6.
 
@@ -1079,8 +1115,8 @@ against `sockowl-demo --ask`.
   or on the start screen. Check before U5 whether a "Made with Slint"
   badge on the download page is an accepted alternative. Answered in U5
   (see "U5", "As built"): yes, the license text (section 2 (b)) names
-  the badge as an alternative to the About widget. Open: whether the
-  About button counts as "the top level menu".
+  the badge as an alternative to the About widget. Both are done: Help >
+  About in a menu bar, and the badge in the README.
 - `ksni` threading model and the `watcher_offline` name: check in U6.
 - Whether Slint can tell a pointer click from an AT-SPI action: yes,
   answered in U3 (see "U3", "As built").

@@ -381,6 +381,12 @@ uses a fixed nightly (`SOCKOWL_EBPF_TOOLCHAIN`). From 0.2.1 on, each
 `gh attestation verify FILE --repo chilimatic/sockowl`. `SHA256SUMS` only
 shows that a download is complete.
 
+The desktop window is made with [Slint](https://slint.dev), under the Slint
+Royalty-free License; its About dialog (Help > About) shows the Slint
+credit too.
+
+<a href="https://slint.dev"><img src="https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-whitebg.png" width="200" alt="Made with Slint"></a>
+
 ### Packages
 
 `packaging/` builds packages that install the binaries to `/usr/bin`, the
