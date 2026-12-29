@@ -2,8 +2,6 @@
 //! captured packets from the monitor. Plain data with serde, so the same
 //! types run in one process (local mode) and over a socket (daemon).
 
-use std::time::SystemTime;
-
 use sockowl_common::FlowKey;
 use sockowl_proto::{Hash, local as wire};
 
@@ -210,16 +208,7 @@ pub struct CaptureInfo {
 }
 
 /// One captured packet as it leaves the monitor. The UI decodes it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct RawPacket {
-    pub time: SystemTime,
-    pub ifindex: u32,
-    pub egress: bool,
-    /// Original length on the wire, including the Ethernet header.
-    pub orig_len: u32,
-    /// Ethernet-framed bytes.
-    pub data: Vec<u8>,
-}
+pub use sockowl_client::packet::RawPacket;
 
 impl From<&Dest> for DestId {
     fn from(d: &Dest) -> Self {

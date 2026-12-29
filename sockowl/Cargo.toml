@@ -8,6 +8,7 @@ rust-version.workspace = true
 [dependencies]
 sockowl-common = { path = "../sockowl-common", features = ["user"] }
 sockowl-proto = { path = "../sockowl-proto" }
+sockowl-client = { path = "../sockowl-client" }
 sockowl-fleet = { path = "../sockowl-fleet", optional = true }
 aya = { workspace = true }
 anyhow = { workspace = true }
@@ -21,6 +22,9 @@ toml = "1.2.1"
 serde_json = "1.0.154"
 maxminddb = "0.33.0"
 getrandom = "0.4.4"
+
+[dev-dependencies]
+sockowl-client = { path = "../sockowl-client", features = ["test-util"] }
 
 [build-dependencies]
 anyhow = { workspace = true }
