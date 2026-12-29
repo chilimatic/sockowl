@@ -207,6 +207,85 @@ impl Client {
         }
         Ok(out)
     }
+
+    /// Runs the session until `ok` holds for all updates so far; panics
+    /// after [`WAIT`].
+    fn pump_until(
+        &mut self,
+        what: &str,
+        ok: impl Fn(&[Vec<NetEnvelopeV1>]) -> bool,
+    ) -> Vec<Vec<NetEnvelopeV1>> {
+        let t0 = Instant::now();
+        let mut all = Vec::new();
+        loop {
+            all.extend(self.pump(Duration::from_millis(20)).unwrap());
+            if ok(&all) {
+                return all;
+            }
+            assert!(t0.elapsed() < WAIT, "{what}: not after {WAIT:?}: {all:?}");
+        }
+    }
+
+    /// Runs the session until the hub's status meets `ok`.
+    fn pump_until_status(
+        &mut self,
+        hub: &Hub,
+        what: &str,
+        ok: impl Fn(&StatusV1) -> bool,
+    ) -> StatusV1 {
+        let t0 = Instant::now();
+        loop {
+            self.pump(Duration::from_millis(20)).unwrap();
+            let s = hub.status(Instant::now());
+            if ok(&s) {
+                return s;
+            }
+            assert!(t0.elapsed() < WAIT, "{what}: not after {WAIT:?}: {s:?}");
+        }
+    }
+
+    /// Runs the session until the hub closes it; panics after [`WAIT`].
+    fn pump_until_closed(&mut self) -> String {
+        let t0 = Instant::now();
+        loop {
+            if let Err(e) = self.pump(Duration::from_millis(20)) {
+                return e;
+            }
+            assert!(
+                t0.elapsed() < WAIT,
+                "the session is still open after {WAIT:?}"
+            );
+        }
+    }
+}
+
+/// Longest a test waits for an event of the hub before it fails. Every
+/// wait ends as soon as the event is there.
+const WAIT: Duration = Duration::from_secs(10);
+
+/// The hub's status once `ok` holds; panics after [`WAIT`].
+fn wait_status(hub: &Hub, what: &str, ok: impl Fn(&StatusV1) -> bool) -> StatusV1 {
+    let t0 = Instant::now();
+    loop {
+        let s = hub.status(Instant::now());
+        if ok(&s) {
+            return s;
+        }
+        assert!(t0.elapsed() < WAIT, "{what}: not after {WAIT:?}: {s:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn member_status<'a>(s: &'a StatusV1, name: &str) -> &'a MemberStatus {
+    s.members.iter().find(|m| m.name == name).unwrap()
+}
+
+/// Waits until the hub counted `n` refused handshakes for `reason`.
+fn wait_refused(hub: &Hub, reason: &str, n: u64) {
+    wait_status(hub, reason, |s| {
+        s.total.refused.get(reason).copied().unwrap_or(0) >= n
+    });
+    assert_eq!(refused(hub, reason), n);
 }
 
 fn read_msg(
@@ -282,7 +361,11 @@ fn a_host_session_gets_the_hello_and_its_updates_count() {
     let (addr, flag) = listen(&hub);
     let mut c = Client::connect(addr, HOST).unwrap();
     c.hello(None);
-    let got = c.pump(Duration::from_millis(400)).unwrap();
+    let got = c.pump_until("the hello and the manifest", |g| {
+        hub_messages(g)
+            .iter()
+            .any(|m| matches!(m, HubToHostV1::Manifest(_)))
+    });
     let first = &got[0];
     let h = HelloV1::from_envelope(&first[0], HelloV1::VERSION).unwrap();
     assert_eq!(h.head, Some(head()));
@@ -310,9 +393,11 @@ fn a_host_session_gets_the_hello_and_its_updates_count() {
             detail: "".into(),
         })),
     ]);
-    c.pump(Duration::from_millis(400)).unwrap();
-    let s = hub.status(Instant::now());
-    let web1 = s.members.iter().find(|m| m.name == "web1").unwrap();
+    let s = c.pump_until_status(&hub, "the update, the problem and the drop", |s| {
+        let w = member_status(s, "web1");
+        w.updates == 1 && w.dropped == 1 && !s.problems.is_empty()
+    });
+    let web1 = member_status(&s, "web1");
     assert_eq!(
         (web1.updates, web1.full, web1.sessions),
         (1, 1, 1),
@@ -337,8 +422,9 @@ fn a_host_session_gets_the_hello_and_its_updates_count() {
     let gap = other.encode(&snapshot(), 0, Instant::now()).unwrap();
     assert!(!gap.full);
     c.send(&[host_env(HostToHubV1::Update(gap))]);
-    let got = c.pump(Duration::from_millis(400)).unwrap();
-    assert!(hub_messages(&got).contains(&HubToHostV1::NeedSnapshot));
+    c.pump_until("NeedSnapshot", |g| {
+        hub_messages(g).contains(&HubToHostV1::NeedSnapshot)
+    });
     drop(c);
     stop(hub, flag);
 }
@@ -350,14 +436,15 @@ fn a_second_hello_closes_the_session_as_a_bad_message() {
     let (addr, flag) = listen(&hub);
     let mut c = Client::connect(addr, HOST).unwrap();
     c.hello(Some(head()));
-    let got = c.pump(Duration::from_millis(300)).unwrap();
+    // The hub's hello comes alone: no manifest for a current head.
+    let got = c.pump_until("the hub's hello", |g| !g.is_empty());
     assert!(
         hub_messages(&got).is_empty(),
         "no manifest for a current head"
     );
     c.hello(Some(head()));
-    let e = c.pump(Duration::from_secs(2)).unwrap_err();
-    assert_eq!(e, "closed");
+    assert_eq!(c.pump_until_closed(), "closed");
+    // The hub counts the end before it closes the connection.
     let s = hub.status(Instant::now());
     assert_eq!(
         s.members
@@ -379,7 +466,7 @@ fn a_first_update_without_a_hello_closes() {
     let (addr, flag) = listen(&hub);
     let mut c = Client::connect(addr, HOST).unwrap();
     c.send(&[host_env(HostToHubV1::Log(Vec::new()))]);
-    assert_eq!(c.pump(Duration::from_secs(2)).unwrap_err(), "closed");
+    assert_eq!(c.pump_until_closed(), "closed");
     stop(hub, flag);
 }
 
@@ -389,7 +476,7 @@ fn a_key_not_in_the_manifest_is_refused() {
     let hub = hub_at(&t.0.join("store"), Limits::default());
     let (addr, flag) = listen(&hub);
     assert!(Client::connect(addr, STRANGER).is_err());
-    assert_eq!(refused(&hub, "initiator key is not a member"), 1);
+    wait_refused(&hub, "initiator key is not a member", 1);
     // Nothing was stored for it.
     assert!(lock(&hub.store).last(&xk(STRANGER).0).is_none());
     stop(hub, flag);
@@ -406,11 +493,14 @@ fn timestamps_and_the_confirmed_table_survive_a_restart() {
         let (addr, flag) = listen(&hub);
         let mut c = Client::handshake(TcpStream::connect(addr).unwrap(), init, &m1).unwrap();
         c.hello(Some(head()));
-        c.pump(Duration::from_millis(300)).unwrap();
+        // Confirmed: the address is stored.
+        c.pump_until_status(&hub, "the confirmed session", |s| {
+            s.total.sessions_total == 1
+        });
         // The same message 1 again: a replay.
         let (init2, _) = message1(HOST, &mut MemoryTimestampStore::default());
         assert!(Client::handshake(TcpStream::connect(addr).unwrap(), init2, &m1).is_err());
-        assert_eq!(refused(&hub, "timestamp not newer than the last one"), 1);
+        wait_refused(&hub, "timestamp not newer than the last one", 1);
         drop(c);
         stop(hub, flag);
     }
@@ -423,7 +513,7 @@ fn timestamps_and_the_confirmed_table_survive_a_restart() {
     let (addr, flag) = listen(&hub);
     let (init2, _) = message1(HOST, &mut MemoryTimestampStore::default());
     assert!(Client::handshake(TcpStream::connect(addr).unwrap(), init2, &m1).is_err());
-    assert_eq!(refused(&hub, "timestamp not newer than the last one"), 1);
+    wait_refused(&hub, "timestamp not newer than the last one", 1);
     // A new message 1 gets in.
     let (init3, m3) = message1(HOST, &mut ts);
     Client::handshake(TcpStream::connect(addr).unwrap(), init3, &m3).unwrap();
@@ -457,7 +547,7 @@ fn a_damaged_timestamp_is_a_red_problem_and_refuses_its_member_until_a_reset() {
     let (addr, flag) = listen(&hub);
     let (init, m1) = message1(HOST, &mut ts);
     assert!(Client::handshake(TcpStream::connect(addr).unwrap(), init, &m1).is_err());
-    assert_eq!(refused(&hub, "initiator key is not a member"), 1);
+    wait_refused(&hub, "initiator key is not a member", 1);
     assert!(hub.reset_timestamp("nope").is_err());
     hub.reset_timestamp("web1").unwrap();
     assert!(hub.status(Instant::now()).problems.is_empty());
@@ -488,11 +578,7 @@ fn full_pending_caps_free_themselves_after_the_accept_timeout() {
     .into_iter()
     .map(|a| connect_from(a, addr))
     .collect();
-    let t0 = Instant::now();
-    while hub.status(Instant::now()).total.pending < 4 {
-        assert!(t0.elapsed() < Duration::from_secs(2));
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_status(&hub, "4 pending", |s| s.total.pending == 4);
     // A third from the same source and one from a new source are closed
     // at once.
     for from in [[127, 0, 0, 2], [127, 0, 0, 4]] {
@@ -501,10 +587,10 @@ fn full_pending_caps_free_themselves_after_the_accept_timeout() {
         let mut b = [0u8; 1];
         assert!(matches!(s.read(&mut b), Ok(0) | Err(_)));
     }
+    // Counted before the close.
     assert_eq!(hub.status(Instant::now()).total.pending_refused, 2);
     // After the accept timeout (3 s) the idle ones are gone.
-    std::thread::sleep(frame::ACCEPT_TIMEOUT + Duration::from_millis(500));
-    assert_eq!(hub.status(Instant::now()).total.pending, 0);
+    wait_status(&hub, "the idle ones closed", |s| s.total.pending == 0);
     let (init, m1) = message1(HOST, &mut MemoryTimestampStore::default());
     Client::handshake(connect_from([127, 0, 0, 4], addr), init, &m1).unwrap();
     drop(idle);
@@ -518,19 +604,19 @@ fn a_third_session_of_a_key_evicts_the_oldest() {
     let (addr, flag) = listen(&hub);
     let mut ts = MemoryTimestampStore::default();
     let mut clients = Vec::new();
-    for _ in 0..3 {
+    for i in 1..=3 {
         let (init, m1) = message1(HOST, &mut ts);
         let mut c = Client::handshake(TcpStream::connect(addr).unwrap(), init, &m1).unwrap();
         c.hello(Some(head()));
-        c.pump(Duration::from_millis(250)).unwrap();
+        c.pump_until_status(&hub, "the confirmed session", |s| {
+            s.total.sessions_total == i
+        });
         clients.push(c);
     }
-    assert_eq!(
-        clients[0].pump(Duration::from_secs(1)).unwrap_err(),
-        "closed"
-    );
+    assert_eq!(clients[0].pump_until_closed(), "closed");
+    // The hub ends the session before it closes the connection.
     let s = hub.status(Instant::now());
-    let web1 = s.members.iter().find(|m| m.name == "web1").unwrap();
+    let web1 = member_status(&s, "web1");
     assert_eq!((web1.evictions, web1.sessions), (1, 2));
     drop(clients);
     stop(hub, flag);
@@ -553,14 +639,24 @@ fn a_ui_gets_the_hosts_it_subscribed_and_the_problems() {
             detail: "12 dropped".into(),
         })),
     ]);
-    host.pump(Duration::from_millis(400)).unwrap();
+    host.pump_until_status(&hub, "the update and the problem", |s| {
+        member_status(s, "web1").updates == 1 && !s.problems.is_empty()
+    });
 
     let mut ui = Client::connect(addr, USER).unwrap();
     ui.hello(None);
     let web1 = ActorId::new("web1").unwrap();
     let sub = UiToHubV1::Subscribe(vec![web1.clone(), ActorId::new("nope").unwrap()]);
     ui.send(&[sub.to_envelope(1).unwrap()]);
-    let got = ui.pump(Duration::from_millis(800)).unwrap();
+    let got = ui.pump_until("the host and the problem", |g| {
+        let m = ui_messages(g);
+        m.iter()
+            .flatten()
+            .any(|m| matches!(m, HubToUiV1::Host { .. }))
+            && m.iter()
+                .flatten()
+                .any(|m| matches!(m, HubToUiV1::Problem(_)))
+    });
     let msgs: Vec<HubToUiV1> = got
         .iter()
         .flatten()
@@ -686,7 +782,9 @@ fn unknown_sources_cannot_take_the_reserved_slots() {
     // web1 had a session from 127.0.0.1: a confirmed source.
     let mut c = Client::connect(addr, HOST).unwrap();
     c.hello(Some(head()));
-    c.pump(Duration::from_millis(300)).unwrap();
+    c.pump_until_status(&hub, "the confirmed session", |s| {
+        s.total.sessions_total == 1
+    });
     drop(c);
     let now = Instant::now();
     assert!(
@@ -706,7 +804,7 @@ fn unknown_sources_cannot_take_the_reserved_slots() {
     let (init, m1) = message1(HOST, &mut MemoryTimestampStore::default());
     let mut c = Client::handshake(TcpStream::connect(addr).unwrap(), init, &m1).unwrap();
     c.hello(Some(head()));
-    c.pump(Duration::from_millis(300)).unwrap();
+    c.pump_until_status(&hub, "the second session", |s| s.total.sessions_total == 2);
     drop((c, held));
     stop(hub, flag);
 }
@@ -822,7 +920,7 @@ fn ui_with_limit(name: &str, limit: impl Fn(usize) -> usize) -> (Arc<Hub>, TempD
     (hub_at(&t.0.join("store"), limits), t, bound)
 }
 
-fn ui_session(addr: std::net::SocketAddr, with_problem: bool) -> (Client, Client) {
+fn ui_session(hub: &Hub, addr: std::net::SocketAddr, with_problem: bool) -> (Client, Client) {
     let mut host = Client::connect(addr, HOST).unwrap();
     host.hello(Some(head()));
     let mut enc = Encoder::new(delta::Settings::default()).unwrap();
@@ -836,7 +934,10 @@ fn ui_session(addr: std::net::SocketAddr, with_problem: bool) -> (Client, Client
         })));
     }
     host.send(&envs);
-    host.pump(Duration::from_millis(400)).unwrap();
+    // Both are in the hub before the UI subscribes.
+    host.pump_until_status(hub, "the update and the problem", |s| {
+        member_status(s, "web1").updates == 1 && (!with_problem || !s.problems.is_empty())
+    });
     let mut ui = Client::connect(addr, USER).unwrap();
     ui.hello(None);
     let sub = UiToHubV1::Subscribe(vec![ActorId::new("web1").unwrap()]);
@@ -860,8 +961,13 @@ fn a_host_that_does_not_fit_after_the_problems_goes_first_next_tick() {
     // The host alone fits; with the problem in front it does not.
     let (hub, _t, _) = ui_with_limit("sess-ui-defer", |b| b + 40);
     let (addr, flag) = listen(&hub);
-    let (host, mut ui) = ui_session(addr, true);
-    let got = ui_messages(&ui.pump(Duration::from_millis(1000)).unwrap());
+    let (host, mut ui) = ui_session(&hub, addr, true);
+    let got = ui_messages(&ui.pump_until("the host as a full update", |g| {
+        ui_messages(g)
+            .iter()
+            .flatten()
+            .any(|m| matches!(m, HubToUiV1::Host { update, .. } if update.full))
+    }));
     let problem_at = got
         .iter()
         .position(|u| u.iter().any(|m| matches!(m, HubToUiV1::Problem(_))))
@@ -883,8 +989,15 @@ fn a_host_that_does_not_fit_after_the_problems_goes_first_next_tick() {
 fn a_host_too_big_alone_is_skipped_and_shown() {
     let (hub, _t, _) = ui_with_limit("sess-ui-big", |b| b / 2);
     let (addr, flag) = listen(&hub);
-    let (host, mut ui) = ui_session(addr, false);
-    let got = ui_messages(&ui.pump(Duration::from_millis(1000)).unwrap());
+    let (host, mut ui) = ui_session(&hub, addr, false);
+    // The problem comes one tick after the skip, so a host update sent
+    // instead would have come before it.
+    let got = ui_messages(&ui.pump_until("SnapshotReduced", |g| {
+        ui_messages(g)
+            .iter()
+            .flatten()
+            .any(|m| matches!(m, HubToUiV1::Problem(p) if p.kind == ProblemKind::SnapshotReduced))
+    }));
     assert!(
         !got.iter()
             .flatten()

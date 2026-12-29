@@ -762,10 +762,11 @@ impl Hub {
             slot: Some(&mut slot),
         };
         let end = sess.run();
-        sess.conn.shutdown();
+        // Ended before the close, so the peer that sees the close also
+        // sees the counters and the problem.
         let (key, member, id) = (sess.key, sess.member.clone(), sess.id);
-        drop(sess);
         self.ended(&key, &member, id, &end);
+        sess.conn.shutdown();
     }
 
     /// Reads message 1, checks it and the member, stores the timestamp and
