@@ -7,13 +7,15 @@
 //!   The terminal UI uses it for the Capture tab.
 //! - The view model over wire types, so far used by the desktop: the
 //!   connection to `sockowld` ([`conn`], [`state`]) and the tables and
-//!   requests of each tab ([`asks`], [`conns`], [`graph`], [`hosts`], [`logs`], [`procs`],
-//!   [`rulemenu`], [`rules`], [`usage`], with [`diff`]).
+//!   requests of each tab ([`asks`], [`conns`], [`devices`], [`graph`],
+//!   [`hosts`], [`logs`], [`procs`], [`rulemenu`], [`rules`], [`usage`],
+//!   with [`diff`]).
 
 pub mod asks;
 pub mod conn;
 pub mod conns;
 pub mod decode;
+pub mod devices;
 pub mod diff;
 pub mod graph;
 pub mod hosts;

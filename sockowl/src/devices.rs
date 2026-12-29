@@ -531,6 +531,24 @@ struct State {
 }
 
 impl State {
+    /// Where a Wake-on-LAN packet for `mac` goes: the address of the LAN of
+    /// the device's interface to send from, and its broadcast address. The
+    /// desktop window mirrors this (`sockowl_client::devices`).
+    fn wake_target(&self, mac: [u8; 6]) -> Result<(Ipv4Addr, Ipv4Addr), String> {
+        let Some(d) = self.devices.get(&mac) else { return Err("unknown device".into()) };
+        let Some(l) = self.lans.iter().find(|l| l.name == d.iface) else { return Err(format!("{} is not up", d.iface)) };
+        Ok((l.ip, broadcast(l.ip, l.prefix)))
+    }
+
+    /// The address a port check of `mac` connects to.
+    fn port_target(&self, mac: [u8; 6]) -> Result<Ipv4Addr, String> {
+        let Some(d) = self.devices.get(&mac) else { return Err("unknown device".into()) };
+        if d.ip.is_unspecified() {
+            return Err("the device has no IPv4 address".into());
+        }
+        Ok(d.ip)
+    }
+
     /// Records `mac` at `ip`. `heard`: the device itself sent this now (ARP),
     /// not an old neighbor table entry. Returns true when a name lookup is
     /// due (new device or new address).
@@ -759,10 +777,11 @@ impl Discovery {
     /// LAN. Returns the status message.
     pub(crate) fn wake(&self, mac: [u8; 6]) -> String {
         let Ok(st) = lock(&self.state) else { return "device list busy".into() };
-        let Some(d) = st.devices.get(&mac) else { return "unknown device".into() };
-        let Some(l) = st.lans.iter().find(|l| l.name == d.iface) else { return format!("{} is not up", d.iface) };
-        let to = broadcast(l.ip, l.prefix);
-        let sent = UdpSocket::bind((l.ip, 0)).and_then(|s| {
+        let (from, to) = match st.wake_target(mac) {
+            Ok(t) => t,
+            Err(e) => return e,
+        };
+        let sent = UdpSocket::bind((from, 0)).and_then(|s| {
             s.set_broadcast(true)?;
             s.send_to(&magic_packet(&mac), (to, 9))
         });
@@ -780,11 +799,10 @@ impl Discovery {
             if st.checking {
                 return "a port check runs already".into();
             }
-            let Some(d) = st.devices.get(&mac) else { return "unknown device".into() };
-            if d.ip.is_unspecified() {
-                return "the device has no IPv4 address".into();
-            }
-            let ip = d.ip;
+            let ip = match st.port_target(mac) {
+                Ok(ip) => ip,
+                Err(e) => return e,
+            };
             st.checking = true;
             ip
         };
@@ -1280,6 +1298,84 @@ mod tests {
         d.state.lock().unwrap().see(&oui, "eth0", b, Ipv4Addr::new(10, 0, 0, 7), true, 1000 + ONLINE_SECS + 60, t0);
         let f = d.take(1000 + ONLINE_SECS + 60);
         assert!(f.changes.iter().any(|c| c == "device 00:01:02:03:04:06 10.0.0.7 is online again"), "{:?}", f.changes);
+    }
+
+    /// The desktop window's Devices tab against this daemon: every request
+    /// carries the MAC of the row, and the device the daemon reaches with
+    /// it is the row the window showed (the same interface for the wake
+    /// packet, the same address for the port check). A device that moved
+    /// sends nothing once the window has the newest snapshot.
+    #[test]
+    fn device_state_matches_the_daemon() {
+        use sockowl_client::devices as window;
+        use sockowl_proto::local::{Device as Wire, current::Request};
+        let oui = HashMap::new();
+        let t0 = Instant::now();
+        let now = 10_000;
+        let mut st = State {
+            lans: vec![
+                Lan { index: 2, name: "eth0".into(), mac: [2, 0, 0, 0, 0, 1], ip: Ipv4Addr::new(10, 0, 0, 1), prefix: 24 },
+                Lan { index: 3, name: "wlan0".into(), mac: [2, 0, 0, 0, 0, 2], ip: Ipv4Addr::new(192, 168, 5, 2), prefix: 22 },
+            ],
+            ..State::default()
+        };
+        let (a, b, c, d) = ([0, 1, 2, 3, 4, 1], [0, 1, 2, 3, 4, 2], [0, 1, 2, 3, 4, 3], [0, 1, 2, 3, 4, 4]);
+        st.see(&oui, "eth0", a, Ipv4Addr::new(10, 0, 0, 2), true, now, t0);
+        st.see(&oui, "wlan0", b, Ipv4Addr::new(192, 168, 5, 7), true, now - 7200, t0);
+        st.see6(&oui, "eth0", c, "2a02::3".parse().unwrap(), true, now, t0);
+        st.see(&oui, "eth9", d, Ipv4Addr::new(172, 16, 0, 4), true, now, t0);
+        st.devices.get_mut(&a).unwrap().name = "nas\u{202e}txt.exe".into();
+        // The snapshot as `take` and the protocol give it.
+        let wire = |st: &State| -> Vec<Wire> {
+            let mut l: Vec<&Device> = st.devices.values().collect();
+            l.sort_by_key(|d| (d.iface.clone(), u32::from(d.ip)));
+            l.into_iter().map(Into::into).collect()
+        };
+        let snap = wire(&st);
+        let rows = window::rows(&snap, "", now);
+        assert_eq!(rows.len(), 4);
+        for r in &rows {
+            let dev = &st.devices[&r.mac];
+            assert_eq!(r.online, now.saturating_sub(dev.last_seen) <= ONLINE_SECS, "gray as the daemon's online");
+            assert_eq!(r.wake(&snap), Ok(Request::WakeDevice(r.mac)), "the MAC of the row");
+            match st.wake_target(r.mac) {
+                Ok((from, to)) => {
+                    let lan = st.lans.iter().find(|l| l.ip == from).unwrap();
+                    assert_eq!((lan.name.as_str(), to), (r.iface.as_str(), broadcast(lan.ip, lan.prefix)), "the interface the window names");
+                    assert!(r.detail(now).contains(&format!("broadcast address of {}", r.iface)));
+                }
+                // Which interfaces are up is not in the snapshot: the window
+                // sends, and the daemon answers why it did not wake.
+                Err(e) => assert_eq!((r.mac, e.as_str()), (d, "eth9 is not up")),
+            }
+            match (r.check_ports(&snap), st.port_target(r.mac)) {
+                (Ok(req), Ok(ip)) => assert_eq!((req, ip), (Request::CheckPorts(r.mac), r.ip)),
+                (Err(w), Err(e)) => assert!(r.mac == c && e == "the device has no IPv4 address" && w.contains("no IPv4 address"), "{w} / {e}"),
+                (w, e) => panic!("window {w:?}, daemon {e:?} for {}", mac_text(&r.mac)),
+            }
+        }
+        // The terminal UI's helpers and constants, the same in the window.
+        assert_eq!((window::CHECK_PORTS, window::ONLINE_SECS), (CHECK_PORTS.len(), ONLINE_SECS));
+        for (t, n) in [(now, now), (now - 59, now), (now - 60, now), (now - 3599, now), (now - 3600, now), (0, now), (now + 9, now)] {
+            assert_eq!(window::ago(t, n), ago(t, n));
+        }
+        assert_eq!(window::mac_text(&[0xe8, 0x1b, 0, 0xff, 1, 2]), mac_text(&[0xe8, 0x1b, 0, 0xff, 1, 2]));
+        // a moves to a new address, b to another interface: the shown rows
+        // send nothing against the newest snapshot.
+        st.see(&oui, "eth0", a, Ipv4Addr::new(10, 0, 0, 9), true, now + 5, t0);
+        st.see(&oui, "eth0", b, Ipv4Addr::new(192, 168, 5, 7), true, now + 5, t0);
+        let newest = wire(&st);
+        for m in [a, b] {
+            let r = rows.iter().find(|r| r.mac == m).unwrap();
+            assert!(r.wake(&newest).unwrap_err().ends_with("nothing sent"));
+            assert!(r.check_ports(&newest).unwrap_err().ends_with("nothing sent"));
+        }
+        // The rows of the newest snapshot reach the daemon's device again.
+        for r in window::rows(&newest, "", now + 5).iter().filter(|r| r.mac == a || r.mac == b) {
+            assert_eq!(r.check_ports(&newest), Ok(Request::CheckPorts(r.mac)));
+            assert_eq!(st.port_target(r.mac), Ok(r.ip));
+            assert_eq!(st.lans.iter().find(|l| l.ip == st.wake_target(r.mac).unwrap().0).unwrap().name, r.iface);
+        }
     }
 
     #[test]

@@ -11,7 +11,7 @@
 #          OUT_DIR defaults to target/desktop-screenshots.
 #        sockowl-desktop/screenshots.sh --check DIR
 #          only the walk check (below) on the pictures in DIR.
-# Output: one PNG per tab, 01-connections.png to 09-questions.png, and
+# Output: one PNG per tab, 01-connections.png to 10-questions.png, and
 # 00-calibration.png for the check.
 #
 # The check: the demo's rates change every second, so whole pictures
@@ -26,7 +26,7 @@
 # tab that came back fails.
 set -euo pipefail
 
-tabs=(connections processes interfaces rules graph hosts log usage questions)
+tabs=(connections processes interfaces rules graph hosts log usage devices questions)
 # Rows of the tab bar band at most: a Fluent tab is 32 px high
 # (TabImpl min-height in Slint 1.16), so the band holds no tab content.
 band_max=32
