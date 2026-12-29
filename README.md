@@ -363,11 +363,13 @@ Each release on the
 x86_64 and aarch64:
 
 - `sockowl_VERSION_ARCH.deb` for Debian and Ubuntu.
+- `sockowl-desktop_VERSION_ARCH.deb`, the optional desktop window (see
+  [Packages](#packages)). It needs `sockowl` of the same version.
 - `sockowl-VERSION-ARCH-linux.tar.gz`, the same files for any distribution.
   It holds only `usr/` and `etc/`. Install it with
   `sudo tar -xzf sockowl-*-linux.tar.gz -C /`, then run
   `sudo systemd-sysusers sockowl.conf && sudo systemctl daemon-reload`.
-  Remove it with the file list from `tar -tzf`.
+  Remove it with the file list from `tar -tzf`. It has no desktop window.
 - `SHA256SUMS`.
 
 They are built on Ubuntu 22.04 (glibc 2.35) by
@@ -385,12 +387,28 @@ shows that a download is complete.
 units to `/usr/lib/systemd` and the group `sockowl` with `sysusers.d`. Both
 need the toolchain above.
 
-- Arch Linux and Manjaro: `cd packaging/arch && makepkg -si` builds the
-  package `sockowl-git` from the GitHub repository and installs it. To
-  build a local commit, set `SOCKOWL_GIT=file:///path/to/checkout`.
+There are two packages. `sockowl` has the daemon, the terminal UI and the
+units. `sockowl-desktop` has the optional desktop window
+(`sockowl-desktop`, made with [Slint](https://slint.dev)) and depends on
+`sockowl` of the same version. Only `sockowl-desktop` depends on GUI
+libraries (fontconfig, xkbcommon, Wayland and X11): a server without a
+desktop installs `sockowl` alone. The desktop build also needs the
+fontconfig headers (`fontconfig` on Arch, `libfontconfig-dev` on Debian and
+Ubuntu).
+
+- Arch Linux and Manjaro: `cd packaging/arch && makepkg -s` builds the
+  packages `sockowl-git` and `sockowl-desktop-git` from the GitHub
+  repository. Install one or both with `sudo pacman -U` and the
+  `.pkg.tar.zst` files (`makepkg -si` installs both). To build a local
+  commit, set `SOCKOWL_GIT=file:///path/to/checkout`.
 - Debian and Ubuntu: `packaging/deb/build.sh` builds
-  `target/debian/sockowl_VERSION_ARCH.deb` with `dpkg-deb`. Install it with
-  `sudo apt install ./target/debian/sockowl_*.deb`.
+  `target/debian/sockowl_VERSION_ARCH.deb` and
+  `target/debian/sockowl-desktop_VERSION_ARCH.deb` with `dpkg-deb`. Install
+  them with `sudo apt install ./target/debian/sockowl_*.deb` (and
+  `./target/debian/sockowl-desktop_*.deb` for the window).
+
+`packaging/check-headless.sh` checks that the `sockowl` package has no GUI
+dependency; CI runs it on the `.deb` files.
 
 `packaging/arch/.SRCINFO` is the metadata that the AUR needs. Make it new
 with `makepkg --printsrcinfo > .SRCINFO` after a change of the PKGBUILD.

@@ -952,6 +952,102 @@ against `sockowl-demo --ask`.
 - Tests: CI builds both packages; the headless package has no GUI
   dependency; the release asserts 6 files.
 - Out of scope: the tarball.
+- As built:
+  - Run-time libraries, read from the Slint 1.16.1 build:
+    `readelf -d` shows only `libfontconfig.so.1` (and libc, libm,
+    libgcc_s); the dlopen names in the binary are `libX11.so.6`,
+    `libX11-xcb.so.1`, `libxcb.so.1`, `libXcursor.so.1`, `libXi.so.6`,
+    `libxkbcommon.so.0`, `libxkbcommon-x11.so.0` and
+    `libwayland-client.so.0`. Debian: `libc6, libfontconfig1,
+    libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libx11-6,
+    libx11-xcb1, libxcb1, libxcursor1, libxi6` after
+    `sockowl (= $version)`. Arch (checked with `pacman -Qo`): `glibc
+    gcc-libs fontconfig libxkbcommon libxkbcommon-x11 wayland libx11
+    libxcb libxcursor libxi` and `sockowl-git=$pkgver-$pkgrel`. AccessKit
+    talks to AT-SPI through zbus (Rust), so there is no libdbus. A new
+    Slint feature can add a library: read the binary again when Slint
+    changes.
+  - Arch: `pkgbase=sockowl-git`, `pkgname=(sockowl-git
+    sockowl-desktop-git)`; `depends` moved into both package functions
+    too, so the desktop package does not need `systemd` of its own.
+    `makedepends` gains `fontconfig` (the headers are in it on Arch).
+    `sockowl-git` gets the optdepend `sockowl-desktop-git`.
+  - Debian: `build.sh` stops when the two crate versions differ. Both
+    package trees are built before `dpkg-deb` runs. The desktop `.deb`
+    has no maintainer scripts: dpkg triggers update the menu and the
+    icon cache.
+  - `dist/sockowl-desktop.desktop` (`desktop-file-validate` is clean)
+    and `dist/sockowl-desktop.png` (256 x 256, made from `docs/logo.png`).
+    The icon name and the application id are `sockowl-desktop`:
+    `main.rs` calls `slint::set_xdg_app_id("sockowl-desktop")` before the
+    window is shown, so Wayland and X11 desktops match the window to the
+    `.desktop` file. `install-desktop.sh` also installs the two license
+    files to `/usr/share/licenses/sockowl-desktop/`.
+  - `packaging/check-headless.sh`: the crate versions are equal; the
+    default members (`cargo tree -e normal,build`) use no GUI crate
+    (Slint, winit, softbuffer, AccessKit, wayland, x11, xkbcommon,
+    fontconfig, zbus); in `.SRCINFO` only `sockowl-desktop-git` depends
+    on GUI libraries, and with `makepkg` installed `.SRCINFO` matches the
+    PKGBUILD; for each `.deb` (or package tree) given, `sockowl` names no
+    GUI library in `Depends`, has no `sockowl-desktop`, and its binaries
+    neither link nor contain the name of a GUI library;
+    `sockowl-desktop` depends on `sockowl (= $version)` and has no
+    maintainer scripts. Tested by hand against broken copies of the
+    trees and of `.SRCINFO`: each fault is reported.
+  - CI: a new `packages` job (Ubuntu 22.04, as the release, eBPF
+    included) runs `build.sh` (both builds), the check on both `.deb`
+    files, and `apt-get install --dry-run` of `sockowl` alone and of both.
+    The release build job installs `libfontconfig-dev`, adds the desktop
+    build command and runs the same check. "Collect files" asserts 6
+    files and each name (`sockowl` and `sockowl-desktop` `.deb` for
+    amd64 and arm64, the two tarballs).
+  - Screenshots: `sockowl-desktop/screenshots.sh` starts its own Xvfb
+    (`-displayfd`, no TCP), unsets `WAYLAND_DISPLAY` and `XAUTHORITY`,
+    runs `sockowl-demo --ask` and the window, and saves one PNG per tab
+    with ImageMagick `import`. It changes tabs with the keyboard (Tab
+    `TAB_PRESSES` times, default 3: the Chart check box, About, then the
+    tab bar; then Right and Return per tab) and fails when two following
+    pictures are equal. The `desktop` CI job runs it and uploads the
+    artifact `desktop-screenshots`.
+  - Slint license, checked against `LICENSES/` of the `slint` 1.16.1
+    crate (the same files are in `i-slint-core`): the crate is
+    `GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR
+    LicenseRef-Slint-Software-3.0`. The royalty-free license 2.0 allows
+    distribution as part of a desktop application. Its condition
+    (section 2) is one of: (a) the `AboutSlint` widget in an About
+    screen or dialog "accessible from the top level menu of the
+    Application", or (b) the "Made with Slint" badge on a public web
+    page, preferably the download page. It does not allow distributing
+    Slint alone, use in embedded systems, or an application that
+    exposes Slint's API; none applies. The license does not ask for its
+    text in the package; the license notices in the source must stay.
+  - Doubt about (a): the window has no menu. The About dialog opens from
+    the About button in the status bar, not from a menu. Whether that
+    is "the top level menu" is for the owner (or SixtyFPS) to decide.
+    Option (b) alone satisfies the license, so the badge on the README
+    or the releases page removes the doubt. The license choice is not
+    changed here.
+- Not verified:
+  - The screenshots: this machine has no Xvfb, so the script never ran
+    (only `bash -n`). `TAB_PRESSES=3` follows the focus chain of the
+    Slint source, not a test. The first CI run shows whether it works.
+    No pictures are committed; the README has no desktop screenshots
+    yet.
+  - `makepkg` of the split package: it builds from the committed tree
+    and needs `bpf-linker`, so it can run only after the commit. Checked
+    here: `bash -n`, `makepkg --printsrcinfo` and the package contents
+    through the Debian trees (both use `install-desktop.sh`).
+  - `dpkg-deb`: not on this machine. `build.sh --no-build` built both
+    package trees (without eBPF, `AYA_BUILD_SKIP=1`), and
+    `check-headless.sh` passed on them.
+  - The `.desktop` file and the icon on a real desktop (menu entry,
+    task bar icon from the application id).
+- Deferred:
+  - Desktop screenshots in the README, from the CI artifact, after the
+    owner looks at them.
+  - The Slint badge (option (b) above), if the owner wants it.
+  - A window icon (the window itself sets none; the desktop takes it
+    from the `.desktop` file): with the tray icon in U6.
 
 ### U6 – Tray icon and single instance (S)
 
@@ -981,7 +1077,10 @@ against `sockowl-demo --ask`.
   The About dialog shows the Slint credit (the `AboutSlint` widget). The
   owner is open to a more visible credit, for example in the status bar
   or on the start screen. Check before U5 whether a "Made with Slint"
-  badge on the download page is an accepted alternative.
+  badge on the download page is an accepted alternative. Answered in U5
+  (see "U5", "As built"): yes, the license text (section 2 (b)) names
+  the badge as an alternative to the About widget. Open: whether the
+  About button counts as "the top level menu".
 - `ksni` threading model and the `watcher_offline` name: check in U6.
 - Whether Slint can tell a pointer click from an AT-SPI action: yes,
   answered in U3 (see "U3", "As built").

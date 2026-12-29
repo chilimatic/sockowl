@@ -117,6 +117,9 @@ fn check(args: &Args) -> Result<(), String> {
 
 fn window(args: Args) -> Result<(), String> {
     let ui = MainWindow::new().map_err(|e| format!("open the window: {e}"))?;
+    // The name of the installed .desktop file (dist/), so the desktop
+    // shows its icon for the window. Before the window is shown.
+    slint::set_xdg_app_id("sockowl-desktop").map_err(|e| format!("open the window: {e}"))?;
     ui.set_version(env!("CARGO_PKG_VERSION").into());
     let shared = Shared::new();
     let view = Rc::new(View::new(&ui));

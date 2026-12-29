@@ -1,29 +1,25 @@
-# Arch Linux package of sockowl, built from the git repository.
-# Build: cd packaging/arch && makepkg -si
+# Arch Linux packages of sockowl, built from the git repository.
+# Build: cd packaging/arch && makepkg -s, then pacman -U one or both
+# packages (makepkg -si installs both).
 # The eBPF part needs a nightly Rust toolchain and bpf-linker. prepare()
 # installs the nightly toolchain with rustup if it is missing. Only
 # rustup can install it: with the plain rust package the build stops
 # and says so. makedepends names cargo, which both provide, so pacman
 # does not ask to swap one for the other.
-pkgname=sockowl-git
+# Two packages: sockowl-git (daemon, terminal UI, units) and
+# sockowl-desktop-git (the Slint window). Only the desktop package needs
+# the GUI libraries: a headless server installs sockowl-git alone.
+pkgbase=sockowl-git
+pkgname=(sockowl-git sockowl-desktop-git)
 pkgver=0.2.1
 pkgrel=1
 pkgdesc="eBPF network monitor and per-program firewall with a terminal UI"
 arch=('x86_64' 'aarch64')
 url="https://github.com/chilimatic/sockowl"
 license=('MIT OR Apache-2.0')
-depends=('glibc' 'gcc-libs' 'systemd')
-makedepends=('git' 'cargo' 'bpf-linker')
-optdepends=(
-    'libnotify: desktop notifications (sockowl-notify)'
-    'curl: GeoIP and block list updates'
-    'gzip: GeoIP updates'
-)
-provides=('sockowl')
-# netmon-git is the package of this project from before the rename.
-conflicts=('sockowl' 'netmon-git')
-replaces=('netmon-git')
-install=sockowl.install
+# fontconfig: sockowl-desktop links libfontconfig.so.1 (the headers are in
+# the same package on Arch).
+makedepends=('git' 'cargo' 'bpf-linker' 'fontconfig')
 # SOCKOWL_GIT=file:///path/to/checkout builds a local commit instead.
 source=("sockowl::git+${SOCKOWL_GIT:-$url.git}")
 sha256sums=('SKIP')
@@ -63,15 +59,47 @@ build() {
     export RUSTFLAGS="--remap-path-prefix=$srcdir=/usr/src/sockowl"
     export SOCKOWL_EBPF_TOOLCHAIN=$_ebpf_toolchain
     cargo build --release --locked --frozen
+    # Never -p on the command above: -p replaces the default members.
+    cargo build --release --locked --frozen -p sockowl-desktop
 }
 
 check() {
     cd sockowl
     export RUSTFLAGS="--remap-path-prefix=$srcdir=/usr/src/sockowl"
     AYA_BUILD_SKIP=1 cargo test --locked --frozen
+    AYA_BUILD_SKIP=1 cargo test --locked --frozen -p sockowl-desktop
 }
 
-package() {
+# provides, conflicts, replaces and install stay here, not global: as
+# globals they would apply to the desktop package too, which would then
+# conflict with sockowl-git and, on removal, run pre_remove
+# (systemctl disable --now sockowld).
+package_sockowl-git() {
+    depends=('glibc' 'gcc-libs' 'systemd')
+    optdepends=(
+        'libnotify: desktop notifications (sockowl-notify)'
+        'curl: GeoIP and block list updates'
+        'gzip: GeoIP updates'
+        'sockowl-desktop-git: desktop window'
+    )
+    provides=('sockowl')
+    # netmon-git is the package of this project from before the rename.
+    conflicts=('sockowl' 'netmon-git')
+    replaces=('netmon-git')
+    install=sockowl.install
     cd sockowl
     sh packaging/install-tree.sh "$PWD" "$pkgdir"
+}
+
+# The X11, Wayland and xkbcommon libraries are loaded at run time
+# (dlopen), so makepkg cannot find them: they are named here.
+package_sockowl-desktop-git() {
+    pkgdesc="Desktop window (Slint) of the sockowl network monitor and firewall"
+    depends=('glibc' 'gcc-libs' 'fontconfig' 'libxkbcommon' 'libxkbcommon-x11'
+        'wayland' 'libx11' 'libxcb' 'libxcursor' 'libxi')
+    depends+=("sockowl-git=$pkgver-$pkgrel")
+    provides=('sockowl-desktop')
+    conflicts=('sockowl-desktop')
+    cd sockowl
+    sh packaging/install-desktop.sh "$PWD" "$pkgdir"
 }
