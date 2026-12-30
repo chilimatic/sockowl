@@ -75,6 +75,9 @@ pub struct AckV1 {
     pub by: ActorId,
     /// The BLAKE3 hash of the signed write map.
     pub write: Hash,
+    /// The write carried a controller key signature. The hash covers the
+    /// map only, so this tells the UI which envelope of it the host saw.
+    pub controller: bool,
     pub result: AckResultV1,
     /// The host's revision after the write.
     pub rev: RevisionV1,
@@ -105,14 +108,20 @@ pub struct ConflictV1 {
     pub host: ActorId,
     pub by: ActorId,
     pub write: Hash,
+    /// The write carried a controller key signature. Without it the
+    /// conflict is short: `rules` is empty, no `entries`, and `more` is
+    /// set; the rule set hash is in `rev`.
+    pub controller: bool,
     /// The `base_rev` of the write.
     pub base_rev: Option<u64>,
     /// The host's revision now.
     pub rev: RevisionV1,
-    /// The host's full rule set now (its hash is in `rev`).
+    /// The host's full rule set now (its hash is in `rev`); empty in a
+    /// short conflict.
     pub rules: RuleSetV2,
     /// The signed ledger events since `base_rev`, oldest first, as
-    /// stored: at most [`MAX_CONFLICT_ENTRIES`], the newest.
+    /// stored: at most [`MAX_CONFLICT_ENTRIES`], the newest; none in a
+    /// short conflict.
     pub entries: Vec<Bytes>,
     /// Older events since `base_rev` were left out.
     pub more: bool,
@@ -221,6 +230,13 @@ pub fn write_ref(bytes: &[u8]) -> Option<(ActorId, Hash)> {
     Some((w.by, Hash::of(&w.write.0)))
 }
 
+/// Whether the bytes are a [`SignedWriteV1`] with a controller key
+/// signature (not verified here).
+pub fn has_controller_sig(bytes: &[u8]) -> bool {
+    bytes.len() <= MAX_WRITE_BYTES
+        && cbor::from_slice::<SignedWriteV1>(bytes).is_ok_and(|w| w.controller_sig.is_some())
+}
+
 /// `why` cut to [`MAX_REASON`] bytes at a character boundary.
 pub fn reason(why: &str) -> RawStr {
     let mut end = why.len().min(MAX_REASON);
@@ -260,6 +276,25 @@ pub fn sign_conflict(ledger: &HostLedger, mut c: ConflictV1) -> Result<Vec<u8>, 
         )));
     }
     Ok(out)
+}
+
+/// The host, the signer of the write and the hash of its signed map that
+/// an answer names; None if the bytes are no answer. Nothing is verified
+/// here: a UI matches an answer to its write with this before it checks
+/// it with [`verify_reply`].
+pub fn reply_ref(bytes: &[u8]) -> Option<(ActorId, ActorId, Hash)> {
+    #[derive(Deserialize)]
+    struct Ref {
+        host: ActorId,
+        by: ActorId,
+        write: Hash,
+    }
+    if bytes.len() > MAX_REPLY_BYTES {
+        return None;
+    }
+    let r: SignedReplyV1 = cbor::from_slice(bytes).ok()?;
+    let r: Ref = cbor::from_slice(&r.reply.0).ok()?;
+    Some((r.host, r.by, r.write))
 }
 
 /// Checks an answer against the manifest state `st`: decodes it, finds

@@ -197,13 +197,20 @@ impl LedgerHost {
         sockowl_fleet::ack::sign_ack(&l, a).inspect_err(|e| eprintln!("sockowld: write ack not signed: {e}")).ok()
     }
 
-    /// Signs a conflict (S24) with the revision, the rule set and, for a
-    /// write with a `base_rev` (not an answer), the ledger events since it.
-    /// None when it cannot be signed (too large; logged).
+    /// Signs a conflict (S24) with the revision and, for a write with the
+    /// controller key, the rule set and (for a write with a `base_rev`,
+    /// not an answer) the ledger events since it. A write with only the
+    /// request key gets a short conflict: the revision (its hash is the
+    /// rule set's) and `more`, so it cannot make the host read its whole
+    /// ledger. None when it cannot be signed (too large; logged).
     pub(crate) fn sign_conflict(&self, mut c: sockowl_fleet::ack::ConflictV1) -> Option<Vec<u8>> {
         use sockowl_fleet::ack::MAX_CONFLICT_ENTRIES;
         let l = self.ledger.as_ref()?.lock().ok()?;
         c.rev = l.revision();
+        if !c.controller {
+            c.more = true;
+            return sockowl_fleet::ack::sign_conflict(&l, c).inspect_err(|e| eprintln!("sockowld: write conflict not signed: {e}")).ok();
+        }
         c.rules = l.fold().set.clone();
         if let (Some(base), None) = (c.base_rev, &c.answer) {
             match l.events_since(base, MAX_CONFLICT_ENTRIES) {

@@ -406,6 +406,21 @@ impl<K: Kernel> Monitor<K> {
     /// in one write transaction, checked by the gate like every rule
     /// change. Ok when it was done (or recorded while Stuck).
     pub(crate) fn fleet_replace_rules(&mut self, set: &sockowl_proto::ledger::RuleSetV2, mut g: WriteGate) -> (Result<String, String>, bool) {
+        // A fleet write keeps or removes the lists of the host; a new one,
+        // or one with another path or URL, must pass `check_fleet_list`.
+        // An end time has the cap of `set_rule_timer`.
+        let latest = rules::unix_now().saturating_add(super::ruleset::MAX_RULE_TIMER_SECS);
+        if set.rules.iter().any(|r| r.until.is_some_and(|u| u > latest)) {
+            return (Err(format!("an end time more than {} days ahead", super::ruleset::MAX_RULE_TIMER_SECS / 86_400)), false);
+        }
+        for l in &set.lists {
+            let (p, u) = (crate::proto::kept(l.path.clone()), crate::proto::kept(l.url.clone()));
+            if !self.rules.blocklists.iter().any(|b| b.path == p && b.url == u)
+                && let Err(e) = super::ruleset::check_fleet_list(&p, &u)
+            {
+                return (Err(e), false);
+            }
+        }
         g.keep_origins = true;
         let n = set.rules.len();
         let read = super::list_reader(self.rules.blocklist_names());

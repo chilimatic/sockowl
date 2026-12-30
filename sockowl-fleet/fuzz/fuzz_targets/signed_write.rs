@@ -80,5 +80,7 @@ fuzz_target!(|data: &[u8]| {
     let _ = cbor::from_slice::<ConflictV1>(data);
     let _ = cbor::from_slice::<SignedReplyV1>(data);
     let _ = ack::write_ref(data);
+    let _ = ack::has_controller_sig(data);
+    let _ = ack::reply_ref(data);
     let _ = ack::verify_reply(c.state(), Some(&host), data);
 });

@@ -33,6 +33,8 @@ pub(crate) mod listen;
 mod logging;
 mod ruleset;
 pub(crate) use ruleset::list_reader;
+#[cfg(all(test, feature = "fleet"))]
+pub(crate) use ruleset::LIST_UNUSABLE;
 pub(crate) mod write;
 #[cfg(test)]
 pub(crate) mod tests;

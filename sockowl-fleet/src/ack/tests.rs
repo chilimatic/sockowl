@@ -33,6 +33,7 @@ fn ack(c: &Chain, result: AckResultV1) -> AckV1 {
         host: id("db1"),
         by: id("laptop-j"),
         write: Hash([0x44; 32]),
+        controller: false,
         result,
         rev: rev(),
         head: c.head(),
@@ -63,6 +64,7 @@ fn conflict(c: &Chain) -> ConflictV1 {
         host: id("db1"),
         by: id("laptop-j"),
         write: Hash([0x44; 32]),
+        controller: true,
         base_rev: Some(6),
         rev: rev(),
         rules: RuleSetV2 {
@@ -198,6 +200,13 @@ fn write_ref_names_the_signer_and_the_signed_map() {
         Some((id("laptop-j"), Hash::of(&[0xa1, 1, 2])))
     );
     assert_eq!(write_ref(&[0xff]), None);
+    assert!(!has_controller_sig(&b));
+    let with = SignedWriteV1 {
+        controller_sig: Some(Bytes(vec![0; 64])),
+        ..w
+    };
+    assert!(has_controller_sig(&cbor::to_vec(&with).unwrap()));
+    assert!(!has_controller_sig(&[0xff]));
     assert_eq!(reason(&"é".repeat(MAX_REASON)).as_bytes().len(), MAX_REASON);
 }
 
@@ -224,6 +233,11 @@ fn golden_ack_and_conflict() {
         format!("{}\n", cbor::hex(&raw)).as_bytes(),
     );
     let b = sign_ack(&l, a).unwrap();
+    assert_eq!(
+        reply_ref(&b),
+        Some((id("db1"), id("laptop-j"), Hash([0x44; 32])))
+    );
+    assert_eq!(reply_ref(&[0xa0]), None);
     let s: SignedReplyV1 = cbor::from_slice(&b).unwrap();
     assert_eq!(cbor::to_vec(&s).unwrap(), b);
     let k2: ConflictV1 = cbor::from_slice(&cbor::to_vec(&k).unwrap()).unwrap();

@@ -436,9 +436,16 @@ fn two_controllers_on_one_base_rev_give_one_applied_and_one_conflict() {
     assert_eq!(c.rules, m.rules.ledger_set(), "the full rule set of the host");
     assert_eq!(c.rules.hash().unwrap(), c.rev.hash);
     assert_eq!(c.entries.len(), 1, "the entry of ctl since the base");
-    assert!(c.answer.is_none());
+    assert!(c.answer.is_none() && c.controller);
     assert_eq!(counter(&m), at + 1);
     assert!(m.rules.rules.iter().all(|r| r.action != crate::rules::Action::Allow || r.m.exe.as_deref() != Some("/usr/bin/curl")), "the second write did nothing");
+    // S24-SEC-4: a write with only the request key gets a short conflict:
+    // the revision and its hash, no rule set and no entries.
+    let third = signed(&f, 3, Some(at), deny_curl(), false);
+    let Ok(ack::Reply::Conflict(c)) = answer(&mut f, &mut m, third) else { panic!() };
+    assert_eq!((c.controller, c.rev.counter, c.more), (false, at + 1, true));
+    assert_eq!(c.rev.hash, m.rules.ledger_set().hash().unwrap());
+    assert!(c.rules.rules.is_empty() && c.entries.is_empty());
 }
 
 /// S24: `ReplaceRules` sets a whole rule set; a timed rule keeps its end
@@ -554,4 +561,64 @@ fn a_stuck_commit_is_committed_not_applied() {
     assert_eq!(write(&mut f, &mut m, 1, Some(at), deny_curl(), false), "committed, not applied");
     assert!(m.kernel_stale);
     assert_eq!(counter(&m), at + 1);
+}
+
+/// S24-SEC-1: a fleet write keeps or removes the host's lists; a list it
+/// adds must be one plain file name in /etc/sockowl/lists with an empty
+/// or https URL. A refusal is a typed refusal. A list it may add is
+/// saved in the rules file and loads again from it.
+#[test]
+fn a_fleet_write_adds_lists_only_in_the_lists_folder() {
+    use sockowl_proto::ledger::LedgerListV1;
+    let d = super::tests::Dir::new("write-lists");
+    let h = host(&d);
+    enabled(&h);
+    let (mut m, mut f) = start(&h, true);
+    let at = counter(&m);
+    let base = m.rules.ledger_set();
+    let with = |path: &str, url: &str| {
+        let mut set = base.clone();
+        set.lists.push(LedgerListV1 { path: path.into(), comment: "".into(), url: url.into() });
+        WriteRequestV1::ReplaceRules { rules: set }
+    };
+    let ok_url = "https://lists.example/hosts";
+    let refused = [
+        with("/proc/self/pagemap", ""),
+        with("/etc/sockowl/lists/../shadow", ""),
+        with("/etc/sockowl/lists/a/b.txt", ""),
+        with("/etc/sockowl/lists/.hidden", ""),
+        with("/etc/sockowl/lists/", ""),
+        with("/tmp/x.txt", ok_url),
+        with("/etc/sockowl/lists/x.txt", "http://lists.example/hosts"),
+        with("/etc/sockowl/lists/x.txt", "file:///etc/shadow"),
+        with("/etc/sockowl/lists/x.txt", "https://lists.example/a b"),
+    ];
+    for (n, w) in refused.into_iter().enumerate() {
+        let msg = write(&mut f, &mut m, 1 + n as u8, Some(at), w, true);
+        assert!(msg.starts_with("refused: blocklist"), "{n}: {msg}");
+    }
+    assert_eq!(counter(&m), at, "nothing changed");
+    assert!(m.rules.blocklists.is_empty());
+    // A long end time has the cap of a rule timer.
+    let mut set = m.rules.ledger_set();
+    set.rules[0].until = Some(crate::rules::unix_now() + 400 * 86_400);
+    let msg = write(&mut f, &mut m, 20, Some(at), WriteRequestV1::ReplaceRules { rules: set }, true);
+    assert!(msg.contains("days ahead"), "{msg}");
+
+    let msg = write(&mut f, &mut m, 21, Some(at), with("/etc/sockowl/lists/fleet.txt", ok_url), true);
+    assert_eq!(msg, "applied");
+    let b = &m.rules.blocklists[0];
+    assert_eq!((b.path.as_str(), b.url.as_str()), ("/etc/sockowl/lists/fleet.txt", ok_url));
+    // The file is not there: one fixed text, not why.
+    assert_eq!(b.error, crate::monitor::LIST_UNUSABLE);
+    let text = std::fs::read_to_string(&h.rules).unwrap();
+    let parsed = crate::rulefile::parse(&text).unwrap();
+    assert_eq!(parsed.blocklists[0].url, ok_url);
+    m.reload_rules_file(&Origin::File).unwrap();
+    assert_eq!(m.rules.blocklists[0].url, ok_url, "it loads again from the rules file");
+    // The list is kept by a later replace with the same path and URL.
+    let (set, now) = (m.rules.ledger_set(), counter(&m));
+    let msg = write(&mut f, &mut m, 22, Some(now), WriteRequestV1::ReplaceRules { rules: set }, true);
+    assert!(!msg.contains("blocklist"), "{msg}");
+    assert_eq!(m.rules.blocklists[0].url, ok_url);
 }

@@ -3338,11 +3338,13 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     (`sockowl/ack/v1`) or a `ConflictV1` (`sockowl/conflict/v1`). Both
     name the write by its signer and the BLAKE3 hash of the signed write
     map (`write_ref`), and carry the host's revision after the write and
-    its manifest head. The ack result is typed: `Applied`,
-    `CommittedNotApplied` or `Refused(reason)`. The reason is escaped and
-    cut to 1 KiB. The host key may sign only the ack and conflict
-    contexts through `HostLedger::sign_answer`. `verify_reply` checks the
-    size (at most 1 MiB), the context, that the host is a host member
+    its manifest head. Both say in `controller` whether the write carried
+    a controller key signature: the hash covers only the map, so this
+    tells the UI which envelope of it the host saw. The ack result is
+    typed: `Applied`, `CommittedNotApplied` or `Refused(reason)`. The
+    reason is escaped and cut to 1 KiB. The host key may sign only the
+    ack and conflict contexts through `HostLedger::sign_answer`.
+    `verify_reply` checks the size (at most 1 MiB), the context, that the host is a host member
     with a host key (and, at the hub, the host of the session), and the
     signature.
   - The result comes from the `Outcome` of `DaemonFleet::fleet_write`,
@@ -3365,7 +3367,14 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     the `auto` entries after it). It has at most the 64 newest events and
     `more` when older ones were left out. A conflict over 1 MiB leaves the
     events out and sets `more`. A conflict that is still too large becomes
-    a refusal that says so.
+    a refusal that says so. Only a write with the controller key gets
+    this full conflict (review round 1, S24-SEC-4). A write with only the
+    request key gets a short one: the revision (its hash is that of the
+    rule set), the head, an empty rule set, no events and `more`. So a
+    request key cannot make the host read and sign its whole ledger for
+    each write. No index from counter to ledger seq was added: the short
+    conflict removes the cost for request-key writes, and a controller
+    write is rare.
   - Answers to questions (the owner decision of the lead). The ask id
     binds an answer: a `base_rev` that differs does not refuse a valid
     answer to an open question (`WriteGate::answer`), so the first valid
@@ -3387,6 +3396,17 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
       hash again. The ledger entry is the controller's (class
       `control`). A new blocklist in the set is read from its path with
       the name budget of the monitor.
+    - Block lists in `ReplaceRules` (review round 1, S24-SEC-1). The set
+      may keep or remove the lists the host has. A list it adds, or one
+      whose path or URL differs from the host's (that is a remove and an
+      add), must be `/etc/sockowl/lists/<name>` with one plain file name
+      (no `/`, not starting with a dot, no control characters, at most
+      128 bytes), and its URL must be empty or pass the URL check of the
+      rules file (`rulefile::check_list_url`: `https://` only, no
+      whitespace or control characters; the rules file parser uses the
+      same function). Else the write is refused, nothing changed.
+    - An end time in `ReplaceRules` has the cap of `set_rule_timer`: at
+      most a year ahead, else refused.
     - `AcceptBaseline { rev }`: a `control` entry `baseline-accepted`
       that changes no rule and raises the counter, under the rule lock.
       It needs a `base_rev` equal to the counter, and `rev` must be the
@@ -3409,6 +3429,17 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     entry at the first reconcile.
   - The manifest refuses a member whose `request_key` equals its
     `controller_key`.
+  - Block list files (review round 1). `read_blocklist` uses
+    `rulefile::read_list_file`: it opens the path once with `O_NOFOLLOW`
+    and `O_NONBLOCK`, checks the open file (a regular file, owner and mode
+    as the rules file, size at most `MAX_FILE_BYTES`) and its directory,
+    and reads at most `MAX_FILE_BYTES` + 1 bytes. So a FIFO, a device, a
+    link or a `/proc` file (which shows size 0) is not read. The error
+    that a list shows in the snapshot is one fixed text, `list file
+    missing or not usable`, so a fleet controller cannot learn whether a
+    path exists or what it is; the reason goes to the log.
+    `sockowl-blocklist-update` runs curl with `--proto =https` and
+    `--proto-redir =https` (before: `=https,file`).
   - Local protocol: `VERSION` 24, `ToClientV9` adds `WriteAck(bytes)`,
     for the client that sent the `FleetWrite` only (the relay). Golden
     file `to-client/v9.jsonl`. The request version is unchanged.
@@ -3417,17 +3448,26 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   - Relay: `WriteAck` goes to the hub as `HostToHubV1::Ack` with the
     same bytes, in order with log events, alerts and listeners, in the
     same bounded queue.
-  - Hub: a `HostToHubV1::Ack` is checked with `verify_reply` against the
-    hub's head and the session's host. It is kept for the member that
-    signed the write: at most 16 per member (the oldest goes), 16 MiB for
-    all members together (a new one that does not fit is dropped), each
-    for 5 minutes. The next tick of a UI session of that member sends
-    each as `HubToUiV1::Ack` or `Conflict`, one update each, before the
-    snapshots. One that fails its check or is dropped is counted as
-    dropped.
+  - Hub: when the hub passes a write on to its host, it keeps a record
+    for 5 minutes: the host, the signer, the hash of the signed map and
+    the UI session that sent the write (review round 1, S24-SEC-2). A
+    `HostToHubV1::Ack` is checked with `verify_reply` against the hub's
+    head and the session's host, and is taken only for such a record, at
+    most one per record (the record goes with it). It is kept for the UI
+    session that sent the write: at most 16 per session (the oldest
+    goes), 4 MiB from one host and 16 MiB for all together (a new one
+    that does not fit is dropped), each for 5 minutes. The next tick of
+    that session sends each as `HubToUiV1::Ack` or `Conflict`, one update
+    each, before the snapshots. When the session ends its answers go.
+    An answer without a record, a second answer, one that fails its
+    check, or one that is dropped is counted as dropped. Per-session
+    delivery is the simpler of the two choices in the review (the other
+    was peek and ack): a session gets only the answers to its own
+    writes, so `fleet write` takes no answer from another session of the
+    member and none is lost for them.
   - `sockowl fleet write --host NAME [--base-rev N] [--controller]
-    [--dir DIR] [--head HEX] [--out FILE] REQUEST_JSON`: reads the
-    request as JSON, the keys and the genesis manifest of the key
+    [--dir DIR] [--head HEX] [--chain DIR] [--out FILE] REQUEST_JSON`:
+    reads the request as JSON, the keys and the genesis manifest of the key
     directory, finds the member with this request key, and builds a
     write (random nonce, valid for 5 minutes). The head is `--head`, or
     the genesis by default; the help text says that a host refuses a
@@ -3443,8 +3483,19 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     Noise key `noise.key` of the key directory (handshake timestamps in
     `hub-timestamps` there). It sends the hello and `UiToHubV1::Write`,
     and waits at most 30 s for a `HubToUiV1::Ack` or `Conflict` whose
-    answer names this write. It checks the answer with `verify_reply`
-    against the genesis and prints it (host text escaped). No answer in
+    answer names this write (review round 1, S24-SEC-3). It first matches
+    the signer and the hash (`ack::reply_ref`, not verified) and skips an
+    answer to another write without an error. The answer to this write
+    must come from the `--host` target and must verify with
+    `verify_reply` against the manifest at the write's head, else it is
+    an error. That manifest is the genesis, or with `--head` the genesis
+    and the versions in `--chain DIR` up to the head (one file per
+    version, `<seq, 20 digits>.version`, as in
+    `/var/lib/sockowl/fleet/chain` on a host). A `--head` that is not the
+    genesis without `--chain`, or one that the versions do not reach,
+    fails before the write is signed. `--chain` is not needed with
+    `--out`. The hub address is taken from that manifest too. It prints
+    the answer (host text escaped). No answer in
     30 s is an error that says the write may still wait at the hub for up
     to 5 minutes. This module is a stop-gap: the UI client of S38
     replaces it.
@@ -3452,7 +3503,8 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     under the `fleet` feature (approved 2026-12-30). The default build
     does not pull it in, and `Cargo.lock` gains only that edge.
   - Fuzz target `signed_write` also decodes `AckV1`, `ConflictV1` and
-    `SignedReplyV1`, and runs `write_ref` and `verify_reply`.
+    `SignedReplyV1`, and runs `write_ref`, `has_controller_sig`,
+    `reply_ref` and `verify_reply`.
 - Proto and versions: new `sockowl/ack/v1`, `sockowl/conflict/v1`,
   `sockowl/write/reply` v1 (golden files in
   `sockowl-fleet/testdata/sockowl/ack/` and `conflict/`);
@@ -3480,9 +3532,25 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   through a fake hub on this machine (Noise handshake, the first address
   refused, the second answers) gets the host's ack back and checks it.
   `sockowl-relay`: a write answer goes in order with the
-  other items. `sockowl-hub`: an answer goes to the signer's UI session
-  as `Ack` or `Conflict`; a bad signature or another host's answer is
-  dropped; kept answers expire.
+  other items. `sockowl-hub`: an answer to a forwarded write goes to the
+  UI session that sent it as `Ack` or `Conflict`, and another session of
+  the member gets none; a bad signature, another host's answer, an
+  answer to a write the hub did not pass on, and a second answer are
+  dropped; the budget of one host, the signer check and a closed session
+  (`keep_answer`); kept answers and records expire.
+  Review round 1: a fleet write that adds a list at a `/proc` path, with
+  `..`, below a subfolder, a dot name, outside `/etc/sockowl/lists`, or
+  with an `http`, `file` or whitespace URL is refused; a plain name with
+  an `https` URL is added, shows the fixed error while its file is
+  missing, is saved in the rules file and loads again from it, and a
+  later replace keeps it; an end time over a year is refused;
+  `read_list_file` refuses a link, a FIFO and `/proc/self/pagemap` and
+  stops at the size bound; the updater refuses a `file://` URL; a
+  request-key write gets a short conflict; `fleet write` skips an answer
+  to another write (with a bad signature), refuses the answer when the
+  target is not the host that signed it, and needs `--chain` for a head
+  after the genesis; `reply_ref`, `has_controller_sig`, golden files with
+  `controller`.
 - Not verified: a write and its answer end to end over real hub, relay
   and `sockowld` processes (each hop is tested on its own; the CLI only
   against a fake hub in a test, not `sockowl-hub`); the CLI's passphrase
@@ -3504,7 +3572,10 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     or wait for S40? Answered 2026-12-30: an optional `--head HEX`, the
     genesis stays the default; built.
   - A write answer goes to one UI session of the signer (the first that
-    ticks). Should every session of the member get it?
+    ticks). Should every session of the member get it? Changed in review
+    round 1: the answer now goes to the session that sent the write
+    (S24-SEC-2/3). Still open for the owner whether the other sessions
+    of the member should also see it.
   - `ReplaceRules` keeps the origins that the set names (needed for a
     revert to give the old hash). A controller can then write a rule
     that shows another origin, for example an ask of a user; the ledger
@@ -3932,6 +4003,13 @@ until a phase 2 desktop plan (`docs/DESKTOP-UI.md`, "Multi-host").
 - Proto and versions: uses `hub-to-ui`.
 - Risks: `sockowld` must never link the transport: a build test checks
   that the `sockowld` binary has no `snow` symbol.
+- From S24 (review round 1): this step replaces
+  `sockowl/src/fleet_send.rs`. The S24 CLI trusts the genesis file of
+  the key directory (pinned only by its own fingerprint) and the
+  versions given with `--chain`. A user who can change those files can
+  make the CLI accept answers of another fleet. The UI session here, and
+  the signing UI of S40, must take the head from a verified chain with a
+  pin the user set once, not from a file next to the keys.
 
 ### S39 – Host column, host filter, ids with a host part
 
@@ -3978,6 +4056,10 @@ until a phase 2 desktop plan (`docs/DESKTOP-UI.md`, "Multi-host").
 - Proto and versions: none new.
 - Risks: the dialog is the only place where a person sees what is
   signed. Review it.
+- From S24 (review round 1): check the host's answers against the
+  manifest at the write's head from the verified chain of S38, not
+  against the genesis file of the key directory as the S24 CLI does
+  (see S38).
 
 ### S41 – Fleet graph
 

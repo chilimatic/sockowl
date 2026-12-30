@@ -542,6 +542,7 @@ impl DaemonFleet {
         let host = ledger.name()?.clone();
         let head = self.host.chain()?.head();
         let (by, write) = ack::write_ref(bytes)?;
+        let controller = ack::has_controller_sig(bytes);
         let fleet = self.host.pin();
         let rev = sockowl_proto::ledger::RevisionV1 { counter: 0, hash: Hash::ZERO };
         let result = match outcome {
@@ -556,6 +557,7 @@ impl DaemonFleet {
                     host: host.clone(),
                     by: by.clone(),
                     write,
+                    controller,
                     base_rev,
                     rev,
                     rules: Default::default(),
@@ -571,7 +573,7 @@ impl DaemonFleet {
                 }
             }
         };
-        ledger.sign_ack(AckV1 { ctx: sockowl_fleet::Context::Ack, fleet, host, by, write, result, rev, head })
+        ledger.sign_ack(AckV1 { ctx: sockowl_fleet::Context::Ack, fleet, host, by, write, controller, result, rev, head })
     }
 }
 

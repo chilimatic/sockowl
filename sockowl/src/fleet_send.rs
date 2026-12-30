@@ -13,9 +13,9 @@ use sockowl_fleet::chain::Chain;
 use sockowl_fleet::host::FLEET_PORT;
 use sockowl_fleet::keyfile;
 use sockowl_fleet::keys::USER_NOISE_KEY;
-use sockowl_fleet::manifest::{Genesis, MemberKind};
 use sockowl_fleet::KeyKind;
 use sockowl_proto::Versioned as _;
+use sockowl_proto::event::ActorId;
 use sockowl_proto::hello::{HelloV1, SUPPORTED};
 use sockowl_proto::net::{self, HubToUiV1, NetEnvelopeV1, UiToHubV1};
 use sockowl_transport::frame;
@@ -29,20 +29,19 @@ const ANSWER_WAIT: Duration = Duration::from_secs(30);
 /// The file of the last sent handshake timestamps, in the key directory.
 const TIMESTAMPS: &str = "hub-timestamps";
 
-/// Sends `write` (a signed write) to the hub of `genesis` with the Noise
-/// key in `dir`, and returns the host's answer, checked against the
-/// genesis and matched to the write.
-pub(crate) fn send(dir: &Path, genesis: &Genesis, write: &[u8]) -> anyhow::Result<Reply> {
-    let Some(hub) = genesis.manifest().members.iter().find(|m| m.kind == MemberKind::Hub) else {
-        bail!("the genesis manifest names no hub");
+/// Sends `write` (a signed write for `host`) to the hub of `chain` (the
+/// manifest at the write's head) with the Noise key in `dir`, and returns
+/// the answer of `host` to this write, checked against `chain`.
+pub(crate) fn send(dir: &Path, chain: &Chain, host: &ActorId, write: &[u8]) -> anyhow::Result<Reply> {
+    let Some(hub) = chain.state().hub() else {
+        bail!("the manifest names no hub");
     };
     let addrs: Vec<SocketAddr> = hub.addrs.iter().map(|a| SocketAddr::new(a.0, FLEET_PORT)).collect();
-    send_via(dir, genesis, &addrs, &hub.noise.0, write)
+    send_via(dir, chain, &addrs, &hub.noise.0, host, write)
 }
 
 /// [`send`] to the hub with Noise key `hub` at `addrs`, in order.
-fn send_via(dir: &Path, genesis: &Genesis, addrs: &[SocketAddr], hub: &[u8; 32], write: &[u8]) -> anyhow::Result<Reply> {
-    let chain = Chain::new(genesis.clone()).context("genesis manifest")?;
+fn send_via(dir: &Path, chain: &Chain, addrs: &[SocketAddr], hub: &[u8; 32], host: &ActorId, write: &[u8]) -> anyhow::Result<Reply> {
     let key = StaticKey::new(keyfile::read_plain(&dir.join(USER_NOISE_KEY), KeyKind::Noise)?)?;
     let mut store = FileTimestampStore::new(dir.join(TIMESTAMPS));
     let mut errs = Vec::new();
@@ -67,15 +66,20 @@ fn send_via(dir: &Path, genesis: &Genesis, addrs: &[SocketAddr], hub: &[u8; 32],
     let t0 = Instant::now();
     while t0.elapsed() < ANSWER_WAIT {
         for e in link.next()? {
-            let (host, bytes) = match HubToUiV1::from_envelope(&e, HubToUiV1::VERSION) {
-                Ok(HubToUiV1::Ack { host, ack }) => (host, ack.0),
-                Ok(HubToUiV1::Conflict { host, conflict }) => (host, conflict.0),
+            let bytes = match HubToUiV1::from_envelope(&e, HubToUiV1::VERSION) {
+                Ok(HubToUiV1::Ack { ack, .. }) => ack.0,
+                Ok(HubToUiV1::Conflict { conflict, .. }) => conflict.0,
                 _ => continue,
             };
-            let r = ack::verify_reply(chain.state(), Some(&host), &bytes).map_err(|e| anyhow::anyhow!("answer of {}: {e}", host.as_str()))?;
-            if (r.write().0, r.write().1) == (&want.0, &want.1) {
-                return Ok(r);
+            // An answer to another write is not this command's: skipped.
+            match ack::reply_ref(&bytes) {
+                Some((_, by, w)) if (by.clone(), w) == want => {}
+                _ => continue,
             }
+            // The answer to this write must come from `host`, signed with
+            // its key in the manifest at the write's head.
+            let r = ack::verify_reply(chain.state(), Some(host), &bytes).map_err(|e| anyhow::anyhow!("answer of {}: {e}", host.as_str()))?;
+            return Ok(r);
         }
     }
     bail!("no answer within {} s: the host may be offline; the write waits at the hub for up to 5 minutes", ANSWER_WAIT.as_secs())
