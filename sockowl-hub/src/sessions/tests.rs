@@ -1563,7 +1563,9 @@ fn a_checked_write_goes_to_its_host_and_a_bad_one_is_dropped() {
 }
 
 /// One signer has at most `MAX_QUEUED_PER_SIGNER` writes queued for a
-/// host; more are dropped and shown as `WriteRateLimit` of the host.
+/// host; more are dropped and shown as `WriteRateLimit` of the host. A UI
+/// session sends at most `UI_WRITES_PER_SECOND` (review N3); more are
+/// dropped and shown as `WriteRateLimit` of the member.
 #[test]
 fn a_full_write_queue_drops_and_shows_the_rate_limit() {
     let t = TempDir::new("sess-write-full");
@@ -1571,15 +1573,22 @@ fn a_full_write_queue_drops_and_shows_the_rate_limit() {
     let (addr, flag) = listen(&hub);
     let mut ui = Client::connect(addr, USER).unwrap();
     ui.hello(None);
-    let n = MAX_QUEUED_PER_SIGNER as u8 + 1;
-    let all: Vec<_> = (0..n)
-        .map(|i| {
-            UiToHubV1::Write(cbor::Bytes(write_for(&hub, "web2", i)))
-                .to_envelope(1)
-                .unwrap()
-        })
-        .collect();
-    ui.send(&all);
+    let env = |i: u8| {
+        UiToHubV1::Write(cbor::Bytes(write_for(&hub, "web2", i)))
+            .to_envelope(1)
+            .unwrap()
+    };
+    let first: Vec<_> = (0..MAX_QUEUED_PER_SIGNER as u8).map(env).collect();
+    ui.send(&first);
+    ui.pump_until_status(&hub, "queued", |_| {
+        lock(&hub.state)
+            .writes
+            .get(&ActorId::new("web2").unwrap())
+            .is_some_and(|q| q.len() == MAX_QUEUED_PER_SIGNER)
+    });
+    // A new second of the session's rate.
+    std::thread::sleep(Duration::from_millis(1100));
+    ui.send(&[env(MAX_QUEUED_PER_SIGNER as u8)]);
     let s = ui.pump_until_status(&hub, "one dropped", |s| {
         member_status(s, "laptop").dropped == 1
     });
@@ -1604,6 +1613,58 @@ fn a_full_write_queue_drops_and_shows_the_rate_limit() {
             .sum::<usize>()
     );
     drop(st);
+    // Over the rate of the session: dropped before the checks.
+    std::thread::sleep(Duration::from_millis(1100));
+    let burst: Vec<_> = (10..10 + UI_WRITES_PER_SECOND as u8 + 1).map(env).collect();
+    ui.send(&burst);
+    let s = ui.pump_until_status(&hub, "rate", |s| {
+        member_status(s, "laptop").dropped == 2 + UI_WRITES_PER_SECOND as u64
+    });
+    assert!(
+        s.problems.iter().any(|p| p.kind == "WriteRateLimit"
+            && p.subject.as_deref() == Some("laptop")
+            && p.detail.contains("a second")),
+        "{:?}",
+        s.problems
+    );
+    drop(ui);
+    stop(hub, flag);
+}
+
+/// One signer has at most `MAX_SIGNER_QUEUE_BYTES` queued for all hosts
+/// together (review N3); a write over it is dropped and shown.
+#[test]
+fn a_signer_has_a_byte_budget() {
+    let t = TempDir::new("sess-write-signer");
+    let hub = hub_at(&t.0.join("store"), Limits::default());
+    {
+        let mut st = lock(&hub.state);
+        st.writes
+            .entry(ActorId::new("web1").unwrap())
+            .or_default()
+            .push_back(queued(Instant::now(), "laptop", MAX_SIGNER_QUEUE_BYTES));
+        st.write_bytes += MAX_SIGNER_QUEUE_BYTES;
+    }
+    let (addr, flag) = listen(&hub);
+    let mut ui = Client::connect(addr, USER).unwrap();
+    ui.hello(None);
+    let w = UiToHubV1::Write(cbor::Bytes(write_for(&hub, "web2", 1)))
+        .to_envelope(1)
+        .unwrap();
+    ui.send(&[w]);
+    let s = ui.pump_until_status(&hub, "dropped", |s| member_status(s, "laptop").dropped == 1);
+    assert!(
+        s.problems
+            .iter()
+            .any(|p| p.kind == "WriteRateLimit" && p.detail.contains("most bytes")),
+        "{:?}",
+        s.problems
+    );
+    assert!(
+        !lock(&hub.state)
+            .writes
+            .contains_key(&ActorId::new("web2").unwrap())
+    );
     drop(ui);
     stop(hub, flag);
 }
@@ -1643,12 +1704,27 @@ fn the_write_queues_have_a_byte_budget_and_expire() {
         "the oldest went"
     );
     assert_eq!(st.total.dropped, dropped + 1);
+    // The signer with the most bytes loses its oldest write first.
+    st.writes
+        .entry(ActorId::new("web1").unwrap())
+        .or_default()
+        .push_back(queued(now, "desk", 10));
+    st.write_bytes += 10;
+    write_budget(&mut st);
+    let by = signer_bytes(&st);
+    assert_eq!(
+        by[&ActorId::new("desk").unwrap()],
+        10,
+        "the small signer keeps its write"
+    );
+    assert_eq!(by[&ActorId::new("laptop").unwrap()], 3 * big);
+    assert!(st.write_bytes <= MAX_WRITE_QUEUE_BYTES);
     // Expired writes go at the sweep.
     let later = now + WRITE_HOLD + Duration::from_secs(1);
     sweep_writes(&mut st, later, true);
     assert!(st.writes.is_empty());
     assert_eq!(st.write_bytes, 0);
-    assert_eq!(st.total.dropped, dropped + 5);
+    assert_eq!(st.total.dropped, dropped + 6);
 }
 
 /// A host session sends at most HOST_WRITES_PER_SECOND writes a second:

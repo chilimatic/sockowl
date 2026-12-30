@@ -63,8 +63,9 @@ pub const MAX_AHEAD_MS: u64 = 60 * 1000;
 pub const MAX_WRITE_BYTES: usize = 64 * 1024;
 
 /// Rule changes per request key and host in one minute (a setting of
-/// the design; this is its default). A write counts as one, or as the
-/// number of rules it adds ([`RateLimit::take`]).
+/// the design; this is its default). A write counts as one; a write with
+/// only the request key counts the rules it adds ([`RateLimit::take`]),
+/// so a controller-signed write of many rules is not refused for ever.
 pub const WRITES_PER_MINUTE: usize = 30;
 
 /// Most rules in one write that has only the request key. More rules in

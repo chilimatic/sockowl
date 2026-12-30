@@ -460,8 +460,11 @@ impl DaemonFleet {
                 return refused("this host is read-only (outdated, expired, suspended or removed): only narrowing writes and removals".into());
             }
         }
-        // Check 10, by rules.
-        if !self.rate.take(&v.request_key, rules, now_ms) {
+        // Check 10: a write with only the request key counts its rules; a
+        // write with the controller key counts as one, so a large signed
+        // batch can pass.
+        let cost = if v.controller { 1 } else { rules };
+        if !self.rate.take(&v.request_key, cost, now_ms) {
             return refused(format!("rate limit: more than {WRITES_PER_MINUTE} rule changes in a minute with this request key"));
         }
         // No write accepted in this run may pass check 4 of the next one.

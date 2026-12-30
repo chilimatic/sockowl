@@ -83,6 +83,8 @@ pub(crate) struct Fake {
     /// `set_limits` fails: a warning after the rule table is written.
     pub(crate) fail_limits: bool,
     fail_capture: bool,
+    /// `capture_off` fails (the capture stays as it is).
+    fail_off: bool,
     marked: Vec<(u32, u32)>,
     blocked: HashSet<std::net::IpAddr>,
     limits: Vec<(u32, u64, u64)>,
@@ -134,6 +136,9 @@ impl Kernel for Fake {
         Ok(())
     }
     fn capture_off(&mut self) -> anyhow::Result<()> {
+        if self.fail_off {
+            anyhow::bail!("map busy");
+        }
         self.mode = Mode::Off;
         Ok(())
     }
@@ -263,6 +268,7 @@ pub(crate) fn monitor() -> (Monitor<Fake>, Instant) {
         flips: 0,
         fail_limits: false,
         fail_capture: false,
+        fail_off: false,
         marked: Vec::new(),
         blocked: HashSet::new(),
         guard: HashSet::new(),
@@ -295,6 +301,26 @@ fn a_capture_that_fails_to_start_leaves_none_running() {
     m.tick_at(secs(t0, 2));
     assert_eq!(m.probe.mode, Mode::Off, "the old process capture does not come back");
     assert_eq!(m.stop_capture(id), Err("no capture running".into()));
+}
+
+/// Review N5: a stop that fails changes nothing; the capture still runs
+/// and the answer is a refusal. A stop that works is Ok.
+#[test]
+fn a_failed_stop_leaves_the_capture_running() {
+    let (mut m, t0) = monitor();
+    m.probe.flows = vec![(key(50001), tx(10))];
+    m.tick_at(secs(t0, 1));
+    m.collector.flows.get_mut(&key(50001)).unwrap().owner = Some(curl_owner());
+    m.start_capture(curl_target(), None).unwrap();
+    let id = m.capture.as_ref().unwrap().info.id;
+    m.probe.fail_off = true;
+    assert!(m.stop_capture(id).unwrap_err().contains("stop failed"));
+    assert!(m.capture.as_ref().unwrap().info.running);
+    assert_ne!(m.probe.mode, Mode::Off);
+    m.probe.fail_off = false;
+    assert!(m.stop_capture(id).is_ok());
+    assert!(!m.capture.as_ref().unwrap().info.running);
+    assert_eq!(m.probe.mode, Mode::Off);
 }
 
 /// pid 4242 running /usr/bin/curl, with the exact path a process capture names.
@@ -2272,6 +2298,17 @@ fn every_kind_of_rule_diff_has_its_class() {
         }
     };
     assert_eq!(with(&halves), D::Other);
+    // Review N1: a host block needs a specific name (2 labels, 3 under a
+    // country suffix such as co.uk).
+    let block = |p: &'static str| move |r: &mut Rules| {
+        r.add_host(p, "").unwrap();
+    };
+    for p in ["*.com", "com", "*.co.uk", "co.uk", "*.com.au"] {
+        assert_eq!(with(&block(p)), D::Other, "{p}");
+    }
+    for p in ["*.example.com", "example.com", "*.bbc.co.uk", "bbc.co.uk", "example.de", "*.example.io"] {
+        assert_eq!(with(&block(p)), D::Narrowing, "{p}");
+    }
     // A program with a short prefix still names the program.
     assert_eq!(with(&|r| r.rules.push(diff_rule(3, Deny, rules::Match { net: Some(("0.0.0.0".parse().unwrap(), 1)), exe: Some("/usr/bin/x".into()), ..rules::Match::default() }))), D::Narrowing);
     assert_eq!(with(&|r| r.rules.push(diff_rule(3, Deny, rules::Match { ports: Some((25, 25)), ..rules::Match::default() }))), D::Other, "deny for every program");
@@ -2348,4 +2385,16 @@ fn the_write_gate_needs_the_revision_the_keys_and_the_host() {
     let refused = write::gate_for_test(&mut gate(false, false, Some(4)), D::Narrowing, Some(4), &near, &over).unwrap_err();
     assert!(refused.contains("rule slots"), "{refused}");
     assert_eq!(write::gate_for_test(&mut gate(true, false, Some(4)), D::Narrowing, Some(4), &near, &over), Ok(()));
+
+    // Review N2: the same headroom for host blocks.
+    let mut near = Rules::default();
+    for n in 0..rules::MAX_HOST_BLOCKS - write::RULE_HEADROOM {
+        near.add_host(&format!("h{n}.example.com"), "").unwrap();
+    }
+    let mut over = near.clone();
+    over.add_host("one-more.example.com", "").unwrap();
+    let refused = write::gate_for_test(&mut gate(false, false, Some(4)), D::Narrowing, Some(4), &near, &over).unwrap_err();
+    assert!(refused.contains("host block slots"), "{refused}");
+    assert_eq!(write::gate_for_test(&mut gate(true, false, Some(4)), D::Narrowing, Some(4), &near, &over), Ok(()));
+    assert_eq!(write::gate_for_test(&mut gate(false, false, Some(4)), D::Narrowing, Some(4), &Rules::default(), &near), Ok(()), "below the headroom");
 }

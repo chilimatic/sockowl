@@ -260,7 +260,8 @@ fn a_refused_request_is_never_applied() {
 }
 
 /// Review M1: a write with only the request key adds at most
-/// MAX_NARROWING_RULES rules, and the rate limit counts rules.
+/// MAX_NARROWING_RULES rules, and the rate limit counts its rules. Review
+/// N4: a controller-signed write counts as one, so 40 rules pass.
 #[test]
 fn a_request_key_write_adds_few_rules() {
     let d = super::tests::Dir::new("write-many");
@@ -268,18 +269,23 @@ fn a_request_key_write_adds_few_rules() {
     enabled(&h);
     let (mut m, mut f) = start(&h, true);
     let at = counter(&m);
-    let many = |n: usize| {
-        let rules = (0..n)
+    let many = |from: usize, n: usize| {
+        let rules = (from..from + n)
             .map(|i| (Match { net: None, proto: None, ports: None, exe: Some(format!("/usr/bin/p{i}").as_str().into()), dir: None }, "".into()))
             .collect();
         WriteRequestV1::AddRules { action: Action::Deny, rules, time: RuleTime::Always, place: Place::Top }
     };
-    let msg = write(&mut f, &mut m, 1, Some(at), many(MAX_NARROWING_RULES + 1), false);
+    let msg = write(&mut f, &mut m, 1, Some(at), many(0, MAX_NARROWING_RULES + 1), false);
     assert!(msg.contains("need the controller key"), "{msg}");
-    let msg = write(&mut f, &mut m, 2, Some(at), many(MAX_NARROWING_RULES), false);
+    let msg = write(&mut f, &mut m, 2, Some(at), many(0, MAX_NARROWING_RULES), false);
     assert!(!msg.contains("refused"), "{msg}");
-    // 16 of 30 taken: 15 more do not fit in the minute.
-    let msg = write(&mut f, &mut m, 3, Some(at + 1), many(15), true);
+    // 16 of 30 taken; 40 rules with the controller key count as one.
+    let rules = m.rules.rules.len();
+    let msg = write(&mut f, &mut m, 3, Some(at + 1), many(100, 40), true);
+    assert!(!msg.contains("refused"), "{msg}");
+    assert_eq!(m.rules.rules.len(), rules + 40);
+    // 17 of 30 taken: 15 more rules with only the request key do not fit.
+    let msg = write(&mut f, &mut m, 4, Some(at + 2), many(200, 15), false);
     assert!(msg.contains("rate limit"), "{msg}");
 }
 

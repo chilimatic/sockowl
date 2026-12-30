@@ -159,13 +159,28 @@ fn specific(ip: &std::net::IpAddr, len: u8) -> bool {
     }
 }
 
+/// Is host pattern `p` (normal form, `rules::host_pattern`) narrow enough
+/// for a block without the controller key? Its base (without `*.`) has
+/// at least 2 labels, and at least 3 when the last label is a 2-letter
+/// country code and the one before it has at most 3 characters (`co.uk`,
+/// `com.au`, `co.jp`: a suffix, not a domain). So `*.com` or `*.co.uk`,
+/// which block a whole top-level domain, need the controller key.
+fn specific_host(p: &str) -> bool {
+    let labels: Vec<&str> = p.strip_prefix("*.").unwrap_or(p).split('.').collect();
+    match labels.as_slice() {
+        [.., second, last] if last.len() == 2 && second.len() <= 3 => labels.len() >= 3,
+        _ => labels.len() >= 2,
+    }
+}
+
 /// What a change does to the rules, for the class of a fleet write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DiffClass {
     /// Nothing that the class looks at changed.
     Same,
     /// Only added deny rules that name a program or a specific address
-    /// (`specific`), added host blocks, and added or lowered limits.
+    /// (`specific`), added host blocks of a specific name
+    /// (`specific_host`), and added or lowered limits.
     Narrowing,
     /// Only removed rules, host blocks, host block lists and limits.
     Removal,
@@ -217,7 +232,13 @@ pub(crate) fn classify(before: &Rules, after: &Rules) -> DiffClass {
     let (kept_b, kept_a): (Vec<_>, Vec<_>) = (hb.iter().filter(|h| ha.contains(h)).collect(), ha.iter().filter(|h| hb.contains(h)).collect());
     other |= kept_b != kept_a;
     removed |= kept_b.len() < hb.len();
-    narrow |= kept_a.len() < ha.len();
+    for h in ha.iter().filter(|h| !hb.contains(h)) {
+        if specific_host(&h.1) {
+            narrow = true;
+        } else {
+            other = true;
+        }
+    }
 
     // Host block lists: only removals; a new or reloaded list is other.
     let same_list = |a: &rules::Blocklist, b: &rules::Blocklist| {
@@ -289,6 +310,10 @@ fn gate(g: &mut WriteGate, class: DiffClass, counter: Option<u64>, before: &Rule
         let full = |b: usize, a: usize| a > b && a > cap;
         if full(before.rules.len(), after.rules.len()) || full(before.exe_ids().len(), after.exe_ids().len()) || full(before.limits.len(), after.limits.len()) {
             return Err(format!("the last {RULE_HEADROOM} rule slots are for local changes and the controller key"));
+        }
+        let hosts_full = after.hosts.len() > before.hosts.len() && after.hosts.len() > rules::MAX_HOST_BLOCKS - RULE_HEADROOM;
+        if hosts_full {
+            return Err(format!("the last {RULE_HEADROOM} host block slots are for local changes and the controller key"));
         }
     }
     Ok(())

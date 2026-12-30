@@ -90,11 +90,13 @@
 //! host until a session of that host has room for it; it then goes as
 //! `HubToHostV1::Request` with the same bytes, at most
 //! [`HOST_WRITES_PER_SECOND`] per session (the rate the relay passes).
-//! The queues are bounded: [`MAX_QUEUED_WRITES`] per host,
-//! [`MAX_QUEUED_PER_SIGNER`] of one signer per host (so one key cannot
-//! take a host's queue from the other controllers), and
-//! [`MAX_WRITE_QUEUE_BYTES`] for all hosts together (the oldest write
-//! goes first). Each write waits at most [`WRITE_HOLD`], the longest
+//! A UI session sends at most [`UI_WRITES_PER_SECOND`]; more are dropped
+//! before the signature checks. The queues are bounded:
+//! [`MAX_QUEUED_WRITES`] per host, [`MAX_QUEUED_PER_SIGNER`] of one signer
+//! per host (so one key cannot take a host's queue from the other
+//! controllers), [`MAX_SIGNER_QUEUE_BYTES`] of one signer for all hosts,
+//! and [`MAX_WRITE_QUEUE_BYTES`] for all hosts together (the oldest write
+//! of the signer with the most bytes goes first). Each write waits at most [`WRITE_HOLD`], the longest
 //! life of a write; the sessions and the status drop older ones every
 //! [`WRITE_SWEEP_EVERY`]. A dropped write is counted, a full queue shows
 //! `WriteRateLimit` for the host, and the write is not answered: the UI
@@ -150,6 +152,13 @@ const MAX_QUEUED_PER_SIGNER: usize = 4;
 /// The bytes of all queued writes together: room for 256 writes of the
 /// largest size.
 const MAX_WRITE_QUEUE_BYTES: usize = 16 * 1024 * 1024;
+
+/// The bytes of the queued writes of one signer, for all hosts together.
+const MAX_SIGNER_QUEUE_BYTES: usize = MAX_WRITE_QUEUE_BYTES / 4;
+
+/// Writes a UI session may send per second; more are dropped before the
+/// signature check (the rate a host session sends at).
+const UI_WRITES_PER_SECOND: usize = HOST_WRITES_PER_SECOND;
 
 /// Writes a host session sends per second at most: the rate the relay
 /// passes to `sockowld` (`WRITES_PER_SECOND` in sockowl-relay).
@@ -444,26 +453,49 @@ struct Queued {
     bytes: Vec<u8>,
 }
 
+/// The bytes of the queued writes of each signer.
+fn signer_bytes(st: &State) -> HashMap<ActorId, usize> {
+    let mut by: HashMap<ActorId, usize> = HashMap::new();
+    for w in st.writes.values().flatten() {
+        *by.entry(w.by.clone()).or_default() += w.bytes.len();
+    }
+    by
+}
+
 /// Keeps all queued writes together within [`MAX_WRITE_QUEUE_BYTES`]:
-/// the oldest writes, of any host, are dropped first and counted.
+/// the oldest write of the signer with the most bytes queued is dropped
+/// first, and counted. So one signer cannot push out the writes of the
+/// others.
 fn write_budget(st: &mut State) {
     let mut evicted = 0u64;
     while st.write_bytes > MAX_WRITE_QUEUE_BYTES {
-        let Some(oldest) = st
-            .writes
-            .iter()
-            .filter_map(|(h, q)| q.front().map(|w| (w.at, h.clone())))
-            .min_by_key(|(at, _)| *at)
-            .map(|(_, h)| h)
+        let Some(largest) = signer_bytes(st)
+            .into_iter()
+            .max_by_key(|(_, n)| *n)
+            .map(|(by, _)| by)
         else {
             break;
         };
-        let Some(q) = st.writes.get_mut(&oldest) else {
+        let Some((host, i)) = st
+            .writes
+            .iter()
+            .flat_map(|(h, q)| {
+                q.iter()
+                    .enumerate()
+                    .filter(|(_, w)| w.by == largest)
+                    .map(move |(i, w)| (w.at, h.clone(), i))
+            })
+            .min_by_key(|(at, _, _)| *at)
+            .map(|(_, h, i)| (h, i))
+        else {
             break;
         };
-        let gone = q.pop_front().map_or(0, |w| w.bytes.len());
+        let Some(q) = st.writes.get_mut(&host) else {
+            break;
+        };
+        let gone = q.remove(i).map_or(0, |w| w.bytes.len());
         if q.is_empty() {
-            st.writes.remove(&oldest);
+            st.writes.remove(&host);
         }
         st.write_bytes = st.write_bytes.saturating_sub(gone);
         evicted += 1;
@@ -1075,6 +1107,7 @@ impl Hub {
             id: None,
             close: Arc::new(AtomicBool::new(false)),
             slot: Some(&mut slot),
+            writes_in: VecDeque::new(),
         };
         let end = sess.run();
         // Ended before the close, so the peer that sees the close also
@@ -1663,6 +1696,8 @@ struct Sess<'a> {
     id: Option<SessionId>,
     close: Arc<AtomicBool>,
     slot: Option<&'a mut PendingSlot>,
+    /// When the writes of the last second came from this UI session.
+    writes_in: VecDeque<Instant>,
 }
 
 impl Sess<'_> {
@@ -1955,12 +1990,34 @@ impl Sess<'_> {
 
     /// A UI's write: checked, then queued for its host (see the module
     /// documentation).
-    fn ui_write(&self, bytes: Vec<u8>) {
+    fn ui_write(&mut self, bytes: Vec<u8>) {
+        let now = Instant::now();
+        // The rate of this session, before the signature checks.
+        while let Some(t) = self.writes_in.front()
+            && now.saturating_duration_since(*t) >= Duration::from_secs(1)
+        {
+            self.writes_in.pop_front();
+        }
+        if self.writes_in.len() >= UI_WRITES_PER_SECOND {
+            let mut st = lock(&self.hub.state);
+            report(
+                &mut st,
+                ProblemKind::WriteRateLimit,
+                Some(self.member.name.clone()),
+                RawStr::from("writes of this member dropped: more than 4 a second in one session"),
+                Some(HOST_PROBLEM_HOLD),
+                now,
+                now,
+            );
+            drop(st);
+            self.count_dropped(1);
+            return;
+        }
+        self.writes_in.push_back(now);
         let checked = {
             let c = lock(&self.hub.chain);
             write::check_at_hub(c.0.state(), &self.member.name, &bytes)
         };
-        let now = Instant::now();
         let host = match checked {
             Ok(host) => host,
             Err(e) => {
@@ -1974,8 +2031,12 @@ impl Sess<'_> {
         let mut st = lock(&self.hub.state);
         sweep_writes(&mut st, now, false);
         let by = self.member.name.clone();
+        let signer_full =
+            signer_bytes(&st).get(&by).copied().unwrap_or(0) + bytes.len() > MAX_SIGNER_QUEUE_BYTES;
         let q = st.writes.entry(host.clone()).or_default();
-        let full = if q.len() >= MAX_QUEUED_WRITES {
+        let full = if signer_full {
+            Some("this controller has the most bytes queued for all hosts")
+        } else if q.len() >= MAX_QUEUED_WRITES {
             Some("the host's queue is full")
         } else if q.iter().filter(|w| w.by == by).count() >= MAX_QUEUED_PER_SIGNER {
             Some("this controller has the most writes queued for the host")

@@ -93,14 +93,16 @@ impl<K: Kernel> Monitor<K> {
             Some(c) if c.info.id != id => return Err(format!("capture {id} is not the one running: nothing stopped")),
             Some(_) => {}
         }
-        let off = self.probe.capture_off().map_err(|e| format!("stop failed: {e:#}"));
+        // A failed stop changes nothing: the capture still runs, and the
+        // answer is a refusal.
+        self.probe.capture_off().map_err(|e| format!("stop failed: {e:#}"))?;
         // Keep what the kernel already captured. The ring holds at most
         // CAPTURE_RING_BYTES, so this ends.
         self.drain_capture(usize::MAX);
         if let Some(cap) = self.capture.as_mut() {
             cap.info.running = false;
         }
-        off.map(|()| String::new())
+        Ok(String::new())
     }
 
     /// Moves up to `max` packets from the ring to the UI queue and updates

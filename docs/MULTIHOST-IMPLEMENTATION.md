@@ -3111,7 +3111,14 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     (IPv4 /24 or longer, v4-mapped IPv6 /120 or longer, IPv6 /48 or
     longer), added host blocks, added or lowered limits. A deny rule with
     a shorter prefix and no program, or only a port or a protocol, is
-    Other: four /1 rules in one write would block every address. Removal is only removed rules, host blocks, lists
+    Other: four /1 rules in one write would block every address. In the
+    same way (owner decision on the minimum prefix), an added host block
+    is narrowing only when its name without `*.` has at least 2 labels,
+    and at least 3 when the last label is a 2-letter country code and
+    the label before it has at most 3 characters (`co.uk`, `com.au`,
+    `co.jp`; no suffix list). So `*.com` and `*.co.uk` need the
+    controller key; `*.example.com` and `*.bbc.co.uk` do not. A real
+    domain such as `abc.de` then also needs the controller key. Removal is only removed rules, host blocks, lists
     and limits. Anything else, or a mix of both, needs the controller
     key: a changed or moved rule, a timer, the default, a raised limit
     or a limit that loses one direction, a new or reloaded list, the
@@ -3128,7 +3135,8 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     and removals; a write with only the request key adds at most
     `MAX_NARROWING_RULES` (16) rules, and may not use the last
     `RULE_HEADROOM` (32) slots of the kernel tables (rules, exe ids,
-    limits): only the controller key or a local change can use them. So
+    limits) or of the host blocks (`MAX_HOST_BLOCKS`): only the
+    controller key or a local change can use them. So
     the ledger entry is made only after all checks, and before the kernel
     write (S22).
   - Applied or refused comes from a typed result: `fleet_request` returns
@@ -3151,8 +3159,10 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     local UI). `RemoveHost` must name the pattern or list path that the
     id has now.
   - Check 10: 30 rule changes per minute per request key (`RateLimit`):
-    an `AddRules` counts its rules, every other write 1. Checked before
-    the write runs. Order note: the diff half of check 8 and check 11 come
+    an `AddRules` with only the request key counts its rules; every
+    other write, and every write with the controller key, counts 1 (so a
+    signed batch of 40 rules is not refused for ever). Checked before the
+    write runs. Order note: the diff half of check 8 and check 11 come
     after check 10 here, because they need the prepared change.
   - Writes that change no rules (`StartCapture`, `StopCapture`,
     `ScanDevices`, `WakeDevice`, `CheckPorts`, an answer once) must have
@@ -3170,6 +3180,8 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     restart.
   - `set_rule_timer` (fleet and local) refuses an end time more than 365
     days ahead, and computes it with `checked_add`.
+  - `stop_capture`: a stop that fails in the kernel changes nothing (the
+    capture still runs) and is refused; a stop that works is Ok.
   - eBPF: `over_limit` returns early for a connection the lockout guard
     lets pass (`limit_guarded`: `guard_passes` as in `decide()`, and TCP
     sent from a guarded local port). So a narrowing `SetLimit` cannot
@@ -3183,9 +3195,12 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     session's own member as signer, a host of the fleet as target). A
     checked write waits in a queue of its host and goes to a session of
     that host as `HubToHostV1::Request` with the same bytes, at most 4
-    per second per session (the relay's rate). The queues: 16 per host,
-    4 of one signer per host, 16 MiB for all hosts together (the oldest
-    write goes first); each write waits at most 5 minutes, and expired
+    per second per session (the relay's rate). A UI session sends at
+    most 4 writes per second; more are dropped before the signature
+    checks and shown as `WriteRateLimit` of the member. The queues: 16
+    per host, 4 of one signer per host, 4 MiB of one signer for all
+    hosts, 16 MiB for all hosts together (the oldest write of the signer
+    with the most bytes goes first); each write waits at most 5 minutes, and expired
     writes are swept every 10 s by the sessions and the status. A failed
     check or a full queue is counted as dropped; a full queue also shows
     `WriteRateLimit` for the host. A failed signature shows a red
@@ -3213,9 +3228,12 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   expiry, replay after a restart (floor file), the rate limit and that
   it counts rules, the hub check. `sockowl`: `write_class` over every request; every kind of rule
   diff, with the address prefixes (/1 halves in one write, /8, /23,
-  /24, v4-mapped /96 and /120, IPv6 /47 and /48); the write gate
-  (revision first, also for no change, keys, read-only, one change, the
-  rule count and the headroom); the relay
+  /24, v4-mapped /96 and /120, IPv6 /47 and /48) and the host block
+  names (`*.com`, `com`, `*.co.uk`, `*.com.au` Other; `*.example.com`,
+  `example.com`, `*.bbc.co.uk` narrowing); the write gate (revision
+  first, also for no change, keys, read-only, one change, the rule count
+  and the headroom of rules and host blocks); a failed capture stop
+  leaves the capture running; the relay
   may send `FleetWrite` and a group member may not; fleet writes on a
   host with an open ledger (a narrowing write is a `control` entry of
   the controller, the rest needs the controller key by kind and by diff,
@@ -3224,13 +3242,15 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   refused request is never applied (wrong rule hash, unknown rule,
   device discovery off) and a malformed write is logged as such only; a
   request-key write adds at most 16 rules and the rate limit counts
-  rules; a suspended host is read-only; a write floor ahead of the clock
+  rules, but not with the controller key (40 rules pass); a suspended
+  host is read-only; a write floor ahead of the clock
   or damaged is a problem; a fleet host block is saved; a rule timer has
   a maximum (fleet and local). `sockowl-hub`: a checked write reaches
   its host with the same bytes, bad ones are dropped, a bad signature
   shows `InvalidSignature`; one signer's queue is full at 4 and shows
-  `WriteRateLimit`; the byte budget drops the oldest and expired writes
-  are swept; writes go to a host at the relay's rate. `sockowl-relay`:
+  `WriteRateLimit`; a UI session over 4 writes a second is dropped and
+  shown; one signer's byte budget; the global byte budget drops the
+  oldest write of the largest signer, and expired writes are swept; writes go to a host at the relay's rate. `sockowl-relay`:
   writes pass as `FleetWrite` at 4 per second, more wait, a full queue
   drops, beacons are dropped.
 - Not verified: a write end to end over real hub, relay and `sockowld`
@@ -3301,6 +3321,10 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   - From the S23 review: the ack is a typed result (`applied`,
     `refused` with the reason), from the Ok or Err of
     `Monitor::fleet_request`; never from the text of a message.
+  - From the S23 review (N6): a Stuck commit is reported as committed,
+    not applied. `commit` returns Ok when the ledger entry is durable but
+    the kernel write failed, so `fleet_request` gives Ok; the ack must
+    say `committed, not applied` then.
 - Tests and acceptance: two controllers on the same `base_rev` give one
   `applied` and one `conflict`; two answers to one ask: the first wins.
 - Proto and versions: `sockowl/ack/v1`, `sockowl/conflict/v1`; the
