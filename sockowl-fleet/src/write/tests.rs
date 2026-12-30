@@ -80,9 +80,13 @@ fn host_check<'a>(
         host,
         floor_ms: NOW - 1000,
         now_ms: NOW,
+        max_ahead_ms: MAX_AHEAD_MS,
         beacon,
     }
 }
+
+/// The default of `Timing::max_ahead`.
+const MAX_AHEAD_MS: u64 = 60_000;
 
 fn run(c: &Chain, bytes: &[u8]) -> Result<Verified, WriteError> {
     let host = id("db1");
@@ -292,6 +296,35 @@ fn only_an_active_controller_may_write() {
     assert_eq!(run(&c, &bytes), Err(WriteError::UnknownSigner));
 }
 
+/// Code review CR-1: a signer that fails check 1 or 2 at the host's head,
+/// with a write that names a head the host does not have, may be new in
+/// that head: `SignerAtUnknownHead` (the host fetches it), before check 5
+/// so the nonce stays unused. At a known head the refusal is as before.
+#[test]
+fn a_signer_unknown_at_the_hosts_head_with_a_newer_head_asks_for_it() {
+    let c = chain();
+    let host = id("db1");
+    let mut nonces = Nonces::default();
+    let newer = |by: &str, key: &SecretKey| {
+        let mut w = write(&c, 1);
+        w.head = Hash([9; 32]);
+        sign(id(by), w, key, None).unwrap()
+    };
+    let v = ed(KeyKind::Request, 0x31);
+    for bytes in [newer("nobody", &rk()), newer("laptop-j", &ed(KeyKind::Request, 0x55)), newer("phone-v", &v)] {
+        assert_eq!(check(&host_check(&c, &host, &yes), &mut nonces, &bytes), Err(WriteError::SignerAtUnknownHead));
+    }
+    // The nonce was not used: the same write with a known signer passes.
+    let mut w = write(&c, 1);
+    w.head = c.head();
+    assert!(check(&host_check(&c, &host, &yes), &mut nonces, &signed(w, false)).is_ok());
+    // An older head of this chain: the usual refusal.
+    let mut w = write(&c, 2);
+    w.head = c.hash_at(0).unwrap();
+    let bytes = sign(id("nobody"), w, &rk(), None).unwrap();
+    assert_eq!(run(&c, &bytes), Err(WriteError::UnknownSigner));
+}
+
 #[test]
 fn capture_needs_the_capture_right() {
     let c = chain();
@@ -368,7 +401,7 @@ fn host_times_nonce_head_and_beacon_in_order() {
         ok(&|w| w.head = Hash([9; 32])),
         Err(WriteError::UnknownHead)
     );
-    // The beacon stub of S25 refuses everything.
+    // No beacon: refused.
     let host = id("db1");
     let r = check(
         &host_check(&c, &host, &no_beacons),
@@ -392,6 +425,14 @@ fn a_nonce_is_used_once_and_kept_until_it_expires() {
         check(&hc, &mut n, &signed(write(&c, 1), true)),
         Err(WriteError::Replay)
     );
+    // An unknown head does not use the nonce: the host fetches that head
+    // and checks the same write again (S25).
+    let mut w = write(&c, 3);
+    w.head = Hash([9; 32]);
+    let unknown = signed(w, false);
+    assert_eq!(check(&hc, &mut n, &unknown), Err(WriteError::UnknownHead));
+    assert_eq!(check(&hc, &mut n, &unknown), Err(WriteError::UnknownHead));
+    assert_eq!(n.len(), 1, "only the first write's nonce");
     // A refused write keeps its nonce: a stale head is not tried again.
     let mut w = write(&c, 2);
     w.head = c.hash_at(1).unwrap();

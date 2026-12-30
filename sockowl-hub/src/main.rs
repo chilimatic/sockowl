@@ -12,8 +12,20 @@
 //! sockowl-hub [--config DIR] [--state DIR] [--listen IP[:PORT]]...
 //!             [--ui-socket PATH] [--admin-socket PATH]
 //!             [--ui-group GROUP] [--disk-passphrase-file PATH]
+//!             [--head-lag-limit SECS] [--beacon-window SECS]
+//!             [--max-beacon-age SECS] [--max-ahead SECS]
 //! sockowl-hub reset-timestamp MEMBER [--admin-socket PATH]
 //! ```
+//!
+//! The time values of state statements and head beacons (step S25) are
+//! local settings of the hub, checked at the start:
+//! `--head-lag-limit` (default 300 s, 60 to 3600) shows a host behind
+//! the hub's head as `HeadLag`; `--beacon-window` (600 s, 120 to 3600)
+//! shows a host without a passed beacon as `NoHeadBeacon` and is how long
+//! a beacon is sent to hosts; `--max-beacon-age` (120 s, 30 to 600, at
+//! most the window) and `--max-ahead` (60 s, 5 to 120) bound the time of
+//! a beacon by the hub clock. The beacon window of the hub and the hosts
+//! must be at least twice the beacon interval of the controllers.
 //!
 //! The fleet files are `fleet.pin`, `genesis.manifest`, `hub-noise.key`
 //! and `hub-disk.key`: from `--config DIR` (checked as files of this
@@ -39,10 +51,12 @@ use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use sockowl_fleet::host::{FLEET_PORT, PIN_FILE, SEED_FILE};
 use sockowl_fleet::keys::{HUB_DISK_KEY, HUB_NOISE_KEY, SYSTEM_DIR};
 use sockowl_fleet::manifest::{Genesis, UnpinnedGenesis};
+use sockowl_fleet::statement::Timing;
 use sockowl_fleet::{KeyKind, Secret, keyfile};
 use sockowl_hub::metrics::{self, AdminReply, AdminRequest, DEFAULT_ADMIN_SOCKET};
 use sockowl_hub::sessions::{Hub, Limits};
@@ -86,14 +100,23 @@ struct Args {
     ui_group: String,
     admin_socket: PathBuf,
     passphrase: Option<PathBuf>,
+    timing: Timing,
 }
 
 fn usage() -> String {
     "usage: sockowl-hub [--config DIR] [--state DIR] [--listen IP[:PORT]]... \
      [--ui-socket PATH] [--admin-socket PATH] [--ui-group GROUP] \
-     [--disk-passphrase-file PATH]\n       \
+     [--disk-passphrase-file PATH] [--head-lag-limit SECS] \
+     [--beacon-window SECS] [--max-beacon-age SECS] [--max-ahead SECS]\n       \
      sockowl-hub reset-timestamp MEMBER [--admin-socket PATH]"
         .into()
+}
+
+/// A time value in seconds of the flag `flag`.
+fn parse_secs(flag: &str, s: &str) -> Result<Duration, String> {
+    s.parse::<u64>()
+        .map(Duration::from_secs)
+        .map_err(|_| format!("{flag} {s:?}: not a number of seconds"))
 }
 
 fn parse_listen(s: &str) -> Result<SocketAddr, String> {
@@ -113,6 +136,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut ui_group = String::from(DEFAULT_UI_GROUP);
     let mut admin_socket = PathBuf::from(DEFAULT_ADMIN_SOCKET);
     let mut passphrase = None;
+    let mut timing = Timing::default();
     while let Some(a) = it.next() {
         let mut val = || it.next().ok_or_else(|| format!("{a} needs a value"));
         match a.as_str() {
@@ -123,9 +147,14 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--ui-group" => ui_group = val()?,
             "--admin-socket" => admin_socket = val()?.into(),
             "--disk-passphrase-file" => passphrase = Some(PathBuf::from(val()?)),
+            "--head-lag-limit" => timing.head_lag_limit = parse_secs(&a, &val()?)?,
+            "--beacon-window" => timing.beacon_window = parse_secs(&a, &val()?)?,
+            "--max-beacon-age" => timing.max_beacon_age = parse_secs(&a, &val()?)?,
+            "--max-ahead" => timing.max_ahead = parse_secs(&a, &val()?)?,
             _ => return Err(usage()),
         }
     }
+    timing.validate()?;
     let source = match (config, std::env::var_os("CREDENTIALS_DIRECTORY")) {
         (Some(d), _) => Source::Dir(d),
         (None, Some(c)) => Source::Credentials(c.into()),
@@ -142,6 +171,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         ui_group,
         admin_socket,
         passphrase,
+        timing,
     })
 }
 
@@ -344,7 +374,10 @@ fn run(args: Args) -> Result<(), String> {
         store,
         &damage,
         Settings::default(),
-        Limits::default(),
+        Limits {
+            timing: args.timing,
+            ..Limits::default()
+        },
     )?);
     // The hub addresses of the head of the stored chain. A version that
     // moves the hub needs a restart of the hub to listen there.
@@ -460,6 +493,42 @@ mod tests {
         assert!(args(&["--state"]).is_err());
         assert_eq!(a.ui_group, "sockowl-ui");
         assert_eq!(args(&["--ui-group", "ui"]).unwrap().ui_group, "ui");
+        assert_eq!(a.timing, Timing::default());
+    }
+
+    /// The time flags set the hub's timing; values out of their bounds,
+    /// a beacon age over the window and no number are refused at the
+    /// start.
+    #[test]
+    fn time_flags_are_bounded() {
+        let t = args(&[
+            "--head-lag-limit",
+            "60",
+            "--beacon-window",
+            "3600",
+            "--max-beacon-age",
+            "600",
+            "--max-ahead",
+            "5",
+        ])
+        .unwrap()
+        .timing;
+        let s = Duration::from_secs;
+        assert_eq!(
+            (t.head_lag_limit, t.beacon_window, t.max_beacon_age, t.max_ahead),
+            (s(60), s(3600), s(600), s(5))
+        );
+        assert!(args(&["--head-lag-limit", "59"]).is_err());
+        assert!(args(&["--beacon-window", "3601"]).is_err());
+        assert!(args(&["--max-ahead", "4"]).is_err());
+        assert!(args(&["--max-ahead", "120"]).is_ok());
+        assert!(args(&["--max-ahead", "121"]).is_err());
+        let e = args(&["--beacon-window", "120", "--max-beacon-age", "121"])
+            .err()
+            .unwrap();
+        assert!(e.contains("max beacon age"), "{e}");
+        assert!(args(&["--max-ahead", "1m"]).err().unwrap().contains("seconds"));
+        assert!(args(&["--max-ahead"]).is_err());
     }
 
     #[test]

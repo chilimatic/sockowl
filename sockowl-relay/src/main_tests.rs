@@ -334,7 +334,9 @@ fn a_refused_timestamp_far_ahead_offers_the_reset() {
 /// Step S23: a signed write of the hub goes to `sockowld` as
 /// `FleetWrite` with the same bytes, at most WRITES_PER_SECOND per second;
 /// more wait, and only a full queue or a write over the size limit drops
-/// one. Beacons are still dropped.
+/// one. Head beacons (S25) share that rate, with their own size limit
+/// and queue, and go first: a flood of writes cannot crowd them out
+/// (S25-SEC-3).
 #[test]
 fn signed_writes_pass_to_sockowld_within_their_limits() {
     let t0 = Instant::now();
@@ -353,14 +355,22 @@ fn signed_writes_pass_to_sockowld_within_their_limits() {
         vec![0; write::MAX_WRITE_BYTES + 1],
     )));
     let beacon = env(HubToHostV1::Beacon(sockowl_proto::cbor::Bytes(vec![7])));
+    let big_beacon = env(HubToHostV1::Beacon(sockowl_proto::cbor::Bytes(vec![
+        0;
+        statement::MAX_STATEMENT_BYTES
+            + 1
+    ])));
     let lines = || out.with(|q| q.lines.len());
-    // Six writes in one second: four pass, two wait.
-    let mut envs = vec![big, beacon];
-    envs.extend(std::iter::repeat_n(write.clone(), 6));
+    // A beacon and five writes in one second: four pass, two wait.
+    let mut envs = vec![big, big_beacon, beacon.clone()];
+    envs.extend(std::iter::repeat_n(write.clone(), 5));
     hub.send(&mut relay, &envs, t0 + S);
     assert_eq!(lines(), WRITES_PER_SECOND);
     assert_eq!(relay.writes.len(), 2);
-    assert_eq!(relay.dropped_writes, 2, "the large one and the beacon");
+    assert_eq!(
+        relay.dropped_writes, 2,
+        "the large write and the large beacon"
+    );
     assert!(
         relay.next_wakeup(t0 + S) <= t0 + S * 2,
         "wakes for the waiting writes"
@@ -368,8 +378,15 @@ fn signed_writes_pass_to_sockowld_within_their_limits() {
     // A second later the two waiting ones pass.
     relay.step(t0 + S * 2);
     assert_eq!(lines(), WRITES_PER_SECOND + 2);
-    for l in out.with(|q| q.lines.clone()) {
+    for (i, l) in out.with(|q| q.lines.clone()).into_iter().enumerate() {
         let req: ToDaemon = serde_json::from_slice(&l).unwrap();
+        if i == 0 {
+            assert!(
+                matches!(&req, ToDaemon::Request(Request::FleetBeacon(b)) if b.0 == [7]),
+                "{req:?}"
+            );
+            continue;
+        }
         assert!(
             matches!(&req, ToDaemon::Request(Request::FleetWrite(b)) if b.0 == [0xa4, 1, 2]),
             "{req:?}"
@@ -382,4 +399,29 @@ fn signed_writes_pass_to_sockowld_within_their_limits() {
     hub.send(&mut relay, &burst, t0 + S * 3);
     assert_eq!(relay.writes.len(), WRITE_QUEUE_LEN);
     assert_eq!(relay.dropped_writes, 3);
+    // A beacon after the flood waits in its own queue and goes first in
+    // the next second.
+    hub.send(&mut relay, std::slice::from_ref(&beacon), t0 + S * 4);
+    assert_eq!((relay.beacons.len(), relay.dropped_writes), (1, 3));
+    // The writer took the lines so far.
+    out.with(|q| q.lines.clear());
+    relay.step(t0 + S * 5);
+    assert_eq!(lines(), WRITES_PER_SECOND);
+    let first: ToDaemon = serde_json::from_slice(&out.with(|q| q.lines[0].clone())).unwrap();
+    assert!(matches!(&first, ToDaemon::Request(Request::FleetBeacon(b)) if b.0 == [7]), "{first:?}");
+    // Its queue is bounded too.
+    let beacons = vec![beacon; BEACON_QUEUE_LEN + 1];
+    hub.send(&mut relay, &beacons, t0 + S * 6);
+    assert_eq!((relay.beacons.len(), relay.dropped_writes), (BEACON_QUEUE_LEN, 4));
+}
+
+/// S25-R2-2: at the rate the relay passes writes, the nonces a host keeps
+/// (each until its write expires: at most the largest allowed max ahead
+/// plus the life of a write after now) stay below `MAX_NONCES`, so they
+/// cannot be outrun.
+#[test]
+fn the_write_rate_cannot_fill_the_nonces() {
+    use sockowl_fleet::statement::MAX_AHEAD_LIMIT_S;
+    const KEPT_S: u64 = MAX_AHEAD_LIMIT_S + write::MAX_LIFETIME_MS / 1000;
+    const { assert!(WRITES_PER_SECOND as u64 * KEPT_S < write::MAX_NONCES as u64) };
 }

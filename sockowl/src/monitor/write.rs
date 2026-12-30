@@ -397,7 +397,8 @@ impl<K: Kernel> Monitor<K> {
             | Request::ReadVerifiedHead
             | Request::RestartKeepRules
             | Request::OpenLedger
-            | Request::FleetWrite(_) => Err("not a fleet write".into()),
+            | Request::FleetWrite(_)
+            | Request::FleetBeacon(_) => Err("not a fleet write".into()),
         });
         (r, g.is_some_and(|g| g.conflict))
     }

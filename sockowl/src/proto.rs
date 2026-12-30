@@ -45,7 +45,7 @@ pub fn client_socket(path: &std::path::Path) -> std::path::PathBuf {
 pub const MAX_REQUEST_LINE: u64 = sockowl_proto::limits::MAX_LOCAL_LINE as u64;
 
 /// One line from a UI to the daemon. The first must be `Hello`. On the
-/// socket it is a `wire::ToDaemonV7`.
+/// socket it is a `wire::ToDaemonV8`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ToDaemon {
     /// `light`: the client reads only questions and messages (the
@@ -56,7 +56,7 @@ pub enum ToDaemon {
 }
 
 /// One line from the monitor to a UI. On the socket it is a
-/// `wire::ToClientV9`.
+/// `wire::ToClientV10`.
 #[derive(Clone)]
 pub enum ToClient {
     /// First line after the client's hello.
@@ -94,9 +94,12 @@ pub enum ToClient {
     /// no fleet, or no verified manifest yet. The wire struct as it is:
     /// plain data that `sockowld` built from a manifest it verified.
     Head(Option<wire::VerifiedHeadV1>),
-    /// The signed answer to a `FleetWrite` (S24), for the relay that sent
-    /// it: the bytes of a `sockowl/write/reply`.
+    /// The signed answer to a `FleetWrite` (S24), for the relay: the
+    /// bytes of a `sockowl/write/reply`.
     WriteAck(Vec<u8>),
+    /// The host's signed state statement (S25), for the relay: the bytes
+    /// of a `sockowl/statement/signed`.
+    State(Vec<u8>),
 }
 
 impl Snapshot {
@@ -127,7 +130,7 @@ pub fn line<T: serde::Serialize>(msg: &T) -> String {
 /// exe, rule id, question id), never by their position on the screen: the
 /// monitor's data may have changed since the UI drew it.
 ///
-/// On the wire it is a `wire::RequestV7`. An exe path in a request is the
+/// On the wire it is a `wire::RequestV8`. An exe path in a request is the
 /// exact path (`ProcDetails::path`, `Snapshot::exe_paths`), never its
 /// shown form: the monitor uses it as it is.
 #[derive(Clone, Debug, PartialEq)]
@@ -193,6 +196,9 @@ pub enum Request {
     /// A signed write of a controller (`sockowl/write/signed` v1), from
     /// the relay or root only. `sockowld` checks it itself.
     FleetWrite(Vec<u8>),
+    /// A signed head beacon of a controller (`sockowl/statement/signed`
+    /// v1), from the relay or root only. `sockowld` checks it itself.
+    FleetBeacon(Vec<u8>),
 }
 
 /// What a request is as a fleet write (design "Who may change rules" and
@@ -235,7 +241,7 @@ impl Request {
             | Request::ScanDevices
             | Request::WakeDevice(_)
             | Request::CheckPorts(_) => WriteClass::Controller,
-            Request::DeliverManifest(_) | Request::ReadVerifiedHead | Request::RestartKeepRules | Request::OpenLedger | Request::FleetWrite(_) => {
+            Request::DeliverManifest(_) | Request::ReadVerifiedHead | Request::RestartKeepRules | Request::OpenLedger | Request::FleetWrite(_) | Request::FleetBeacon(_) => {
                 WriteClass::NotAWrite
             }
         }
@@ -315,20 +321,20 @@ impl From<&Dest> for DestId {
 // types sockowl works with. Both sides have the same fields, so no
 // direction can fail.
 
-impl From<wire::ToDaemonV7> for ToDaemon {
-    fn from(w: wire::ToDaemonV7) -> Self {
+impl From<wire::ToDaemonV8> for ToDaemon {
+    fn from(w: wire::ToDaemonV8) -> Self {
         match w {
-            wire::ToDaemonV7::Hello(h) => ToDaemon::Hello { version: h.version, light: h.light },
-            wire::ToDaemonV7::Request(r) => ToDaemon::Request(r.into()),
+            wire::ToDaemonV8::Hello(h) => ToDaemon::Hello { version: h.version, light: h.light },
+            wire::ToDaemonV8::Request(r) => ToDaemon::Request(r.into()),
         }
     }
 }
 
-impl From<ToDaemon> for wire::ToDaemonV7 {
+impl From<ToDaemon> for wire::ToDaemonV8 {
     fn from(m: ToDaemon) -> Self {
         match m {
-            ToDaemon::Hello { version, light } => wire::ToDaemonV7::Hello(wire::HelloV1 { version, light }),
-            ToDaemon::Request(r) => wire::ToDaemonV7::Request(r.into()),
+            ToDaemon::Hello { version, light } => wire::ToDaemonV8::Hello(wire::HelloV1 { version, light }),
+            ToDaemon::Request(r) => wire::ToDaemonV8::Request(r.into()),
         }
     }
 }
@@ -337,8 +343,8 @@ impl From<ToDaemon> for wire::ToDaemonV7 {
 /// request is the exact path (`exe_paths`), and only UTF-8 paths are
 /// there: the lossy conversion would name another file (U+FFFD in place
 /// of the bytes). `Answer.exe` is only compared, never stored.
-pub fn check_exact_exes(r: &wire::RequestV7) -> Result<(), &'static str> {
-    use wire::RequestV7 as W;
+pub fn check_exact_exes(r: &wire::RequestV8) -> Result<(), &'static str> {
+    use wire::RequestV8 as W;
     let utf8 = |e: &sockowl_proto::RawStr| std::str::from_utf8(e.as_bytes()).is_ok();
     let ok = match r {
         W::ToggleBlock(wire::BlockTarget::Exe(e) | wire::BlockTarget::Quic(e)) | W::SetLimit { exe: e, .. } => utf8(e),
@@ -349,9 +355,9 @@ pub fn check_exact_exes(r: &wire::RequestV7) -> Result<(), &'static str> {
     if ok { Ok(()) } else { Err("exe path is not UTF-8: no rule can name it") }
 }
 
-impl From<wire::RequestV7> for Request {
-    fn from(w: wire::RequestV7) -> Self {
-        use wire::RequestV7 as W;
+impl From<wire::RequestV8> for Request {
+    fn from(w: wire::RequestV8) -> Self {
+        use wire::RequestV8 as W;
         match w {
             W::ToggleBlock(t) => Request::ToggleBlock(t.into()),
             W::RemoveRule { id, hash } => Request::RemoveRule { id, hash },
@@ -382,13 +388,14 @@ impl From<wire::RequestV7> for Request {
             W::RestartKeepRules => Request::RestartKeepRules,
             W::OpenLedger => Request::OpenLedger,
             W::FleetWrite(b) => Request::FleetWrite(b.0),
+            W::FleetBeacon(b) => Request::FleetBeacon(b.0),
         }
     }
 }
 
-impl From<Request> for wire::RequestV7 {
+impl From<Request> for wire::RequestV8 {
     fn from(r: Request) -> Self {
-        use wire::RequestV7 as W;
+        use wire::RequestV8 as W;
         match r {
             Request::ToggleBlock(t) => W::ToggleBlock(t.into()),
             Request::RemoveRule { id, hash } => W::RemoveRule { id, hash },
@@ -419,6 +426,7 @@ impl From<Request> for wire::RequestV7 {
             Request::RestartKeepRules => W::RestartKeepRules,
             Request::OpenLedger => W::OpenLedger,
             Request::FleetWrite(b) => W::FleetWrite(wire::Bytes(b)),
+            Request::FleetBeacon(b) => W::FleetBeacon(wire::Bytes(b)),
         }
     }
 }
@@ -542,9 +550,9 @@ pub(crate) fn kept(r: sockowl_proto::RawStr) -> String {
     String::from_utf8(r.into_bytes()).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
-impl From<&ToClient> for wire::ToClientV9 {
+impl From<&ToClient> for wire::ToClientV10 {
     fn from(m: &ToClient) -> Self {
-        use wire::ToClientV9 as W;
+        use wire::ToClientV10 as W;
         match m {
             ToClient::Hello { version, interval_ms, warnings } => W::Hello(wire::DaemonHello {
                 version: *version,
@@ -567,13 +575,14 @@ impl From<&ToClient> for wire::ToClientV9 {
             ToClient::Usage(u) => W::Usage(u.into()),
             ToClient::Head(h) => W::Head(h.clone()),
             ToClient::WriteAck(b) => W::WriteAck(wire::Bytes(b.clone())),
+            ToClient::State(b) => W::State(wire::Bytes(b.clone())),
         }
     }
 }
 
-impl From<wire::ToClientV9> for ToClient {
-    fn from(w: wire::ToClientV9) -> Self {
-        use wire::ToClientV9 as W;
+impl From<wire::ToClientV10> for ToClient {
+    fn from(w: wire::ToClientV10) -> Self {
+        use wire::ToClientV10 as W;
         match w {
             W::Hello(h) => ToClient::Hello { version: h.version, interval_ms: h.interval_ms, warnings: h.warnings.into_iter().map(kept).collect() },
             W::Error(e) => ToClient::Error(kept(e)),
@@ -590,6 +599,7 @@ impl From<wire::ToClientV9> for ToClient {
             W::Usage(u) => ToClient::Usage(u.into()),
             W::Head(h) => ToClient::Head(h),
             W::WriteAck(b) => ToClient::WriteAck(b.0),
+            W::State(b) => ToClient::State(b.0),
         }
     }
 }
@@ -597,13 +607,13 @@ impl From<wire::ToClientV9> for ToClient {
 /// Written from a reference, like the snapshot inside it.
 impl serde::Serialize for ToClient {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        wire::ToClientV9::from(self).serialize(s)
+        wire::ToClientV10::from(self).serialize(s)
     }
 }
 
 impl<'de> serde::Deserialize<'de> for ToClient {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        wire::ToClientV9::deserialize(d).map(Into::into)
+        wire::ToClientV10::deserialize(d).map(Into::into)
     }
 }
 
@@ -833,6 +843,7 @@ mod tests {
             Request::RestartKeepRules,
             Request::OpenLedger,
             Request::FleetWrite(vec![0xa4, 0x00, 0xff]),
+            Request::FleetBeacon(vec![0xa2, 0x00, 0xff]),
         ];
         for r in &all {
             match r {
@@ -856,7 +867,8 @@ mod tests {
                 | Request::ReadVerifiedHead
                 | Request::RestartKeepRules
                 | Request::OpenLedger
-                | Request::FleetWrite(_) => {}
+                | Request::FleetWrite(_)
+                | Request::FleetBeacon(_) => {}
             }
         }
         all
@@ -871,7 +883,7 @@ mod tests {
         let got: Vec<(String, WriteClass)> = samples()
             .into_iter()
             .map(|r| {
-                let line = serde_json::to_string(&wire::RequestV7::from(r.clone())).unwrap();
+                let line = serde_json::to_string(&wire::RequestV8::from(r.clone())).unwrap();
                 (line.chars().take(24).collect(), r.write_class())
             })
             .collect();
@@ -897,7 +909,7 @@ mod tests {
                 | Request::ScanDevices
                 | Request::WakeDevice(_)
                 | Request::CheckPorts(_) => C,
-                Request::DeliverManifest(_) | Request::ReadVerifiedHead | Request::RestartKeepRules | Request::OpenLedger | Request::FleetWrite(_) => X,
+                Request::DeliverManifest(_) | Request::ReadVerifiedHead | Request::RestartKeepRules | Request::OpenLedger | Request::FleetWrite(_) | Request::FleetBeacon(_) => X,
             };
             assert_eq!(class.1, want, "{}", class.0);
         }
@@ -917,13 +929,13 @@ mod tests {
     /// `ToClient::Reply` carries it with the same bytes.
     #[test]
     fn requests_keep_their_bytes() {
-        let file = golden("request", 7);
+        let file = golden("request", 8);
         let all = samples();
         assert_eq!(all.len(), file.len(), "one sample per line of the golden file");
         for (r, want) in all.into_iter().zip(&file) {
             let reply = ToClient::Reply { req: r.clone(), msg: "m".into() };
             assert_eq!(line(&reply), format!("{{\"Reply\":{{\"req\":{want},\"msg\":\"m\"}}}}\n"), "in a reply");
-            assert_eq!(line(&wire::ToDaemonV7::from(ToDaemon::Request(r))), format!("{{\"Request\":{want}}}\n"));
+            assert_eq!(line(&wire::ToDaemonV8::from(ToDaemon::Request(r))), format!("{{\"Request\":{want}}}\n"));
         }
     }
 
@@ -933,15 +945,15 @@ mod tests {
         let hellos = [ToDaemon::Hello { version: 14, light: false }, ToDaemon::Hello { version: u32::MAX, light: true }];
         assert_eq!(hellos.len(), file.len());
         for (h, want) in hellos.into_iter().zip(&file) {
-            assert_eq!(line(&wire::ToDaemonV7::from(h)), format!("{{\"Hello\":{want}}}\n"));
+            assert_eq!(line(&wire::ToDaemonV8::from(h)), format!("{{\"Hello\":{want}}}\n"));
         }
     }
 
     #[test]
     fn golden_requests_convert_both_ways() {
-        for l in golden("request", 7) {
-            let w: wire::RequestV7 = serde_json::from_str(&l).unwrap();
-            let back = wire::RequestV7::from(Request::from(w.clone()));
+        for l in golden("request", 8) {
+            let w: wire::RequestV8 = serde_json::from_str(&l).unwrap();
+            let back = wire::RequestV8::from(Request::from(w.clone()));
             assert_eq!(back, w, "{l}");
             let reply = format!("{{\"Reply\":{{\"req\":{l},\"msg\":\"m\"}}}}");
             let Ok(ToClient::Reply { req, .. }) = serde_json::from_str::<ToClient>(&reply) else { panic!("{reply}") };
@@ -972,23 +984,23 @@ mod tests {
     /// its time as text (`connlog::Entry`), which ends in the year 9999.
     #[test]
     fn golden_to_client_lines_convert_both_ways() {
-        let norm = |w: wire::ToClientV9| match w {
-            wire::ToClientV9::Snapshot(mut s) => {
+        let norm = |w: wire::ToClientV10| match w {
+            wire::ToClientV10::Snapshot(mut s) => {
                 s.collector.counted.sort_unstable();
                 s.questions.iter_mut().for_each(|q| q.since = 0);
-                wire::ToClientV9::Snapshot(s)
+                wire::ToClientV10::Snapshot(s)
             }
-            wire::ToClientV9::Log(mut l) => {
+            wire::ToClientV10::Log(mut l) => {
                 l.iter_mut().filter(|e| e.time > 253_402_300_799).for_each(|e| e.time = 0);
-                wire::ToClientV9::Log(l)
+                wire::ToClientV10::Log(l)
             }
             other => other,
         };
-        let file = golden("to-client", 9);
-        assert_eq!(file.len(), 16, "one line of each kind, the head with and without a value, a reply to a root request and to a fleet write, a write answer");
+        let file = golden("to-client", 10);
+        assert_eq!(file.len(), 18, "one line of each kind, the head with and without a value, a reply to a root request, to a fleet write and to a beacon, a write answer, a state statement");
         for l in file {
-            let w: wire::ToClientV9 = serde_json::from_str(&l).unwrap();
-            let back = wire::ToClientV9::from(&ToClient::from(w.clone()));
+            let w: wire::ToClientV10 = serde_json::from_str(&l).unwrap();
+            let back = wire::ToClientV10::from(&ToClient::from(w.clone()));
             assert_eq!(norm(back), norm(w), "{l}");
         }
     }

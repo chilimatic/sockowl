@@ -20,6 +20,8 @@
 //!   hash chained entries, replayed and checked at each open.
 //! - [`write`]: signed writes (`sockowl/write/v1`): the map, the checks
 //!   of the hub and of the target host, the nonces and the rate limit.
+//! - [`statement`]: state statements of hosts (`sockowl/state/v1`) and
+//!   head beacons of controllers (`sockowl/beacon/v1`).
 //! - [`clock`]: the wall clock, with a test offset under the feature
 //!   `test-clock`.
 //! - [`show_path`]: how a path is shown in every signing prompt.
@@ -37,6 +39,7 @@ pub mod ledger;
 pub mod manifest;
 pub mod sandbox;
 pub mod sign;
+pub mod statement;
 pub mod store;
 pub mod write;
 

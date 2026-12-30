@@ -671,3 +671,129 @@ fn the_save_lock_never_waits_and_a_fifo_never_blocks() {
     assert!(crate::rulefile::save_newer(&path, "d\n", 4, yes).is_err());
     assert!(!d.0.join("elsewhere").exists());
 }
+
+/// Review SEC-7 of S22: a crash after the ledger entry and before the
+/// save leaves a rules file with an older revision than the plain mark.
+/// At the restart, before the key opens (or when it fails), that is a red
+/// problem and rule changes wait; once the ledger opens its rules win.
+#[test]
+fn a_rules_file_behind_the_mark_holds_rule_changes_until_the_ledger_opens() {
+    let d = Dir::new("ledger-behind");
+    let h = host(&d);
+    enabled(&h);
+    let mark = h.paths.state.join(REVISION_FILE);
+    {
+        let (mut m, l, f) = h.running();
+        assert_eq!(std::fs::read_to_string(&mark).unwrap(), format!("1 {}\n", rev(&m).hash), "written at the open");
+        m.crash_at = Some(write::CrashAt::Committed);
+        assert_eq!(m.toggle_block(BlockTarget::Port(17, 53), "j"), write::CRASHED);
+        drop((m, l, f));
+    }
+    assert!(std::fs::read_to_string(&mark).unwrap().starts_with("2 "));
+    let (mut m, mut l, f) = h.start();
+    let (tx, rx) = mpsc::channel();
+    l.key_rx = Some(rx);
+    l.round(&mut m, &f, Instant::now());
+    assert!(m.ledger_pending);
+    let p = m.snapshot().rules.ledger.unwrap().problem.unwrap();
+    assert!(p.as_bytes().windows(18).any(|w| w == b"names revision 1, "), "{p:?}");
+    // The key fails: the changes still wait.
+    drop(tx);
+    l.round(&mut m, &f, Instant::now());
+    assert!(m.ledger_pending && l.failed);
+    let msg = m.toggle_block(BlockTarget::Port(17, 54), "j");
+    assert!(msg.contains("rule history not open yet"), "{msg}");
+    drop((m, l, f));
+    // A start whose key opens: the ledger's rules are in force, and the
+    // problem is gone.
+    let (m, l, _f) = h.running();
+    assert!(!m.ledger_pending && l.ledger.is_some());
+    assert!(m.rules.find_block(&BlockTarget::Port(17, 53)).is_some());
+    assert_eq!(m.snapshot().rules.ledger.unwrap().problem, None);
+}
+
+/// A mark that is not behind the rules file, and no mark at all, hold
+/// nothing.
+#[test]
+fn a_rules_file_at_the_mark_holds_nothing() {
+    let d = Dir::new("ledger-not-behind");
+    let h = host(&d);
+    enabled(&h);
+    drop(h.running());
+    let (mut m, mut l, f) = h.start();
+    let (_tx, rx) = mpsc::channel();
+    l.key_rx = Some(rx);
+    l.round(&mut m, &f, Instant::now());
+    assert!(m.ledger_pending, "the key thread has not answered");
+    assert_eq!(l.behind, None);
+    std::fs::remove_file(h.paths.state.join(REVISION_FILE)).unwrap();
+    let (mut m, mut l, f) = h.start();
+    l.round(&mut m, &f, Instant::now());
+    assert_eq!(l.behind, None);
+}
+
+/// S25-SEC-9 (c): a rules file at the mark's counter with another hash
+/// holds rule changes like one behind it.
+#[test]
+fn a_rules_file_with_another_hash_at_the_mark_holds_rule_changes() {
+    let d = Dir::new("ledger-other-hash");
+    let h = host(&d);
+    enabled(&h);
+    drop(h.running());
+    let mark = h.paths.state.join(REVISION_FILE);
+    let n: u64 = std::fs::read_to_string(&mark).unwrap().split(' ').next().unwrap().parse().unwrap();
+    std::fs::write(&mark, format!("{n} {}\n", Hash([7; 32]))).unwrap();
+    let (mut m, mut l, f) = h.start();
+    let (_tx, rx) = mpsc::channel();
+    l.key_rx = Some(rx);
+    l.round(&mut m, &f, Instant::now());
+    assert!(m.ledger_pending);
+    let p = m.snapshot().rules.ledger.unwrap().problem.unwrap();
+    assert!(p.as_bytes().windows(12).any(|w| w == b"another hash"), "{p:?}");
+}
+
+/// S25-SEC-9 (a): a mark that cannot be written is red until a later
+/// write succeeds; the change itself is not refused.
+#[test]
+fn a_failed_mark_write_is_red_until_one_succeeds() {
+    let d = Dir::new("ledger-mark-fails");
+    let h = host(&d);
+    enabled(&h);
+    let (mut m, mut l, f) = h.running();
+    assert_eq!(m.snapshot().rules.ledger.unwrap().problem, None);
+    let mark = h.paths.state.join(REVISION_FILE);
+    std::fs::remove_file(&mark).unwrap();
+    std::fs::create_dir(&mark).unwrap();
+    m.toggle_block(BlockTarget::Port(17, 53), "j");
+    assert!(m.rules.find_block(&BlockTarget::Port(17, 53)).is_some(), "the change is in force");
+    l.round(&mut m, &f, Instant::now());
+    let p = m.snapshot().rules.ledger.unwrap().problem.unwrap();
+    assert!(p.as_bytes().windows(14).any(|w| w == b"cannot be writ"), "{p:?}");
+    std::fs::remove_dir(&mark).unwrap();
+    m.toggle_block(BlockTarget::Port(17, 54), "j");
+    l.round(&mut m, &f, Instant::now());
+    assert_eq!(m.snapshot().rules.ledger.unwrap().problem, None);
+    assert!(std::fs::read_to_string(&mark).unwrap().starts_with(&format!("{} ", rev(&m).counter)));
+}
+
+/// S25-SEC-9 (b): a mark ahead of the ledger at its open (a ledger rolled
+/// back or lost) is red and is not overwritten; the next recorded change
+/// writes it again and the problem goes.
+#[test]
+fn a_mark_ahead_of_the_ledger_is_red_at_the_open() {
+    let d = Dir::new("ledger-mark-ahead");
+    let h = host(&d);
+    enabled(&h);
+    drop(h.running());
+    let mark = h.paths.state.join(REVISION_FILE);
+    let ahead = format!("99 {}\n", Hash([7; 32]));
+    std::fs::write(&mark, &ahead).unwrap();
+    let (mut m, mut l, f) = h.running();
+    assert!(l.ledger.is_some(), "the ledger opens");
+    let p = m.snapshot().rules.ledger.unwrap().problem.unwrap();
+    assert!(p.as_bytes().windows(11).any(|w| w == b"rolled back"), "{p:?}");
+    assert_eq!(std::fs::read_to_string(&mark).unwrap(), ahead, "kept as the evidence");
+    m.toggle_block(BlockTarget::Port(17, 53), "j");
+    l.round(&mut m, &f, Instant::now());
+    assert_eq!(m.snapshot().rules.ledger.unwrap().problem, None);
+}

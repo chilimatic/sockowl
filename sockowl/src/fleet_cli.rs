@@ -82,6 +82,35 @@ enum Cmd {
         /// The request as JSON, for example '"ScanDevices"'.
         request: String,
     },
+    /// Send head beacons through the hub (a stop-gap until the UIs send
+    /// them, S38): a host takes fleet writes only while it got a beacon
+    /// of an active controller in its beacon window (default 10 minutes).
+    /// Sends one, or with --loop one every --every seconds until stopped.
+    /// The beacon window of the hosts and the hub must be at least twice
+    /// --every. Every beacon names the fixed --head: the hub drops beacons
+    /// for any other head than its own, so restart a --loop after the
+    /// manifest head moves.
+    Beacon {
+        /// Key directory. Default ~/.config/sockowl/fleet.
+        #[arg(long, value_name = "DIR")]
+        dir: Option<PathBuf>,
+        /// The manifest head this controller has, as hex. Default: the
+        /// genesis.
+        #[arg(long, value_name = "HEX")]
+        head: Option<sockowl_proto::Hash>,
+        /// The manifest versions after the genesis up to `--head` (see
+        /// `fleet write --chain`): the hub's address comes from it.
+        #[arg(long, value_name = "DIR")]
+        chain: Option<PathBuf>,
+        /// Send one beacon every --every seconds on one session until
+        /// stopped or an error.
+        #[arg(long = "loop")]
+        repeat: bool,
+        /// Seconds between two beacons with --loop: 10 to 600, default
+        /// 60.
+        #[arg(long, value_name = "SECS", default_value_t = 60)]
+        every: u64,
+    },
     /// Print the fleet metrics of the hub on this machine: sessions,
     /// handshakes, updates, bytes per member, and the active problems
     /// (run as root or as the hub user).
@@ -154,6 +183,7 @@ pub fn run() -> anyhow::Result<()> {
         Cmd::Status { socket, json } => run_status(&socket, json),
         Cmd::Write { host, base_rev, controller, dir, head, chain, out, request } => run_write(&host, base_rev, controller, dir, (head, chain.as_deref()), out.as_deref(), &request),
         Cmd::Enable { socket } => run_enable(&socket),
+        Cmd::Beacon { dir, head, chain, repeat, every } => run_beacon(dir, head, chain.as_deref(), repeat, every),
         Cmd::Keygen(Keygen::User { name, dir }) => {
             let dir = user_dir(dir)?;
             let p = keys::user_keys(&dir)?;
@@ -256,15 +286,7 @@ pub(crate) fn run_write(host: &str, base_rev: Option<u64>, controller: bool, dir
     let request: WriteRequestV1 = serde_json::from_str(request).context("the request is not a write request in JSON")?;
     let host = ActorId::new(host).map_err(|e| anyhow::anyhow!("--host: {e}"))?;
     let dir = user_dir(dir)?;
-    let file = std::fs::read(dir.join(init::GENESIS_FILE)).context("genesis manifest")?;
-    let unpinned = sockowl_fleet::manifest::UnpinnedGenesis::from_file(&file)?;
-    let fp = unpinned.fingerprint();
-    let genesis = unpinned.pin(&fp)?;
-    let rk = SecretKey::new(KeyKind::Request, &keyfile::read_plain(&dir.join(keys::REQUEST_KEY), KeyKind::Request)?)?;
-    let me = rk.public().to_bytes();
-    let Some(by) = genesis.manifest().members.iter().find(|m| m.request_key.is_some_and(|k| k.0 == me)).map(|m| m.name.clone()) else {
-        bail!("no member of the genesis manifest has the request key in {}", dir.display());
-    };
+    let (genesis, rk, by) = request_signer(&dir)?;
     let head = head.unwrap_or_else(|| genesis.fingerprint());
     // The manifest at the head, to check the answer: before signing, so
     // a missing version fails first.
@@ -308,6 +330,73 @@ pub(crate) fn run_write(host: &str, base_rev: Option<u64>, controller: bool, dir
     };
     let reply = crate::fleet_send::send(&dir, &at_head, &shown_host, &signed)?;
     println!("{}", answer_text(&reply));
+    Ok(())
+}
+
+/// The genesis manifest in the key directory `dir`, the request key there
+/// and the member it belongs to.
+fn request_signer(dir: &Path) -> anyhow::Result<(sockowl_fleet::manifest::Genesis, sockowl_fleet::SecretKey, sockowl_proto::event::ActorId)> {
+    use sockowl_fleet::{KeyKind, SecretKey, keyfile};
+    let file = std::fs::read(dir.join(init::GENESIS_FILE)).context("genesis manifest")?;
+    let unpinned = sockowl_fleet::manifest::UnpinnedGenesis::from_file(&file)?;
+    let fp = unpinned.fingerprint();
+    let genesis = unpinned.pin(&fp)?;
+    let rk = SecretKey::new(KeyKind::Request, &keyfile::read_plain(&dir.join(keys::REQUEST_KEY), KeyKind::Request)?)?;
+    let me = rk.public().to_bytes();
+    let Some(by) = genesis.manifest().members.iter().find(|m| m.request_key.is_some_and(|k| k.0 == me)).map(|m| m.name.clone()) else {
+        bail!("no member of the genesis manifest has the request key in {}", dir.display());
+    };
+    Ok((genesis, rk, by))
+}
+
+/// The file in the key directory with the counter of the last beacon.
+const BEACON_COUNTER: &str = "beacon.counter";
+
+/// The next beacon counter: above the stored one and at least the clock
+/// in ms, so beacons from two machines of one member still grow. Stored
+/// (0600) before the beacon is signed.
+pub(crate) fn next_beacon_counter(dir: &Path, now_ms: u64) -> anyhow::Result<u64> {
+    use sockowl_fleet::keyfile::{self, Replace};
+    let path = dir.join(BEACON_COUNTER);
+    let stored = match std::fs::read_to_string(&path) {
+        Ok(t) => t.trim().parse::<u64>().with_context(|| format!("{}: not a number", path.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(e).with_context(|| format!("{}", path.display())),
+    };
+    let n = stored.checked_add(1).context("beacon counter at its end")?.max(now_ms);
+    keyfile::write_file(&path, format!("{n}\n").as_bytes(), 0o600, Replace::Yes).with_context(|| format!("{}", path.display()))?;
+    Ok(n)
+}
+
+/// Signs head beacons with the request key in `dir` for the manifest at
+/// `head` (the genesis by default), and sends one, or with `repeat` one
+/// every `every` seconds, through the hub (see `fleet_send::beacons`).
+pub(crate) fn run_beacon(dir: Option<PathBuf>, head: Option<sockowl_proto::Hash>, chain: Option<&Path>, repeat: bool, every: u64) -> anyhow::Result<()> {
+    use sockowl_fleet::sign::Context;
+    use sockowl_fleet::statement::{BeaconV1, Timing, sign_beacon};
+    let timing = Timing { beacon_every: std::time::Duration::from_secs(every), ..Timing::default() };
+    timing.validate().map_err(|e| anyhow::anyhow!("--every: {e}"))?;
+    let dir = user_dir(dir)?;
+    let (genesis, rk, by) = request_signer(&dir)?;
+    let head = head.unwrap_or_else(|| genesis.fingerprint());
+    let at_head = chain_at(&genesis, head, chain)?;
+    if !at_head.state().member(&by).is_some_and(sockowl_fleet::write::active_controller) {
+        bail!("{} is not an active controller in the manifest at {head}: hosts do not count its beacons", by.as_str());
+    }
+    let mut sent = 0u64;
+    let next = || {
+        let now = sockowl_fleet::clock::now().duration_since(std::time::UNIX_EPOCH).context("clock before 1970")?;
+        let now_ms = u64::try_from(now.as_millis()).context("clock out of range")?;
+        let counter = next_beacon_counter(&dir, now_ms)?;
+        let b = BeaconV1 { ctx: Context::Beacon, fleet: genesis.fingerprint(), by: by.clone(), head, time: now_ms, counter };
+        sent += 1;
+        if sent == 1 || !repeat {
+            eprintln!("Head beacon of {} for {head} (counter {counter}).", by.as_str());
+        }
+        Ok(sign_beacon(&rk, b)?)
+    };
+    crate::fleet_send::beacons(&dir, &at_head, next, repeat, timing.beacon_every)?;
+    println!("Head beacon sent.");
     Ok(())
 }
 
@@ -496,8 +585,8 @@ fn request_on(mut s: std::os::unix::net::UnixStream, req: crate::proto::Request,
     use std::io::{BufRead, BufReader, Read, Write};
     s.set_read_timeout(Some(timeout))?;
     s.set_write_timeout(Some(timeout))?;
-    let hello = sockowl_proto::local::ToDaemonV7::from(ToDaemon::Hello { version: crate::proto::VERSION, light: true });
-    let line = sockowl_proto::local::ToDaemonV7::from(ToDaemon::Request(req.clone()));
+    let hello = sockowl_proto::local::ToDaemonV8::from(ToDaemon::Hello { version: crate::proto::VERSION, light: true });
+    let line = sockowl_proto::local::ToDaemonV8::from(ToDaemon::Request(req.clone()));
     s.write_all(crate::proto::line(&hello).as_bytes())?;
     s.write_all(crate::proto::line(&line).as_bytes())?;
     let mut r = BufReader::new(s.take(sockowl_proto::limits::MAX_REPLY_LINE as u64 * 4));
@@ -552,6 +641,24 @@ fn status_text(st: &serde_json::Value) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// `fleet beacon --every` is 60 s by default and is refused out of its
+    /// bounds before any key is read.
+    #[test]
+    fn beacon_every_is_bounded() {
+        use clap::Parser;
+        let every = |a: &[&str]| match super::FleetArgs::try_parse_from(a).unwrap().cmd {
+            super::Cmd::Beacon { every, .. } => every,
+            _ => unreachable!(),
+        };
+        assert_eq!(every(&["fleet", "beacon"]), 60);
+        assert_eq!(every(&["fleet", "beacon", "--loop", "--every", "30"]), 30);
+        let d = crate::fleet::tests::Dir::new("cli-beacon-every");
+        for bad in [9, 601] {
+            let e = super::run_beacon(Some(d.0.join("none")), None, None, true, bad).unwrap_err().to_string();
+            assert!(e.starts_with("--every: beacon interval must be 10 to 600 s"), "{e}");
+        }
+    }
+
     /// `fleet write` signs a write of the member with the request key in
     /// the key directory, for the fleet of its genesis, into a new file;
     /// the head is the genesis or `--head`.

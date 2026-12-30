@@ -1186,8 +1186,8 @@ fn snapshot_and_requests_survive_json() {
         Request::StopCapture { id: 3 },
         Request::ToggleBlock(BlockTarget::Exe("/usr/bin/cu\u{202e}rl".into())),
     ] {
-        let json = serde_json::to_string(&sockowl_proto::local::RequestV7::from(req.clone())).unwrap();
-        let back: sockowl_proto::local::RequestV7 = serde_json::from_str(&json).unwrap();
+        let json = serde_json::to_string(&sockowl_proto::local::RequestV8::from(req.clone())).unwrap();
+        let back: sockowl_proto::local::RequestV8 = serde_json::from_str(&json).unwrap();
         assert_eq!(Request::from(back), req, "{json}");
     }
 }

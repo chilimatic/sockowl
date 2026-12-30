@@ -453,7 +453,7 @@ impl<K: Kernel> Monitor<K> {
             },
             // `sockowld` answers these itself (daemon.rs) and never passes
             // them here; local mode and the demo have no fleet.
-            Request::DeliverManifest(_) | Request::ReadVerifiedHead | Request::RestartKeepRules | Request::OpenLedger | Request::FleetWrite(_) => {
+            Request::DeliverManifest(_) | Request::ReadVerifiedHead | Request::RestartKeepRules | Request::OpenLedger | Request::FleetWrite(_) | Request::FleetBeacon(_) => {
                 "no fleet here: fleet requests go to sockowld".into()
             }
         }

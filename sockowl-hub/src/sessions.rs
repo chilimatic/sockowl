@@ -121,6 +121,55 @@
 //! sessions of the member lose none. When the session ends, its answers
 //! go. An answer without a record, a second one, one that fails its
 //! check, or one that is dropped is counted as dropped.
+//!
+//! A write whose head the host had not stated (or a later one) when the
+//! write went may be dropped by the host unchecked: `sockowld` drops a
+//! write of a signer it does not know at its own head, and asks for the
+//! newer head. The record then keeps the write's bytes (all such bytes
+//! together at most [`MAX_RESEND_BYTES`]), and when the host states that
+//! head or a later one the write is queued for it again, once, within
+//! [`WRITE_HOLD`] of its first queueing and the host's queue limits
+//! (owner decision 2026-12-30).
+//!
+//! A write, head beacon or state statement with a bad signature gives a
+//! red `InvalidSignature` problem for its member and a journal warning,
+//! at most once per [`SIG_PROBLEM_EVERY`] (owner decision 2026-12-30).
+//!
+//! # State statements, head beacons and head lag (S25)
+//!
+//! A host's `HostToHubV1::State` is checked with
+//! [`statement::verify_state`] against the hub's head, with the host of
+//! the session as the only signer; its counter must be above the last one
+//! stored for that member, and the hub takes at most one per
+//! [`STATE_MIN_GAP`] of a host. It is stored (the newest per member) and
+//! sent to the UIs subscribed to the host as `HubToUiV1::State`. Its head
+//! sets the member's `head` (`current`, `behind`, `other`). A head that is
+//! behind the hub's makes the session send the versions after it again:
+//! that is how a host fetches a newer head (it sends an early statement).
+//! A host behind the hub's head for the head lag limit
+//! ([`Timing::head_lag_limit`], `--head-lag-limit`) is shown as `HeadLag`
+//! while it has a session. A session sends the versions again for a
+//! stated head only when that head changed since its last resend, or
+//! [`RESEND_EVERY`] after it (review S25-SEC-5), and for any head at most
+//! every [`RESEND_MIN_GAP`] (S25-R2-5): a host that names old heads in its
+//! statements does not get the whole chain every 2 s. A host session gets
+//! one statement checked per [`STATE_MIN_GAP`], before its decode.
+//!
+//! A controller's `UiToHubV1::Beacon` is checked with
+//! [`statement::verify_beacon`] (the session's member, an active
+//! controller), its time against the hub clock, and its counter above the
+//! stored one (stored before it is used); at most one per
+//! [`BEACON_MIN_GAP`] of a member, and of a UI session before its
+//! signature is checked (review S25-SEC-1). The hub keeps the newest of
+//! each controller and sends each new one to every host session, sharing
+//! the rate of the writes, while its own time passes the bounds a host
+//! checks (S25-R2-1); beacons go before writes and leave one of the
+//! [`HOST_WRITES_PER_SECOND`] to them, so a flood of writes cannot hold
+//! them back and they cannot hold back writes (S25-SEC-3). A host that has
+//! had a session for the beacon window ([`Timing::beacon_window`],
+//! `--beacon-window`) without a beacon passed in that time is shown as
+//! `NoHeadBeacon`: it refuses every write. A beacon or statement that
+//! fails is counted as dropped. The time values are in [`Limits::timing`].
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
@@ -134,6 +183,7 @@ use sockowl_fleet::chain::{
     Chain, ChangeV1, Diff, MAX_FUTURE_MS, MAX_SEGMENT, MAX_SEGMENT_BYTES, SegmentV1, SigV1,
 };
 use sockowl_fleet::manifest::{Genesis, HubAddr, MemberKind};
+use sockowl_fleet::statement::{self, SignedStatementV1, StateV1, Timing};
 use sockowl_fleet::{ack, write};
 use sockowl_proto::Event;
 use sockowl_proto::Hash;
@@ -177,6 +227,11 @@ const MAX_WRITE_QUEUE_BYTES: usize = 16 * 1024 * 1024;
 /// The bytes of the queued writes of one signer, for all hosts together.
 const MAX_SIGNER_QUEUE_BYTES: usize = MAX_WRITE_QUEUE_BYTES / 4;
 
+/// The bytes of all forwarded writes kept to send again once their host
+/// states their head (owner decision 2026-12-30): room for 64 writes of
+/// the largest size. One that does not fit is not kept for that.
+const MAX_RESEND_BYTES: usize = MAX_WRITE_QUEUE_BYTES / 4;
+
 /// Writes a UI session may send per second; more are dropped before the
 /// signature check (the rate a host session sends at).
 const UI_WRITES_PER_SECOND: usize = HOST_WRITES_PER_SECOND;
@@ -205,6 +260,22 @@ const MAX_ANSWER_BYTES: usize = 16 * ack::MAX_REPLY_BYTES;
 
 /// The bytes of the kept write answers of one host: 4 of the largest.
 const MAX_ANSWER_BYTES_PER_HOST: usize = 4 * ack::MAX_REPLY_BYTES;
+
+/// The hub takes at most one state statement of a host this often (the
+/// host sends one a minute, and after a change at most every 5 s).
+const STATE_MIN_GAP: Duration = Duration::from_secs(2);
+
+/// The hub takes at most one head beacon of a member this often (a UI
+/// sends one a minute), and of one UI session before its signature check.
+const BEACON_MIN_GAP: Duration = Duration::from_secs(5);
+
+/// A host session sends the versions after a stated head again at most
+/// this often for the same head.
+const RESEND_EVERY: Duration = Duration::from_secs(30);
+
+/// A host session sends the versions again at most this often for any
+/// head (S25-R2-5).
+const RESEND_MIN_GAP: Duration = Duration::from_secs(5);
 
 /// Longest time from key confirmation to the peer's hello.
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -286,6 +357,9 @@ pub struct Limits {
     pub updates_per_tick: u32,
     /// Most bytes of one update to a UI.
     pub ui_update_bytes: usize,
+    /// The time values of statements and beacons (`--head-lag-limit`,
+    /// `--beacon-window`, `--max-beacon-age`, `--max-ahead`).
+    pub timing: Timing,
 }
 
 impl Default for Limits {
@@ -300,6 +374,7 @@ impl Default for Limits {
             unix_pending_per_uid: 4,
             updates_per_tick: 4,
             ui_update_bytes: UI_UPDATE_BYTES,
+            timing: Timing::default(),
         }
     }
 }
@@ -442,6 +517,42 @@ struct HostView {
     age_ms: u64,
     open: u64,
     last_end: Option<Instant>,
+    /// Since when it has had a session without a break.
+    online_since: Option<Instant>,
+    /// The counter of its last state statement taken (from the store
+    /// once, then here).
+    state_counter: Option<u64>,
+    /// When its last state statement was taken, and the statement.
+    state_at: Option<Instant>,
+    statement: Option<Arc<Vec<u8>>>,
+    /// Counts the statements; a UI sends one again when it changed.
+    state_gen: u64,
+    /// Since when its head is behind the hub's; None when current or
+    /// not known.
+    behind_since: Option<Instant>,
+    /// The head of its last state statement taken.
+    stated_head: Option<Hash>,
+    /// Its place in the hub's chain, if the hub has it.
+    stated_seq: Option<u64>,
+    /// When a head beacon for its stated head went to it last (code
+    /// review CR-3: a beacon for another head does not count).
+    beacon_passed: Option<Instant>,
+}
+
+/// The newest checked head beacon of a controller.
+#[derive(Debug)]
+struct Beacon {
+    at: Instant,
+    /// The manifest head it names (the hub's head when it was taken).
+    head: Hash,
+    /// The beacon's own time (ms since the Unix epoch): it goes to hosts
+    /// only while it passes `Timing::beacon_time` on the hub clock, as
+    /// the hosts check it.
+    time: u64,
+    /// Counts the beacons of all controllers; a host session sends those
+    /// newer than the last it sent.
+    seq_no: u64,
+    bytes: Arc<Vec<u8>>,
 }
 
 /// The counters of a member.
@@ -472,8 +583,10 @@ struct State {
     write_bytes: usize,
     /// When the queues were last swept.
     writes_swept: Option<Instant>,
-    /// When each member last got an `InvalidSignature` problem for a write.
-    bad_writes: HashMap<ActorId, Instant>,
+    /// When each member last got an `InvalidSignature` problem for a
+    /// write, head beacon or state statement, and the bad signatures not
+    /// logged since.
+    bad_writes: HashMap<ActorId, (Instant, u64)>,
     /// The writes passed on to their host that wait for an answer, by
     /// host and hash of the signed map.
     forwarded: HashMap<(ActorId, Hash), Forwarded>,
@@ -482,6 +595,19 @@ struct State {
     answers: HashMap<SessionId, VecDeque<Answer>>,
     /// The bytes of all kept answers.
     answer_bytes: usize,
+    /// The newest head beacon of each controller.
+    beacons: HashMap<ActorId, Beacon>,
+    beacon_gen: u64,
+    /// The time values of the hub ([`Limits::timing`]).
+    timing: Timing,
+}
+
+/// What a member sent with a bad signature.
+#[derive(Debug, Clone, Copy)]
+enum Signed {
+    Write,
+    Beacon,
+    State,
 }
 
 /// A write passed on to its host: who signed it and which UI session
@@ -491,6 +617,21 @@ struct Forwarded {
     at: Instant,
     by: ActorId,
     session: Option<SessionId>,
+    /// Kept to send it again: its host had not stated its head (or a
+    /// later one) when it went, so the host may drop it unchecked.
+    resend: Option<Resend>,
+}
+
+/// A forwarded write to send again once its host states its head (owner
+/// decision 2026-12-30): `sockowld` drops a write of a signer it does not
+/// know at its own head, and asks for the newer head.
+#[derive(Debug)]
+struct Resend {
+    /// When it was queued first: it waits [`WRITE_HOLD`] from then.
+    queued: Instant,
+    /// The place of its head in the hub's chain.
+    head_seq: u64,
+    bytes: Vec<u8>,
 }
 
 /// A checked write answer that waits for a UI session of its signer.
@@ -509,6 +650,8 @@ struct Queued {
     by: ActorId,
     /// The hash of the signed map.
     write: Hash,
+    /// The place of its head in the hub's chain when it was checked.
+    head_seq: Option<u64>,
     /// The UI session that sent it.
     session: Option<SessionId>,
     bytes: Vec<u8>,
@@ -589,6 +732,51 @@ fn sweep_writes(st: &mut State, now: Instant, force: bool) {
     });
     st.write_bytes = st.write_bytes.saturating_sub(bytes);
     st.total.dropped = st.total.dropped.saturating_add(n);
+}
+
+/// Queues again for `host` the forwarded writes kept to send again whose
+/// head is at or before `stated` (the place of the head the host now
+/// states), once each, within [`WRITE_HOLD`] of their first queueing and
+/// the host's queue limits; one that does not fit is counted as dropped.
+/// The record stays for the answer.
+fn resend_writes(st: &mut State, host: &ActorId, stated: u64, now: Instant) {
+    sweep_answers(st, now);
+    let mut due: Vec<(Hash, ActorId, Option<SessionId>, Resend)> = Vec::new();
+    for ((h, write), f) in st.forwarded.iter_mut() {
+        if h == host
+            && f.resend.as_ref().is_some_and(|r| r.head_seq <= stated)
+            && let Some(r) = f.resend.take()
+        {
+            due.push((*write, f.by.clone(), f.session, r));
+        }
+    }
+    due.sort_by_key(|(_, _, _, r)| r.queued);
+    let mut dropped = 0u64;
+    for (write, by, session, r) in due {
+        if now.saturating_duration_since(r.queued) >= WRITE_HOLD {
+            continue;
+        }
+        let signer_full = signer_bytes(st).get(&by).copied().unwrap_or(0) + r.bytes.len() > MAX_SIGNER_QUEUE_BYTES;
+        let q = st.writes.entry(host.clone()).or_default();
+        if signer_full || q.len() >= MAX_QUEUED_WRITES || q.iter().filter(|w| w.by == by).count() >= MAX_QUEUED_PER_SIGNER {
+            if q.is_empty() {
+                st.writes.remove(host);
+            }
+            dropped += 1;
+            continue;
+        }
+        st.write_bytes += r.bytes.len();
+        q.push_back(Queued {
+            at: r.queued,
+            by,
+            write,
+            head_seq: Some(r.head_seq),
+            session,
+            bytes: r.bytes,
+        });
+    }
+    write_budget(st);
+    st.total.dropped = st.total.dropped.saturating_add(dropped);
 }
 
 /// Drops the write answers older than [`WRITE_HOLD`]; counted as
@@ -730,6 +918,17 @@ fn wall_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
+/// Whether a host session sends the versions after the stated head `has`
+/// again at `now`, after the last resend `resent` (its head and time):
+/// never within [`RESEND_MIN_GAP`]; then for another head, or
+/// [`RESEND_EVERY`] after it for the same head.
+fn resend_due(resent: Option<(u64, Instant)>, has: u64, now: Instant) -> bool {
+    resent.is_none_or(|(h, t)| {
+        let d = now.saturating_duration_since(t);
+        d >= RESEND_MIN_GAP && (h != has || d >= RESEND_EVERY)
+    })
+}
+
 /// A detail of at most [`MAX_DETAIL`] bytes.
 fn short(d: RawStr) -> RawStr {
     let mut b = d.into_bytes();
@@ -751,6 +950,7 @@ impl Hub {
         limits: Limits,
     ) -> Result<Hub, String> {
         settings.check().map_err(|e| e.to_string())?;
+        limits.timing.validate()?;
         let (chain, chain_damage) = load_chain(&genesis, &store)?;
         let hub = chain.state().hub().ok_or("the manifest names no hub")?;
         if hub.noise.0 != *responder.public() {
@@ -784,6 +984,9 @@ impl Hub {
             forwarded: HashMap::new(),
             answers: HashMap::new(),
             answer_bytes: 0,
+            beacons: HashMap::new(),
+            beacon_gen: 0,
+            timing: limits.timing,
         };
         flag_suspended(&mut state, &chain, now);
         let name_of = |k: &[u8; 32]| members.get(k).map(|x| x.name.clone());
@@ -939,6 +1142,13 @@ impl Hub {
                     .entry(*k)
                     .or_insert_with(|| Counters::new(m, now));
             }
+            // A new head: every host with a known head is behind now,
+            // until its next statement.
+            for h in st.hosts.values_mut() {
+                if h.state_counter.is_some() && h.behind_since.is_none() {
+                    h.behind_since = Some(now);
+                }
+            }
             for name in flag_suspended(&mut st, &c.0, now) {
                 eprintln!(
                     "sockowl-hub: manifest v{seq} suspends {}: its sessions end and it is refused until it is resumed",
@@ -984,6 +1194,57 @@ impl Hub {
         }
         let bytes = SegmentV1::encode(evs.iter().map(|e| &e[..])).map_err(|e| e.to_string())?;
         Ok(Some((bytes, seq - 1)))
+    }
+
+    /// Stores a checked state statement of host `name` (Noise key `key`)
+    /// with `counter` at `now`; false when it is dropped: too soon after
+    /// the last one, a counter not above the stored one, or a store error.
+    /// The check, the store and the kept counter are one step under the
+    /// store lock, so two sessions of one host (a relay rekey) cannot
+    /// store a lower counter (S25-SEC-4). Lock order: store, then state.
+    fn store_state(
+        &self,
+        key: &[u8; 32],
+        name: &ActorId,
+        counter: u64,
+        bytes: &[u8],
+        now: Instant,
+    ) -> bool {
+        let mut store = lock(&self.store);
+        let cached = {
+            let st = lock(&self.state);
+            let h = st.hosts.get(name);
+            if h.and_then(|h| h.state_at)
+                .is_some_and(|t| now.saturating_duration_since(t) < STATE_MIN_GAP)
+            {
+                return false;
+            }
+            h.and_then(|h| h.state_counter)
+        };
+        let last = match cached {
+            Some(n) => Some(n),
+            None => match store.state(key) {
+                Ok(raw) => raw.and_then(|r| state_counter(&r)),
+                Err(e) => {
+                    drop(store);
+                    self.report_fleet_problem(ProblemKind::StoreDamaged, &e.to_string());
+                    return false;
+                }
+            },
+        };
+        if last.is_some_and(|n| counter <= n) {
+            return false;
+        }
+        if let Err(e) = store.put_state(key, bytes) {
+            drop(store);
+            self.report_fleet_problem(ProblemKind::StoreDamaged, &e.to_string());
+            return false;
+        }
+        let mut st = lock(&self.state);
+        let h = st.hosts.entry(name.clone()).or_default();
+        h.state_counter = Some(counter);
+        h.state_at = Some(now);
+        true
     }
 
     /// Shows a red problem of the whole fleet that the caller found (for
@@ -1118,6 +1379,19 @@ impl Hub {
                 m
             })
             .collect();
+        let secs = |t: Instant| now.saturating_duration_since(t).as_secs();
+        for m in &mut members {
+            let Ok(name) = ActorId::new(&m.name) else {
+                continue;
+            };
+            let host = st.hosts.get(&name);
+            m.last_beacon_s = if m.kind == "host" {
+                host.and_then(|h| h.beacon_passed).map(secs)
+            } else {
+                st.beacons.get(&name).map(|b| secs(b.at))
+            };
+            m.head_lag_s = host.and_then(|h| h.behind_since).map(secs);
+        }
         members.sort_by(|a, b| a.name.cmp(&b.name));
         let mut total = st.total.clone();
         total.sessions_open = members.iter().map(|m| m.sessions).sum();
@@ -1247,6 +1521,8 @@ impl Hub {
             close: Arc::new(AtomicBool::new(false)),
             slot: Some(&mut slot),
             writes_in: VecDeque::new(),
+            beacon_in: None,
+            state_in: None,
         };
         let end = sess.run();
         // Ended before the close, so the peer that sees the close also
@@ -1379,6 +1655,7 @@ impl Hub {
         if member.kind == MemberKind::Host {
             let h = st.hosts.entry(member.name.clone()).or_default();
             h.open = h.open.saturating_add(1);
+            h.online_since.get_or_insert(now);
         }
         if let Some(old) = evicted {
             if let Some(f) = st.close.remove(&old) {
@@ -1438,6 +1715,9 @@ impl Hub {
             {
                 h.open = h.open.saturating_sub(1);
                 h.last_end = Some(now);
+                if h.open == 0 {
+                    h.online_since = None;
+                }
             }
         }
         if let End::Bad(why) = end {
@@ -1634,6 +1914,14 @@ fn handshake_reason(e: &HandshakeError) -> String {
     }
 }
 
+/// The counter of a stored state statement (stored only after its
+/// check).
+fn state_counter(raw: &[u8]) -> Option<u64> {
+    let s: SignedStatementV1 = cbor::from_slice(raw).ok()?;
+    let st: StateV1 = cbor::from_slice(&s.body.0).ok()?;
+    Some(st.counter)
+}
+
 /// Records a problem the hub found. `since` is when it started; `now`
 /// when it was seen.
 fn report(
@@ -1718,7 +2006,46 @@ fn active_problems(st: &mut State, now: Instant) -> Vec<ProblemV1> {
             )
         })
         .collect();
+    let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
     for (name, h) in &st.hosts {
+        if h.open > 0
+            && let Some(t) = h.behind_since
+            && now.saturating_duration_since(t) >= st.timing.head_lag_limit
+        {
+            let lag = now.saturating_duration_since(t);
+            out.push((
+                t,
+                ProblemV1::new(
+                    ProblemKind::HeadLag,
+                    Some(name.clone()),
+                    ms(lag),
+                    RawStr::from(
+                        format!(
+                            "manifest head behind the hub's for {} min",
+                            lag.as_secs() / 60
+                        )
+                        .as_str(),
+                    ),
+                ),
+            ));
+        }
+        if h.open > 0
+            && let Some(t) = h.online_since
+            && now.saturating_duration_since(t) >= st.timing.beacon_window
+            && h.beacon_passed
+                .is_none_or(|b| now.saturating_duration_since(b) >= st.timing.beacon_window)
+        {
+            let since = h.beacon_passed.unwrap_or(t).max(t);
+            out.push((
+                since,
+                ProblemV1::new(
+                    ProblemKind::NoHeadBeacon,
+                    Some(name.clone()),
+                    ms(now.saturating_duration_since(since)),
+                    RawStr::from(format!("no head beacon of a controller passed to it for {} s: it refuses every write", st.timing.beacon_window.as_secs()).as_str()),
+                ),
+            ));
+        }
         if h.open == 0
             && let Some(t) = h.last_end
             && now.saturating_duration_since(t) >= OFFLINE_AFTER
@@ -1823,6 +2150,8 @@ fn next_message(
 struct Subscription {
     encoder: Encoder,
     sent: u64,
+    /// The `state_gen` of the host's last statement sent.
+    state_sent: u64,
     /// It did not fit in the last update: it goes first in the next.
     deferred: bool,
 }
@@ -1842,6 +2171,11 @@ struct Sess<'a> {
     slot: Option<&'a mut PendingSlot>,
     /// When the writes of the last second came from this UI session.
     writes_in: VecDeque<Instant>,
+    /// When the last beacon of this UI session was taken for a check.
+    beacon_in: Option<Instant>,
+    /// When the last state statement of this host session was taken for a
+    /// check.
+    state_in: Option<Instant>,
 }
 
 impl Sess<'_> {
@@ -2000,6 +2334,10 @@ impl Sess<'_> {
         let mut applied = 0u32;
         // When the writes of the last second went to the relay.
         let mut writes_sent: VecDeque<Instant> = VecDeque::new();
+        // The `seq_no` of the last beacon sent.
+        let mut beacons_sent = 0u64;
+        // The stated head the versions were last sent again for, and when.
+        let mut resent: Option<(u64, Instant)> = None;
         loop {
             self.evicted()?;
             let now = Instant::now();
@@ -2033,7 +2371,17 @@ impl Sess<'_> {
                         if matches!(m, HostToHubV1::Update(_)) {
                             applied += 1;
                         }
-                        self.host_message(m, &mut decoder, &mut asked_full)?;
+                        // The host's head is behind: the versions after
+                        // it go again, for the same head at most every
+                        // RESEND_EVERY (S25-SEC-5).
+                        if let Some(has) = self.host_message(m, &mut decoder, &mut asked_full)?
+                            && let Some(s) = &mut sent
+                            && has < *s
+                            && resend_due(resent, has, Instant::now())
+                        {
+                            *s = has;
+                            resent = Some((has, Instant::now()));
+                        }
                     }
                 }
             }
@@ -2079,13 +2427,46 @@ impl Sess<'_> {
                     last_segment = Some(now);
                 }
             }
-            // Checked writes for this host, while the queue has room, at
-            // the rate the relay passes them on.
+            // The rate the relay passes writes and beacons on.
             while let Some(t) = writes_sent.front()
                 && now.saturating_duration_since(*t) >= Duration::from_secs(1)
             {
                 writes_sent.pop_front();
             }
+            // New head beacons first, at the same rate, but leaving one
+            // of the rate to writes (S25-SEC-3): a flood of writes cannot
+            // hold them back, nor many beacons the writes.
+            if version.is_some() && writes_sent.len() < HOST_WRITES_PER_SECOND - 1 {
+                for (seq_no, head, b) in self.new_beacons(beacons_sent) {
+                    if writes_sent.len() >= HOST_WRITES_PER_SECOND - 1
+                        || self
+                            .hub
+                            .settings
+                            .max_queued
+                            .saturating_sub(self.channel.queued())
+                            < statement::MAX_STATEMENT_BYTES + UPDATE_ROOM
+                    {
+                        break;
+                    }
+                    let m = HubToHostV1::Beacon(cbor::Bytes(b.to_vec()))
+                        .to_envelope(HubToHostV1::VERSION)
+                        .map_err(|e| End::Bad(e.to_string()))?;
+                    if !self.try_queue(&[m])? {
+                        break;
+                    }
+                    writes_sent.push_back(now);
+                    beacons_sent = seq_no;
+                    // Passed only for the head the host stated: a host
+                    // behind gets it for the fetch, but it does not count
+                    // (code review CR-3).
+                    if let Some(h) = lock(&self.hub.state).hosts.get_mut(&self.member.name)
+                        && h.stated_head == Some(head)
+                    {
+                        h.beacon_passed = Some(now);
+                    }
+                }
+            }
+            // Checked writes for this host, while the queue has room.
             while version.is_some()
                 && writes_sent.len() < HOST_WRITES_PER_SECOND
                 && self
@@ -2126,13 +2507,32 @@ impl Sess<'_> {
         if q.is_empty() {
             st.writes.remove(&self.member.name);
         }
+        // Kept to send again when the host had not stated the write's
+        // head (or a later one), within MAX_RESEND_BYTES.
+        let stated = st.hosts.get(&self.member.name).and_then(|h| h.stated_seq);
+        let kept: usize = st
+            .forwarded
+            .values()
+            .filter_map(|f| f.resend.as_ref())
+            .map(|r| r.bytes.len())
+            .sum();
         let w = w.map(|w| {
+            let resend = w
+                .head_seq
+                .filter(|h| stated.is_none_or(|s| s < *h))
+                .filter(|_| kept + w.bytes.len() <= MAX_RESEND_BYTES)
+                .map(|head_seq| Resend {
+                    queued: w.at,
+                    head_seq,
+                    bytes: w.bytes.clone(),
+                });
             st.forwarded.insert(
                 (self.member.name.clone(), w.write),
                 Forwarded {
                     at: now,
                     by: w.by,
                     session: w.session,
+                    resend,
                 },
             );
             w.bytes
@@ -2169,9 +2569,13 @@ impl Sess<'_> {
             return;
         }
         self.writes_in.push_back(now);
-        let checked = {
+        let (checked, head_seq) = {
             let c = lock(&self.hub.chain);
-            write::check_at_hub(c.0.state(), &self.member.name, &bytes)
+            let head = write::unchecked_head(&bytes);
+            (
+                write::check_at_hub(c.0.state(), &self.member.name, &bytes),
+                head.and_then(|h| (0..=c.0.seq()).find(|q| c.0.hash_at(*q) == Some(h))),
+            )
         };
         let host = match checked.map(|h| (h, ack::write_ref(&bytes))) {
             Ok((host, Some((_, write)))) => (host, write),
@@ -2181,7 +2585,7 @@ impl Sess<'_> {
             }
             Err(e) => {
                 if matches!(e, write::WriteError::Signature(_)) {
-                    self.bad_write_signature(now);
+                    self.bad_signature(Signed::Write, now);
                 }
                 self.count_dropped(1);
                 return;
@@ -2224,6 +2628,7 @@ impl Sess<'_> {
             at: now,
             by,
             write,
+            head_seq,
             session: self.id,
             bytes,
         });
@@ -2232,26 +2637,34 @@ impl Sess<'_> {
         write_budget(&mut st);
     }
 
-    /// A write of this session's member whose signature failed: a red
-    /// `InvalidSignature` problem, at most once per `SIG_PROBLEM_EVERY`.
-    fn bad_write_signature(&self, now: Instant) {
+    /// A write, head beacon or state statement of this session's member
+    /// whose signature failed: a red `InvalidSignature` problem and a
+    /// journal warning, at most once per `SIG_PROBLEM_EVERY` (the next
+    /// warning counts the others).
+    fn bad_signature(&self, what: Signed, now: Instant) {
         let mut st = lock(&self.hub.state);
         let name = self.member.name.clone();
-        if st
-            .bad_writes
-            .get(&name)
-            .is_some_and(|t| now.saturating_duration_since(*t) < SIG_PROBLEM_EVERY)
+        if let Some((t, n)) = st.bad_writes.get_mut(&name)
+            && now.saturating_duration_since(*t) < SIG_PROBLEM_EVERY
         {
+            *n += 1;
             return;
         }
-        st.bad_writes.insert(name.clone(), now);
+        let more = st.bad_writes.insert(name.clone(), (now, 0)).map_or(0, |(_, n)| n);
+        let why = match what {
+            Signed::Write => "a write from this member's session has a bad signature: a broken UI or a stolen session key",
+            Signed::Beacon => "a head beacon from this member's session has a bad signature: a broken UI or a stolen session key",
+            Signed::State => "a state statement from this host has a bad signature: a broken sockowld or relay, or a stolen session key",
+        };
+        match more {
+            0 => eprintln!("<4>sockowl-hub: warning: {}: {why}", name.as_str()),
+            n => eprintln!("<4>sockowl-hub: warning: {}: {why} ({n} more not logged)", name.as_str()),
+        }
         report(
             &mut st,
             ProblemKind::InvalidSignature,
             Some(name),
-            RawStr::from(
-                "a write from this member's session has a bad signature: a broken UI or a stolen session key",
-            ),
+            RawStr::from(why),
             Some(HOST_PROBLEM_HOLD),
             now,
             now,
@@ -2335,12 +2748,14 @@ impl Sess<'_> {
         has
     }
 
+    /// One message of the relay. A state statement whose head is behind
+    /// the hub's gives the `seq` of that head.
     fn host_message(
         &mut self,
         m: HostToHubV1,
         decoder: &mut Decoder,
         asked_full: &mut bool,
-    ) -> Result<(), End> {
+    ) -> Result<Option<u64>, End> {
         let now = Instant::now();
         let name = self.member.name.clone();
         match m {
@@ -2405,11 +2820,176 @@ impl Sess<'_> {
                 }
             }
             HostToHubV1::Ack(b) => self.host_answer(&name, b.0, now),
-            HostToHubV1::Usage(_) | HostToHubV1::State(_) => {
+            HostToHubV1::State(b) => return Ok(self.host_state(&name, b.0, now)),
+            HostToHubV1::Usage(_) => {
                 self.count_dropped(1);
             }
         }
-        Ok(())
+        Ok(None)
+    }
+
+    /// A signed state statement of host `name` (see the module
+    /// documentation). The `seq` of its head when that is behind the
+    /// hub's: the session sends the versions after it again.
+    fn host_state(&mut self, name: &ActorId, bytes: Vec<u8>, now: Instant) -> Option<u64> {
+        // The rate of this session, before the decode, the signature check
+        // and the chain lock (S25-R2-5).
+        if self
+            .state_in
+            .is_some_and(|t| now.saturating_duration_since(t) < STATE_MIN_GAP)
+        {
+            self.count_dropped(1);
+            return None;
+        }
+        self.state_in = Some(now);
+        let (checked, on_head) = {
+            let c = lock(&self.hub.chain);
+            (
+                statement::verify_state(c.0.state(), Some(name), &bytes).map(|s| {
+                    let at = (0..=c.0.seq()).find(|q| c.0.hash_at(*q) == Some(s.head));
+                    (s, at, c.0.seq())
+                }),
+                statement::unchecked_statement_head(&bytes) == Some(c.0.head()),
+            )
+        };
+        let (s, at, head) = match checked {
+            Ok(x) => x,
+            Err(e) => {
+                // Shown like a bad write (owner decision 2026-12-30), only
+                // for a statement of the hub's head: one of an older head
+                // may be signed with a key changed since (CR-14).
+                if on_head && matches!(e, statement::StatementError::Signature(sockowl_fleet::sign::SignError::BadSignature)) {
+                    self.bad_signature(Signed::State, now);
+                }
+                self.count_dropped(1);
+                return None;
+            }
+        };
+        if !self.hub.store_state(&self.key, name, s.counter, &bytes, now) {
+            self.count_dropped(1);
+            return None;
+        }
+        let mut st = lock(&self.hub.state);
+        if let Some(q) = at {
+            resend_writes(&mut st, name, q, now);
+        }
+        let h = st.hosts.entry(name.clone()).or_default();
+        h.statement = Some(Arc::new(bytes));
+        h.stated_head = Some(s.head);
+        h.stated_seq = at;
+        h.state_gen = h.state_gen.wrapping_add(1);
+        let label = match at {
+            Some(q) if q == head => {
+                h.behind_since = None;
+                "current"
+            }
+            Some(_) => {
+                h.behind_since.get_or_insert(now);
+                "behind"
+            }
+            None => "other",
+        };
+        if let Some(c) = st.members.get_mut(&self.key) {
+            c.status.head = Some(label.into());
+        }
+        at.filter(|q| *q < head)
+    }
+
+    /// A controller's head beacon: checked, then kept as its newest and
+    /// sent to the host sessions (see the module documentation).
+    fn ui_beacon(&mut self, bytes: Vec<u8>) {
+        let now = Instant::now();
+        // The rate of this session, before the decode, the signature check
+        // and the chain lock (S25-SEC-1).
+        if self
+            .beacon_in
+            .is_some_and(|t| now.saturating_duration_since(t) < BEACON_MIN_GAP)
+        {
+            self.count_dropped(1);
+            return;
+        }
+        self.beacon_in = Some(now);
+        // A beacon for another head than the hub's is dropped as stale
+        // (code review CR-3), before its signature check: hosts on the
+        // hub's head would refuse it, and a bad signature of an older head
+        // may come from a key changed since (CR-14).
+        let checked = {
+            let c = lock(&self.hub.chain);
+            (statement::unchecked_statement_head(&bytes) == Some(c.0.head()))
+                .then(|| statement::verify_beacon(c.0.state(), Some(&self.member.name), &bytes).map(|b| (b, c.0.head())))
+        };
+        let Some(checked) = checked else {
+            self.count_dropped(1);
+            return;
+        };
+        let b = match checked {
+            Ok((b, head)) if b.head == head => b,
+            Err(statement::StatementError::Signature(sockowl_fleet::sign::SignError::BadSignature)) => {
+                // Shown like a bad write (owner decision 2026-12-30).
+                self.bad_signature(Signed::Beacon, now);
+                self.count_dropped(1);
+                return;
+            }
+            _ => {
+                self.count_dropped(1);
+                return;
+            }
+        };
+        let early = lock(&self.hub.state)
+            .beacons
+            .get(&b.by)
+            .is_some_and(|x| now.saturating_duration_since(x.at) < BEACON_MIN_GAP);
+        if early || self.hub.limits.timing.beacon_time(b.time, wall_ms()).is_err() {
+            self.count_dropped(1);
+            return;
+        }
+        {
+            let mut store = lock(&self.hub.store);
+            let fresh = match store.beacon_counter(&self.key) {
+                Ok(last) => last.is_none_or(|n| b.counter > n),
+                Err(e) => {
+                    drop(store);
+                    self.hub
+                        .report_fleet_problem(ProblemKind::StoreDamaged, &e.to_string());
+                    self.count_dropped(1);
+                    return;
+                }
+            };
+            if !fresh || store.put_beacon_counter(&self.key, b.counter).is_err() {
+                drop(store);
+                self.count_dropped(1);
+                return;
+            }
+        }
+        let mut st = lock(&self.hub.state);
+        st.beacon_gen = st.beacon_gen.wrapping_add(1);
+        let seq_no = st.beacon_gen;
+        st.beacons.insert(
+            b.by,
+            Beacon {
+                at: now,
+                head: b.head,
+                time: b.time,
+                seq_no,
+                bytes: Arc::new(bytes),
+            },
+        );
+    }
+
+    /// The beacons newer than `after` whose own time still passes the
+    /// time bounds a host checks (S25-R2-1: an older one would be dropped
+    /// by the host and must not count as passed), oldest first.
+    fn new_beacons(&self, after: u64) -> Vec<(u64, Hash, Arc<Vec<u8>>)> {
+        let st = lock(&self.hub.state);
+        let wall = wall_ms();
+        let mut v: Vec<(u64, Hash, Arc<Vec<u8>>)> = st
+            .beacons
+            .values()
+            .filter(|b| b.seq_no > after && self.hub.limits.timing.beacon_time(b.time, wall).is_ok())
+            .map(|b| (b.seq_no, b.head, b.bytes.clone()))
+            .collect();
+        v.sort_by_key(|(g, _, _)| *g);
+        v
     }
 
     /// A signed write answer of host `name`: checked against the record
@@ -2551,6 +3131,7 @@ impl Sess<'_> {
                             Subscription {
                                 encoder,
                                 sent: 0,
+                                state_sent: 0,
                                 deferred: false,
                             },
                         );
@@ -2569,10 +3150,10 @@ impl Sess<'_> {
                 }
             }
             UiToHubV1::Write(b) => self.ui_write(b.0),
-            UiToHubV1::Proposal(_)
-            | UiToHubV1::Signature(_)
-            | UiToHubV1::Beacon(_)
-            | UiToHubV1::Attestation(_) => self.count_dropped(1),
+            UiToHubV1::Beacon(b) => self.ui_beacon(b.0),
+            UiToHubV1::Proposal(_) | UiToHubV1::Signature(_) | UiToHubV1::Attestation(_) => {
+                self.count_dropped(1)
+            }
         }
         Ok(())
     }
@@ -2587,6 +3168,7 @@ impl Sess<'_> {
         now: Instant,
     ) -> Result<(), End> {
         self.send_answers(version, now)?;
+        self.send_states(version, subs)?;
         let limit = self.hub.limits.ui_update_bytes;
         let (problems, latest) = {
             let mut st = lock(&self.hub.state);
@@ -2724,6 +3306,41 @@ impl Sess<'_> {
                 return Ok(());
             }
         }
+    }
+
+    /// Sends the newest state statement of each subscribed host that has
+    /// a new one, while the send queue has room; the rest wait for the
+    /// next tick.
+    fn send_states(
+        &mut self,
+        version: u16,
+        subs: &mut BTreeMap<ActorId, Subscription>,
+    ) -> Result<(), End> {
+        let new: Vec<(ActorId, u64, Arc<Vec<u8>>)> = {
+            let st = lock(&self.hub.state);
+            subs.iter()
+                .filter_map(|(h, s)| {
+                    let v = st.hosts.get(h)?;
+                    let b = v.statement.clone()?;
+                    (v.state_gen != s.state_sent).then(|| (h.clone(), v.state_gen, b))
+                })
+                .collect()
+        };
+        for (host, seq_no, b) in new {
+            let e = HubToUiV1::State {
+                host: host.clone(),
+                statement: cbor::Bytes(b.to_vec()),
+            }
+            .to_envelope(version)
+            .map_err(|e| End::Bad(e.to_string()))?;
+            if !self.try_queue(&[e])? {
+                return Ok(());
+            }
+            if let Some(s) = subs.get_mut(&host) {
+                s.state_sent = seq_no;
+            }
+        }
+        Ok(())
     }
 
     /// Adds the update of one subscribed host to `envs` if it fits in

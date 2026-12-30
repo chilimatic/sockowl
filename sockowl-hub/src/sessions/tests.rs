@@ -1674,6 +1674,7 @@ fn queued(at: Instant, by: &str, len: usize) -> Queued {
         at,
         by: ActorId::new(by).unwrap(),
         write: sockowl_proto::Hash([0; 32]),
+        head_seq: None,
         session: None,
         bytes: vec![0; len],
     }
@@ -1757,6 +1758,47 @@ fn writes_go_to_the_host_at_the_rate_of_the_relay() {
     assert_eq!(requests(&first), HOST_WRITES_PER_SECOND);
     host.pump_until("the rest", |g| requests(g) == HOST_WRITES_PER_SECOND);
     assert!(lock(&hub.state).writes.is_empty());
+    drop(host);
+    stop(hub, flag);
+}
+
+/// S25-SEC-3: a beacon goes before a flood of queued writes, and beacons
+/// leave one of the rate to the writes.
+#[test]
+fn beacons_pass_a_flood_of_writes() {
+    let t = TempDir::new("sess-beacon-flood");
+    let hub = hub_at(&t.0.join("store"), Limits::default());
+    let (addr, flag) = listen(&hub);
+    let mut host = Client::connect(addr, HOST).unwrap();
+    host.hello(Some(head()));
+    host.pump(Duration::from_millis(300)).unwrap();
+    {
+        let mut st = lock(&hub.state);
+        let q = st.writes.entry(ActorId::new("web1").unwrap()).or_default();
+        for _ in 0..4 * HOST_WRITES_PER_SECOND {
+            q.push_back(queued(Instant::now(), "laptop", 3));
+        }
+        st.write_bytes += 12 * HOST_WRITES_PER_SECOND;
+        for n in 0..HOST_WRITES_PER_SECOND as u64 + 1 {
+            st.beacon_gen += 1;
+            let seq_no = st.beacon_gen;
+            st.beacons.insert(
+                ActorId::new(&format!("ctl{n}")).unwrap(),
+                Beacon { at: Instant::now(), head: hub.head().hash, time: wall_ms(), seq_no, bytes: Arc::new(vec![n as u8]) },
+            );
+        }
+    }
+    let requests = |g: &[Vec<NetEnvelopeV1>]| {
+        hub_messages(g)
+            .iter()
+            .filter(|m| matches!(m, HubToHostV1::Request(_)))
+            .count()
+    };
+    let first = host.pump(Duration::from_millis(700)).unwrap();
+    assert_eq!(beacons_of(&first).len(), HOST_WRITES_PER_SECOND - 1, "beacons first");
+    assert_eq!(requests(&first), 1, "one left to the writes");
+    let got = host.pump_until("the last beacon", |g| beacons_of(g).len() == 2);
+    assert!(requests(&got) >= 1);
     drop(host);
     stop(hub, flag);
 }
@@ -1926,6 +1968,7 @@ fn write_answers_have_a_budget_per_host() {
                 at,
                 by: laptop.clone(),
                 session,
+                resend: None,
             },
         );
     };
@@ -2003,4 +2046,572 @@ fn write_answers_expire() {
     assert_eq!(st.answer_bytes, 10);
     assert_eq!(st.total.dropped, dropped + 1);
     assert_eq!(st.answers.values().map(VecDeque::len).sum::<usize>(), 1);
+}
+
+// State statements, head beacons and head lag (S25) ----------------------
+
+use sockowl_fleet::statement::{BeaconV1, sign_beacon};
+
+/// A beacon of `laptop` for the hub's head with `counter`.
+fn beacon_for(hub: &Hub, counter: u64) -> Vec<u8> {
+    let (fleet, head) = {
+        let c = lock(&hub.chain);
+        (c.0.state().fleet(), c.0.head())
+    };
+    let b = BeaconV1 {
+        ctx: Context::Beacon,
+        fleet,
+        by: ActorId::new("laptop").unwrap(),
+        head,
+        time: wall_ms(),
+        counter,
+    };
+    sign_beacon(&SecretKey::new(KeyKind::Request, &secret(0x02)).unwrap(), b).unwrap()
+}
+
+/// A state statement of web1 (host key 0x07) for `head`.
+fn state_for(hub: &Hub, head: sockowl_proto::Hash, counter: u64) -> Vec<u8> {
+    let fleet = lock(&hub.chain).0.state().fleet();
+    let s = StateV1 {
+        ctx: Context::State,
+        fleet,
+        host: ActorId::new("web1").unwrap(),
+        rev: sockowl_proto::ledger::RevisionV1 {
+            counter: 2,
+            hash: sockowl_proto::Hash([2; 32]),
+        },
+        head,
+        time: wall_ms(),
+        counter,
+    };
+    let s = sockowl_fleet::sign::sign(&SecretKey::new(KeyKind::Host, &secret(0x07)).unwrap(), s)
+        .unwrap();
+    cbor::to_vec(&SignedStatementV1 {
+        body: cbor::Bytes(s.raw().to_vec()),
+        sig: cbor::Bytes(s.sig().to_vec()),
+    })
+    .unwrap()
+}
+
+fn beacons_of(updates: &[Vec<NetEnvelopeV1>]) -> Vec<Vec<u8>> {
+    hub_messages(updates)
+        .into_iter()
+        .filter_map(|m| match m {
+            HubToHostV1::Beacon(b) => Some(b.0),
+            _ => None,
+        })
+        .collect()
+}
+
+/// S25: a controller's beacon goes to the host sessions with the same
+/// bytes; a beacon with a bad signature, one whose counter does not grow
+/// (stored: also after a restart) and one too soon after the last are
+/// dropped. One UI session gets one beacon checked per BEACON_MIN_GAP,
+/// counted before the signature check (S25-SEC-1): a good beacon right
+/// after a bad one in the same session is dropped. The status shows the
+/// time since the last beacon.
+#[test]
+fn a_beacon_goes_to_the_hosts_and_a_bad_one_is_dropped() {
+    let t = TempDir::new("sess-beacon");
+    let dir = t.0.join("store");
+    let hub = hub_at(&dir, Limits::default());
+    let (addr, flag) = listen(&hub);
+    let mut host = Client::connect(addr, HOST).unwrap();
+    host.hello(Some(head()));
+    // The host states the hub's head: a beacon for it counts as passed.
+    host.send(&[host_env(HostToHubV1::State(cbor::Bytes(state_for(&hub, hub.head().hash, 5))))]);
+    host.pump_until_status(&hub, "current", |s| {
+        member_status(s, "web1").head.as_deref() == Some("current")
+    });
+    let mut ui = Client::connect(addr, USER).unwrap();
+    ui.hello(None);
+    let good = beacon_for(&hub, 10);
+    let mut bad: SignedStatementV1 = cbor::from_slice(&beacon_for(&hub, 11)).unwrap();
+    bad.sig.0[0] ^= 1;
+    let bad = cbor::to_vec(&bad).unwrap();
+    let soon = beacon_for(&hub, 12);
+    let send = |ui: &mut Client, bs: &[&Vec<u8>]| {
+        for b in bs {
+            ui.send(&[UiToHubV1::Beacon(cbor::Bytes((*b).clone()))
+                .to_envelope(1)
+                .unwrap()]);
+        }
+    };
+    send(&mut ui, &[&bad, &good]);
+    ui.pump_until_status(&hub, "both dropped", |s| {
+        member_status(s, "laptop").dropped == 2
+    });
+    assert!(lock(&hub.state).beacons.is_empty(), "the session's gap");
+    drop(ui);
+    let mut ui = Client::connect(addr, USER).unwrap();
+    ui.hello(None);
+    send(&mut ui, &[&good, &soon]);
+    ui.pump_until_status(&hub, "soon dropped", |s| {
+        member_status(s, "laptop").dropped == 3
+    });
+    let got = host.pump_until("the beacon", |g| !beacons_of(g).is_empty());
+    assert_eq!(beacons_of(&got), std::slice::from_ref(&good));
+    let st = hub.status(Instant::now());
+    assert!(member_status(&st, "laptop").last_beacon_s.is_some());
+    assert!(member_status(&st, "web1").last_beacon_s.is_some());
+    assert_eq!(member_status(&st, "web2").last_beacon_s, None);
+    drop((host, ui));
+    stop(hub, flag);
+
+    // After a restart the stored counter refuses a replay.
+    let hub = hub_at(&dir, Limits::default());
+    let (addr, flag) = listen(&hub);
+    let mut ui = Client::connect(addr, USER).unwrap();
+    ui.hello(None);
+    ui.send(&[UiToHubV1::Beacon(cbor::Bytes(good)).to_envelope(1).unwrap()]);
+    ui.pump_until_status(&hub, "the replay dropped", |s| {
+        member_status(s, "laptop").dropped == 1
+    });
+    assert!(lock(&hub.state).beacons.is_empty());
+    drop(ui);
+    stop(hub, flag);
+}
+
+/// S25: a host's state statement goes to the UIs subscribed to it and
+/// sets its head; a head behind the hub's makes the hub send the versions
+/// after it again (the host's fetch). A replayed statement and one by
+/// another host's key are dropped.
+#[test]
+fn a_state_statement_goes_to_the_ui_and_a_behind_host_gets_the_versions_again() {
+    let t = TempDir::new("sess-state");
+    let hub = hub_at(&t.0.join("store"), Limits::default());
+    assert_eq!(add_web3(&hub), 1);
+    let (addr, flag) = listen(&hub);
+    let v1 = hub.head();
+    let mut host = Client::connect(addr, HOST).unwrap();
+    host.hello(Some(v1));
+    let mut ui = Client::connect(addr, USER).unwrap();
+    ui.hello(None);
+    let sub = UiToHubV1::Subscribe(vec![ActorId::new("web1").unwrap()]);
+    ui.send(&[sub.to_envelope(1).unwrap()]);
+    ui.pump(Duration::from_millis(300)).unwrap();
+    let current = state_for(&hub, v1.hash, 5);
+    host.send(&[host_env(HostToHubV1::State(cbor::Bytes(current.clone())))]);
+    host.pump_until_status(&hub, "current", |s| {
+        member_status(s, "web1").head.as_deref() == Some("current")
+    });
+    let got = ui.pump_until("the statement", |g| {
+        ui_messages(g)
+            .iter()
+            .flatten()
+            .any(|m| matches!(m, HubToUiV1::State { .. }))
+    });
+    let states: Vec<_> = ui_messages(&got)
+        .into_iter()
+        .flatten()
+        .filter_map(|m| match m {
+            HubToUiV1::State { host, statement } => Some((host, statement.0)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(states, [(ActorId::new("web1").unwrap(), current.clone())]);
+    // A replay, then (after the gap) a statement at the genesis: behind,
+    // and v1 goes again.
+    std::thread::sleep(STATE_MIN_GAP);
+    host.send(&[host_env(HostToHubV1::State(cbor::Bytes(current)))]);
+    host.pump_until_status(&hub, "the replay", |s| member_status(s, "web1").dropped == 1);
+    std::thread::sleep(STATE_MIN_GAP);
+    host.send(&[host_env(HostToHubV1::State(cbor::Bytes(state_for(
+        &hub,
+        genesis().fingerprint(),
+        6,
+    ))))]);
+    host.pump_until("v1 again", |g| versions(g) == [1]);
+    let st = hub.status(Instant::now());
+    assert_eq!(member_status(&st, "web1").head.as_deref(), Some("behind"));
+    assert_eq!(member_status(&st, "web1").dropped, 1, "the replay");
+    assert!(member_status(&st, "web1").head_lag_s.is_some());
+    // The same old head again soon after: no second resend (S25-SEC-5).
+    std::thread::sleep(STATE_MIN_GAP);
+    host.send(&[host_env(HostToHubV1::State(cbor::Bytes(state_for(
+        &hub,
+        genesis().fingerprint(),
+        7,
+    ))))]);
+    host.pump_until_status(&hub, "taken", |s| {
+        member_status(s, "web1").dropped == 1 && lock(&hub.state).hosts[&ActorId::new("web1").unwrap()].state_counter == Some(7)
+    });
+    assert!(versions(&host.pump(Duration::from_millis(1500)).unwrap()).is_empty());
+    drop((host, ui));
+    stop(hub, flag);
+}
+
+/// S25: a host behind the hub's head for the head lag limit is shown as
+/// `HeadLag`, and one with a session for the beacon window without a
+/// beacon passed to it as `NoHeadBeacon`; neither while it has no
+/// session. A new head makes every host with a known head behind.
+#[test]
+fn head_lag_and_no_beacon_show_while_the_host_has_a_session() {
+    let t = TempDir::new("sess-lag");
+    let hub = hub_at(&t.0.join("store"), Limits::default());
+    let now = Instant::now();
+    let web1 = ActorId::new("web1").unwrap();
+    {
+        let mut st = lock(&hub.state);
+        let h = st.hosts.entry(web1.clone()).or_default();
+        h.open = 1;
+        h.online_since = Some(now);
+        h.state_counter = Some(1);
+    }
+    add_web3(&hub);
+    let kinds = |at: Instant| -> Vec<ProblemKind> {
+        active_problems(&mut lock(&hub.state), at)
+            .into_iter()
+            .filter(|p| p.subject.as_ref() == Some(&web1))
+            .map(|p| p.kind)
+            .collect()
+    };
+    assert!(kinds(now).is_empty());
+    let d = Timing::default();
+    let later = Instant::now() + d.head_lag_limit.max(d.beacon_window);
+    let got = kinds(later);
+    assert!(
+        got.contains(&ProblemKind::HeadLag) && got.contains(&ProblemKind::NoHeadBeacon),
+        "{got:?}"
+    );
+    lock(&hub.state).hosts.get_mut(&web1).unwrap().beacon_passed = Some(later);
+    assert_eq!(kinds(later), [ProblemKind::HeadLag]);
+    lock(&hub.state).hosts.get_mut(&web1).unwrap().open = 0;
+    assert!(kinds(later).is_empty());
+}
+
+/// The head lag limit and the beacon window of the problems are the
+/// hub's settings (`--head-lag-limit`, `--beacon-window`).
+#[test]
+fn head_lag_and_no_beacon_follow_the_settings() {
+    let t = TempDir::new("sess-lag-settings");
+    let timing = Timing {
+        head_lag_limit: Duration::from_secs(60),
+        beacon_window: Duration::from_secs(1200),
+        ..Timing::default()
+    };
+    let hub = hub_at(&t.0.join("store"), Limits { timing, ..Limits::default() });
+    let now = Instant::now();
+    let web1 = ActorId::new("web1").unwrap();
+    {
+        let mut st = lock(&hub.state);
+        let h = st.hosts.entry(web1.clone()).or_default();
+        h.open = 1;
+        h.online_since = Some(now);
+        h.behind_since = Some(now);
+    }
+    let kinds = |at: Instant| -> Vec<ProblemKind> {
+        active_problems(&mut lock(&hub.state), at)
+            .into_iter()
+            .filter(|p| p.subject.as_ref() == Some(&web1))
+            .map(|p| p.kind)
+            .collect()
+    };
+    assert!(kinds(now + Duration::from_secs(59)).is_empty());
+    assert_eq!(kinds(now + Duration::from_secs(600)), [ProblemKind::HeadLag]);
+    assert_eq!(kinds(now + Duration::from_secs(1200)).len(), 2);
+    let bad = Timing { max_beacon_age: Duration::from_secs(700), ..Timing::default() };
+    let e = Hub::new(
+        Responder::new(StaticKey::new(secret(HUB)).unwrap()),
+        genesis(),
+        HubStore::open(&t.0.join("store2"), &secret(0x40)).unwrap().0,
+        &[],
+        fast(),
+        Limits { timing: bad, ..Limits::default() },
+    )
+    .err()
+    .unwrap();
+    assert!(e.contains("max beacon age"), "{e}");
+}
+
+/// S25-SEC-5: a host session sends the versions after a stated head
+/// again for another head at once, for the same head only RESEND_EVERY
+/// after the last resend.
+#[test]
+fn a_resend_for_the_same_head_waits() {
+    let t0 = Instant::now();
+    assert!(resend_due(None, 0, t0));
+    let last = Some((0, t0));
+    assert!(!resend_due(last, 0, t0 + Duration::from_secs(2)));
+    assert!(!resend_due(last, 1, t0 + Duration::from_secs(2)), "S25-R2-5: any head");
+    assert!(resend_due(last, 1, t0 + RESEND_MIN_GAP));
+    assert!(!resend_due(last, 0, t0 + RESEND_MIN_GAP));
+    assert!(resend_due(last, 0, t0 + RESEND_EVERY));
+}
+
+/// S25-R2-5: one host session gets one state statement checked per
+/// STATE_MIN_GAP, counted before its decode: a good statement right
+/// after a malformed one in the same session is dropped.
+#[test]
+fn a_host_session_gets_one_statement_checked_per_gap() {
+    let t = TempDir::new("sess-state-gap");
+    let hub = hub_at(&t.0.join("store"), Limits::default());
+    let (addr, flag) = listen(&hub);
+    let v = hub.head();
+    let mut host = Client::connect(addr, HOST).unwrap();
+    host.hello(Some(v));
+    host.send(&[
+        host_env(HostToHubV1::State(cbor::Bytes(b"junk".to_vec()))),
+        host_env(HostToHubV1::State(cbor::Bytes(state_for(&hub, v.hash, 5)))),
+    ]);
+    host.pump_until_status(&hub, "both dropped", |s| member_status(s, "web1").dropped == 2);
+    assert_eq!(lock(&hub.state).hosts.get(&ActorId::new("web1").unwrap()).and_then(|h| h.state_counter), None);
+    drop(host);
+    stop(hub, flag);
+}
+
+/// S25-R2-1: a stored beacon whose own time is past the max beacon age
+/// is not sent to a new host session (the host would drop it), and does
+/// not count as passed, so `NoHeadBeacon` stays.
+#[test]
+fn a_stale_beacon_is_not_passed() {
+    let t = TempDir::new("sess-beacon-stale");
+    let hub = hub_at(&t.0.join("store"), Limits::default());
+    {
+        let mut st = lock(&hub.state);
+        st.beacon_gen += 1;
+        let seq_no = st.beacon_gen;
+        let old = wall_ms() - 3 * 60 * 1000;
+        st.beacons.insert(
+            ActorId::new("laptop").unwrap(),
+            Beacon { at: Instant::now(), head: hub.head().hash, time: old, seq_no, bytes: Arc::new(vec![1]) },
+        );
+    }
+    let (addr, flag) = listen(&hub);
+    let mut host = Client::connect(addr, HOST).unwrap();
+    host.hello(Some(head()));
+    let got = host.pump(Duration::from_millis(1500)).unwrap();
+    assert!(beacons_of(&got).is_empty());
+    assert_eq!(lock(&hub.state).hosts[&ActorId::new("web1").unwrap()].beacon_passed, None);
+    drop(host);
+    stop(hub, flag);
+}
+
+/// S25-SEC-4: the counter check and the store of a state statement are
+/// one step: statements of one host taken at once from many sessions
+/// leave the store at the highest counter taken, the same as the kept
+/// one, and a lower counter later is dropped.
+#[test]
+fn state_statements_of_two_sessions_never_store_a_lower_counter() {
+    let t = TempDir::new("sess-state-race");
+    let hub = hub_at(&t.0.join("store"), Limits::default());
+    let head = hub.head().hash;
+    let web1 = ActorId::new("web1").unwrap();
+    let key = x25519_public(&secret(HOST));
+    let t0 = Instant::now();
+    let taken: Vec<u64> = std::thread::scope(|sc| {
+        let hs: Vec<_> = (1..=16u64)
+            .map(|n| {
+                let (hub, web1) = (&hub, &web1);
+                let bytes = state_for(hub, head, n);
+                sc.spawn(move || hub.store_state(&key, web1, n, &bytes, t0 + STATE_MIN_GAP * n as u32).then_some(n))
+            })
+            .collect();
+        hs.into_iter().filter_map(|h| h.join().unwrap()).collect()
+    });
+    let stored = state_counter(&lock(&hub.store).state(&key).unwrap().unwrap()).unwrap();
+    let kept = lock(&hub.state).hosts[&web1].state_counter.unwrap();
+    assert_eq!(stored, kept);
+    assert_eq!(Some(&stored), taken.iter().max(), "{taken:?}");
+    let late = state_for(&hub, head, stored - 1);
+    assert!(!hub.store_state(&key, &web1, stored - 1, &late, t0 + STATE_MIN_GAP * 40));
+}
+
+/// Code review CR-3: a beacon for another head than the hub's is dropped;
+/// a host whose stated head is not the beacon's gets the beacon (for the
+/// fetch) but it does not count as passed, so `NoHeadBeacon` stays.
+#[test]
+fn a_beacon_counts_as_passed_only_for_the_hosts_stated_head() {
+    let t = TempDir::new("sess-beacon-head");
+    let hub = hub_at(&t.0.join("store"), Limits::default());
+    let g = hub.head();
+    assert_eq!(add_web3(&hub), 1);
+    let (addr, flag) = listen(&hub);
+    let mut host = Client::connect(addr, HOST).unwrap();
+    host.hello(Some(g));
+    // The host states the genesis: behind the hub's head.
+    host.send(&[host_env(HostToHubV1::State(cbor::Bytes(state_for(&hub, g.hash, 5))))]);
+    host.pump_until_status(&hub, "behind", |s| {
+        member_status(s, "web1").head.as_deref() == Some("behind")
+    });
+    let mut ui = Client::connect(addr, USER).unwrap();
+    ui.hello(None);
+    // A beacon for the genesis (not the hub's head): dropped.
+    let old = {
+        let fleet = lock(&hub.chain).0.state().fleet();
+        let b = BeaconV1 { ctx: Context::Beacon, fleet, by: ActorId::new("laptop").unwrap(), head: g.hash, time: wall_ms(), counter: 1 };
+        sign_beacon(&SecretKey::new(KeyKind::Request, &secret(0x02)).unwrap(), b).unwrap()
+    };
+    ui.send(&[UiToHubV1::Beacon(cbor::Bytes(old)).to_envelope(1).unwrap()]);
+    ui.pump_until_status(&hub, "dropped", |s| member_status(s, "laptop").dropped == 1);
+    assert!(lock(&hub.state).beacons.is_empty());
+    drop(ui);
+    // A beacon for the hub's head goes to the host, but is not passed.
+    let mut ui = Client::connect(addr, USER).unwrap();
+    ui.hello(None);
+    let good = beacon_for(&hub, 2);
+    ui.send(&[UiToHubV1::Beacon(cbor::Bytes(good.clone())).to_envelope(1).unwrap()]);
+    ui.pump_until_status(&hub, "taken", |_| !lock(&hub.state).beacons.is_empty());
+    let got = host.pump_until("the beacon", |g| !beacons_of(g).is_empty());
+    assert_eq!(beacons_of(&got), [good]);
+    assert_eq!(lock(&hub.state).hosts[&ActorId::new("web1").unwrap()].beacon_passed, None);
+    drop((host, ui));
+    stop(hub, flag);
+}
+
+/// The writes in the hub's messages to a host.
+fn requests_of(updates: &[Vec<NetEnvelopeV1>]) -> Vec<Vec<u8>> {
+    hub_messages(updates)
+        .into_iter()
+        .filter_map(|m| match m {
+            HubToHostV1::Request(b) => Some(b.0),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A hub at v1 with web1 connected on the genesis and behind; a UI
+/// session sent a write for v1, which went to web1 once.
+fn write_to_a_host_behind(t: &TempDir) -> (Arc<Hub>, Arc<AtomicBool>, Client, Client, Vec<u8>) {
+    let hub = hub_at(&t.0.join("store"), Limits::default());
+    let g = hub.head();
+    assert_eq!(add_web3(&hub), 1);
+    let (addr, flag) = listen(&hub);
+    let mut host = Client::connect(addr, HOST).unwrap();
+    host.hello(Some(g));
+    host.send(&[host_env(HostToHubV1::State(cbor::Bytes(state_for(&hub, g.hash, 5))))]);
+    host.pump_until_status(&hub, "behind", |s| {
+        member_status(s, "web1").head.as_deref() == Some("behind")
+    });
+    let mut ui = Client::connect(addr, USER).unwrap();
+    ui.hello(None);
+    let w = write_for(&hub, "web1", 1);
+    ui.send(&[UiToHubV1::Write(cbor::Bytes(w.clone())).to_envelope(1).unwrap()]);
+    ui.pump(Duration::from_millis(300)).unwrap();
+    let got = host.pump_until("the write", |g| !requests_of(g).is_empty());
+    assert_eq!(requests_of(&got), std::slice::from_ref(&w));
+    assert!(lock(&hub.state).forwarded.values().all(|f| f.resend.is_some()), "kept to send again");
+    (hub, flag, host, ui, w)
+}
+
+/// Owner decision 2026-12-30: a write that went to a host that had not
+/// stated its head (the host drops a write of a signer it does not know
+/// yet, and asks for the head) goes again, once, when the host states
+/// that head; the host's answer then goes to the UI session.
+#[test]
+fn a_write_goes_again_when_its_host_states_its_head() {
+    let t = TempDir::new("sess-resend");
+    let (hub, flag, mut host, mut ui, w) = write_to_a_host_behind(&t);
+    std::thread::sleep(STATE_MIN_GAP);
+    let v1 = hub.head().hash;
+    host.send(&[host_env(HostToHubV1::State(cbor::Bytes(state_for(&hub, v1, 6))))]);
+    let got = host.pump_until("the write again", |g| !requests_of(g).is_empty());
+    assert_eq!(requests_of(&got), std::slice::from_ref(&w));
+    assert_eq!(lock(&hub.state).forwarded.len(), 1, "the record stays for the answer");
+    assert!(lock(&hub.state).forwarded.values().all(|f| f.resend.is_none()), "once");
+    // A later statement of the same head: not again.
+    std::thread::sleep(STATE_MIN_GAP);
+    host.send(&[host_env(HostToHubV1::State(cbor::Bytes(state_for(&hub, v1, 7))))]);
+    let more = host.pump(Duration::from_millis(500)).unwrap();
+    assert!(requests_of(&more).is_empty());
+    // The host's signed answer goes to the UI session.
+    let applied = answer_for(&hub, &w, false, 0x07);
+    host.send(&[host_env(HostToHubV1::Ack(cbor::Bytes(applied.clone())))]);
+    host.pump_until_status(&hub, "answer taken", |_| lock(&hub.state).forwarded.is_empty());
+    let got = ui.pump_until("the answer", |g| {
+        ui_messages(g).iter().flatten().any(|m| matches!(m, HubToUiV1::Ack { .. }))
+    });
+    assert!(ui_messages(&got).iter().flatten().any(|m| matches!(m, HubToUiV1::Ack { ack, .. } if ack.0 == applied)));
+    drop((host, ui));
+    stop(hub, flag);
+}
+
+/// Owner decision 2026-12-30: a write whose host states its head only
+/// after WRITE_HOLD does not go again.
+#[test]
+fn a_write_does_not_go_again_after_the_write_hold() {
+    let t = TempDir::new("sess-resend-late");
+    let (hub, flag, mut host, ui, _) = write_to_a_host_behind(&t);
+    {
+        let mut st = lock(&hub.state);
+        let old = Instant::now().checked_sub(WRITE_HOLD).unwrap();
+        for f in st.forwarded.values_mut() {
+            f.at = old;
+            if let Some(r) = &mut f.resend {
+                r.queued = old;
+            }
+        }
+    }
+    std::thread::sleep(STATE_MIN_GAP);
+    let v1 = hub.head().hash;
+    host.send(&[host_env(HostToHubV1::State(cbor::Bytes(state_for(&hub, v1, 6))))]);
+    host.pump_until_status(&hub, "current", |s| {
+        member_status(s, "web1").head.as_deref() == Some("current")
+    });
+    let more = host.pump(Duration::from_millis(500)).unwrap();
+    assert!(requests_of(&more).is_empty(), "not again");
+    let st = lock(&hub.state);
+    assert!(st.forwarded.is_empty() && st.writes.is_empty());
+    drop(st);
+    drop((host, ui));
+    stop(hub, flag);
+}
+
+/// Owner decision 2026-12-30: a head beacon of a UI or a state statement
+/// of a host with a bad signature is shown like a bad write: a red
+/// `InvalidSignature` problem for that member.
+#[test]
+fn bad_beacon_and_statement_signatures_are_shown() {
+    let t = TempDir::new("sess-bad-sigs");
+    let hub = hub_at(&t.0.join("store"), Limits::default());
+    let (addr, flag) = listen(&hub);
+    let mut host = Client::connect(addr, HOST).unwrap();
+    host.hello(Some(head()));
+    let mut bad_state: SignedStatementV1 = cbor::from_slice(&state_for(&hub, hub.head().hash, 5)).unwrap();
+    bad_state.sig.0[0] ^= 1;
+    host.send(&[host_env(HostToHubV1::State(cbor::Bytes(cbor::to_vec(&bad_state).unwrap())))]);
+    let has = |s: &StatusV1, who: &str| s.problems.iter().any(|p| p.kind == "InvalidSignature" && p.subject.as_deref() == Some(who));
+    host.pump_until_status(&hub, "the statement shown", |s| has(s, "web1"));
+    let mut ui = Client::connect(addr, USER).unwrap();
+    ui.hello(None);
+    let bad_beacon = {
+        let fleet = lock(&hub.chain).0.state().fleet();
+        let b = BeaconV1 { ctx: Context::Beacon, fleet, by: ActorId::new("laptop").unwrap(), head: hub.head().hash, time: wall_ms(), counter: 1 };
+        sign_beacon(&SecretKey::new(KeyKind::Request, &secret(0x05)).unwrap(), b).unwrap()
+    };
+    ui.send(&[UiToHubV1::Beacon(cbor::Bytes(bad_beacon)).to_envelope(1).unwrap()]);
+    ui.pump_until_status(&hub, "both shown", |s| has(s, "laptop") && has(s, "web1"));
+    assert!(lock(&hub.state).beacons.is_empty());
+    drop((host, ui));
+    stop(hub, flag);
+}
+
+/// Code review CR-14: a beacon or state statement with a bad signature
+/// that names an older head than the hub's is dropped as stale, not
+/// shown as `InvalidSignature` (the key may have changed since).
+#[test]
+fn a_bad_signature_on_an_older_head_is_not_shown() {
+    let t = TempDir::new("sess-bad-sigs-old");
+    let hub = hub_at(&t.0.join("store"), Limits::default());
+    let g = hub.head();
+    assert_eq!(add_web3(&hub), 1);
+    let (addr, flag) = listen(&hub);
+    let mut host = Client::connect(addr, HOST).unwrap();
+    host.hello(Some(g));
+    let mut bad_state: SignedStatementV1 = cbor::from_slice(&state_for(&hub, g.hash, 5)).unwrap();
+    bad_state.sig.0[0] ^= 1;
+    host.send(&[host_env(HostToHubV1::State(cbor::Bytes(cbor::to_vec(&bad_state).unwrap())))]);
+    host.pump_until_status(&hub, "dropped", |s| member_status(s, "web1").dropped == 1);
+    let mut ui = Client::connect(addr, USER).unwrap();
+    ui.hello(None);
+    let bad_beacon = {
+        let fleet = lock(&hub.chain).0.state().fleet();
+        let b = BeaconV1 { ctx: Context::Beacon, fleet, by: ActorId::new("laptop").unwrap(), head: g.hash, time: wall_ms(), counter: 1 };
+        sign_beacon(&SecretKey::new(KeyKind::Request, &secret(0x05)).unwrap(), b).unwrap()
+    };
+    ui.send(&[UiToHubV1::Beacon(cbor::Bytes(bad_beacon)).to_envelope(1).unwrap()]);
+    let s = ui.pump_until_status(&hub, "dropped", |s| member_status(s, "laptop").dropped == 1);
+    assert!(!s.problems.iter().any(|p| p.kind == "InvalidSignature"), "{:?}", s.problems);
+    drop((host, ui));
+    stop(hub, flag);
 }
