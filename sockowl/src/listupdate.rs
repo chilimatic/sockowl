@@ -99,13 +99,23 @@ fn sources(rules: &Path) -> (BTreeMap<String, String>, Vec<String>) {
     (lists, errors)
 }
 
+/// The protocols curl may use for a list download and its redirects:
+/// HTTPS only (the rules file allows only https:// URLs, and a list URL
+/// may come from a fleet write).
+const PROTO: &str = "=https";
+
 /// Downloads `url` next to `path`, checks it, and renames it over `path`.
 /// Returns the number of names.
 fn update(path: &Path, url: &str) -> Result<usize, String> {
+    update_with(path, url, PROTO)
+}
+
+/// [`update`] with the curl protocols `proto`.
+fn update_with(path: &Path, url: &str, proto: &str) -> Result<usize, String> {
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).ok_or("no directory")?;
     let name = path.file_name().and_then(|n| n.to_str()).ok_or("no file name")?;
     let tmp = dir.join(format!(".{name}.download-{}", std::process::id()));
-    let result = download_and_check(&tmp, url).and_then(|n| {
+    let result = download_and_check(&tmp, url, proto).and_then(|n| {
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)).map_err(|e| e.to_string())?;
         std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
         Ok(n)
@@ -114,9 +124,9 @@ fn update(path: &Path, url: &str) -> Result<usize, String> {
     result
 }
 
-fn download_and_check(tmp: &Path, url: &str) -> Result<usize, String> {
+fn download_and_check(tmp: &Path, url: &str, proto: &str) -> Result<usize, String> {
     let out = Command::new("curl")
-        .args(["-fsSL", "--proto", "=https,file", "--proto-redir", "=https", "--max-time", "300", "--retry", "2", "--max-filesize"])
+        .args(["-fsSL", "--proto", proto, "--proto-redir", "=https", "--max-time", "300", "--retry", "2", "--max-filesize"])
         .arg(blocklist::MAX_FILE_BYTES.to_string())
         .arg("-o")
         .arg(tmp)
@@ -173,10 +183,14 @@ mod tests {
         let empty = d.join("empty.txt");
         std::fs::write(&empty, "# nothing here\n").unwrap();
         let url = |p: &Path| format!("file://{}", p.display());
-        assert!(update(&list, &url(&empty)).unwrap_err().contains("no hostname"));
-        assert!(update(&list, &url(&d.join("missing.txt"))).unwrap_err().contains("download failed"));
+        // The updater itself takes HTTPS only: a file URL is refused.
+        assert!(update(&list, &url(&good)).unwrap_err().contains("download failed"));
+        // The checks after the download, with local files.
+        let local = |l: &Path, u: &str| update_with(l, u, "=https,file");
+        assert!(local(&list, &url(&empty)).unwrap_err().contains("no hostname"));
+        assert!(local(&list, &url(&d.join("missing.txt"))).unwrap_err().contains("download failed"));
         assert_eq!(std::fs::read_to_string(&list).unwrap(), "old.example\n", "the old file stays");
-        assert_eq!(update(&list, &url(&good)), Ok(2));
+        assert_eq!(local(&list, &url(&good)), Ok(2));
         assert!(std::fs::read_to_string(&list).unwrap().contains("ads.example"));
         assert_eq!(std::fs::metadata(&list).unwrap().permissions().mode() & 0o777, 0o644);
         let left: Vec<_> = std::fs::read_dir(&d).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains("download")).collect();

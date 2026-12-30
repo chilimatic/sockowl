@@ -655,7 +655,7 @@ fn wall_ms() -> u64 {
 }
 
 /// The file name of version `seq` in [`CHAIN_DIR`].
-fn version_file(seq: u64) -> String {
+pub fn version_file(seq: u64) -> String {
     format!("{seq:020}.version")
 }
 

@@ -101,6 +101,26 @@
 //! [`WRITE_SWEEP_EVERY`]. A dropped write is counted, a full queue shows
 //! `WriteRateLimit` for the host, and the write is not answered: the UI
 //! sees the result in the host's snapshot.
+//!
+//! # Write answers
+//!
+//! A host answers each write it got with a signed ack or conflict
+//! (`HostToHubV1::Ack`, step S24). When the hub passes a write on, it
+//! keeps a record of it for [`WRITE_HOLD`]: the host, the signer, the
+//! hash of the signed map and the UI session that sent it. An answer is
+//! taken only for such a record, at most one per record (the record goes
+//! with it): the hub checks it with [`ack::verify_reply`] against its
+//! head, with the host of the session as the only signer it takes, and
+//! its write must be the record's. It is kept for the UI session that
+//! sent the write: at most [`MAX_ANSWERS_PER_SESSION`] (the oldest goes
+//! first), [`MAX_ANSWER_BYTES_PER_HOST`] from one host and
+//! [`MAX_ANSWER_BYTES`] for all together (a new one that does not fit is
+//! dropped), each for [`WRITE_HOLD`]. The next tick of that session
+//! sends each as `HubToUiV1::Ack` or `Conflict`, one update each; so a
+//! session gets only the answers to its own writes, and the other
+//! sessions of the member lose none. When the session ends, its answers
+//! go. An answer without a record, a second one, one that fails its
+//! check, or one that is dropped is counted as dropped.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
@@ -114,8 +134,9 @@ use sockowl_fleet::chain::{
     Chain, ChangeV1, Diff, MAX_FUTURE_MS, MAX_SEGMENT, MAX_SEGMENT_BYTES, SegmentV1, SigV1,
 };
 use sockowl_fleet::manifest::{Genesis, HubAddr, MemberKind};
-use sockowl_fleet::write;
+use sockowl_fleet::{ack, write};
 use sockowl_proto::Event;
+use sockowl_proto::Hash;
 use sockowl_proto::Versioned;
 use sockowl_proto::cbor;
 use sockowl_proto::delta::{self, Decoder, DeltaError, Encoder, Snapshot};
@@ -172,8 +193,18 @@ const WRITE_SWEEP_EVERY: Duration = Duration::from_secs(10);
 const SIG_PROBLEM_EVERY: Duration = Duration::from_secs(60);
 
 /// How long a checked write waits for its host: the longest life of a
-/// write. After it the host would refuse it anyway.
+/// write. After it the host would refuse it anyway. A write answer waits
+/// as long for a UI session of its signer.
 const WRITE_HOLD: Duration = Duration::from_millis(write::MAX_LIFETIME_MS);
+
+/// The write answers kept for one UI session.
+const MAX_ANSWERS_PER_SESSION: usize = 16;
+
+/// The bytes of all kept write answers together: 16 of the largest.
+const MAX_ANSWER_BYTES: usize = 16 * ack::MAX_REPLY_BYTES;
+
+/// The bytes of the kept write answers of one host: 4 of the largest.
+const MAX_ANSWER_BYTES_PER_HOST: usize = 4 * ack::MAX_REPLY_BYTES;
 
 /// Longest time from key confirmation to the peer's hello.
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -443,6 +474,32 @@ struct State {
     writes_swept: Option<Instant>,
     /// When each member last got an `InvalidSignature` problem for a write.
     bad_writes: HashMap<ActorId, Instant>,
+    /// The writes passed on to their host that wait for an answer, by
+    /// host and hash of the signed map.
+    forwarded: HashMap<(ActorId, Hash), Forwarded>,
+    /// Checked write answers for the UI session that sent the write,
+    /// oldest first.
+    answers: HashMap<SessionId, VecDeque<Answer>>,
+    /// The bytes of all kept answers.
+    answer_bytes: usize,
+}
+
+/// A write passed on to its host: who signed it and which UI session
+/// sent it.
+#[derive(Debug)]
+struct Forwarded {
+    at: Instant,
+    by: ActorId,
+    session: Option<SessionId>,
+}
+
+/// A checked write answer that waits for a UI session of its signer.
+#[derive(Debug)]
+struct Answer {
+    at: Instant,
+    host: ActorId,
+    conflict: bool,
+    bytes: Vec<u8>,
 }
 
 /// A checked write that waits for its host.
@@ -450,6 +507,10 @@ struct State {
 struct Queued {
     at: Instant,
     by: ActorId,
+    /// The hash of the signed map.
+    write: Hash,
+    /// The UI session that sent it.
+    session: Option<SessionId>,
     bytes: Vec<u8>,
 }
 
@@ -528,6 +589,81 @@ fn sweep_writes(st: &mut State, now: Instant, force: bool) {
     });
     st.write_bytes = st.write_bytes.saturating_sub(bytes);
     st.total.dropped = st.total.dropped.saturating_add(n);
+}
+
+/// Drops the write answers older than [`WRITE_HOLD`]; counted as
+/// dropped. Drops the records of forwarded writes as old.
+fn sweep_answers(st: &mut State, now: Instant) {
+    st.forwarded
+        .retain(|_, f| now.saturating_duration_since(f.at) < WRITE_HOLD);
+    let (mut n, mut bytes) = (0u64, 0usize);
+    st.answers.retain(|_, q| {
+        q.retain(|a| {
+            let keep = now.saturating_duration_since(a.at) < WRITE_HOLD;
+            if !keep {
+                n += 1;
+                bytes += a.bytes.len();
+            }
+            keep
+        });
+        !q.is_empty()
+    });
+    st.answer_bytes = st.answer_bytes.saturating_sub(bytes);
+    st.total.dropped = st.total.dropped.saturating_add(n);
+}
+
+/// Keeps a checked answer of `host` to the write `(signer, write)` for
+/// the UI session that sent it, if the hub passed that write on to
+/// `host` and it has no answer yet, and the budgets have room (see the
+/// module documentation). Returns the number of answers dropped.
+fn keep_answer(
+    st: &mut State,
+    host: &ActorId,
+    (signer, write): (&ActorId, &Hash),
+    conflict: bool,
+    bytes: Vec<u8>,
+    now: Instant,
+) -> u64 {
+    sweep_answers(st, now);
+    let key = (host.clone(), *write);
+    // One answer per forwarded write, from its host, for its signer.
+    let session = match st.forwarded.get(&key) {
+        Some(f) if f.by == *signer => {
+            let s = f.session;
+            st.forwarded.remove(&key);
+            s
+        }
+        _ => None,
+    };
+    let from_host: usize = st
+        .answers
+        .values()
+        .flatten()
+        .filter(|a| a.host == *host)
+        .map(|a| a.bytes.len())
+        .sum();
+    let Some(session) = session.filter(|s| {
+        st.answer_bytes + bytes.len() <= MAX_ANSWER_BYTES
+            && from_host + bytes.len() <= MAX_ANSWER_BYTES_PER_HOST
+            && st.close.contains_key(s)
+    }) else {
+        return 1;
+    };
+    st.answer_bytes += bytes.len();
+    let q = st.answers.entry(session).or_default();
+    q.push_back(Answer {
+        at: now,
+        host: host.clone(),
+        conflict,
+        bytes,
+    });
+    let (mut dropped, mut gone) = (0, 0);
+    while q.len() > MAX_ANSWERS_PER_SESSION {
+        gone += q.pop_front().map_or(0, |a| a.bytes.len());
+        dropped += 1;
+    }
+    st.answer_bytes = st.answer_bytes.saturating_sub(gone);
+    dropped
 }
 
 /// The hub. See the module documentation.
@@ -645,6 +781,9 @@ impl Hub {
             write_bytes: 0,
             writes_swept: None,
             bad_writes: HashMap::new(),
+            forwarded: HashMap::new(),
+            answers: HashMap::new(),
+            answer_bytes: 0,
         };
         flag_suspended(&mut state, &chain, now);
         let name_of = |k: &[u8; 32]| members.get(k).map(|x| x.name.clone());
@@ -1286,6 +1425,11 @@ impl Hub {
         if let Some(id) = id {
             st.sessions.remove(key, id);
             st.close.remove(&id);
+            if let Some(q) = st.answers.remove(&id) {
+                let bytes: usize = q.iter().map(|a| a.bytes.len()).sum();
+                st.answer_bytes = st.answer_bytes.saturating_sub(bytes);
+                st.total.dropped = st.total.dropped.saturating_add(q.len() as u64);
+            }
             if let Some(c) = st.members.get_mut(key) {
                 c.status.sessions = c.status.sessions.saturating_sub(1);
             }
@@ -1978,10 +2122,21 @@ impl Sess<'_> {
             expired = (expired.0 + 1, expired.1 + w.bytes.len());
             q.pop_front();
         }
-        let w = q.pop_front().map(|w| w.bytes);
+        let w = q.pop_front();
         if q.is_empty() {
             st.writes.remove(&self.member.name);
         }
+        let w = w.map(|w| {
+            st.forwarded.insert(
+                (self.member.name.clone(), w.write),
+                Forwarded {
+                    at: now,
+                    by: w.by,
+                    session: w.session,
+                },
+            );
+            w.bytes
+        });
         let sent = w.as_ref().map_or(0, Vec::len);
         st.write_bytes = st.write_bytes.saturating_sub(expired.1 + sent);
         st.total.dropped = st.total.dropped.saturating_add(expired.0);
@@ -2018,8 +2173,12 @@ impl Sess<'_> {
             let c = lock(&self.hub.chain);
             write::check_at_hub(c.0.state(), &self.member.name, &bytes)
         };
-        let host = match checked {
-            Ok(host) => host,
+        let host = match checked.map(|h| (h, ack::write_ref(&bytes))) {
+            Ok((host, Some((_, write)))) => (host, write),
+            Ok((_, None)) => {
+                self.count_dropped(1);
+                return;
+            }
             Err(e) => {
                 if matches!(e, write::WriteError::Signature(_)) {
                     self.bad_write_signature(now);
@@ -2028,6 +2187,7 @@ impl Sess<'_> {
                 return;
             }
         };
+        let (host, write) = host;
         let mut st = lock(&self.hub.state);
         sweep_writes(&mut st, now, false);
         let by = self.member.name.clone();
@@ -2060,7 +2220,13 @@ impl Sess<'_> {
             self.count_dropped(1);
             return;
         }
-        q.push_back(Queued { at: now, by, bytes });
+        q.push_back(Queued {
+            at: now,
+            by,
+            write,
+            session: self.id,
+            bytes,
+        });
         let len = q.back().map_or(0, |w| w.bytes.len());
         st.write_bytes += len;
         write_budget(&mut st);
@@ -2238,11 +2404,39 @@ impl Sess<'_> {
                     c.status.listeners = c.status.listeners.saturating_add(1);
                 }
             }
-            HostToHubV1::Usage(_) | HostToHubV1::Ack(_) | HostToHubV1::State(_) => {
+            HostToHubV1::Ack(b) => self.host_answer(&name, b.0, now),
+            HostToHubV1::Usage(_) | HostToHubV1::State(_) => {
                 self.count_dropped(1);
             }
         }
         Ok(())
+    }
+
+    /// A signed write answer of host `name`: checked against the record
+    /// of a write passed on to it, then kept for the UI session that sent
+    /// the write (see the module documentation).
+    fn host_answer(&self, name: &ActorId, bytes: Vec<u8>, now: Instant) {
+        let checked = {
+            let c = lock(&self.hub.chain);
+            ack::verify_reply(c.0.state(), Some(name), &bytes)
+        };
+        let Ok(reply) = checked else {
+            self.count_dropped(1);
+            return;
+        };
+        let (signer, write) = reply.write();
+        let conflict = matches!(reply, ack::Reply::Conflict(_));
+        let dropped = keep_answer(
+            &mut lock(&self.hub.state),
+            name,
+            (signer, write),
+            conflict,
+            bytes,
+            now,
+        );
+        if dropped > 0 {
+            self.count_dropped(dropped);
+        }
     }
 
     fn count_dropped(&self, n: u64) {
@@ -2392,6 +2586,7 @@ impl Sess<'_> {
         sent: &mut HashMap<ProblemKey, (Instant, RawStr)>,
         now: Instant,
     ) -> Result<(), End> {
+        self.send_answers(version, now)?;
         let limit = self.hub.limits.ui_update_bytes;
         let (problems, latest) = {
             let mut st = lock(&self.hub.state);
@@ -2481,6 +2676,54 @@ impl Sess<'_> {
             self.queue(&envs)?;
         }
         Ok(())
+    }
+
+    /// Sends the write answers kept for this session (to the writes it
+    /// sent), one update each, while the send queue has room; the rest
+    /// wait for the next tick.
+    fn send_answers(&mut self, version: u16, now: Instant) -> Result<(), End> {
+        let Some(id) = self.id else {
+            return Ok(());
+        };
+        loop {
+            let next = {
+                let mut st = lock(&self.hub.state);
+                sweep_answers(&mut st, now);
+                let a = st.answers.get_mut(&id).and_then(VecDeque::pop_front);
+                if st.answers.get(&id).is_some_and(VecDeque::is_empty) {
+                    st.answers.remove(&id);
+                }
+                if let Some(a) = &a {
+                    st.answer_bytes = st.answer_bytes.saturating_sub(a.bytes.len());
+                }
+                a
+            };
+            let Some(a) = next else {
+                return Ok(());
+            };
+            let bytes = cbor::Bytes(a.bytes.clone());
+            let m = if a.conflict {
+                HubToUiV1::Conflict {
+                    host: a.host.clone(),
+                    conflict: bytes,
+                }
+            } else {
+                HubToUiV1::Ack {
+                    host: a.host.clone(),
+                    ack: bytes,
+                }
+            };
+            let e = m
+                .to_envelope(version)
+                .map_err(|e| End::Bad(e.to_string()))?;
+            if !self.try_queue(&[e])? {
+                // No room now: it goes first at the next tick.
+                let mut st = lock(&self.hub.state);
+                st.answer_bytes += a.bytes.len();
+                st.answers.entry(id).or_default().push_front(a);
+                return Ok(());
+            }
+        }
     }
 
     /// Adds the update of one subscribed host to `envs` if it fits in

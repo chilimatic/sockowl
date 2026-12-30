@@ -428,7 +428,7 @@ fn a_host_the_manifest_does_not_name_waits() {
 }
 
 /// The fold of the open ledger.
-fn fold(l: &LedgerHost) -> sockowl_proto::ledger::RuleSetV1 {
+fn fold(l: &LedgerHost) -> sockowl_proto::ledger::RuleSetV2 {
     l.ledger.as_ref().unwrap().lock().unwrap().fold().set.clone()
 }
 

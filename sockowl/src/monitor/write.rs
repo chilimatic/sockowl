@@ -130,11 +130,29 @@ pub(crate) struct WriteGate {
     /// The revision counter the write is based on; a change of rules
     /// without one is refused.
     pub(crate) base_rev: Option<u64>,
+    /// An ask answer: the ask id binds it, not `base_rev` (S24, owner
+    /// decision): a `base_rev` that differs does not refuse it.
+    pub(crate) answer: bool,
+    /// `ReplaceRules`: the rules keep the origins the set names (a revert
+    /// gives the baseline's hash); the entry is the controller's all the
+    /// same.
+    pub(crate) keep_origins: bool,
     /// Write transactions prepared for this write: a write is one.
     pub(crate) prepared: u32,
     /// The result of its transaction: None when the request made none
     /// (it was refused before, or changes no rules).
     pub(crate) outcome: Option<bool>,
+    /// The write was refused because `base_rev` is not the revision
+    /// counter: the answer is a `conflict`, not an ack.
+    pub(crate) conflict: bool,
+}
+
+impl WriteGate {
+    /// The gate of a write of controller `name`.
+    #[cfg_attr(not(feature = "fleet"), allow(dead_code))]
+    pub(crate) fn new(name: String, controller_key: bool, read_only: bool, base_rev: Option<u64>) -> WriteGate {
+        WriteGate { name, controller_key, read_only, base_rev, answer: false, keep_origins: false, prepared: 0, outcome: None, conflict: false }
+    }
 }
 
 /// Rule slots (of `MAX_RULES`), program slots and limit slots that a
@@ -289,8 +307,11 @@ fn gate(g: &mut WriteGate, class: DiffClass, counter: Option<u64>, before: &Rule
         return Err("one write makes one change".into());
     }
     match (g.base_rev, counter) {
-        (Some(b), Some(c)) if b == c => {}
-        (Some(b), Some(c)) => return Err(format!("conflict: based on revision {b}, the host is at {c}")),
+        (Some(b), Some(c)) if b == c || g.answer => {}
+        (Some(b), Some(c)) => {
+            g.conflict = true;
+            return Err(format!("conflict: based on revision {b}, the host is at {c}"));
+        }
         (None, _) => return Err("a change of rules needs base_rev".into()),
         (Some(_), None) => return Err("the ledger is not open".into()),
     }
@@ -341,10 +362,13 @@ impl<K: Kernel> Monitor<K> {
     /// device action that failed). A rule change is done when its write
     /// transaction is (`WriteGate::outcome`), never by its message. The
     /// match has no wildcard arm.
-    pub(crate) fn fleet_request(&mut self, req: Request, g: WriteGate) -> Result<String, String> {
+    ///
+    /// Also whether it was refused as a conflict (`WriteGate::conflict`:
+    /// its `base_rev` is not the revision counter).
+    pub(crate) fn fleet_request(&mut self, req: Request, g: WriteGate) -> (Result<String, String>, bool) {
         let name = g.name.clone();
         let off = || "device discovery is off (sockowld --no-devices)".to_string();
-        self.with_gate(g, |m| match req {
+        let (r, g) = self.with_gate(g, |m| match req {
             Request::ToggleBlock(_)
             | Request::RemoveRule { .. }
             | Request::SetRuleTimer { .. }
@@ -374,8 +398,64 @@ impl<K: Kernel> Monitor<K> {
             | Request::RestartKeepRules
             | Request::OpenLedger
             | Request::FleetWrite(_) => Err("not a fleet write".into()),
-        })
-        .0
+        });
+        (r, g.is_some_and(|g| g.conflict))
+    }
+
+    /// `ReplaceRules` of a fleet write (S24): `set` in place of the rules
+    /// in one write transaction, checked by the gate like every rule
+    /// change. Ok when it was done (or recorded while Stuck).
+    pub(crate) fn fleet_replace_rules(&mut self, set: &sockowl_proto::ledger::RuleSetV2, mut g: WriteGate) -> (Result<String, String>, bool) {
+        // A fleet write keeps or removes the lists of the host; a new one,
+        // or one with another path or URL, must pass `check_fleet_list`.
+        // An end time has the cap of `set_rule_timer`.
+        let latest = rules::unix_now().saturating_add(super::ruleset::MAX_RULE_TIMER_SECS);
+        if set.rules.iter().any(|r| r.until.is_some_and(|u| u > latest)) {
+            return (Err(format!("an end time more than {} days ahead", super::ruleset::MAX_RULE_TIMER_SECS / 86_400)), false);
+        }
+        for l in &set.lists {
+            let (p, u) = (crate::proto::kept(l.path.clone()), crate::proto::kept(l.url.clone()));
+            if !self.rules.blocklists.iter().any(|b| b.path == p && b.url == u)
+                && let Err(e) = super::ruleset::check_fleet_list(&p, &u)
+            {
+                return (Err(e), false);
+            }
+        }
+        g.keep_origins = true;
+        let n = set.rules.len();
+        let read = super::list_reader(self.rules.blocklist_names());
+        let (msg, g) = self.with_gate(g, |m| {
+            m.change_rules_checked(&rules::Origin::default(), |r| r.set_ledger_set(set, read).map(|()| format!("rules replaced: {n} rules")))
+        });
+        let conflict = g.as_ref().is_some_and(|g| g.conflict);
+        let r = match (msg, g.and_then(|g| g.outcome)) {
+            (Ok(msg), Some(true)) => Ok(msg),
+            (Ok(msg) | Err(msg), _) => Err(msg),
+        };
+        (r, conflict)
+    }
+
+    /// `AcceptBaseline` of a fleet write (S24): a `control` entry that
+    /// changes no rule and raises the counter, under the rule lock. The
+    /// write must be based on the revision counter, and `rev` must be the
+    /// host's revision now; else a conflict (`WriteGate::conflict`).
+    pub(crate) fn fleet_accept_baseline(&mut self, rev: &RevisionV1, g: &mut WriteGate) -> Result<String, String> {
+        let lock = self.rule_lock.clone();
+        let _held = lock.lock();
+        if self.kernel_stale {
+            return Err(format!("rule change refused: {STUCK}"));
+        }
+        let Some(l) = self.ledger.as_mut() else {
+            return Err("the ledger is not open".into());
+        };
+        let now = l.revision();
+        if g.base_rev != Some(now.counter) || *rev != now {
+            g.conflict = true;
+            return Err(format!("conflict: the host is at revision {} {}, not {} {}", now.counter, now.hash, rev.counter, rev.hash));
+        }
+        let by = rules::Origin::Controller { name: g.name.clone() };
+        let after = l.accept(&by, rev)?;
+        Ok(format!("baseline accepted: revision {} {}, now {}", rev.counter, rev.hash, after.counter))
     }
 }
 
@@ -429,9 +509,11 @@ impl<K: Kernel> Monitor<K> {
         // rules file that fails at its third rule): none of it counts.
         let msg = edit(&mut rules).inspect_err(|_| tx.step(WriteEvent::Refuse))?;
         if fleet_by.is_some() {
-            // New rules are the controller's too; then checks 8 and 11.
+            // New rules are the controller's too (not in a `ReplaceRules`,
+            // whose set names them); then checks 8 and 11.
+            let keep = self.write_gate.as_ref().is_some_and(|g| g.keep_origins);
             let new: Vec<u32> = rules.rules.iter().map(|r| r.id).filter(|id| !self.rules.rules.iter().any(|o| o.id == *id)).collect();
-            for id in new {
+            for id in new.into_iter().filter(|_| !keep) {
                 rules.set_origin(id, by.clone());
             }
             let class = classify(&self.rules, &rules);
@@ -530,14 +612,9 @@ impl<K: Kernel> Monitor<K> {
         drop(held);
         self.crash_hook(CrashAt::Applied)?;
         let mut warn = self.after_kernel_write();
-        // Host blocks and lists are not in the ledger's rule set: a change
-        // of them makes no entry, but is saved all the same, so it is not
-        // lost at a restart.
-        let blocks = |r: &Rules| -> Vec<(u32, String, String)> {
-            r.hosts.iter().map(|h| (h.id, h.pattern.clone(), h.comment.clone())).chain(r.blocklists.iter().map(|b| (b.id, b.path.clone(), b.comment.clone()))).collect()
-        };
-        let blocks_changed = blocks(&old) != blocks(&self.rules);
-        if (recorded || blocks_changed) && let Some(e) = self.save_fold() {
+        // Host blocks and lists are in the ledger's rule set since S24: a
+        // change of them is recorded and saved like a rule.
+        if recorded && let Some(e) = self.save_fold() {
             warn = Some(e);
         }
         tx.step(WriteEvent::Save);

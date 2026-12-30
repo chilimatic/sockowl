@@ -192,6 +192,21 @@ fn every_write_request_round_trips_in_cbor() {
             time: RuleTime::Session,
             place: Place::Bottom,
         },
+        WriteRequestV1::ReplaceRules {
+            rules: sockowl_proto::ledger::RuleSetV2 {
+                hosts: vec![sockowl_proto::ledger::LedgerHostV1 {
+                    pattern: "*.ads.example".into(),
+                    comment: "".into(),
+                }],
+                ..Default::default()
+            },
+        },
+        WriteRequestV1::AcceptBaseline {
+            rev: RevisionV1 {
+                counter: u64::MAX,
+                hash: Hash([3; 32]),
+            },
+        },
     ];
     for r in all {
         let c = chain();

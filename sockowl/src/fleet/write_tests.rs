@@ -1,11 +1,13 @@
-//! Signed writes in `sockowld` (step S23): a fleet host with an open
-//! ledger takes writes of the controller `ctl` of `tests::genesis`
-//! (request key seed 2, controller key seed 3). All data is synthetic.
+//! Signed writes in `sockowld` (steps S23 and S24): a fleet host with an
+//! open ledger takes writes of the controller `ctl` of `tests::genesis`
+//! (request key seed 2, controller key seed 3), and answers each with a
+//! signed ack or conflict. All data is synthetic.
 
 use super::*;
 use crate::ledger::tests::{Host, enabled, entries, host, no_wait};
 use crate::monitor::tests::Fake as Kern;
 use crate::rules::{Origin, Rules};
+use sockowl_fleet::ack;
 use sockowl_fleet::write::{Nonce, WriteV1};
 use sockowl_fleet::{KeyKind, Secret, SecretKey};
 use sockowl_fleet::sign::Context;
@@ -75,11 +77,35 @@ fn counter(m: &Monitor<Kern>) -> u64 {
     m.snapshot().rules.ledger.unwrap().revision.unwrap().counter
 }
 
-fn send(f: &mut DaemonFleet, m: &mut Monitor<Kern>, bytes: Vec<u8>) -> String {
-    match f.request(&Request::FleetWrite(bytes), m, Instant::now()) {
-        Some((Some(ToClient::Reply { req: Request::FleetWrite(b), msg }), _)) if b.is_empty() => msg,
+/// Sends a write and returns its answer: the signed reply of the host,
+/// checked against the manifest and the write, or the text reply of a
+/// write that cannot be answered with a signature.
+fn answer(f: &mut DaemonFleet, m: &mut Monitor<Kern>, bytes: Vec<u8>) -> Result<ack::Reply, String> {
+    match f.request(&Request::FleetWrite(bytes.clone()), m, Instant::now()) {
+        Some((Some(ToClient::WriteAck(signed)), _)) => {
+            let st = f.host.chain().unwrap().state();
+            let r = ack::verify_reply(st, Some(&ActorId::new("web1").unwrap()), &signed).unwrap();
+            let (by, hash) = ack::write_ref(&bytes).unwrap();
+            assert_eq!(r.write(), (&by, &hash), "the answer names the write");
+            Ok(r)
+        }
+        Some((Some(ToClient::Reply { req: Request::FleetWrite(b), msg }), _)) if b.is_empty() => Err(msg),
         Some((Some(_), _)) => panic!("not a fleet write reply"),
         _ => panic!("no reply"),
+    }
+}
+
+/// The answer as text: `applied`, `committed, not applied`, `refused:
+/// <reason>`, `conflict at <counter>`, or the text reply.
+fn send(f: &mut DaemonFleet, m: &mut Monitor<Kern>, bytes: Vec<u8>) -> String {
+    match answer(f, m, bytes) {
+        Ok(ack::Reply::Ack(a)) => match a.result {
+            ack::AckResultV1::Applied => "applied".into(),
+            ack::AckResultV1::CommittedNotApplied => "committed, not applied".into(),
+            ack::AckResultV1::Refused(r) => format!("refused: {}", r.shown()),
+        },
+        Ok(ack::Reply::Conflict(c)) => format!("conflict at {}", c.rev.counter),
+        Err(msg) => msg,
     }
 }
 
@@ -106,7 +132,7 @@ fn a_narrowing_write_applies_and_the_rest_needs_the_controller_key() {
     let at = counter(&m);
 
     let msg = write(&mut f, &mut m, 1, Some(at), deny_curl(), false);
-    assert!(msg.starts_with("fleet write by ctl: "), "{msg}");
+    assert_eq!(msg, "applied");
     assert_eq!(counter(&m), at + 1);
     let last = entries(f.ledger.as_ref().unwrap()).pop().unwrap();
     assert_eq!((last.class, last.origin), (Class::Control, sockowl_proto::local::Origin::Controller { name: "ctl".into() }));
@@ -125,7 +151,7 @@ fn a_narrowing_write_applies_and_the_rest_needs_the_controller_key() {
     assert_eq!(m.rules.rules.len(), before.rules.len());
 
     let msg = write(&mut f, &mut m, 4, Some(at + 1), toggle, true);
-    assert!(msg.starts_with("fleet write by ctl: "), "{msg}");
+    assert_eq!(msg, "applied");
     assert_eq!(counter(&m), at + 2);
     let msg = write(&mut f, &mut m, 5, Some(at + 2), allow_curl(), true);
     assert!(!msg.contains("refused"), "{msg}");
@@ -141,7 +167,7 @@ fn base_rev_must_be_the_current_revision() {
     let (mut m, mut f) = start(&h, true);
     let at = counter(&m);
     let msg = write(&mut f, &mut m, 1, Some(at + 5), deny_curl(), false);
-    assert!(msg.contains("conflict: based on revision"), "{msg}");
+    assert_eq!(msg, format!("conflict at {at}"));
     let msg = write(&mut f, &mut m, 2, None, deny_curl(), false);
     assert!(msg.contains("needs base_rev"), "{msg}");
     let msg = write(&mut f, &mut m, 3, Some(at), WriteRequestV1::ScanDevices, true);
@@ -196,17 +222,20 @@ fn a_host_block_removal_names_the_block() {
     let block = WriteRequestV1::BlockHost { pattern: "ads.example.com".into(), comment: "".into() };
     let at = counter(&m);
     let msg = write(&mut f, &mut m, 1, Some(at), block, false);
-    assert!(!msg.contains("refused"), "{msg}");
+    assert_eq!(msg, "applied");
     let id = m.rules.hosts[0].id;
     let wrong = WriteRequestV1::RemoveHost { id, name: "other.example.com".into() };
-    // Host blocks are not in the ledger's rule set: no new revision.
-    assert_eq!(counter(&m), at);
-    let msg = write(&mut f, &mut m, 2, Some(at), wrong, true);
+    // S24: host blocks are in the ledger's rule set, so a new revision.
+    assert_eq!(counter(&m), at + 1);
+    let last = entries(f.ledger.as_ref().unwrap()).pop().unwrap();
+    assert_eq!(last.class, Class::Control);
+    let msg = write(&mut f, &mut m, 2, Some(at + 1), wrong, true);
     assert!(msg.contains("not the one the UI showed"), "{msg}");
     assert_eq!(m.rules.hosts.len(), 1);
     let right = WriteRequestV1::RemoveHost { id, name: "ads.example.com".into() };
-    let msg = write(&mut f, &mut m, 3, Some(at), right, true);
-    assert!(!msg.contains("refused"), "{msg}");
+    let msg = write(&mut f, &mut m, 3, Some(at + 1), right, true);
+    assert_eq!(msg, "applied");
+    assert_eq!(counter(&m), at + 2);
     assert!(m.rules.hosts.is_empty());
 }
 
@@ -225,11 +254,14 @@ fn writes_without_rule_changes_are_known() {
     assert!(!changes_no_rules(&WriteRequestV1::SetLimit { exe: "/usr/bin/curl".into(), up_bps: Some(1_000_000), down_bps: None }));
     // Limits go from bytes per second to MB per second.
     let w = wire_request(&WriteRequestV1::SetLimit { exe: "/usr/bin/curl".into(), up_bps: Some(1_500_000), down_bps: None });
-    assert_eq!(w, sockowl_proto::local::RequestV7::SetLimit { exe: "/usr/bin/curl".into(), up_mb: Some(1.5), down_mb: None });
+    assert_eq!(w, Some(sockowl_proto::local::RequestV7::SetLimit { exe: "/usr/bin/curl".into(), up_mb: Some(1.5), down_mb: None }));
+    assert!(!changes_no_rules(&WriteRequestV1::AcceptBaseline { rev: sockowl_proto::ledger::RevisionV1 { counter: 1, hash: sockowl_proto::Hash([1; 32]) } }));
+    assert_eq!(wire_request(&WriteRequestV1::ReplaceRules { rules: Default::default() }), None, "no local request");
 }
 
 /// Review L1: the outcome comes from the request, not from its text. A
-/// refusal of the request's own checks is a refusal.
+/// refusal of the request's own checks is a refusal. S24: the ack is
+/// typed by the same outcome.
 #[test]
 fn a_refused_request_is_never_applied() {
     let d = super::tests::Dir::new("write-outcome");
@@ -240,20 +272,21 @@ fn a_refused_request_is_never_applied() {
     let id = m.rules.rules[0].id;
     let wrong = WriteRequestV1::RemoveRule { id, hash: sockowl_proto::Hash([9; 32]) };
     let bytes = signed(&f, 1, Some(at), wrong, true);
-    let (msg, applied) = f.fleet_write(&bytes, &mut m, wall_ms());
-    assert!(!applied && msg.contains("refused"), "{msg}");
+    let (msg, outcome) = f.fleet_write(&bytes, &mut m, wall_ms(), &mut false);
+    assert!(matches!(outcome, Outcome::Refused(_)) && msg.contains("refused"), "{msg}");
     let timer = WriteRequestV1::SetRuleTimer { id: 999, hash: sockowl_proto::Hash([9; 32]), secs: Some(60) };
     let bytes = signed(&f, 2, Some(at), timer, true);
-    let (msg, applied) = f.fleet_write(&bytes, &mut m, wall_ms());
-    assert!(!applied, "{msg}");
+    let (msg, outcome) = f.fleet_write(&bytes, &mut m, wall_ms(), &mut false);
+    assert!(matches!(outcome, Outcome::Refused(_)), "{msg}");
     let bytes = signed(&f, 3, None, WriteRequestV1::ScanDevices, true);
-    let (msg, applied) = f.fleet_write(&bytes, &mut m, wall_ms());
-    assert!(!applied && msg.contains("device discovery is off"), "{msg}");
+    let (msg, outcome) = f.fleet_write(&bytes, &mut m, wall_ms(), &mut false);
+    assert!(matches!(&outcome, Outcome::Refused(r) if r.contains("device discovery is off")), "{msg}");
     let bytes = signed(&f, 4, Some(at), deny_curl(), false);
-    let (msg, applied) = f.fleet_write(&bytes, &mut m, wall_ms());
-    assert!(applied, "{msg}");
+    let (msg, outcome) = f.fleet_write(&bytes, &mut m, wall_ms(), &mut false);
+    assert_eq!(outcome, Outcome::Applied, "{msg}");
     assert!(m.write_gate.is_none(), "the gate is gone after the write");
-    // Review L2: text from a write that does not decode is never shown.
+    // Review L2: text from a write that does not decode is never shown,
+    // and it gets no signed answer: it names no write.
     let odd = sockowl_proto::cbor::to_vec(&std::collections::BTreeMap::from([("x\nsockowld: fake", 1u8)])).unwrap();
     let msg = send(&mut f, &mut m, odd);
     assert_eq!(msg, "fleet write refused: malformed write");
@@ -346,8 +379,8 @@ fn a_floor_ahead_of_the_clock_is_a_problem() {
     assert!(problem.contains("cannot be read"), "{problem}");
 }
 
-/// Review G3: a fleet host block is in the rules file at once, though it
-/// makes no ledger entry.
+/// Review G3: a fleet host block is in the rules file at once (since S24
+/// with its ledger entry).
 #[test]
 fn a_fleet_host_block_is_saved() {
     let d = super::tests::Dir::new("write-save");
@@ -380,4 +413,247 @@ fn a_rule_timer_has_a_maximum() {
     assert_eq!(counter(&m), at);
     let msg = write(&mut f, &mut m, 2, Some(at), timer(3600), true);
     assert!(!msg.contains("refused"), "{msg}");
+}
+
+/// S24 acceptance: two controller writes on the same `base_rev`; the
+/// first is applied, the second gets a signed conflict with the rule set
+/// and the ledger entries since its base. A fleet has one controller
+/// until S29 can add more, so both come from `ctl` (two of its UIs); the
+/// host checks only the base, not who wrote it.
+#[test]
+fn two_controllers_on_one_base_rev_give_one_applied_and_one_conflict() {
+    let d = super::tests::Dir::new("write-two");
+    let h = host(&d);
+    enabled(&h);
+    let (mut m, mut f) = start(&h, true);
+    let at = counter(&m);
+    let first = signed(&f, 1, Some(at), deny_curl(), true);
+    let second = signed(&f, 2, Some(at), allow_curl(), true);
+    let Ok(ack::Reply::Ack(a)) = answer(&mut f, &mut m, first) else { panic!() };
+    assert_eq!((a.result, a.rev.counter, a.by.as_str()), (ack::AckResultV1::Applied, at + 1, "ctl"));
+    let Ok(ack::Reply::Conflict(c)) = answer(&mut f, &mut m, second) else { panic!() };
+    assert_eq!((c.base_rev, c.rev.counter, c.by.as_str(), c.more), (Some(at), at + 1, "ctl", false));
+    assert_eq!(c.rules, m.rules.ledger_set(), "the full rule set of the host");
+    assert_eq!(c.rules.hash().unwrap(), c.rev.hash);
+    assert_eq!(c.entries.len(), 1, "the entry of ctl since the base");
+    assert!(c.answer.is_none() && c.controller);
+    assert_eq!(counter(&m), at + 1);
+    assert!(m.rules.rules.iter().all(|r| r.action != crate::rules::Action::Allow || r.m.exe.as_deref() != Some("/usr/bin/curl")), "the second write did nothing");
+    // S24-SEC-4: a write with only the request key gets a short conflict:
+    // the revision and its hash, no rule set and no entries.
+    let third = signed(&f, 3, Some(at), deny_curl(), false);
+    let Ok(ack::Reply::Conflict(c)) = answer(&mut f, &mut m, third) else { panic!() };
+    assert_eq!((c.controller, c.rev.counter, c.more), (false, at + 1, true));
+    assert_eq!(c.rev.hash, m.rules.ledger_set().hash().unwrap());
+    assert!(c.rules.rules.is_empty() && c.entries.is_empty());
+}
+
+/// S24: `ReplaceRules` sets a whole rule set; a timed rule keeps its end
+/// time and the rules keep the origins the set names, so a revert gives
+/// the hash of the old revision. It needs the controller key.
+#[test]
+fn replace_rules_keeps_timed_rules_and_reverts() {
+    let d = super::tests::Dir::new("write-replace");
+    let h = host(&d);
+    enabled(&h);
+    let (mut m, mut f) = start(&h, true);
+    let at = counter(&m);
+    let baseline = m.rules.ledger_set();
+    let WriteRequestV1::AddRules { action, rules, place, .. } = deny_curl() else { unreachable!() };
+    let timed = WriteRequestV1::AddRules { action, rules, time: RuleTime::Hour, place };
+    assert_eq!(write(&mut f, &mut m, 1, Some(at), timed, true), "applied");
+    let with_timed = m.rules.ledger_set();
+    let end = with_timed.rules.iter().find_map(|r| r.until).expect("a timed rule");
+
+    let revert = WriteRequestV1::ReplaceRules { rules: baseline.clone() };
+    let msg = write(&mut f, &mut m, 2, Some(at + 1), revert.clone(), false);
+    assert!(msg.contains("needs the controller key"), "{msg}");
+    assert_eq!(write(&mut f, &mut m, 3, Some(at), revert.clone(), true), format!("conflict at {}", at + 1));
+    assert_eq!(write(&mut f, &mut m, 4, Some(at + 1), revert, true), "applied");
+    assert_eq!(counter(&m), at + 2);
+    assert_eq!(m.rules.ledger_set().hash().unwrap(), baseline.hash().unwrap(), "a revert gives the old hash");
+    let last = entries(f.ledger.as_ref().unwrap()).pop().unwrap();
+    assert_eq!((last.class, last.origin), (Class::Control, sockowl_proto::local::Origin::Controller { name: "ctl".into() }));
+
+    let again = WriteRequestV1::ReplaceRules { rules: with_timed.clone() };
+    assert_eq!(write(&mut f, &mut m, 5, Some(at + 2), again, true), "applied");
+    let set = m.rules.ledger_set();
+    assert_eq!(set.rules.iter().find_map(|r| r.until), Some(end), "the end time is kept");
+    assert_eq!(set.hash().unwrap(), with_timed.hash().unwrap());
+}
+
+/// S24: `AcceptBaseline` is a `control` entry that changes no rule and
+/// raises the counter; it names the revision of the host now.
+#[test]
+fn accept_baseline_names_the_current_revision() {
+    use sockowl_proto::ledger::{BaselineAcceptedV1, Change};
+    let d = super::tests::Dir::new("write-baseline");
+    let h = host(&d);
+    enabled(&h);
+    let (mut m, mut f) = start(&h, true);
+    let rev = m.snapshot().rules.ledger.unwrap().revision.unwrap();
+    let at = rev.counter;
+    let set = m.rules.ledger_set();
+    let accept = |rev| WriteRequestV1::AcceptBaseline { rev };
+    let msg = write(&mut f, &mut m, 1, Some(at), accept(rev), false);
+    assert!(msg.contains("needs the controller key"), "{msg}");
+    let other = sockowl_proto::ledger::RevisionV1 { hash: sockowl_proto::Hash([7; 32]), ..rev };
+    assert_eq!(write(&mut f, &mut m, 2, Some(at), accept(other), true), format!("conflict at {at}"));
+    assert_eq!(write(&mut f, &mut m, 3, Some(at), accept(rev), true), "applied");
+    assert_eq!(counter(&m), at + 1);
+    assert_eq!(m.rules.ledger_set(), set, "no rule changed");
+    let last = entries(f.ledger.as_ref().unwrap()).pop().unwrap();
+    assert_eq!(last.class, Class::Control);
+    assert_eq!(last.change, Change::BaselineAccepted(BaselineAcceptedV1 { accepted: rev }));
+}
+
+/// S24 acceptance: two answers to one question (from two UIs of the
+/// controller); the first valid answer wins, though its `base_rev` is old
+/// (the ask id binds it), and the second gets a conflict with the first
+/// answer and the rule it made.
+#[test]
+fn the_first_answer_to_a_question_wins() {
+    use sockowl_proto::local::{Answer, DestId, Scope};
+    let d = super::tests::Dir::new("write-answer");
+    let h = host(&d);
+    enabled(&h);
+    let (mut m, mut f) = start(&h, true);
+    let k = sockowl_common::ConnKey::from_flow(&crate::monitor::tests::key(40000));
+    m.probe.asks.push_back(sockowl_common::AskEvent { key: k, tgid: std::process::id(), _pad: 0 });
+    m.poll_asks(Instant::now());
+    let q = m.asks.pending[0].clone();
+    let at = counter(&m);
+    let dest = DestId { remote: crate::ask::remote(&k), port: 443, proto: k.proto };
+    let ans = |allow| WriteRequestV1::Answer {
+        question: q.id,
+        exe: q.exe.as_str().into(),
+        dest: dest.clone(),
+        scope: Scope::Program,
+        answer: Answer::Rule { allow, time: RuleTime::Always },
+    };
+    // An old base_rev does not refuse an answer to an open question.
+    let first = signed(&f, 1, Some(at.wrapping_sub(1)), ans(false), true);
+    let second = signed(&f, 2, Some(at), ans(true), true);
+    let Ok(ack::Reply::Ack(a)) = answer(&mut f, &mut m, first) else { panic!() };
+    assert_eq!(a.result, ack::AckResultV1::Applied);
+    assert!(m.asks.pending.is_empty());
+    let Ok(ack::Reply::Conflict(c)) = answer(&mut f, &mut m, second) else { panic!() };
+    let first = c.answer.expect("the first answer");
+    assert_eq!((first.question, &first.dest), (q.id, &dest));
+    assert_eq!(first.by, sockowl_proto::local::Origin::Controller { name: "ctl".into() });
+    assert_eq!(first.answer, Answer::Rule { allow: false, time: RuleTime::Always });
+    let rule = first.rule.expect("the rule the answer made");
+    assert_eq!((rule.action, rule.m.exe.as_ref().map(|e| e.shown())), (Action::Deny, Some(q.exe.clone())));
+    assert!(c.entries.is_empty(), "an answer conflict carries the answer, not the entries");
+    assert_eq!(counter(&m), at + 1, "only the first answer made a rule");
+}
+
+/// S24 (N6): a write whose entry is durable but whose kernel write fails
+/// is acked `committed, not applied`.
+#[test]
+fn a_stuck_commit_is_committed_not_applied() {
+    let d = super::tests::Dir::new("write-stuck");
+    let h = host(&d);
+    enabled(&h);
+    let (mut m, mut f) = start(&h, true);
+    let at = counter(&m);
+    m.probe.fail_flip = true;
+    assert_eq!(write(&mut f, &mut m, 1, Some(at), deny_curl(), false), "committed, not applied");
+    assert!(m.kernel_stale);
+    assert_eq!(counter(&m), at + 1);
+}
+
+/// S24-SEC-1: a fleet write keeps or removes the host's lists; a list it
+/// adds must be one plain file name in /etc/sockowl/lists with an empty
+/// or https URL. A refusal is a typed refusal. A list it may add is
+/// saved in the rules file and loads again from it.
+#[test]
+fn a_fleet_write_adds_lists_only_in_the_lists_folder() {
+    use sockowl_proto::ledger::LedgerListV1;
+    let d = super::tests::Dir::new("write-lists");
+    let h = host(&d);
+    enabled(&h);
+    let (mut m, mut f) = start(&h, true);
+    let at = counter(&m);
+    let base = m.rules.ledger_set();
+    let with = |path: &str, url: &str| {
+        let mut set = base.clone();
+        set.lists.push(LedgerListV1 { path: path.into(), comment: "".into(), url: url.into() });
+        WriteRequestV1::ReplaceRules { rules: set }
+    };
+    let ok_url = "https://lists.example/hosts";
+    let refused = [
+        with("/proc/self/pagemap", ""),
+        with("/etc/sockowl/lists/../shadow", ""),
+        with("/etc/sockowl/lists/a/b.txt", ""),
+        with("/etc/sockowl/lists/.hidden", ""),
+        with("/etc/sockowl/lists/", ""),
+        with("/tmp/x.txt", ok_url),
+        with("/etc/sockowl/lists/x.txt", "http://lists.example/hosts"),
+        with("/etc/sockowl/lists/x.txt", "file:///etc/shadow"),
+        with("/etc/sockowl/lists/x.txt", "https://lists.example/a b"),
+    ];
+    for (n, w) in refused.into_iter().enumerate() {
+        let msg = write(&mut f, &mut m, 1 + n as u8, Some(at), w, true);
+        assert!(msg.starts_with("refused: blocklist"), "{n}: {msg}");
+    }
+    assert_eq!(counter(&m), at, "nothing changed");
+    assert!(m.rules.blocklists.is_empty());
+    // A long end time has the cap of a rule timer.
+    let mut set = m.rules.ledger_set();
+    set.rules[0].until = Some(crate::rules::unix_now() + 400 * 86_400);
+    let msg = write(&mut f, &mut m, 20, Some(at), WriteRequestV1::ReplaceRules { rules: set }, true);
+    assert!(msg.contains("days ahead"), "{msg}");
+
+    let msg = write(&mut f, &mut m, 21, Some(at), with("/etc/sockowl/lists/fleet.txt", ok_url), true);
+    assert_eq!(msg, "applied");
+    let b = &m.rules.blocklists[0];
+    assert_eq!((b.path.as_str(), b.url.as_str()), ("/etc/sockowl/lists/fleet.txt", ok_url));
+    // The file is not there: one fixed text, not why.
+    assert_eq!(b.error, crate::monitor::LIST_UNUSABLE);
+    let text = std::fs::read_to_string(&h.rules).unwrap();
+    let parsed = crate::rulefile::parse(&text).unwrap();
+    assert_eq!(parsed.blocklists[0].url, ok_url);
+    m.reload_rules_file(&Origin::File).unwrap();
+    assert_eq!(m.rules.blocklists[0].url, ok_url, "it loads again from the rules file");
+    // The list is kept by a later replace with the same path and URL.
+    let (set, now) = (m.rules.ledger_set(), counter(&m));
+    let msg = write(&mut f, &mut m, 22, Some(now), WriteRequestV1::ReplaceRules { rules: set }, true);
+    assert!(!msg.contains("blocklist"), "{msg}");
+    assert_eq!(m.rules.blocklists[0].url, ok_url);
+}
+
+/// S24 review round 2 (R2-1): the signed `controller` field says that the
+/// controller key signature checked, not that the write carried one. A
+/// member that is no controller signs a write with a controller key
+/// signature: the ack is a refusal with `controller` false.
+#[test]
+fn controller_in_the_ack_comes_from_the_check() {
+    let d = super::tests::Dir::new("write-ctl-field");
+    let h = host(&d);
+    enabled(&h);
+    let (mut m, mut f) = start(&h, true);
+    let c = f.host.chain().unwrap();
+    let now = wall_ms();
+    let w = WriteV1 {
+        ctx: Context::Write,
+        fleet: c.state().fleet(),
+        host: ActorId::new("web1").unwrap(),
+        base_rev: None,
+        head: c.head(),
+        issued_at: now,
+        nonce: Nonce([1; 16]),
+        expiry: now + 60_000,
+        request: WriteRequestV1::ScanDevices,
+    };
+    let ck = key(KeyKind::Controller, 3);
+    let bytes = write::sign(ActorId::new("viewer").unwrap(), w, &key(KeyKind::Request, 9), Some(&ck)).unwrap();
+    assert!(ack::has_controller_sig(&bytes));
+    let Ok(ack::Reply::Ack(a)) = answer(&mut f, &mut m, bytes) else { panic!() };
+    assert!(matches!(a.result, ack::AckResultV1::Refused(_)), "{:?}", a.result);
+    assert!(!a.controller);
+    // A write of ctl with its controller key: the field is true.
+    let bytes = signed(&f, 2, None, WriteRequestV1::ScanDevices, true);
+    let Ok(ack::Reply::Ack(a)) = answer(&mut f, &mut m, bytes) else { panic!() };
+    assert!(a.controller);
 }

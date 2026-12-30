@@ -127,10 +127,10 @@ impl<K: Kernel> Monitor<K> {
     }
 
     /// Adds the rule, or removes it if it exists.
-    /// Blocks a hostname pattern. Saved with the rules (s).
+    /// Blocks a hostname pattern. Saved with the rules (s). Host blocks
+    /// are in the ledger's rule set since S24: a local change (a fleet
+    /// write makes it the controller's).
     pub(crate) fn block_host(&mut self, pattern: &str, comment: &str) -> String {
-        // Host blocks are not in the ledger (it covers rules, default and
-        // limits): no origin is needed.
         self.change_rules(&rules::Origin::default(), |r| {
             r.add_host(pattern, comment)?;
             let p = rules::host_pattern(pattern)?;
@@ -139,8 +139,9 @@ impl<K: Kernel> Monitor<K> {
     }
 
     /// Reads every host block list again (SIGHUP, r in the Hosts tab). A
-    /// write transaction (`auto`: the lists are not in the ledger, so it
-    /// makes no entry), so it takes the rule lock like every change.
+    /// write transaction (`auto`: the ledger keeps the lists, not their
+    /// names, so it makes no entry), so it takes the rule lock like every
+    /// change.
     pub(crate) fn reload_blocklists(&mut self) -> String {
         if self.rules.blocklists.is_empty() {
             return "no blocklists in the rules file".into();
@@ -636,15 +637,62 @@ impl<K: Kernel> Monitor<K> {
     }
 }
 
-/// Reads a host block list file with the checks of the rules file (owner
-/// root, not writable by group or others), at most `max` names.
-pub(crate) fn read_blocklist(path: &Path, max: usize) -> Result<(HashSet<String>, usize), String> {
-    let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
-    if size > crate::blocklist::MAX_FILE_BYTES {
-        return Err(format!("file larger than {} MB", crate::blocklist::MAX_FILE_BYTES / 1024 / 1024));
+/// Reads new host block lists for `Rules::set_ledger_set`, with the
+/// budget of names that `used` names (the lists in force) leave.
+pub(crate) fn list_reader(used: usize) -> impl FnMut(&str) -> Result<(HashSet<String>, usize), String> {
+    let mut left = crate::blocklist::MAX_NAMES.saturating_sub(used);
+    move |p: &str| {
+        let names = read_blocklist(Path::new(p), left);
+        left -= names.as_ref().map_or(0, |(n, _)| n.len().min(left));
+        names
     }
-    let text = rulefile::read(path, true)?.unwrap_or_default();
-    crate::blocklist::parse(&text, max)
+}
+
+/// The error a list shows when its file cannot be read: one fixed text,
+/// so the snapshot does not tell a fleet controller whether a path exists
+/// or what it is. The log has the reason.
+pub(crate) const LIST_UNUSABLE: &str = "list file missing or not usable";
+
+/// Reads a host block list file with the checks of the rules file (owner
+/// root, not writable by group or others), at most `max` names. See
+/// `rulefile::read_list_file`; the error is [`LIST_UNUSABLE`].
+pub(crate) fn read_blocklist(path: &Path, max: usize) -> Result<(HashSet<String>, usize), String> {
+    rulefile::read_list_file(path, crate::blocklist::MAX_FILE_BYTES)
+        .and_then(|text| crate::blocklist::parse(&text, max))
+        .map_err(|e| {
+            eprintln!("sockowld: block list {}: {}", sockowl_proto::rawstr::sanitize(&path.display().to_string()), sockowl_proto::rawstr::sanitize(&e));
+            LIST_UNUSABLE.to_string()
+        })
+}
+
+/// Where a fleet write may add a block list: one plain file name in
+/// this folder.
+pub(crate) const FLEET_LIST_DIR: &str = "/etc/sockowl/lists/";
+
+/// The longest file name of a list a fleet write adds.
+const MAX_LIST_NAME: usize = 128;
+
+/// A block list that a fleet write adds (S24): its path is
+/// `/etc/sockowl/lists/<name>` with one plain file name (no `/`, not
+/// starting with a dot, no control characters, at most 128 bytes), and
+/// its URL is empty or passes the check of the rules file.
+pub(crate) fn check_fleet_list(path: &str, url: &str) -> Result<(), String> {
+    let name = path.strip_prefix(FLEET_LIST_DIR).unwrap_or("");
+    let ok = !name.is_empty()
+        && name.len() <= MAX_LIST_NAME
+        && !name.starts_with('.')
+        && !name.contains('/')
+        && !name.chars().any(|c| c.is_control());
+    if !ok {
+        return Err(format!(
+            "blocklist {:?}: a fleet write may add a list only as one plain file name in {FLEET_LIST_DIR}",
+            sockowl_proto::rawstr::sanitize(path)
+        ));
+    }
+    if !url.is_empty() {
+        rulefile::check_list_url(url).map_err(|e| sockowl_proto::rawstr::sanitize(&e))?;
+    }
+    Ok(())
 }
 
 /// The profile that stands for the rules file sockowld started with.

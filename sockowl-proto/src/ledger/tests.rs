@@ -1,6 +1,7 @@
 use super::*;
 use crate::golden::{Cbor, decodes, encodes, every_version_has_a_file};
 use crate::local::Dir;
+use crate::version::ToCurrent;
 use std::net::IpAddr;
 
 /// A rule that sets every field, with large values.
@@ -30,12 +31,35 @@ fn limit(exe: &str) -> LedgerLimitV1 {
     }
 }
 
-fn set() -> RuleSetV1 {
+fn set1() -> RuleSetV1 {
     RuleSetV1 {
         rules: vec![rule(1), rule(2)],
         default: Action::Ask,
         limits: vec![limit("/usr/bin/steam")],
     }
+}
+
+fn host(p: &str) -> LedgerHostV1 {
+    LedgerHostV1 {
+        pattern: p.into(),
+        comment: "ads".into(),
+    }
+}
+
+fn list(p: &str) -> LedgerListV1 {
+    LedgerListV1 {
+        path: p.into(),
+        comment: "lists".into(),
+        url: "https://lists.example/hosts".into(),
+    }
+}
+
+/// The rule set of today: the v1 set with host blocks and lists.
+fn set() -> RuleSetV2 {
+    let mut s: RuleSetV2 = set1().into();
+    s.hosts = vec![host("*.ads.example"), host("tracker.example.com")];
+    s.lists = vec![list("/etc/sockowl/lists/a.txt")];
+    s
 }
 
 fn rev() -> RevisionV1 {
@@ -98,12 +122,12 @@ fn limit_set() -> Vec<EntryV1<LimitSetV1>> {
 fn replaced() -> Vec<EntryV1<RulesReplacedV1>> {
     let mut e = entry(RulesReplacedV1 {
         before: RuleSetV1::default(),
-        after: set(),
+        after: set1(),
     });
     e.class = Class::File;
     e.origin = Origin::File;
     let mut auto = entry(RulesReplacedV1 {
-        before: set(),
+        before: set1(),
         after: RuleSetV1::default(),
     });
     auto.class = Class::Auto;
@@ -111,6 +135,38 @@ fn replaced() -> Vec<EntryV1<RulesReplacedV1>> {
         cause: "timer".into(),
     };
     vec![e, auto]
+}
+fn replaced2() -> Vec<EntryV1<RulesReplacedV2>> {
+    let mut e = entry(RulesReplacedV2 {
+        before: RuleSetV2::default(),
+        after: set(),
+    });
+    e.class = Class::Control;
+    e.origin = Origin::Controller {
+        name: "admin".into(),
+    };
+    vec![e]
+}
+fn host_set() -> Vec<EntryV1<HostBlockSetV1>> {
+    vec![
+        entry(HostBlockSetV1 {
+            pattern: "*.ads.example".into(),
+            before: None,
+            after: Some(host("*.ads.example")),
+        }),
+        entry(HostBlockSetV1 {
+            pattern: "tracker.example.com".into(),
+            before: Some(host("tracker.example.com")),
+            after: None,
+        }),
+    ]
+}
+fn list_set() -> Vec<EntryV1<BlocklistSetV1>> {
+    vec![entry(BlocklistSetV1 {
+        path: "/etc/sockowl/lists/a.txt".into(),
+        before: None,
+        after: Some(list("/etc/sockowl/lists/a.txt")),
+    })]
 }
 fn baseline() -> Vec<EntryV1<BaselineAcceptedV1>> {
     let mut e = entry(BaselineAcceptedV1 { accepted: rev() });
@@ -143,10 +199,23 @@ fn every_ledger_type_has_its_golden_file() {
     check(changed());
     check(default_set());
     check(limit_set());
-    check(replaced());
+    check(host_set());
+    check(list_set());
     check(baseline());
-    encodes::<Cbor, _>(&[set(), RuleSetV1::default()]).unwrap();
-    every_version_has_a_file::<Cbor>(RuleSetV1::TYPE, 1).unwrap();
+    // rules-replaced: version 1 (no host blocks) upcasts to version 2.
+    encodes::<Cbor, _>(&replaced()).unwrap();
+    encodes::<Cbor, _>(&replaced2()).unwrap();
+    every_version_has_a_file::<Cbor>(<EntryV1<RulesReplacedV2>>::TYPE, 2).unwrap();
+    let up: Vec<EntryV1<RulesReplacedV2>> = replaced()
+        .into_iter()
+        .map(|e| e.to_current().unwrap())
+        .collect();
+    decodes::<Cbor, EntryV1<RulesReplacedV1>, _>(&up).unwrap();
+    decodes::<Cbor, EntryV1<RulesReplacedV2>, _>(&replaced2()).unwrap();
+    encodes::<Cbor, _>(&[set1(), RuleSetV1::default()]).unwrap();
+    encodes::<Cbor, _>(&[set(), RuleSetV2::default()]).unwrap();
+    every_version_has_a_file::<Cbor>(RuleSetV2::TYPE, 2).unwrap();
+    decodes::<Cbor, RuleSetV1, _>(&[set1().into(), RuleSetV2::default()]).unwrap();
     encodes::<Cbor, _>(&[rev()]).unwrap();
     every_version_has_a_file::<Cbor>(RevisionV1::TYPE, 1).unwrap();
 }
@@ -155,12 +224,21 @@ fn every_ledger_type_has_its_golden_file() {
 /// of the hashed fields needs a new version.
 #[test]
 fn the_rule_set_hash_is_a_known_answer() {
+    // A set without host blocks and lists keeps its version 1 hash.
     let now = format!(
         "{}\n{}\n",
-        set().hash().unwrap(),
-        RuleSetV1::default().hash().unwrap()
+        RuleSetV2::from(set1()).hash().unwrap(),
+        RuleSetV2::default().hash().unwrap()
     );
     crate::golden::fixed_file(RuleSetV1::TYPE, "v1.blake3", now.as_bytes()).unwrap();
+    let now = format!("{}\n", set().hash().unwrap());
+    crate::golden::fixed_file(RuleSetV2::TYPE, "v2.blake3", now.as_bytes()).unwrap();
+    let mut one_host = RuleSetV2::from(set1());
+    one_host.hosts.push(host("x.example"));
+    assert_ne!(
+        one_host.hash().unwrap(),
+        RuleSetV2::from(set1()).hash().unwrap()
+    );
 }
 
 #[test]
@@ -261,6 +339,22 @@ fn diff_then_fold_gives_the_new_rule_set() {
     both.default = Action::Deny;
     both.rules.clear();
     cases.push((both, "rules-replaced"));
+    let mut h = base.clone();
+    h.hosts.insert(1, host("b.example"));
+    cases.push((h, "host-block-set"));
+    let mut h = base.clone();
+    h.hosts.remove(0);
+    cases.push((h, "host-block-set"));
+    let mut h = base.clone();
+    h.hosts.clear();
+    cases.push((h, "rules-replaced"));
+    let mut l = base.clone();
+    l.lists[0].url = "".into();
+    cases.push((l, "blocklist-set"));
+    let mut l = base.clone();
+    l.lists.clear();
+    l.hosts.clear();
+    cases.push((l, "rules-replaced"));
     for (after, kind) in cases {
         let mut f = LedgerFold {
             set: base.clone(),
@@ -322,9 +416,24 @@ fn a_change_from_another_state_or_revision_is_refused() {
             before: None,
             after: Some(limit("/usr/bin/y")),
         }),
-        Change::RulesReplaced(RulesReplacedV1 {
-            before: RuleSetV1::default(),
+        Change::RulesReplaced(RulesReplacedV2 {
+            before: RuleSetV2::default(),
             after: set(),
+        }),
+        Change::HostBlockSet(HostBlockSetV1 {
+            pattern: "*.ads.example".into(),
+            before: None,
+            after: Some(host("*.ads.example")),
+        }),
+        Change::HostBlockSet(HostBlockSetV1 {
+            pattern: "z.example".into(),
+            before: None,
+            after: Some(host("y.example")),
+        }),
+        Change::BlocklistSet(BlocklistSetV1 {
+            path: "/etc/sockowl/lists/b.txt".into(),
+            before: Some(list("/etc/sockowl/lists/b.txt")),
+            after: None,
         }),
     ];
     for c in bad {
@@ -420,9 +529,14 @@ fn auto_may_only_remove_ending_rules() {
     let mut fewer_limits = start.clone();
     fewer_limits.limits.clear();
     fewer_limits.rules.remove(0);
-    refused(&Change::RulesReplaced(RulesReplacedV1 {
+    refused(&Change::RulesReplaced(RulesReplacedV2 {
         before: start.clone(),
         after: fewer_limits,
+    }));
+    refused(&Change::HostBlockSet(HostBlockSetV1 {
+        pattern: "*.ads.example".into(),
+        before: Some(host("*.ads.example")),
+        after: None,
     }));
     // Two ending rules at once, the plain one kept: allowed.
     let mut ended = start.clone();
@@ -430,7 +544,7 @@ fn auto_may_only_remove_ending_rules() {
     assert!(
         f.after(
             Class::Auto,
-            &Change::RulesReplaced(RulesReplacedV1 {
+            &Change::RulesReplaced(RulesReplacedV2 {
                 before: start,
                 after: ended
             })

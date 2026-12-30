@@ -26,6 +26,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod ack;
 pub mod chain;
 pub mod clock;
 pub mod host;

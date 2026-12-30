@@ -341,8 +341,8 @@ fn hub_messages_go_to_the_caller() {
     );
 }
 
-/// Log events, alerts, listeners and usage go with the next update, in
-/// order, with ages.
+/// Log events, alerts, listeners, write answers and usage go with the
+/// next update, in order, with ages.
 #[test]
 fn log_events_alerts_listeners_and_usage_follow() {
     let t0 = Instant::now();
@@ -365,6 +365,7 @@ fn log_events_alerts_listeners_and_usage_follow() {
     pending.log(vec![event.clone(), event.clone()], t0);
     pending.alert("rate".into(), t0);
     pending.listener(listener.clone(), t0);
+    pending.ack(vec![0xa2, 1, 2], t0);
     pending.log(vec![event], t0);
     pending.usage(Usage {
         today: "2026-12-29".into(),
@@ -380,11 +381,23 @@ fn log_events_alerts_listeners_and_usage_follow() {
             HostToHubV1::Alert(a) => format!("alert {}", a.age_ms),
             HostToHubV1::Listener(l) => format!("listener {}", l.listener.comm.display()),
             HostToHubV1::Usage(_) => "usage".into(),
+            HostToHubV1::Ack(b) => format!("ack {:?}", b.0),
             m => format!("{m:?}"),
         })
         .collect();
-    // All in one update, in order: the alert ends the first log batch.
-    assert_eq!(kinds, ["usage", "log 2", "alert 0", "listener nc", "log 1"]);
+    // All in one update, in order: the alert ends the first log batch. A
+    // signed write answer (S24) goes as `sockowld` signed it.
+    assert_eq!(
+        kinds,
+        [
+            "usage",
+            "log 2",
+            "alert 0",
+            "listener nc",
+            "ack [162, 1, 2]",
+            "log 1"
+        ]
+    );
     assert!(matches!(&msgs[3], HostToHubV1::Listener(l) if l.listener == listener));
     assert!(pending.is_empty() && pending.bytes() == 0);
 }

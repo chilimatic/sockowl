@@ -1,6 +1,6 @@
-//! `sockowl fleet ...`: keys and the static genesis manifest (cargo
-//! feature `fleet`). The work is in `sockowl_fleet`; this reads the
-//! arguments and the passphrases and prints the results.
+//! `sockowl fleet ...`: keys, the static genesis manifest and signed
+//! writes (cargo feature `fleet`). The work is in `sockowl_fleet`; this
+//! reads the arguments and the passphrases and prints the results.
 
 use std::path::{Path, PathBuf};
 
@@ -46,6 +46,41 @@ enum Cmd {
         /// The socket of sockowld.
         #[arg(long, value_name = "PATH", default_value = crate::proto::DEFAULT_SOCKET)]
         socket: PathBuf,
+    },
+    /// Sign one write to a host and send it through the hub (a stop-gap
+    /// until the UIs sign writes, S40). The write is shown before it is
+    /// signed; the host's signed answer is checked and printed.
+    Write {
+        /// The host member the write is for.
+        #[arg(long)]
+        host: String,
+        /// The revision counter the write is based on: needed by every
+        /// write that changes rules.
+        #[arg(long, value_name = "N")]
+        base_rev: Option<u64>,
+        /// Sign with the controller key too (asks its passphrase).
+        #[arg(long)]
+        controller: bool,
+        /// Key directory. Default ~/.config/sockowl/fleet.
+        #[arg(long, value_name = "DIR")]
+        dir: Option<PathBuf>,
+        /// The manifest head the write is signed for, as hex. Default: the
+        /// genesis, which a host refuses once the fleet has a newer
+        /// manifest version.
+        #[arg(long, value_name = "HEX")]
+        head: Option<sockowl_proto::Hash>,
+        /// The manifest versions after the genesis, one file per version
+        /// (`<seq, 20 digits>.version`, as in /var/lib/sockowl/fleet/chain
+        /// on a host): the host's answer is checked against the manifest
+        /// at `--head`. Needed when `--head` is not the genesis and the
+        /// write is sent.
+        #[arg(long, value_name = "DIR")]
+        chain: Option<PathBuf>,
+        /// Put the signed write into this new file instead of sending it.
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+        /// The request as JSON, for example '"ScanDevices"'.
+        request: String,
     },
     /// Print the fleet metrics of the hub on this machine: sessions,
     /// handshakes, updates, bytes per member, and the active problems
@@ -117,6 +152,7 @@ pub fn run() -> anyhow::Result<()> {
             Ok(())
         }
         Cmd::Status { socket, json } => run_status(&socket, json),
+        Cmd::Write { host, base_rev, controller, dir, head, chain, out, request } => run_write(&host, base_rev, controller, dir, (head, chain.as_deref()), out.as_deref(), &request),
         Cmd::Enable { socket } => run_enable(&socket),
         Cmd::Keygen(Keygen::User { name, dir }) => {
             let dir = user_dir(dir)?;
@@ -204,6 +240,125 @@ fn run_init(members: &Path, dir: Option<PathBuf>, recovery_file: Option<PathBuf>
     }
     println!("Recovery public key: {}", out.recovery_public.hex());
     Ok(())
+}
+
+/// Signs one write with the keys in `dir`, and sends it through the hub
+/// or, with `out`, puts it into that new file. The fleet is that of the
+/// genesis manifest in `dir`, the head `head` or the genesis (with the
+/// versions up to it in `chain`, to check the answer); the signer is the
+/// member with this request key.
+pub(crate) fn run_write(host: &str, base_rev: Option<u64>, controller: bool, dir: Option<PathBuf>, (head, chain): (Option<sockowl_proto::Hash>, Option<&Path>), out: Option<&Path>, request: &str) -> anyhow::Result<()> {
+    use sockowl_fleet::keyfile;
+    use sockowl_fleet::sign::Context;
+    use sockowl_fleet::write::{self, MAX_LIFETIME_MS, Nonce, WriteRequestV1, WriteV1};
+    use sockowl_fleet::{KeyKind, SecretKey};
+    use sockowl_proto::event::ActorId;
+    let request: WriteRequestV1 = serde_json::from_str(request).context("the request is not a write request in JSON")?;
+    let host = ActorId::new(host).map_err(|e| anyhow::anyhow!("--host: {e}"))?;
+    let dir = user_dir(dir)?;
+    let file = std::fs::read(dir.join(init::GENESIS_FILE)).context("genesis manifest")?;
+    let unpinned = sockowl_fleet::manifest::UnpinnedGenesis::from_file(&file)?;
+    let fp = unpinned.fingerprint();
+    let genesis = unpinned.pin(&fp)?;
+    let rk = SecretKey::new(KeyKind::Request, &keyfile::read_plain(&dir.join(keys::REQUEST_KEY), KeyKind::Request)?)?;
+    let me = rk.public().to_bytes();
+    let Some(by) = genesis.manifest().members.iter().find(|m| m.request_key.is_some_and(|k| k.0 == me)).map(|m| m.name.clone()) else {
+        bail!("no member of the genesis manifest has the request key in {}", dir.display());
+    };
+    let head = head.unwrap_or_else(|| genesis.fingerprint());
+    // The manifest at the head, to check the answer: before signing, so
+    // a missing version fails first.
+    let at_head = if out.is_none() { Some(chain_at(&genesis, head, chain)?) } else { None };
+    let now = sockowl_fleet::clock::now().duration_since(std::time::UNIX_EPOCH).context("clock before 1970")?;
+    let now_ms = u64::try_from(now.as_millis()).context("clock out of range")?;
+    let w = WriteV1 {
+        ctx: Context::Write,
+        fleet: genesis.fingerprint(),
+        host,
+        base_rev,
+        head,
+        issued_at: now_ms,
+        nonce: Nonce::random().context("random nonce")?,
+        expiry: now_ms + MAX_LIFETIME_MS,
+        request,
+    };
+    // What is signed, decoded again: the prompt shows that, not the
+    // command line.
+    let shown: WriteV1 = sockowl_proto::cbor::from_slice(&sockowl_proto::cbor::to_vec(&w)?)?;
+    let text = format!("Write of {} for {}:\n{}\n", by.as_str(), shown.host.as_str(), ascii(&serde_json::to_string_pretty(&shown.request)?));
+    let ck = if controller {
+        let pass = init::read_passphrase(&format!("{text}base_rev {:?}, valid for 5 minutes.\nPassphrase of the controller key: ", shown.base_rev))?;
+        Some(SecretKey::new(KeyKind::Controller, &keyfile::read_locked(&dir.join(keys::CONTROLLER_KEY), KeyKind::Controller, &pass)?)?)
+    } else {
+        eprint!("{text}");
+        None
+    };
+    let shown_host = shown.host.clone();
+    let signed = write::sign(by, shown, &rk, ck.as_ref())?;
+    if let Some(out) = out {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(out).with_context(|| format!("{}", out.display()))?;
+        f.write_all(&signed)?;
+        println!("Signed write: {} ({} bytes)", out.display(), signed.len());
+        return Ok(());
+    }
+    let Some(at_head) = at_head else {
+        bail!("no manifest to check the answer");
+    };
+    let reply = crate::fleet_send::send(&dir, &at_head, &shown_host, &signed)?;
+    println!("{}", answer_text(&reply));
+    Ok(())
+}
+
+/// The manifest at `head`: the genesis, or the genesis and the versions
+/// in `chain` (see `--chain`) up to `head`.
+pub(crate) fn chain_at(genesis: &sockowl_fleet::manifest::Genesis, head: sockowl_proto::Hash, chain: Option<&Path>) -> anyhow::Result<sockowl_fleet::chain::Chain> {
+    use sockowl_fleet::chain::Chain;
+    use sockowl_proto::event::Event;
+    let mut c = Chain::new(genesis.clone()).context("genesis manifest")?;
+    while c.head() != head {
+        let Some(dir) = chain else {
+            bail!("--head is not the genesis: give --chain DIR with the manifest versions up to it, to check the answer");
+        };
+        let path = dir.join(sockowl_fleet::host::version_file(c.seq() + 1));
+        let bytes = sockowl_fleet::host::read_own(&path, sockowl_proto::limits::MAX_MANIFEST).with_context(|| format!("--head {head} is not in the versions in {}", dir.display()))?;
+        c.apply(&Event::decode(bytes)?).with_context(|| format!("{}", path.display()))?;
+    }
+    Ok(c)
+}
+
+/// The host's checked answer as text; host text is escaped.
+fn answer_text(r: &sockowl_fleet::ack::Reply) -> String {
+    use sockowl_fleet::ack::{AckResultV1, Reply};
+    let host = sockowl_proto::rawstr::sanitize(r.host().as_str());
+    match r {
+        Reply::Ack(a) => {
+            let what = match &a.result {
+                AckResultV1::Applied => "applied".to_string(),
+                AckResultV1::CommittedNotApplied => "committed, not applied (the host is Stuck: its kernel table differs until a retry works)".to_string(),
+                AckResultV1::Refused(why) => format!("refused: {}", why.shown()),
+            };
+            format!("{host}: {what}; revision {} {}", a.rev.counter, a.rev.hash)
+        }
+        Reply::Conflict(c) => {
+            let mut t = format!("{host}: conflict; the host is at revision {} {} with {} rules", c.rev.counter, c.rev.hash, c.rules.rules.len());
+            if let Some(a) = &c.answer {
+                t.push_str(&format!("; the question was answered before by {}", sockowl_proto::rawstr::sanitize(&format!("{:?}", a.by))));
+            } else {
+                t.push_str(&format!("; {} ledger entries since your base{}", c.entries.len(), if c.more { " (older ones left out)" } else { "" }));
+            }
+            t
+        }
+    }
+}
+
+/// Text with every character outside printable ASCII (but the line end)
+/// written as `\u{..}`: a request can hold any text.
+fn ascii(s: &str) -> String {
+    s.chars()
+        .map(|c| if c == '\n' || (' '..='~').contains(&c) { c.to_string() } else { format!("\\u{{{:x}}}", c as u32) })
+        .collect()
 }
 
 /// Asks the hub for its status and prints it. Every string is shown with
@@ -397,6 +552,46 @@ fn status_text(st: &serde_json::Value) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// `fleet write` signs a write of the member with the request key in
+    /// the key directory, for the fleet of its genesis, into a new file;
+    /// the head is the genesis or `--head`.
+    #[test]
+    fn write_signs_one_write_into_a_new_file() {
+        use sockowl_fleet::{KeyKind, Secret, SecretKey, keys::x25519_public};
+        let d = crate::fleet::tests::Dir::new("cli-write");
+        let dir = d.0.join("keys");
+        let hex = |b: &[u8]| sockowl_proto::cbor::hex(b);
+        let host_key = SecretKey::new(KeyKind::Host, &Secret::from_bytes([7; 32])).unwrap().public().to_bytes();
+        let members = format!(
+            "[[member]]\nname = \"ctl\"\nkind = \"user\"\nrole = \"control\"\n\n[[member]]\nname = \"hub\"\nkind = \"hub\"\nnoise = \"{}\"\naddrs = [\"192.0.2.10\"]\n\n[[member]]\nname = \"web1\"\nkind = \"host\"\nnoise = \"{}\"\nhost_key = \"{}\"\n",
+            hex(&x25519_public(&Secret::from_bytes([5; 32]))),
+            hex(&x25519_public(&Secret::from_bytes([6; 32]))),
+            hex(&host_key),
+        );
+        let m = init::parse_members(&members).unwrap();
+        let rec = d.0.join("recovery.key");
+        init::init(&m, &dir, b"controller passphrase", init::RecoveryOut::File { path: rec, passphrase: b"recovery passphrase" }, 1_798_329_600_000).unwrap();
+        let out = d.0.join("w.signed");
+        super::run_write("web1", None, false, Some(dir.clone()), (None, None), Some(&out), "\"ScanDevices\"").unwrap();
+        let w: sockowl_fleet::write::SignedWriteV1 = sockowl_proto::cbor::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+        assert_eq!(w.by.as_str(), "ctl");
+        let w: sockowl_fleet::write::WriteV1 = sockowl_proto::cbor::from_slice(&w.write.0).unwrap();
+        assert_eq!(w.head, w.fleet, "the genesis is the default head");
+        assert!(super::run_write("web1", None, false, Some(dir.clone()), (None, None), Some(&out), "\"ScanDevices\"").is_err(), "never over a file");
+        let other = d.0.join("w2.signed");
+        let head: sockowl_proto::Hash = "09".repeat(32).parse().unwrap();
+        super::run_write("web1", None, false, Some(dir), (Some(head), None), Some(&other), "\"ScanDevices\"").unwrap();
+        let w: sockowl_fleet::write::SignedWriteV1 = sockowl_proto::cbor::from_slice(&std::fs::read(&other).unwrap()).unwrap();
+        let w: sockowl_fleet::write::WriteV1 = sockowl_proto::cbor::from_slice(&w.write.0).unwrap();
+        assert_eq!(w.head, head);
+    }
+
+    /// The write prompt shows only printable ASCII.
+    #[test]
+    fn the_write_prompt_escapes_other_characters() {
+        assert_eq!(super::ascii("a\u{202e}b\n\u{1b}[2J"), "a\\u{202e}b\n\\u{1b}[2J");
+    }
+
     /// The client side of `fleet enable`: a light hello, the request, and
     /// the reply to this request picked out of the other lines.
     #[test]

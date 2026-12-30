@@ -7,9 +7,12 @@
 //!   and the change itself. The change has its own type and version, the
 //!   type of the event envelope: `sockowl/ledger/rule-added`,
 //!   `rule-removed`, `rule-changed`, `default-set`, `limit-set`,
-//!   `rules-replaced` and `baseline-accepted`, each version 1.
+//!   `host-block-set`, `blocklist-set` and `baseline-accepted`, each
+//!   version 1, and `rules-replaced` version 2 (version 1 has no host
+//!   blocks and lists; it is read and upcast).
 //! - The state is the fold of the entries ([`LedgerFold`]): the rules
-//!   ([`RuleSetV1`]: `rules`, `default` and `limits`) and the counter of
+//!   ([`RuleSetV2`]: `rules`, `default`, `limits`, and since step S24 the
+//!   host blocks `hosts` and the host block lists `lists`) and the counter of
 //!   the entries whose class is not `auto`. Each change names what it
 //!   changes before and after, and the fold refuses a change whose
 //!   "before" is not the state it folds into, and an entry whose revision
@@ -17,7 +20,9 @@
 //!   folds without an error gives exactly the rule set its last entry
 //!   names.
 //! - The revision is the counter and the BLAKE3 hash of the deterministic
-//!   CBOR of the rule set ([`RuleSetV1::hash`]).
+//!   CBOR of the rule set ([`RuleSetV2::hash`]). A set without host blocks
+//!   and lists has the hash of its version 1 form, so the revisions of a
+//!   ledger written before S24 stay the same.
 //! - No floats: a bandwidth limit is in bytes per second.
 //!
 //! The ledger is a forever stream: every build keeps the decoders of
@@ -29,7 +34,7 @@ use std::fmt;
 
 use crate::cbor::{self, CborError};
 use crate::local::{Action, Match, Origin};
-use crate::version::Versioned;
+use crate::version::{Refused, Upcast, Versioned};
 use crate::{Hash, RawStr};
 
 /// The context of a ledger entry: its signed structure.
@@ -42,6 +47,12 @@ pub const MAX_LEDGER_RULES: usize = 4096;
 
 /// Most limits a ledger rule set may hold.
 pub const MAX_LEDGER_LIMITS: usize = 4096;
+
+/// Most host blocks a ledger rule set may hold.
+pub const MAX_LEDGER_HOSTS: usize = 4096;
+
+/// Most host block lists a ledger rule set may hold.
+pub const MAX_LEDGER_LISTS: usize = 256;
 
 /// The context field: always [`LEDGER_CTX`]. Any other string is refused
 /// when it is read.
@@ -152,8 +163,9 @@ pub struct LedgerLimitV1 {
     pub comment: RawStr,
 }
 
-/// What the revision covers: the rules in match order, the default
-/// action and the limits sorted by exe.
+/// What the revision covered before step S24: the rules in match order,
+/// the default action and the limits sorted by exe. Read in old
+/// `rules-replaced` entries and upcast to [`RuleSetV2`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuleSetV1 {
@@ -167,7 +179,6 @@ impl Versioned for RuleSetV1 {
     const TYPE: &'static str = "sockowl/ledger/rule-set";
     const VERSION: u16 = 1;
 }
-crate::versions!(RuleSetV1);
 
 impl Default for RuleSetV1 {
     fn default() -> Self {
@@ -179,11 +190,89 @@ impl Default for RuleSetV1 {
     }
 }
 
-impl RuleSetV1 {
+impl Upcast for RuleSetV1 {
+    type Next = RuleSetV2;
+    fn upcast(self) -> Result<RuleSetV2, Refused> {
+        Ok(self.into())
+    }
+}
+
+impl From<RuleSetV1> for RuleSetV2 {
+    fn from(s: RuleSetV1) -> Self {
+        RuleSetV2 {
+            rules: s.rules,
+            default: s.default,
+            limits: s.limits,
+            hosts: Vec::new(),
+            lists: Vec::new(),
+        }
+    }
+}
+
+/// A blocked hostname pattern (`name` or `*.domain`, normal form).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LedgerHostV1 {
+    pub pattern: RawStr,
+    pub comment: RawStr,
+}
+
+/// A host block list: the file, not its names. A reload of the names
+/// changes no rule set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LedgerListV1 {
+    /// Absolute path of the file.
+    pub path: RawStr,
+    pub comment: RawStr,
+    /// Download URL, empty if none.
+    pub url: RawStr,
+}
+
+/// What the revision covers: the rules in match order, the default
+/// action, the limits sorted by exe, the host blocks sorted by pattern
+/// and the host block lists sorted by path.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuleSetV2 {
+    pub rules: Vec<LedgerRuleV1>,
+    pub default: Action,
+    /// Sorted by `exe`, one per exe.
+    pub limits: Vec<LedgerLimitV1>,
+    /// Sorted by `pattern`, one per pattern.
+    pub hosts: Vec<LedgerHostV1>,
+    /// Sorted by `path`, one per path.
+    pub lists: Vec<LedgerListV1>,
+}
+
+impl Versioned for RuleSetV2 {
+    const TYPE: &'static str = "sockowl/ledger/rule-set";
+    const VERSION: u16 = 2;
+}
+crate::versions!(RuleSetV1 => RuleSetV2);
+
+impl Default for RuleSetV2 {
+    fn default() -> Self {
+        RuleSetV1::default().into()
+    }
+}
+
+impl RuleSetV2 {
     /// The BLAKE3 hash of the deterministic CBOR of `[type, version,
-    /// set]`. Fails only for a set that breaks the CBOR limits.
+    /// set]`. A set without host blocks and lists is hashed in its version
+    /// 1 form, so the revisions of a ledger from before S24 stay valid.
+    /// Fails only for a set that breaks the CBOR limits.
     pub fn hash(&self) -> Result<Hash, CborError> {
-        let bytes = cbor::to_vec(&(Self::TYPE, Self::VERSION, self))?;
+        let bytes = if self.hosts.is_empty() && self.lists.is_empty() {
+            let v1 = RuleSetV1 {
+                rules: self.rules.clone(),
+                default: self.default.clone(),
+                limits: self.limits.clone(),
+            };
+            cbor::to_vec(&(RuleSetV1::TYPE, RuleSetV1::VERSION, &v1))?
+        } else {
+            cbor::to_vec(&(Self::TYPE, Self::VERSION, self))?
+        };
         Ok(Hash::of(&bytes))
     }
 
@@ -193,10 +282,22 @@ impl RuleSetV1 {
         limits.sort_by(|a, b| a.exe.cmp(&b.exe));
     }
 
-    fn well_formed(&self) -> bool {
+    /// The host blocks and lists in the form the set keeps them.
+    pub fn sort_hosts(hosts: &mut [LedgerHostV1], lists: &mut [LedgerListV1]) {
+        hosts.sort_by(|a, b| a.pattern.cmp(&b.pattern));
+        lists.sort_by(|a, b| a.path.cmp(&b.path));
+    }
+
+    /// Whether the set keeps the limits of its kind: the sizes, and the
+    /// keyed parts sorted with one entry per key.
+    pub fn well_formed(&self) -> bool {
         self.rules.len() <= MAX_LEDGER_RULES
             && self.limits.len() <= MAX_LEDGER_LIMITS
+            && self.hosts.len() <= MAX_LEDGER_HOSTS
+            && self.lists.len() <= MAX_LEDGER_LISTS
             && self.limits.windows(2).all(|w| w[0].exe < w[1].exe)
+            && self.hosts.windows(2).all(|w| w[0].pattern < w[1].pattern)
+            && self.lists.windows(2).all(|w| w[0].path < w[1].path)
     }
 }
 
@@ -242,13 +343,50 @@ pub struct LimitSetV1 {
     pub after: Option<LedgerLimitV1>,
 }
 
-/// The whole rule set changed at once: a profile, a rules file, several
-/// rules in one request.
+/// The host block of `pattern` was added or removed (a change of its
+/// comment has both).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostBlockSetV1 {
+    pub pattern: RawStr,
+    pub before: Option<LedgerHostV1>,
+    pub after: Option<LedgerHostV1>,
+}
+
+/// The host block list of `path` was added, changed or removed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlocklistSetV1 {
+    pub path: RawStr,
+    pub before: Option<LedgerListV1>,
+    pub after: Option<LedgerListV1>,
+}
+
+/// The whole rule set changed at once, before step S24 (no host blocks
+/// and lists).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RulesReplacedV1 {
     pub before: RuleSetV1,
     pub after: RuleSetV1,
+}
+
+/// The whole rule set changed at once: a profile, a rules file, several
+/// rules in one request, `ReplaceRules`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RulesReplacedV2 {
+    pub before: RuleSetV2,
+    pub after: RuleSetV2,
+}
+
+impl From<RulesReplacedV1> for RulesReplacedV2 {
+    fn from(c: RulesReplacedV1) -> Self {
+        RulesReplacedV2 {
+            before: c.before.into(),
+            after: c.after.into(),
+        }
+    }
 }
 
 /// A controller accepted the rules at revision `accepted` as the new
@@ -289,18 +427,46 @@ entry_type!(RuleRemovedV1, "sockowl/ledger/rule-removed");
 entry_type!(RuleChangedV1, "sockowl/ledger/rule-changed");
 entry_type!(DefaultSetV1, "sockowl/ledger/default-set");
 entry_type!(LimitSetV1, "sockowl/ledger/limit-set");
-entry_type!(RulesReplacedV1, "sockowl/ledger/rules-replaced");
+entry_type!(HostBlockSetV1, "sockowl/ledger/host-block-set");
+entry_type!(BlocklistSetV1, "sockowl/ledger/blocklist-set");
 entry_type!(BaselineAcceptedV1, "sockowl/ledger/baseline-accepted");
+
+impl Versioned for EntryV1<RulesReplacedV1> {
+    const TYPE: &'static str = "sockowl/ledger/rules-replaced";
+    const VERSION: u16 = 1;
+}
+
+impl Versioned for EntryV1<RulesReplacedV2> {
+    const TYPE: &'static str = "sockowl/ledger/rules-replaced";
+    const VERSION: u16 = 2;
+}
+
+impl Upcast for EntryV1<RulesReplacedV1> {
+    type Next = EntryV1<RulesReplacedV2>;
+    fn upcast(self) -> Result<EntryV1<RulesReplacedV2>, Refused> {
+        Ok(EntryV1 {
+            ctx: self.ctx,
+            fleet: self.fleet,
+            class: self.class,
+            origin: self.origin,
+            rev: self.rev,
+            change: self.change.into(),
+        })
+    }
+}
+crate::versions!(EntryV1<RulesReplacedV1> => EntryV1<RulesReplacedV2>);
 
 /// The ledger types and the highest version this build writes and reads
 /// (for the floor of the manifest).
-pub const SUPPORTED: [(&str, u16); 7] = [
+pub const SUPPORTED: [(&str, u16); 9] = [
     (<EntryV1<RuleAddedV1>>::TYPE, 1),
     (<EntryV1<RuleRemovedV1>>::TYPE, 1),
     (<EntryV1<RuleChangedV1>>::TYPE, 1),
     (<EntryV1<DefaultSetV1>>::TYPE, 1),
     (<EntryV1<LimitSetV1>>::TYPE, 1),
-    (<EntryV1<RulesReplacedV1>>::TYPE, 1),
+    (<EntryV1<HostBlockSetV1>>::TYPE, 1),
+    (<EntryV1<BlocklistSetV1>>::TYPE, 1),
+    (<EntryV1<RulesReplacedV2>>::TYPE, 2),
     (<EntryV1<BaselineAcceptedV1>>::TYPE, 1),
 ];
 
@@ -319,7 +485,9 @@ pub enum Change {
     RuleChanged(RuleChangedV1),
     DefaultSet(DefaultSetV1),
     LimitSet(LimitSetV1),
-    RulesReplaced(RulesReplacedV1),
+    HostBlockSet(HostBlockSetV1),
+    BlocklistSet(BlocklistSetV1),
+    RulesReplaced(RulesReplacedV2),
     BaselineAccepted(BaselineAcceptedV1),
 }
 
@@ -389,7 +557,12 @@ impl Entry {
             k if k == <EntryV1<RuleChangedV1>>::TYPE => read(body, Change::RuleChanged),
             k if k == <EntryV1<DefaultSetV1>>::TYPE => read(body, Change::DefaultSet),
             k if k == <EntryV1<LimitSetV1>>::TYPE => read(body, Change::LimitSet),
-            k if k == <EntryV1<RulesReplacedV1>>::TYPE => read(body, Change::RulesReplaced),
+            k if k == <EntryV1<HostBlockSetV1>>::TYPE => read(body, Change::HostBlockSet),
+            k if k == <EntryV1<BlocklistSetV1>>::TYPE => read(body, Change::BlocklistSet),
+            k if k == <EntryV1<RulesReplacedV2>>::TYPE && version == 1 => {
+                read(body, |c: RulesReplacedV1| Change::RulesReplaced(c.into()))
+            }
+            k if k == <EntryV1<RulesReplacedV2>>::TYPE => read(body, Change::RulesReplaced),
             _ => read(body, Change::BaselineAccepted),
         }
     }
@@ -413,7 +586,9 @@ impl Entry {
             Change::RuleChanged(c) => (<EntryV1<RuleChangedV1>>::TYPE, 1, write(self, c)?),
             Change::DefaultSet(c) => (<EntryV1<DefaultSetV1>>::TYPE, 1, write(self, c)?),
             Change::LimitSet(c) => (<EntryV1<LimitSetV1>>::TYPE, 1, write(self, c)?),
-            Change::RulesReplaced(c) => (<EntryV1<RulesReplacedV1>>::TYPE, 1, write(self, c)?),
+            Change::HostBlockSet(c) => (<EntryV1<HostBlockSetV1>>::TYPE, 1, write(self, c)?),
+            Change::BlocklistSet(c) => (<EntryV1<BlocklistSetV1>>::TYPE, 1, write(self, c)?),
+            Change::RulesReplaced(c) => (<EntryV1<RulesReplacedV2>>::TYPE, 2, write(self, c)?),
             Change::BaselineAccepted(c) => {
                 (<EntryV1<BaselineAcceptedV1>>::TYPE, 1, write(self, c)?)
             }
@@ -457,7 +632,7 @@ impl std::error::Error for FoldError {}
 /// The state of a ledger: the rule set and the counter.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LedgerFold {
-    pub set: RuleSetV1,
+    pub set: RuleSetV2,
     pub counter: u64,
 }
 
@@ -512,25 +687,27 @@ impl LedgerFold {
                 }
                 next.set.default = c.after.clone();
             }
-            Change::LimitSet(c) => {
-                let limits = &mut next.set.limits;
-                let found = limits.binary_search_by(|l| l.exe.cmp(&c.exe));
-                let have = found.ok().map(|i| &limits[i]);
-                if have != c.before.as_ref() {
-                    return Err(FoldError::WrongBefore);
-                }
-                if c.after.as_ref().is_some_and(|a| a.exe != c.exe) {
-                    return Err(FoldError::Malformed("a limit of another exe"));
-                }
-                match (found, &c.after) {
-                    (Ok(i), Some(a)) => limits[i] = a.clone(),
-                    (Ok(i), None) => {
-                        limits.remove(i);
-                    }
-                    (Err(i), Some(a)) => limits.insert(i, a.clone()),
-                    (Err(_), None) => return Err(FoldError::Malformed("no limit before or after")),
-                }
-            }
+            Change::LimitSet(c) => set_keyed(
+                &mut next.set.limits,
+                &c.exe,
+                |l| &l.exe,
+                &c.before,
+                &c.after,
+            )?,
+            Change::HostBlockSet(c) => set_keyed(
+                &mut next.set.hosts,
+                &c.pattern,
+                |h| &h.pattern,
+                &c.before,
+                &c.after,
+            )?,
+            Change::BlocklistSet(c) => set_keyed(
+                &mut next.set.lists,
+                &c.path,
+                |l| &l.path,
+                &c.before,
+                &c.after,
+            )?,
             Change::RulesReplaced(c) => {
                 if next.set != c.before {
                     return Err(FoldError::WrongBefore);
@@ -541,7 +718,7 @@ impl LedgerFold {
         }
         if !next.set.well_formed() {
             return Err(FoldError::Malformed(
-                "too many rules or limits, or limits out of order",
+                "too many rules, limits or host blocks, or a keyed part out of order",
             ));
         }
         // `auto` is sockowl's own change: the end of a timed rule or of
@@ -579,10 +756,42 @@ impl LedgerFold {
     }
 }
 
+/// Sets the entry of `key` in `v` (sorted by `key_of`) from `before` to
+/// `after`: `before` must be what `v` has, and `after` must have `key`.
+fn set_keyed<T: Clone + PartialEq>(
+    v: &mut Vec<T>,
+    key: &RawStr,
+    key_of: fn(&T) -> &RawStr,
+    before: &Option<T>,
+    after: &Option<T>,
+) -> Result<(), FoldError> {
+    let found = v.binary_search_by(|x| key_of(x).cmp(key));
+    if found.ok().map(|i| &v[i]) != before.as_ref() {
+        return Err(FoldError::WrongBefore);
+    }
+    if after.as_ref().is_some_and(|a| key_of(a) != key) {
+        return Err(FoldError::Malformed("an entry of another key"));
+    }
+    match (found, after) {
+        (Ok(i), Some(a)) => v[i] = a.clone(),
+        (Ok(i), None) => {
+            v.remove(i);
+        }
+        (Err(i), Some(a)) => v.insert(i, a.clone()),
+        (Err(_), None) => return Err(FoldError::Malformed("no entry before or after")),
+    }
+    Ok(())
+}
+
 /// True if `after` is `before` with only timed or session rules taken
-/// away (in order), the default and the limits unchanged.
-fn only_ending_rules_removed(before: &RuleSetV1, after: &RuleSetV1) -> bool {
-    if before.default != after.default || before.limits != after.limits {
+/// away (in order), the default, the limits, the host blocks and the
+/// lists unchanged.
+fn only_ending_rules_removed(before: &RuleSetV2, after: &RuleSetV2) -> bool {
+    if before.default != after.default
+        || before.limits != after.limits
+        || before.hosts != after.hosts
+        || before.lists != after.lists
+    {
         return false;
     }
     let mut kept = after.rules.iter().peekable();
@@ -596,26 +805,51 @@ fn only_ending_rules_removed(before: &RuleSetV1, after: &RuleSetV1) -> bool {
     kept.next().is_none()
 }
 
+/// The one entry of a keyed part (limits, host blocks, lists) that
+/// differs between `before` and `after`; None if more than one differs.
+fn one_keyed<T: Clone + PartialEq>(
+    before: &[T],
+    after: &[T],
+    key_of: fn(&T) -> &RawStr,
+) -> Option<(RawStr, Option<T>, Option<T>)> {
+    let mut keys: Vec<&RawStr> = before.iter().chain(after).map(key_of).collect();
+    keys.sort();
+    keys.dedup();
+    let of = |set: &[T], k: &RawStr| set.iter().find(|x| key_of(x) == k).cloned();
+    let mut changed = keys.into_iter().filter(|k| of(before, k) != of(after, k));
+    let k = changed.next()?;
+    if changed.next().is_some() {
+        return None;
+    }
+    Some((k.clone(), of(before, k), of(after, k)))
+}
+
 /// The one change that turns `before` into `after`, or None if they are
-/// the same. A single rule added, removed or changed, only the default
-/// or only one limit get their own type; everything else is
-/// `rules-replaced`.
-pub fn diff(before: &RuleSetV1, after: &RuleSetV1) -> Option<Change> {
+/// the same. A single rule added, removed or changed, only the default,
+/// only one limit, only one host block or only one list get their own
+/// type; everything else is `rules-replaced`.
+pub fn diff(before: &RuleSetV2, after: &RuleSetV2) -> Option<Change> {
     if before == after {
         return None;
     }
     let replaced = || {
-        Change::RulesReplaced(RulesReplacedV1 {
+        Change::RulesReplaced(RulesReplacedV2 {
             before: before.clone(),
             after: after.clone(),
         })
     };
-    let (b, a) = (&before.rules, &after.rules);
-    let same_rest = before.default == after.default && before.limits == after.limits;
-    if b != a {
-        if !same_rest {
-            return Some(replaced());
-        }
+    let parts = [
+        before.rules != after.rules,
+        before.default != after.default,
+        before.limits != after.limits,
+        before.hosts != after.hosts,
+        before.lists != after.lists,
+    ];
+    if parts.iter().filter(|p| **p).count() > 1 {
+        return Some(replaced());
+    }
+    if parts[0] {
+        let (b, a) = (&before.rules, &after.rules);
         // The first and the last position that differ.
         let first = b.iter().zip(a).take_while(|(x, y)| x == y).count();
         let tail = b[first..]
@@ -643,37 +877,33 @@ pub fn diff(before: &RuleSetV1, after: &RuleSetV1) -> Option<Change> {
             _ => replaced(),
         });
     }
-    if before.limits == after.limits {
+    if parts[1] {
         return Some(Change::DefaultSet(DefaultSetV1 {
             before: before.default.clone(),
             after: after.default.clone(),
         }));
     }
-    if before.default != after.default {
-        return Some(replaced());
-    }
-    // Only limits: one exe whose limit differs.
-    let mut exes: Vec<&RawStr> = before
-        .limits
-        .iter()
-        .chain(&after.limits)
-        .map(|l| &l.exe)
-        .collect();
-    exes.sort();
-    exes.dedup();
-    let of = |set: &[LedgerLimitV1], exe: &RawStr| set.iter().find(|l| &l.exe == exe).cloned();
-    let changed: Vec<&RawStr> = exes
-        .into_iter()
-        .filter(|e| of(&before.limits, e) != of(&after.limits, e))
-        .collect();
-    match changed.as_slice() {
-        [exe] => Some(Change::LimitSet(LimitSetV1 {
-            exe: (*exe).clone(),
-            before: of(&before.limits, exe),
-            after: of(&after.limits, exe),
-        })),
-        _ => Some(replaced()),
-    }
+    let one = if parts[2] {
+        one_keyed(&before.limits, &after.limits, |l| &l.exe)
+            .map(|(exe, before, after)| Change::LimitSet(LimitSetV1 { exe, before, after }))
+    } else if parts[3] {
+        one_keyed(&before.hosts, &after.hosts, |h| &h.pattern).map(|(pattern, before, after)| {
+            Change::HostBlockSet(HostBlockSetV1 {
+                pattern,
+                before,
+                after,
+            })
+        })
+    } else {
+        one_keyed(&before.lists, &after.lists, |l| &l.path).map(|(path, before, after)| {
+            Change::BlocklistSet(BlocklistSetV1 {
+                path,
+                before,
+                after,
+            })
+        })
+    };
+    Some(one.unwrap_or_else(replaced))
 }
 
 #[cfg(test)]

@@ -41,6 +41,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use sockowl_proto::cbor::{self, Bytes, CborError};
 use sockowl_proto::event::ActorId;
 use sockowl_proto::fsm::Role as FsmRole;
+use sockowl_proto::ledger::{RevisionV1, RuleSetV2};
 use sockowl_proto::local::{
     Action, Answer, AskId, BlockTarget, DestId, Match, Place, RuleTime, Scope, Target,
 };
@@ -192,6 +193,14 @@ pub enum WriteRequestV1 {
         time: RuleTime,
         place: Place,
     },
+    /// Puts this full rule set in place of the host's (step S24; a revert
+    /// to a baseline): the rules with their origins and end times, the
+    /// default, the limits, the host blocks and the lists. Whatever is not
+    /// in it goes, timed and learned rules too. Needs the controller key.
+    ReplaceRules { rules: RuleSetV2 },
+    /// Accepts the host's rules at revision `rev` (counter and hash) as
+    /// the new baseline (step S24). Needs the controller key.
+    AcceptBaseline { rev: RevisionV1 },
 }
 
 /// The signed map of a write. Every key is always written.

@@ -179,6 +179,52 @@ pub struct FileRule {
     pub origin: Origin,
 }
 
+/// A block list URL: https:// only, no whitespace or control characters.
+/// The rules file and fleet writes use this check.
+pub fn check_list_url(url: &str) -> Result<(), String> {
+    if url.starts_with("https://") && !url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        Ok(())
+    } else {
+        Err(format!("blocklist url {url:?}: use an https:// URL"))
+    }
+}
+
+/// Reads a block list file: opened once without following a link, and
+/// non-blocking (so a FIFO cannot stop the monitor); the open file must be
+/// a regular file with the owner and mode of the rules file, in a
+/// directory with them, and is read to at most `max` bytes. So no special
+/// file (`/proc`, a device) is read.
+pub fn read_list_file(path: &Path, max: u64) -> Result<String, String> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    let meta = f.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("not a regular file".into());
+    }
+    if let Some(why) = unsafe_owner(meta.uid(), meta.mode()) {
+        return Err(format!("file {why}"));
+    }
+    if meta.len() > max {
+        return Err(format!("file larger than {max} bytes"));
+    }
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let dmeta = std::fs::metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if let Some(why) = unsafe_owner(dmeta.uid(), dmeta.mode()) {
+        return Err(format!("directory {} {why}", dir.display()));
+    }
+    let mut buf = Vec::new();
+    f.take(max + 1).read_to_end(&mut buf).map_err(|e| e.to_string())?;
+    if buf.len() as u64 > max {
+        return Err(format!("file larger than {max} bytes"));
+    }
+    String::from_utf8(buf).map_err(|_| "not UTF-8".into())
+}
+
 /// Reads the file after checking who may write it. `Ok(None)`: the file
 /// does not exist and `required` is false.
 pub fn read(path: &Path, required: bool) -> Result<Option<String>, String> {
@@ -271,7 +317,7 @@ pub fn parse(text: &str) -> Result<RulesFile, String> {
                 return Err(format!("line {line}: blocklist path {:?}: use an absolute path", b.path));
             }
             let url = b.url.unwrap_or_default();
-            if !url.is_empty() && (!url.starts_with("https://") || url.chars().any(|c| c.is_control() || c.is_whitespace())) {
+            if !url.is_empty() && check_list_url(&url).is_err() {
                 return Err(format!("line {line}: blocklist url {url:?}: use an https:// URL"));
             }
             Ok(FileBlocklist { line, path: b.path, comment: b.comment, url })
@@ -976,6 +1022,36 @@ remote = "2001:db8::1"
         assert!(unsafe_owner(1000, 0o100644).is_some());
         assert!(unsafe_owner(0, 0o100664).is_some(), "group writable");
         assert!(unsafe_owner(0, 0o040777).is_some(), "world writable dir");
+    }
+
+    /// A list file is opened once, not through a link, and must be a
+    /// regular file; it is read to at most `max` bytes, so a /proc file
+    /// or a FIFO is refused without blocking.
+    #[test]
+    fn list_files_are_checked_on_the_open_file_and_bounded() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _fs = crate::test_fs_lock();
+        TRUST_OWN_FILES.with(|t| t.set(true));
+        let dir = std::env::temp_dir().join(format!("sockowl-lists-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let list = dir.join("a.txt");
+        std::fs::write(&list, "ads.example\n").unwrap();
+        std::fs::set_permissions(&list, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(read_list_file(&list, 1024).as_deref(), Ok("ads.example\n"));
+        assert!(read_list_file(&list, 4).unwrap_err().contains("larger"));
+        let link = dir.join("link.txt");
+        std::os::unix::fs::symlink(&list, &link).unwrap();
+        assert!(read_list_file(&link, 1024).is_err(), "no link is followed");
+        let fifo = dir.join("fifo");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+        assert_eq!(read_list_file(&fifo, 1024), Err("not a regular file".into()));
+        // A /proc file is regular and empty by its size: the bound stops it.
+        assert!(read_list_file(Path::new("/proc/self/pagemap"), 1024).is_err());
+        TRUST_OWN_FILES.with(|t| t.set(false));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

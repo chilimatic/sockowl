@@ -64,6 +64,12 @@ impl RuleLedger for Recorder {
     fn knows(&self, rev: &RevisionV1) -> bool {
         self.0.lock().is_ok_and(|l| matches!(l.set_at(rev), Ok(Some(_))))
     }
+
+    fn accept(&mut self, by: &rules::Origin, rev: &RevisionV1) -> Result<RevisionV1, String> {
+        use sockowl_proto::ledger::{BaselineAcceptedV1, Change};
+        let mut l = self.0.lock().map_err(|_| "ledger lock poisoned".to_string())?;
+        l.append(&by.into(), Change::BaselineAccepted(BaselineAcceptedV1 { accepted: *rev })).map_err(|e| e.to_string())
+    }
 }
 
 /// What identifies a version of the rules file without reading it.
@@ -180,6 +186,46 @@ impl LedgerHost {
     /// is open.
     pub(crate) fn name(&self) -> Option<&sockowl_proto::event::ActorId> {
         self.name.as_ref()
+    }
+
+    /// Signs the ack of a fleet write with the host key (S24), with the
+    /// revision of the ledger now. None without an open ledger, or when
+    /// it cannot be signed (logged).
+    pub(crate) fn sign_ack(&self, mut a: sockowl_fleet::ack::AckV1) -> Option<Vec<u8>> {
+        let l = self.ledger.as_ref()?.lock().ok()?;
+        a.rev = l.revision();
+        sockowl_fleet::ack::sign_ack(&l, a).inspect_err(|e| eprintln!("sockowld: write ack not signed: {e}")).ok()
+    }
+
+    /// Signs a conflict (S24) with the revision and, for a write with the
+    /// controller key, the rule set and (for a write with a `base_rev`,
+    /// not an answer) the ledger events since it. A write with only the
+    /// request key gets a short conflict: the revision (its hash is the
+    /// rule set's) and `more`, so it cannot make the host read its whole
+    /// ledger. None when it cannot be signed (too large; logged).
+    pub(crate) fn sign_conflict(&self, mut c: sockowl_fleet::ack::ConflictV1) -> Option<Vec<u8>> {
+        use sockowl_fleet::ack::MAX_CONFLICT_ENTRIES;
+        let l = self.ledger.as_ref()?.lock().ok()?;
+        c.rev = l.revision();
+        if !c.controller {
+            c.more = true;
+            return sockowl_fleet::ack::sign_conflict(&l, c).inspect_err(|e| eprintln!("sockowld: write conflict not signed: {e}")).ok();
+        }
+        c.rules = l.fold().set.clone();
+        if let (Some(base), None) = (c.base_rev, &c.answer) {
+            match l.events_since(base, MAX_CONFLICT_ENTRIES) {
+                Ok((events, more)) => {
+                    c.entries = events.into_iter().map(sockowl_proto::cbor::Bytes).collect();
+                    c.more = more;
+                }
+                // The conflict goes without them; the rule set is in it.
+                Err(e) => {
+                    eprintln!("sockowld: ledger events for a conflict not read: {e}");
+                    c.more = true;
+                }
+            }
+        }
+        sockowl_fleet::ack::sign_conflict(&l, c).inspect_err(|e| eprintln!("sockowld: write conflict not signed: {e}")).ok()
     }
 
     /// Fleet writes (S23) only with an open ledger and no problem.
@@ -418,7 +464,8 @@ pub(crate) fn reconcile<K: Kernel>(mon: &mut Monitor<K>, ledger: &mut HostLedger
         // An older write of sockowld (a crash before the file was
         // written): the ledger wins.
         let fold = ledger.fold().set.clone();
-        match mon.change_rules_checked(&rules::Origin::Auto { cause: "ledger".into() }, |r| r.set_ledger_set(&fold).map(|()| String::new())) {
+        let read = crate::monitor::list_reader(mon.rules.blocklist_names());
+        match mon.change_rules_checked(&rules::Origin::Auto { cause: "ledger".into() }, |r| r.set_ledger_set(&fold, read).map(|()| String::new())) {
             Ok(m) if m.is_empty() => {}
             // Warnings of the sync after the kernel write: the rules are in force.
             Ok(m) => msgs.push(format!("after the ledger's rules: {}", m.trim_start_matches("; "))),
@@ -434,14 +481,14 @@ pub(crate) fn reconcile<K: Kernel>(mon: &mut Monitor<K>, ledger: &mut HostLedger
 
 /// `set` without session rules and without the timed rules that ended
 /// at `now`: what a load of a saved file of `set` puts in force.
-fn settled(mut set: sockowl_proto::ledger::RuleSetV1, now: u64) -> sockowl_proto::ledger::RuleSetV1 {
+fn settled(mut set: sockowl_proto::ledger::RuleSetV2, now: u64) -> sockowl_proto::ledger::RuleSetV2 {
     set.rules.retain(|r| !r.temporary && r.until.is_none_or(|u| u > now));
     set
 }
 
 /// The rule set a load of the rules file `text` puts in force (the part
 /// the ledger records), without changing anything. Err: it does not load.
-pub(crate) fn file_rule_set(text: &str, now: u64) -> Result<sockowl_proto::ledger::RuleSetV1, String> {
+pub(crate) fn file_rule_set(text: &str, now: u64) -> Result<sockowl_proto::ledger::RuleSetV2, String> {
     let parsed = rulefile::parse(text)?;
     let mut r = Rules::default();
     r.default = parsed.default.unwrap_or(rules::Action::Allow);
@@ -452,6 +499,16 @@ pub(crate) fn file_rule_set(text: &str, now: u64) -> Result<sockowl_proto::ledge
     }
     for l in parsed.limits {
         r.set_limit(&l.exe, l.up_mb, l.down_mb, &l.comment)?;
+    }
+    // The ledger keeps the host blocks and the lists, not their names.
+    for h in parsed.hosts {
+        r.add_host(&h.pattern, &h.comment)?;
+    }
+    for l in parsed.blocklists {
+        let id = r.add_blocklist(&l.path, &l.comment, Ok(Default::default()))?;
+        if let Some(b) = r.blocklists.iter_mut().find(|b| b.id == id) {
+            b.url = l.url;
+        }
     }
     Ok(r.ledger_set())
 }

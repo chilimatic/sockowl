@@ -1,12 +1,15 @@
 //! The signed write reader that `sockowld` (root) runs on bytes from the
 //! relay, and the hub on bytes from a UI: the signed write, its map, the
-//! signer, the signatures and the checks of the host and of the hub. The
-//! map decoder is also run alone, because a random signature never checks.
+//! signer, the signatures and the checks of the host and of the hub; and
+//! the signed answer of a host (ack or conflict, S24) that the hub reads
+//! from a relay. The map decoders are also run alone, because a random
+//! signature never checks.
 #![no_main]
 
 use std::sync::OnceLock;
 
 use libfuzzer_sys::fuzz_target;
+use sockowl_fleet::ack::{self, AckV1, ConflictV1, SignedReplyV1};
 use sockowl_fleet::chain::Chain;
 use sockowl_fleet::manifest::{Genesis, HubAddr, Key32, MemberKind, MemberV1, Role};
 use sockowl_fleet::write::{self, HostCheck, Nonces, SignedWriteV1, WriteV1};
@@ -73,4 +76,11 @@ fuzz_target!(|data: &[u8]| {
     let hc = HostCheck { chain: c, host: &host, floor_ms: 0, now_ms: 1_798_329_700_000, beacon: &yes };
     let _ = write::check(&hc, &mut Nonces::default(), data);
     let _ = write::check_at_hub(c.state(), &ActorId::new("ctl").unwrap(), data);
+    let _ = cbor::from_slice::<AckV1>(data);
+    let _ = cbor::from_slice::<ConflictV1>(data);
+    let _ = cbor::from_slice::<SignedReplyV1>(data);
+    let _ = ack::write_ref(data);
+    let _ = ack::has_controller_sig(data);
+    let _ = ack::reply_ref(data);
+    let _ = ack::verify_reply(c.state(), Some(&host), data);
 });

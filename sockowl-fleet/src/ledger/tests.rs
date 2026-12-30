@@ -48,8 +48,8 @@ fn local() -> Origin {
 
 /// Three entries: a first rule set from the file, a learned rule, a
 /// timed rule that ends (auto).
-fn three(l: &mut HostLedger) -> RuleSetV1 {
-    let mut set = RuleSetV1 {
+fn three(l: &mut HostLedger) -> RuleSetV2 {
+    let mut set = RuleSetV2 {
         rules: vec![rule(1, None)],
         default: Action::Ask,
         limits: vec![LedgerLimitV1 {
@@ -58,6 +58,7 @@ fn three(l: &mut HostLedger) -> RuleSetV1 {
             down_bps: None,
             comment: "".into(),
         }],
+        ..RuleSetV2::default()
     };
     l.record(&Origin::File, &set).unwrap().unwrap();
     set.rules.insert(0, rule(2, Some(5)));
@@ -120,6 +121,39 @@ fn replay_gives_the_rule_set_and_its_revision() {
         .unwrap()
         .is_none()
     );
+}
+
+/// A conflict carries the events since a base revision (S24): from the
+/// first entry that raised the counter above it, the `auto` entries after
+/// it too; at most the newest `max`.
+#[test]
+fn events_since_a_revision() {
+    let t = TempDir::new("ledger-since");
+    let mut l = open(&t.0.join("ledger"), 1).unwrap();
+    three(&mut l);
+    let all: Vec<Vec<u8>> = l.events_since(0, 10).unwrap().0;
+    assert_eq!(all.len(), 3);
+    let (since1, more) = l.events_since(1, 10).unwrap();
+    assert_eq!(
+        (since1.as_slice(), more),
+        (&all[1..], false),
+        "the learned rule and the auto end"
+    );
+    assert_eq!(
+        l.events_since(2, 10).unwrap(),
+        (Vec::new(), false),
+        "nothing since the head"
+    );
+    assert_eq!(
+        l.events_since(0, 2).unwrap(),
+        (all[1..].to_vec(), true),
+        "the newest, older left out"
+    );
+    for raw in &all {
+        let ev = Event::decode(raw.clone()).unwrap();
+        sign::verify_actor_event(&host_key(7).public(), Context::Ledger, &FLEET, &web1(), &ev)
+            .unwrap();
+    }
 }
 
 /// Acceptance: no rule text, exe path or address is in plain in the
@@ -206,9 +240,9 @@ fn put(l: &HostLedger, seq: u64, event: &Event) {
 
 /// An entry for seq 1 signed by `signer` for `stream`.
 fn forged(signer: &SecretKey, stream: StreamId, prev: Hash, seq: u64) -> Event {
-    let set = RuleSetV1 {
+    let set = RuleSetV2 {
         rules: vec![rule(1, None)],
-        ..RuleSetV1::default()
+        ..RuleSetV2::default()
     };
     let rev = RevisionV1 {
         counter: 1,
@@ -219,8 +253,8 @@ fn forged(signer: &SecretKey, stream: StreamId, prev: Hash, seq: u64) -> Event {
         class: Class::File,
         origin: Origin::File,
         rev,
-        change: Change::RulesReplaced(ledger::RulesReplacedV1 {
-            before: RuleSetV1::default(),
+        change: Change::RulesReplaced(ledger::RulesReplacedV2 {
+            before: RuleSetV2::default(),
             after: set,
         }),
     };
@@ -298,9 +332,9 @@ fn entries_of_another_key_or_stream_or_chain_are_refused() {
         {
             let mut l = open(&dir, 1).unwrap();
             if at > 1 {
-                let set = RuleSetV1 {
+                let set = RuleSetV2 {
                     rules: vec![rule(9, None)],
-                    ..RuleSetV1::default()
+                    ..RuleSetV2::default()
                 };
                 l.record(&local(), &set).unwrap();
             }
@@ -343,9 +377,9 @@ fn gaps_bad_folds_and_unknown_types_stop_the_ledger() {
     let dir = t.0.join("fold");
     {
         let l = open(&dir, 1).unwrap();
-        let set = RuleSetV1 {
+        let set = RuleSetV2 {
             rules: vec![rule(1, None)],
-            ..RuleSetV1::default()
+            ..RuleSetV2::default()
         };
         let entry = Entry {
             fleet: FLEET,
@@ -353,11 +387,11 @@ fn gaps_bad_folds_and_unknown_types_stop_the_ledger() {
             origin: local(),
             rev: RevisionV1 {
                 counter: 1,
-                hash: RuleSetV1::default().hash().unwrap(),
+                hash: RuleSetV2::default().hash().unwrap(),
             },
-            change: Change::RulesReplaced(ledger::RulesReplacedV1 {
+            change: Change::RulesReplaced(ledger::RulesReplacedV2 {
                 before: set.clone(),
-                after: RuleSetV1::default(),
+                after: RuleSetV2::default(),
             }),
         };
         let (kind, version, body) = entry.encode().unwrap();
@@ -377,21 +411,21 @@ fn gaps_bad_folds_and_unknown_types_stop_the_ledger() {
     let e = open(&dir, 1).unwrap_err();
     assert!(e.to_string().contains("does not start from"), "{e}");
 
-    // Version 2 of a known type.
+    // Version 3 of a known type (rules-replaced is at version 2).
     let dir = t.0.join("unknown");
     {
         let l = open(&dir, 1).unwrap();
         let mut env = forged(&host_key(7), StreamId::Ledger(web1()), Hash::ZERO, 1)
             .envelope()
             .clone();
-        env.version = 2;
+        env.version = 3;
         put(&l, 1, &sign::sign_event(&host_key(7), env).unwrap());
     }
     let e = open(&dir, 1).unwrap_err();
     assert!(matches!(e, LedgerError::Unreadable { seq: 1, .. }), "{e}");
     assert!(
         e.to_string()
-            .contains("needs version 2 of sockowl/ledger/rules-replaced"),
+            .contains("needs version 3 of sockowl/ledger/rules-replaced"),
         "{e}"
     );
 }
