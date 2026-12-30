@@ -144,8 +144,6 @@ fn every_write_request_round_trips_in_cbor() {
             name: "ads.example.com".into(),
         },
         WriteRequestV1::ReloadBlocklists,
-        WriteRequestV1::LoadProfile("home".into()),
-        WriteRequestV1::SaveRules,
         WriteRequestV1::Answer {
             question: AskId {
                 boot: u64::MAX,
@@ -305,6 +303,13 @@ fn capture_needs_the_capture_right() {
             .unwrap();
     let c = Chain::new(g).unwrap();
     assert_eq!(run(&c, &capture(&c)), Err(WriteError::NoCaptureRight));
+    let mut w = write(&c, 3);
+    w.request = WriteRequestV1::StopCapture { id: 4 };
+    assert_eq!(
+        run(&c, &signed(w, false)),
+        Err(WriteError::NoCaptureRight),
+        "stop needs it too"
+    );
     // Other writes still pass.
     assert!(run(&c, &signed(write(&c, 2), false)).is_ok());
 }
@@ -431,15 +436,30 @@ fn the_rate_limit_holds() {
     let mut r = RateLimit::new(WRITES_PER_MINUTE);
     let (a, b) = ([1; 32], [2; 32]);
     for i in 0..WRITES_PER_MINUTE as u64 {
-        assert!(r.take(&a, NOW + i), "{i}");
+        assert!(r.take(&a, 1, NOW + i), "{i}");
     }
-    assert!(!r.take(&a, NOW + 100));
+    assert!(!r.take(&a, 1, NOW + 100));
     // Another key has its own limit.
-    assert!(r.take(&b, NOW + 100));
+    assert!(r.take(&b, 0, NOW + 100), "a write counts as one at least");
     // A minute after the first write one more passes.
-    assert!(!r.take(&a, NOW + 59_999));
-    assert!(r.take(&a, NOW + 60_000));
-    assert!(!r.take(&a, NOW + 60_000));
+    assert!(!r.take(&a, 1, NOW + 59_999));
+    assert!(r.take(&a, 1, NOW + 60_000));
+    assert!(!r.take(&a, 1, NOW + 60_000));
+}
+
+/// The limit counts the rules of a write, not the writes.
+#[test]
+fn the_rate_limit_counts_rules() {
+    let mut r = RateLimit::new(WRITES_PER_MINUTE);
+    let a = [1; 32];
+    assert!(r.take(&a, MAX_NARROWING_RULES, NOW));
+    assert!(
+        !r.take(&a, WRITES_PER_MINUTE - MAX_NARROWING_RULES + 1, NOW + 1),
+        "nothing taken"
+    );
+    assert!(r.take(&a, WRITES_PER_MINUTE - MAX_NARROWING_RULES, NOW + 1));
+    assert!(!r.take(&a, 1, NOW + 2));
+    assert!(r.take(&a, MAX_NARROWING_RULES, NOW + 60_000));
 }
 
 #[test]

@@ -3076,13 +3076,15 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     the pattern or list path the UI showed (content binding). `AddRules`
     has no source: rules of a write are always the controller's. The root
     and fleet requests (`DeliverManifest`, `ReadVerifiedHead`,
-    `RestartKeepRules`, `OpenLedger`) cannot be a write at all.
+    `RestartKeepRules`, `OpenLedger`) cannot be a write at all, and since
+    review round 1 neither can `LoadProfile` and `SaveRules` (owner
+    decision).
   - Checks 1 to 7, in the order of the design, are `write::check`: size
     (64 KiB), the signer is a member with a request key and the request
     signature checks against the host's verified head; an active
     controller (`Role::Control`, user, state word controller and may
     sign); a bad controller signature is refused, not ignored; the
-    capture right for `StartCapture`; the host id; the times
+    capture right for `StartCapture` and `StopCapture`; the host id; the times
     (`issued_at` not below the floor, not more than 60 s ahead of the
     host clock, `expiry` not before `issued_at`, at most 5 minutes after
     it, not past); the nonce (kept until its write expires, at most
@@ -3099,42 +3101,79 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   - Check 8 has two halves. By kind: `Request::write_class` in
     `sockowl/src/proto.rs`, a match without a wildcard arm. Narrowing
     candidates: `ToggleBlock`, `BlockHost`, `SetLimit`, `AddRules` with
-    deny, an answer that denies (once or a rule). Everything else that a
-    controller may send needs the controller key (allow and ask rules,
-    remove, timers, unblock, `RemoveHost`, `ReloadBlocklists`,
-    `LoadProfile`, `SaveRules`, allow answers, `StartCapture`,
-    `StopCapture`, `ScanDevices`, `WakeDevice`, `CheckPorts`). By diff:
-    `monitor::write::classify` compares the rules before and after the
-    prepared change. Narrowing is only: added deny rules that name a
-    program or an address (prefix above 0), added host blocks, added or
-    lowered limits. Removal is only removed rules, host blocks, lists
+    deny, an answer that denies (once or a rule), `StopCapture`.
+    Everything else that a controller may send needs the controller key
+    (allow and ask rules, remove, timers, unblock, `RemoveHost`,
+    `ReloadBlocklists`, allow answers, `StartCapture`, `ScanDevices`,
+    `WakeDevice`, `CheckPorts`). By diff: `monitor::write::classify`
+    compares the rules before and after the prepared change. Narrowing is
+    only: added deny rules that name a program or a specific address
+    (IPv4 /24 or longer, v4-mapped IPv6 /120 or longer, IPv6 /48 or
+    longer), added host blocks, added or lowered limits. A deny rule with
+    a shorter prefix and no program, or only a port or a protocol, is
+    Other: four /1 rules in one write would block every address. Removal is only removed rules, host blocks, lists
     and limits. Anything else, or a mix of both, needs the controller
     key: a changed or moved rule, a timer, the default, a raised limit
     or a limit that loses one direction, a new or reloaded list, the
     profile, the alerts. Hit counters and learned addresses do not
     count.
   - The diff half, check 11 and the origin run inside `Monitor::prepare`
-    (the one choke point of every rule change) through a `WriteGate` set
-    on the monitor while the write runs: the change and the new rules get
-    the origin `controller` with the signer's name (ledger class
-    `control`), the class must fit the keys, a read-only host takes only
-    narrowing changes and removals, and `base_rev` must equal the ledger
-    revision counter. A write makes at most one transaction. So the
-    ledger entry is made only after all checks, and before the kernel
-    write (S22). While Stuck, `LedgerHost::writable` refuses the write
-    before any check.
+    (the one choke point of every rule change) through a `WriteGate` that
+    `Monitor::fleet_request` sets for one request only and always takes
+    back (`Monitor::with_gate`): the change and the new rules get the
+    origin `controller` with the signer's name (ledger class `control`).
+    The order: one transaction per write; `base_rev` must equal the
+    ledger revision counter (also for a change that changes nothing); the
+    class must fit the keys; a read-only host takes only narrowing changes
+    and removals; a write with only the request key adds at most
+    `MAX_NARROWING_RULES` (16) rules, and may not use the last
+    `RULE_HEADROOM` (32) slots of the kernel tables (rules, exe ids,
+    limits): only the controller key or a local change can use them. So
+    the ledger entry is made only after all checks, and before the kernel
+    write (S22).
+  - Applied or refused comes from a typed result: `fleet_request` returns
+    Ok or Err; a rule request is Ok only when its transaction committed
+    (`WriteGate::outcome`). An unknown rule, a wrong rule hash, a
+    conflict, a ledger refusal, a table that is full, a failed capture
+    and a device action that fails are all refused. The text of a message
+    is never parsed.
+  - The order in `DaemonFleet::fleet_write`: the ledger must be open (no
+    host name without it; a write that waits for it does not use its
+    nonce, and a resend in its 5 minutes is the same as a late delivery,
+    which the hub can do anyway); the write floor; checks 1 to 7 (the
+    nonce is used here); `LedgerHost::writable` (Stuck and the ledger's
+    problems), so a refused write while Stuck has used its nonce; then
+    the rest. A write that does not decode is logged as "malformed
+    write" only, and every log line is escaped (`rawstr::sanitize`): no
+    text from a write can fake a log line.
   - Check 9: `RemoveRule` and `SetRuleTimer` use the rule hash, and an
     answer uses the exe, the destination and the `AskId` (as for the
     local UI). `RemoveHost` must name the pattern or list path that the
     id has now.
-  - Check 10: 30 writes per minute per request key (`RateLimit`), before
+  - Check 10: 30 rule changes per minute per request key (`RateLimit`):
+    an `AddRules` counts its rules, every other write 1. Checked before
     the write runs. Order note: the diff half of check 8 and check 11 come
     after check 10 here, because they need the prepared change.
   - Writes that change no rules (`StartCapture`, `StopCapture`,
-    `ScanDevices`, `WakeDevice`, `CheckPorts`, `SaveRules`, an answer
-    once) must have no `base_rev`; the others must have one. A read-only
-    host (this build is outdated for a type, or the host's membership
-    expired) refuses the writes of this group that are not narrowing.
+    `ScanDevices`, `WakeDevice`, `CheckPorts`, an answer once) must have
+    no `base_rev`; the others must have one. A read-only host (this build
+    is outdated for a type, or the host's own manifest entry is missing,
+    expired, suspended or removed) refuses the writes of this group that
+    are not narrowing.
+  - The write floor is read at start. When it is more than 60 s ahead of
+    the clock (a write was accepted while the clock was ahead) or the
+    file is damaged, every write is refused and the ledger status shows a
+    red problem that says why and names the file.
+  - Host blocks and lists are not in the ledger's rule set, so a change
+    of them makes no ledger entry. The commit saves the rules file all
+    the same when they changed, so a fleet `BlockHost` is not lost at a
+    restart.
+  - `set_rule_timer` (fleet and local) refuses an end time more than 365
+    days ahead, and computes it with `checked_add`.
+  - eBPF: `over_limit` returns early for a connection the lockout guard
+    lets pass (`limit_guarded`: `guard_passes` as in `decide()`, and TCP
+    sent from a guarded local port). So a narrowing `SetLimit` cannot
+    throttle the hub, sshd or the resolvers.
   - `sockowld`: the new local request `FleetWrite(bytes)`; only the
     relay and root may send it (`Peer::may_send`), a group member may
     not. The reply names an empty `FleetWrite`, not the bytes. Every
@@ -3142,14 +3181,21 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   - Hub: `UiToHubV1::Write` is checked with `write::check_at_hub` (the
     signatures against the hub's head, an active controller, the
     session's own member as signer, a host of the fleet as target). A
-    checked write waits in a queue of its host (16, each at most 5
-    minutes) and goes to a session of that host as
-    `HubToHostV1::Request` with the same bytes. A failed check or a full
-    queue is counted as dropped; a full queue also shows
-    `WriteRateLimit` for the host. The UI gets no answer (acks are S24).
+    checked write waits in a queue of its host and goes to a session of
+    that host as `HubToHostV1::Request` with the same bytes, at most 4
+    per second per session (the relay's rate). The queues: 16 per host,
+    4 of one signer per host, 16 MiB for all hosts together (the oldest
+    write goes first); each write waits at most 5 minutes, and expired
+    writes are swept every 10 s by the sessions and the status. A failed
+    check or a full queue is counted as dropped; a full queue also shows
+    `WriteRateLimit` for the host. A failed signature shows a red
+    `InvalidSignature` problem of the member, at most once a minute. The
+    UI gets no answer (acks are S24).
   - Relay: `HubToHostV1::Request` goes to `sockowld` as `FleetWrite`, at
-    most 4 per second and 64 KiB each; more are dropped and counted.
-    Beacons are still dropped until S25.
+    most 4 per second and 64 KiB each; more wait in a queue of 16 (also
+    while `sockowld` is not connected). Only a full queue or a write over
+    64 KiB is dropped, counted and logged. Beacons are still dropped
+    until S25.
   - Fuzz target `sockowl-fleet/fuzz/fuzz_targets/signed_write.rs` (in
     the CI matrix): decodes both maps and runs `write::check` and
     `write::check_at_hub` on any bytes.
@@ -3160,26 +3206,38 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   reply of `ToClientV7` is now named `ReplyV6`); golden files
   `request/v7.jsonl` and `to-client/v8.jsonl`. The net types are
   unchanged.
-- Tests: `sockowl-fleet` `write` (11): a good write with and without the
+- Tests: `sockowl-fleet` `write` (12): a good write with and without the
   controller key, golden files, every request round trip, unsigned and
   wrongly signed writes, only an active controller, the capture right,
   the check order (host, times, nonce, head, beacon), nonce use and
-  expiry, replay after a restart (floor file), the rate limit, the hub
-  check. `sockowl`: `write_class` over every request; every kind of rule
-  diff; the write gate (keys, read-only, revision, one change); the relay
+  expiry, replay after a restart (floor file), the rate limit and that
+  it counts rules, the hub check. `sockowl`: `write_class` over every request; every kind of rule
+  diff, with the address prefixes (/1 halves in one write, /8, /23,
+  /24, v4-mapped /96 and /120, IPv6 /47 and /48); the write gate
+  (revision first, also for no change, keys, read-only, one change, the
+  rule count and the headroom); the relay
   may send `FleetWrite` and a group member may not; fleet writes on a
   host with an open ledger (a narrowing write is a `control` entry of
   the controller, the rest needs the controller key by kind and by diff,
   `base_rev` rules, replay in the run and after a restart, no beacon,
-  Stuck, the host block binding, bytes to MB/s). `sockowl-hub`: a
-  checked write reaches its host with the same bytes and bad ones are
-  dropped; a full queue drops and shows `WriteRateLimit`.
-  `sockowl-relay`: writes pass as `FleetWrite` within the limits,
-  beacons are dropped.
+  Stuck, the host block binding, bytes to MB/s); review round 1: a
+  refused request is never applied (wrong rule hash, unknown rule,
+  device discovery off) and a malformed write is logged as such only; a
+  request-key write adds at most 16 rules and the rate limit counts
+  rules; a suspended host is read-only; a write floor ahead of the clock
+  or damaged is a problem; a fleet host block is saved; a rule timer has
+  a maximum (fleet and local). `sockowl-hub`: a checked write reaches
+  its host with the same bytes, bad ones are dropped, a bad signature
+  shows `InvalidSignature`; one signer's queue is full at 4 and shows
+  `WriteRateLimit`; the byte budget drops the oldest and expired writes
+  are swept; writes go to a host at the relay's rate. `sockowl-relay`:
+  writes pass as `FleetWrite` at 4 per second, more wait, a full queue
+  drops, beacons are dropped.
 - Not verified: a write end to end over real hub, relay and `sockowld`
   processes (each hop is tested on its own); the fuzz target was only
-  compiled, not run; the review by a second person that the risk asks
-  for.
+  compiled, not run; the eBPF change of `over_limit` builds, but the
+  kernel verifier and a limit on a guarded connection need a live root
+  test.
 - Deferred:
   - S24: the ack (`applied`, `committed, not applied`), the conflict
     answer, `fleet write` (the signing tool). A UI sees a refused or
@@ -3188,30 +3246,26 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   - Host blocks and lists are not in the ledger's rule set (S22), so a
     fleet `BlockHost` or `RemoveHost` makes no ledger entry and raises
     no revision; its `base_rev` is compared with the counter all the
-    same.
+    same. S24 puts them in `RuleSetV1`.
   - The nonce of a write is used at check 5 even when a later check
     refuses it; the controller signs again with a new nonce.
-- Owner questions (open):
-  - The floor file `write.floor` and the 60 s bound on `issued_at` ahead
-    of the host clock go beyond the design (which says "issued_at not
-    before the daemon start"). Keep them?
-  - `RemoveHost` is bound to the pattern or list path the UI showed. Not
-    in the design list of check 9. Keep it?
-  - `StopCapture`, `SaveRules` and `ReloadBlocklists` are not named in
-    the design; they need the controller key here ("everything else").
-    Should `StopCapture` be narrowing?
-  - A removal needs the controller key on every host (it is not in the
-    narrowing list). On a read-only host "every removal" is accepted,
-    but also only with the controller key. Is that the meaning?
-  - A deny rule that names only a port or a protocol (every program,
-    every address) needs the controller key. A deny rule that names an
-    address but every program is narrowing. Is that right?
-  - A deny answer once (drop the waiting connections) is narrowing.
-  - `LoadProfile` from the fleet loads a profile file of that host
-    (with the controller key). Should a fleet be able to do that?
-  - The hub drops a write that fails its check without a problem or an
-    answer (only the dropped counter). Show a problem (for example
-    `InvalidSignature` for the member)?
+  - The gaps for S24 and S25 are in their task lists.
+- Owner decisions (2026-12-30, the architect's recommendations):
+  - Keep the floor file `write.floor` and the 60 s bound on `issued_at`
+    ahead of the host clock.
+  - Keep the content binding of `RemoveHost` (the pattern or list path
+    the UI showed).
+  - `StopCapture` is narrowing: the request key and the capture right.
+  - A removal needs the controller key, on a read-only host too.
+  - A deny rule that names only a port or a protocol needs the
+    controller key; a deny rule with an address and no program is
+    narrowing only with the minimum prefix (IPv4 /24, v4-mapped /120,
+    IPv6 /48).
+  - A deny answer once is narrowing.
+  - `LoadProfile` and `SaveRules` are not in `WriteRequestV1`.
+  - `ReloadBlocklists` keeps the controller key.
+  - The hub shows a rate-limited `InvalidSignature` problem for a write
+    whose signature check fails.
 
 ### S24 – `base_rev`, ack, conflict, new requests, `fleet write`
 
@@ -3234,6 +3288,19 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   - `sockowl fleet write --host <name> ...` signs and sends one write
     through the hub, with the passphrase prompt that shows the decoded
     content.
+  - From the S23 review: put host blocks and blocklists in `RuleSetV1`,
+    so a fleet `BlockHost` or `RemoveHost` makes a ledger entry and
+    raises the revision (S23 saves the rules file for them, but they
+    are not in the ledger).
+  - From the S23 review: an `Answer` carries `base_rev`, but the ask id
+    is what binds it. Decide which one wins when they disagree, and make
+    a late answer to a closed ask a typed `conflict`.
+  - From the S23 review: the manifest refuses a member whose
+    `request_key` equals its `controller_key` (one key would then sign
+    both halves of a write).
+  - From the S23 review: the ack is a typed result (`applied`,
+    `refused` with the reason), from the Ok or Err of
+    `Monitor::fleet_request`; never from the text of a message.
 - Tests and acceptance: two controllers on the same `base_rev` give one
   `applied` and one `conflict`; two answers to one ask: the first wins.
 - Proto and versions: `sockowl/ack/v1`, `sockowl/conflict/v1`; the
@@ -3261,7 +3328,15 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     drops `HubToHost::Beacon` since S17; pass it to `sockowld` here.
   - A newer head in a beacon or a write makes the host fetch it first.
   - Check 7 of the signed writes: no beacon of an active controller for
-    10 minutes refuses writes.
+    10 minutes refuses writes. From the S23 review: measure the
+    10 minutes with a monotonic clock (`Instant`), not with the wall
+    clock, so a clock step cannot open or close the window.
+  - From the S23 review: check 6 refuses a write whose head is newer
+    than the host's ("unknown head"). Fetch the newer head first, then
+    check the write again, instead of refusing it.
+  - From the S23 review: `valid_until` of a member is compared with the
+    wall clock; note this, and the clock bounds, in the docs of the
+    beacon window.
   - Head lag over 5 minutes is a yellow problem.
 - From S18: the hub counts `HostToHub::State` and `UiToHub::Beacon` as
   dropped; store them with `HubStore::put_state` and

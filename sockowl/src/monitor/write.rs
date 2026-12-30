@@ -26,11 +26,13 @@
 //! goes through [`Monitor::prepare`] and [`Monitor::commit`], so two
 //! changes never write the inactive half one after the other.
 //!
-//! A fleet write (S23) runs its request with a [`WriteGate`] set: in step
-//! 3 `prepare` makes the change as the controller (the origin of the
-//! entry and of the new rules), decides its class by the rule diff
-//! ([`classify`], check 8), and checks `base_rev` (check 11) before
-//! anything is committed.
+//! A fleet write (S23) runs its request with a [`WriteGate`] set, only
+//! inside [`Monitor::with_gate`]: in step 3 `prepare` makes the change as
+//! the controller (the origin of the entry and of the new rules), checks
+//! `base_rev` (check 11), decides the class by the rule diff
+//! ([`classify`], check 8) and keeps free rule slots for local changes
+//! and the controller key, before anything is committed. The outcome of
+//! the transaction (applied or refused) is recorded in the gate.
 //!
 //! Invariant 8 by structure: the lock is a `MutexGuard` (not `Send`, so
 //! no `await` and no other thread can hold it), taken and dropped inside
@@ -130,6 +132,31 @@ pub(crate) struct WriteGate {
     pub(crate) base_rev: Option<u64>,
     /// Write transactions prepared for this write: a write is one.
     pub(crate) prepared: u32,
+    /// The result of its transaction: None when the request made none
+    /// (it was refused before, or changes no rules).
+    pub(crate) outcome: Option<bool>,
+}
+
+/// Rule slots (of `MAX_RULES`), program slots and limit slots that a
+/// write with only the request key never takes: they stay for local
+/// changes and writes with the controller key.
+pub(crate) const RULE_HEADROOM: usize = 32;
+
+/// Most rules a write with only the request key adds
+/// (`sockowl_fleet::write::MAX_NARROWING_RULES`, checked equal in
+/// `fleet.rs`).
+pub(crate) const MAX_NARROWING_RULES: usize = 16;
+
+/// Is `ip/len` an address narrow enough for a deny rule without the
+/// controller key: IPv4 /24 or longer, a v4-mapped IPv6 /120 or longer,
+/// other IPv6 /48 or longer? Shorter prefixes, split in parts, would deny
+/// every address.
+fn specific(ip: &std::net::IpAddr, len: u8) -> bool {
+    match ip {
+        std::net::IpAddr::V4(_) => len >= 24,
+        std::net::IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some() => len >= 120,
+        std::net::IpAddr::V6(_) => len >= 48,
+    }
 }
 
 /// What a change does to the rules, for the class of a fleet write.
@@ -137,8 +164,8 @@ pub(crate) struct WriteGate {
 pub(crate) enum DiffClass {
     /// Nothing that the class looks at changed.
     Same,
-    /// Only added deny rules that name a program or an address, added
-    /// host blocks, and added or lowered limits.
+    /// Only added deny rules that name a program or a specific address
+    /// (`specific`), added host blocks, and added or lowered limits.
     Narrowing,
     /// Only removed rules, host blocks, host block lists and limits.
     Removal,
@@ -170,7 +197,7 @@ pub(crate) fn classify(before: &Rules, after: &Rules) -> DiffClass {
         match before_by.get(&r.id) {
             Some(b) => other |= !same_rule(b, r),
             None => {
-                let named = r.m.exe.is_some() || r.m.net.is_some_and(|(_, len)| len > 0);
+                let named = r.m.exe.is_some() || r.m.net.is_some_and(|(ip, len)| specific(&ip, len));
                 if r.action == rules::Action::Deny && named {
                     narrow = true;
                 } else {
@@ -229,35 +256,102 @@ pub(crate) fn classify(before: &Rules, after: &Rules) -> DiffClass {
     }
 }
 
-/// Checks 8 and 11 of a fleet write on its prepared change: refused
-/// unless the class fits the keys and the host, and the write is based on
-/// the current revision.
-fn gate(g: &mut WriteGate, class: DiffClass, counter: Option<u64>) -> Result<(), String> {
+/// Checks 11 and 8 of a fleet write on its prepared change, `before` to
+/// `after`: refused unless the write is based on the current revision,
+/// the class fits the keys and the host, and a write with only the
+/// request key adds at most `MAX_NARROWING_RULES` rules and leaves the
+/// last `RULE_HEADROOM` slots free. A change that changes nothing is
+/// checked the same way (an ack on a stale revision would be wrong).
+fn gate(g: &mut WriteGate, class: DiffClass, counter: Option<u64>, before: &Rules, after: &Rules) -> Result<(), String> {
     g.prepared += 1;
     if g.prepared > 1 {
-        return Err("fleet write refused: one write makes one change".into());
-    }
-    if class == DiffClass::Same {
-        return Ok(());
-    }
-    let narrowing = class == DiffClass::Narrowing;
-    if !narrowing && !g.controller_key {
-        return Err(format!("fleet write refused: the change is not narrowing ({class:?}): it needs the controller key"));
-    }
-    if g.read_only && !matches!(class, DiffClass::Narrowing | DiffClass::Removal) {
-        return Err("fleet write refused: this host is read-only (outdated or expired): only narrowing writes and removals".into());
+        return Err("one write makes one change".into());
     }
     match (g.base_rev, counter) {
-        (Some(b), Some(c)) if b == c => Ok(()),
-        (Some(b), Some(c)) => Err(format!("fleet write refused: conflict: based on revision {b}, the host is at {c}")),
-        (None, _) => Err("fleet write refused: a change of rules needs base_rev".into()),
-        (Some(_), None) => Err("fleet write refused: the ledger is not open".into()),
+        (Some(b), Some(c)) if b == c => {}
+        (Some(b), Some(c)) => return Err(format!("conflict: based on revision {b}, the host is at {c}")),
+        (None, _) => return Err("a change of rules needs base_rev".into()),
+        (Some(_), None) => return Err("the ledger is not open".into()),
     }
+    let narrowing = matches!(class, DiffClass::Narrowing | DiffClass::Same);
+    if !narrowing && !g.controller_key {
+        return Err(format!("the change is not narrowing ({class:?}): it needs the controller key"));
+    }
+    if g.read_only && !matches!(class, DiffClass::Narrowing | DiffClass::Removal | DiffClass::Same) {
+        return Err("this host is read-only (outdated, expired, suspended or removed): only narrowing writes and removals".into());
+    }
+    if !g.controller_key {
+        let added = after.rules.iter().filter(|r| !before.rules.iter().any(|b| b.id == r.id)).count();
+        if added > MAX_NARROWING_RULES {
+            return Err(format!("{added} rules in one write: more than {} need the controller key", MAX_NARROWING_RULES));
+        }
+        let cap = sockowl_common::MAX_RULES as usize - RULE_HEADROOM;
+        let full = |b: usize, a: usize| a > b && a > cap;
+        if full(before.rules.len(), after.rules.len()) || full(before.exe_ids().len(), after.exe_ids().len()) || full(before.limits.len(), after.limits.len()) {
+            return Err(format!("the last {RULE_HEADROOM} rule slots are for local changes and the controller key"));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
-pub(crate) fn gate_for_test(g: &mut WriteGate, class: DiffClass, counter: Option<u64>) -> Result<(), String> {
-    gate(g, class, counter)
+pub(crate) fn gate_for_test(g: &mut WriteGate, class: DiffClass, counter: Option<u64>, before: &Rules, after: &Rules) -> Result<(), String> {
+    gate(g, class, counter, before, after)
+}
+
+#[cfg_attr(not(feature = "fleet"), allow(dead_code))]
+impl<K: Kernel> Monitor<K> {
+    /// Runs `f` with the gate of a fleet write set; after `f` the gate is
+    /// gone again, whatever `f` did. The gate as `f` left it (its outcome).
+    pub(crate) fn with_gate<T>(&mut self, g: WriteGate, f: impl FnOnce(&mut Self) -> T) -> (T, Option<WriteGate>) {
+        let before = self.write_gate.replace(g);
+        debug_assert!(before.is_none(), "a fleet write inside a fleet write");
+        let r = f(self);
+        (r, self.write_gate.take())
+    }
+
+    /// Carries out the request of a checked fleet write as the
+    /// controller of `g`: Ok when it was done, Err when it was refused
+    /// (the request's own checks, the write transaction, a capture or a
+    /// device action that failed). A rule change is done when its write
+    /// transaction is (`WriteGate::outcome`), never by its message. The
+    /// match has no wildcard arm.
+    pub(crate) fn fleet_request(&mut self, req: Request, g: WriteGate) -> Result<String, String> {
+        let name = g.name.clone();
+        let off = || "device discovery is off (sockowld --no-devices)".to_string();
+        self.with_gate(g, |m| match req {
+            Request::ToggleBlock(_)
+            | Request::RemoveRule { .. }
+            | Request::SetRuleTimer { .. }
+            | Request::BlockHost { .. }
+            | Request::RemoveHost(_)
+            | Request::ReloadBlocklists
+            | Request::SetLimit { .. }
+            | Request::AddRules { .. } => {
+                let msg = m.request_as(req, &name);
+                match m.write_gate.as_ref().and_then(|g| g.outcome) {
+                    Some(true) => Ok(msg),
+                    Some(false) | None => Err(msg),
+                }
+            }
+            Request::Answer { question, exe, dest, scope, answer } => m.answer(question, &exe, dest, scope, answer, &name),
+            Request::StartCapture { target, replace } => {
+                m.start_capture(target, replace).map(|()| "capture started".to_string()).map_err(|e| format!("capture failed: {e:#}"))
+            }
+            Request::StopCapture { id } => m.stop_capture(id).map(|_| "capture stopped".to_string()),
+            Request::ScanDevices => m.discovery.as_mut().ok_or_else(off)?.scan(),
+            Request::WakeDevice(mac) => m.discovery.as_ref().ok_or_else(off)?.wake(mac),
+            Request::CheckPorts(mac) => m.discovery.as_ref().ok_or_else(off)?.check_ports(mac),
+            Request::LoadProfile(_)
+            | Request::SaveRules
+            | Request::DeliverManifest(_)
+            | Request::ReadVerifiedHead
+            | Request::RestartKeepRules
+            | Request::OpenLedger
+            | Request::FleetWrite(_) => Err("not a fleet write".into()),
+        })
+        .0
+    }
 }
 
 /// A rule change built and checked in memory (step 3): nothing in the
@@ -318,7 +412,7 @@ impl<K: Kernel> Monitor<K> {
             let class = classify(&self.rules, &rules);
             let counter = self.ledger.as_ref().map(|l| l.revision().counter);
             if let Some(g) = self.write_gate.as_mut() {
-                gate(g, class, counter).inspect_err(|_| tx.step(WriteEvent::Refuse))?;
+                gate(g, class, counter, &self.rules, &rules).inspect_err(|_| tx.step(WriteEvent::Refuse))?;
             }
         }
         let table = Table::build(rules.entries(), rules.exe_ids(), rules.default.kernel())
@@ -411,7 +505,14 @@ impl<K: Kernel> Monitor<K> {
         drop(held);
         self.crash_hook(CrashAt::Applied)?;
         let mut warn = self.after_kernel_write();
-        if recorded && let Some(e) = self.save_fold() {
+        // Host blocks and lists are not in the ledger's rule set: a change
+        // of them makes no entry, but is saved all the same, so it is not
+        // lost at a restart.
+        let blocks = |r: &Rules| -> Vec<(u32, String, String)> {
+            r.hosts.iter().map(|h| (h.id, h.pattern.clone(), h.comment.clone())).chain(r.blocklists.iter().map(|b| (b.id, b.path.clone(), b.comment.clone()))).collect()
+        };
+        let blocks_changed = blocks(&old) != blocks(&self.rules);
+        if (recorded || blocks_changed) && let Some(e) = self.save_fold() {
             warn = Some(e);
         }
         tx.step(WriteEvent::Save);

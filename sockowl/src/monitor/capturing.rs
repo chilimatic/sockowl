@@ -87,23 +87,20 @@ impl<K: Kernel> Monitor<K> {
 
     /// Stops the capture `id`. Packets already captured still go to the
     /// UI. Another capture, which the UI did not show, keeps running.
-    pub(crate) fn stop_capture(&mut self, id: u64) -> String {
+    pub(crate) fn stop_capture(&mut self, id: u64) -> Result<String, String> {
         match self.capture.as_ref().filter(|c| c.info.running) {
-            None => return "no capture running".into(),
-            Some(c) if c.info.id != id => return format!("capture {id} is not the one running: nothing stopped"),
+            None => return Err("no capture running".into()),
+            Some(c) if c.info.id != id => return Err(format!("capture {id} is not the one running: nothing stopped")),
             Some(_) => {}
         }
-        let mut msg = String::new();
-        if let Err(e) = self.probe.capture_off() {
-            msg = format!("stop failed: {e:#}");
-        }
+        let off = self.probe.capture_off().map_err(|e| format!("stop failed: {e:#}"));
         // Keep what the kernel already captured. The ring holds at most
         // CAPTURE_RING_BYTES, so this ends.
         self.drain_capture(usize::MAX);
         if let Some(cap) = self.capture.as_mut() {
             cap.info.running = false;
         }
-        msg
+        off.map(|()| String::new())
     }
 
     /// Moves up to `max` packets from the ring to the UI queue and updates

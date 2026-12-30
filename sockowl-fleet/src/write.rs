@@ -12,7 +12,8 @@
 //!
 //! 1. the request key signature, against the host's own verified head;
 //! 2. the signer is an active controller (not suspended, not dormant),
-//!    with the `capture` right for `StartCapture`; a controller key
+//!    with the `capture` right for `StartCapture` and `StopCapture`; a
+//!    controller key
 //!    signature, if there is one, must be valid too;
 //! 3. the target host id;
 //! 4. the times: `issued_at` not before the floor (the start of
@@ -61,9 +62,14 @@ pub const MAX_AHEAD_MS: u64 = 60 * 1000;
 /// Longest [`SignedWriteV1`] in bytes, checked before it is decoded.
 pub const MAX_WRITE_BYTES: usize = 64 * 1024;
 
-/// Writes per request key and host in one minute (a setting of the
-/// design; this is its default).
+/// Rule changes per request key and host in one minute (a setting of
+/// the design; this is its default). A write counts as one, or as the
+/// number of rules it adds ([`RateLimit::take`]).
 pub const WRITES_PER_MINUTE: usize = 30;
+
+/// Most rules in one write that has only the request key. More rules in
+/// one write need the controller key too.
+pub const MAX_NARROWING_RULES: usize = 16;
 
 /// A head beacon must be at most this old (check 7).
 pub const BEACON_MAX_AGE_MS: u64 = 10 * 60 * 1000;
@@ -148,10 +154,6 @@ pub enum WriteRequestV1 {
     RemoveHost { id: u32, name: RawStr },
     /// Read the host block lists again.
     ReloadBlocklists,
-    /// Switch to a rule profile ("default": the rules file).
-    LoadProfile(RawStr),
-    /// Save the rules file.
-    SaveRules,
     /// Answer a question for one of its destinations, if `exe` and `dest`
     /// are those of the open question.
     Answer {
@@ -201,7 +203,7 @@ pub struct WriteV1 {
     /// The target host's member name.
     pub host: ActorId,
     /// The revision counter the write is based on; None for a write that
-    /// changes no rules (capture, port check, scan, wake, save, answer).
+    /// changes no rules (capture, port check, scan, wake, an answer once).
     pub base_rev: Option<u64>,
     /// The signer's manifest head.
     pub head: Hash,
@@ -275,7 +277,8 @@ pub enum WriteError {
     Signature(SignError),
     /// Check 2: the signer is not an active controller.
     NotController,
-    /// Check 2: `StartCapture` without the `capture` right.
+    /// Check 2: `StartCapture` or `StopCapture` without the `capture`
+    /// right.
     NoCaptureRight,
     /// Check 3: another host.
     WrongHost,
@@ -391,7 +394,11 @@ fn verify_signer(
             true
         }
     };
-    if matches!(write.request, WriteRequestV1::StartCapture { .. }) && !m.capture {
+    let capture = matches!(
+        write.request,
+        WriteRequestV1::StartCapture { .. } | WriteRequestV1::StopCapture { .. }
+    );
+    if capture && !m.capture {
         return Err(WriteError::NoCaptureRight);
     }
     Ok((
@@ -521,7 +528,8 @@ impl Nonces {
     }
 }
 
-/// Check 10: at most `per_minute` writes per request key in any minute.
+/// Check 10: at most `per_minute` rule changes per request key in any
+/// minute.
 #[derive(Debug)]
 pub struct RateLimit {
     per_minute: usize,
@@ -536,9 +544,11 @@ impl RateLimit {
         }
     }
 
-    /// Takes one write of `key` at `now_ms`; false (nothing taken) when
-    /// the key had `per_minute` writes in the last minute.
-    pub fn take(&mut self, key: &[u8; 32], now_ms: u64) -> bool {
+    /// Takes `n` rule changes (at least 1) of `key` at `now_ms`; false
+    /// (nothing taken) when they do not fit in `per_minute` with those of
+    /// the last minute.
+    pub fn take(&mut self, key: &[u8; 32], n: usize, now_ms: u64) -> bool {
+        let n = n.max(1);
         self.times.retain(|_, t| {
             t.back()
                 .is_some_and(|&last| now_ms.saturating_sub(last) < 60_000)
@@ -550,10 +560,10 @@ impl RateLimit {
         {
             t.pop_front();
         }
-        if t.len() >= self.per_minute {
+        if t.len().saturating_add(n) > self.per_minute {
             return false;
         }
-        t.push_back(now_ms);
+        t.extend(std::iter::repeat_n(now_ms, n));
         true
     }
 }

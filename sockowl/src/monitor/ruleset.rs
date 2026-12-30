@@ -260,7 +260,12 @@ impl<K: Kernel> Monitor<K> {
 
     /// Rule `id` ends `secs` from now, or never (None). `user` set it.
     pub(crate) fn set_rule_timer(&mut self, id: u32, secs: Option<u64>, user: &str) -> String {
-        let until = secs.map(|s| rules::unix_now() + s);
+        if secs.is_some_and(|s| s > MAX_RULE_TIMER_SECS) {
+            return format!("an end time more than {} days ahead: nothing changed", MAX_RULE_TIMER_SECS / 86_400);
+        }
+        let Some(until) = secs.map_or(Some(None), |s| rules::unix_now().checked_add(s).map(Some)) else {
+            return "end time out of range: nothing changed".into();
+        };
         self.change_rules(&rules::Origin::Local { user: user.to_string() }, |r| {
             let Some(rule) = r.rules.iter().find(|r| r.id == id).map(|r| r.to_string()) else {
                 return Err("no such rule".into());
@@ -350,9 +355,16 @@ impl<K: Kernel> Monitor<K> {
     /// [`Self::change_rules_checked`] with the rules file the new rules
     /// come from (a profile load): step 6 saves there.
     fn change_rules_from(&mut self, by: &rules::Origin, path: Option<std::path::PathBuf>, edit: impl FnOnce(&mut Rules) -> Result<String, String>) -> Result<String, String> {
-        let p = self.prepare(by, path, edit)?;
-        self.crash_hook(super::write::CrashAt::Prepared)?;
-        self.commit(p)
+        let r = self.prepare(by, path, edit).and_then(|p| {
+            self.crash_hook(super::write::CrashAt::Prepared)?;
+            self.commit(p)
+        });
+        // A fleet write learns its outcome from the transaction, not from
+        // the message.
+        if let Some(g) = self.write_gate.as_mut() {
+            g.outcome = Some(r.is_ok());
+        }
+        r
     }
 
     /// After the rule table is in the kernel: the host blocks, the limits,
@@ -636,6 +648,9 @@ pub(crate) fn read_blocklist(path: &Path, max: usize) -> Result<(HashSet<String>
 }
 
 /// The profile that stands for the rules file sockowld started with.
+/// The longest end time a rule timer may set: a year.
+pub(crate) const MAX_RULE_TIMER_SECS: u64 = 365 * 86_400;
+
 pub(crate) const DEFAULT_PROFILE: &str = "default";
 /// Next to the rules file: the name of the active profile.
 const ACTIVE_PROFILE_FILE: &str = "profile";

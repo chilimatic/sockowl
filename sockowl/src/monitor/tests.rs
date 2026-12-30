@@ -294,7 +294,7 @@ fn a_capture_that_fails_to_start_leaves_none_running() {
     m.probe.fail_capture = false;
     m.tick_at(secs(t0, 2));
     assert_eq!(m.probe.mode, Mode::Off, "the old process capture does not come back");
-    assert_eq!(m.stop_capture(id), "no capture running");
+    assert_eq!(m.stop_capture(id), Err("no capture running".into()));
 }
 
 /// pid 4242 running /usr/bin/curl, with the exact path a process capture names.
@@ -2256,6 +2256,24 @@ fn every_kind_of_rule_diff_has_its_class() {
     assert_eq!(with(&|r| r.rules.insert(0, diff_rule(3, Deny, exe("/usr/bin/x")))), D::Narrowing);
     assert_eq!(with(&|r| r.rules.push(diff_rule(3, Deny, net("192.0.2.0", 24)))), D::Narrowing);
     assert_eq!(with(&|r| r.rules.push(diff_rule(3, Deny, net("0.0.0.0", 0)))), D::Other, "deny every address");
+    // Only a specific address is narrowing: IPv4 /24, v4-mapped /120,
+    // IPv6 /48 or longer.
+    assert_eq!(with(&|r| r.rules.push(diff_rule(3, Deny, net("192.0.2.0", 23)))), D::Other);
+    assert_eq!(with(&|r| r.rules.push(diff_rule(3, Deny, net("10.0.0.0", 8)))), D::Other);
+    assert_eq!(with(&|r| r.rules.push(diff_rule(3, Deny, net("2001:db8::", 48)))), D::Narrowing);
+    assert_eq!(with(&|r| r.rules.push(diff_rule(3, Deny, net("2001:db8::", 47)))), D::Other);
+    assert_eq!(with(&|r| r.rules.push(diff_rule(3, Deny, net("::ffff:192.0.2.0", 120)))), D::Narrowing);
+    assert_eq!(with(&|r| r.rules.push(diff_rule(3, Deny, net("::ffff:0:0", 96)))), D::Other, "every v4-mapped address");
+    assert_eq!(with(&|r| r.rules.push(diff_rule(3, Deny, net("::ffff:192.0.0.0", 104)))), D::Other);
+    // The four /1 rules that together deny every address, in one write.
+    let halves = |r: &mut Rules| {
+        for (i, (ip, len)) in [("0.0.0.0", 1), ("128.0.0.0", 1), ("::", 1), ("8000::", 1)].into_iter().enumerate() {
+            r.rules.push(diff_rule(10 + i as u32, Deny, net(ip, len)));
+        }
+    };
+    assert_eq!(with(&halves), D::Other);
+    // A program with a short prefix still names the program.
+    assert_eq!(with(&|r| r.rules.push(diff_rule(3, Deny, rules::Match { net: Some(("0.0.0.0".parse().unwrap(), 1)), exe: Some("/usr/bin/x".into()), ..rules::Match::default() }))), D::Narrowing);
     assert_eq!(with(&|r| r.rules.push(diff_rule(3, Deny, rules::Match { ports: Some((25, 25)), ..rules::Match::default() }))), D::Other, "deny for every program");
     assert_eq!(with(&|r| r.rules.push(diff_rule(3, Allow, exe("/usr/bin/x")))), D::Other);
     assert_eq!(with(&|r| r.rules.push(diff_rule(3, Ask, exe("/usr/bin/x")))), D::Other);
@@ -2288,12 +2306,15 @@ fn every_kind_of_rule_diff_has_its_class() {
     assert_eq!(with(&|r| r.limits.clear()), D::Removal);
 }
 
-/// Checks 8 and 11 on a prepared change, and a write is one change.
+/// Checks 11 and 8 on a prepared change, in that order, also for a
+/// change that changes nothing; a write is one change; a write with
+/// only the request key adds few rules and leaves free slots.
 #[test]
-fn the_write_gate_needs_the_keys_the_host_and_the_revision() {
+fn the_write_gate_needs_the_revision_the_keys_and_the_host() {
     use write::{DiffClass as D, WriteGate};
-    let gate = |controller_key, read_only, base_rev| WriteGate { name: "ctl".into(), controller_key, read_only, base_rev, prepared: 0 };
-    let run = |mut g: WriteGate, class, counter| write::gate_for_test(&mut g, class, counter);
+    let gate = |controller_key, read_only, base_rev| WriteGate { name: "ctl".into(), controller_key, read_only, base_rev, prepared: 0, outcome: None };
+    let r = Rules::default();
+    let run = |mut g: WriteGate, class, counter| write::gate_for_test(&mut g, class, counter, &r, &r);
     assert_eq!(run(gate(false, false, Some(4)), D::Narrowing, Some(4)), Ok(()));
     assert!(run(gate(false, false, Some(4)), D::Removal, Some(4)).unwrap_err().contains("controller key"));
     assert!(run(gate(false, false, Some(4)), D::Other, Some(4)).unwrap_err().contains("controller key"));
@@ -2304,8 +2325,27 @@ fn the_write_gate_needs_the_keys_the_host_and_the_revision() {
     assert!(run(gate(true, false, Some(3)), D::Other, Some(4)).unwrap_err().contains("conflict"));
     assert!(run(gate(true, false, None), D::Other, Some(4)).unwrap_err().contains("needs base_rev"));
     assert!(run(gate(true, false, Some(4)), D::Other, None).unwrap_err().contains("not open"));
-    assert_eq!(run(gate(false, false, None), D::Same, None), Ok(()), "no change, nothing to check");
+    // No change: the revision is checked all the same (an ack of S24).
+    assert_eq!(run(gate(false, false, Some(4)), D::Same, Some(4)), Ok(()));
+    assert!(run(gate(false, false, Some(3)), D::Same, Some(4)).unwrap_err().contains("conflict"));
+    assert!(run(gate(false, false, None), D::Same, Some(4)).unwrap_err().contains("needs base_rev"));
     let mut g = gate(true, false, Some(4));
-    assert_eq!(write::gate_for_test(&mut g, D::Same, Some(4)), Ok(()));
-    assert!(write::gate_for_test(&mut g, D::Same, Some(4)).unwrap_err().contains("one change"));
+    assert_eq!(write::gate_for_test(&mut g, D::Same, Some(4), &r, &r), Ok(()));
+    assert!(write::gate_for_test(&mut g, D::Same, Some(4), &r, &r).unwrap_err().contains("one change"));
+
+    // Rule count and headroom, for a write with only the request key.
+    let deny = |n: u32| diff_rule(n, rules::Action::Deny, exe(&format!("/usr/bin/p{n}")));
+    let mut many = Rules::default();
+    many.rules = (1..=write::MAX_NARROWING_RULES as u32 + 1).map(deny).collect();
+    let refused = write::gate_for_test(&mut gate(false, false, Some(4)), D::Narrowing, Some(4), &r, &many).unwrap_err();
+    assert!(refused.contains("need the controller key"), "{refused}");
+    assert_eq!(write::gate_for_test(&mut gate(true, false, Some(4)), D::Narrowing, Some(4), &r, &many), Ok(()));
+    let cap = sockowl_common::MAX_RULES - write::RULE_HEADROOM as u32;
+    let mut near = Rules::default();
+    near.rules = (1..=cap).map(|n| diff_rule(n, rules::Action::Deny, rules::Match { proto: Some(6), ports: Some((n as u16, n as u16)), ..rules::Match::default() })).collect();
+    let mut over = near.clone();
+    over.rules.push(deny(cap + 1));
+    let refused = write::gate_for_test(&mut gate(false, false, Some(4)), D::Narrowing, Some(4), &near, &over).unwrap_err();
+    assert!(refused.contains("rule slots"), "{refused}");
+    assert_eq!(write::gate_for_test(&mut gate(true, false, Some(4)), D::Narrowing, Some(4), &near, &over), Ok(()));
 }

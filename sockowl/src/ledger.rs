@@ -108,6 +108,9 @@ pub(crate) struct LedgerHost {
     stuck: bool,
     /// This host's member name, once the ledger is open.
     name: Option<sockowl_proto::event::ActorId>,
+    /// Why fleet writes are refused although the ledger is fine (the
+    /// write floor): shown last, after the ledger's own problems.
+    write_problem: Option<String>,
 }
 
 fn real_wait(d: Duration) {
@@ -138,6 +141,7 @@ impl LedgerHost {
             file_problem: None,
             stuck: false,
             name: None,
+            write_problem: None,
         };
         if let Err(e) = ledgerkey::check_systemd(&*h.creds) {
             h.fail(e.to_string());
@@ -166,6 +170,12 @@ impl LedgerHost {
         self.failed = true;
     }
 
+    /// Sets why fleet writes are refused (None: they are not); shown in
+    /// the snapshot at the next round.
+    pub(crate) fn set_write_problem(&mut self, why: Option<String>) {
+        self.write_problem = why;
+    }
+
     /// This host's member name in the manifest; None until the ledger
     /// is open.
     pub(crate) fn name(&self) -> Option<&sockowl_proto::event::ActorId> {
@@ -187,7 +197,7 @@ impl LedgerHost {
     /// The status for the snapshot.
     fn status(&self) -> LedgerStatusV1 {
         let stuck = self.stuck.then_some(crate::monitor::write::STUCK);
-        let problem = stuck.or(self.problem.as_deref()).or(self.file_problem.as_deref());
+        let problem = stuck.or(self.problem.as_deref()).or(self.file_problem.as_deref()).or(self.write_problem.as_deref());
         LedgerStatusV1 { revision: None, key: self.source, problem: problem.map(Into::into) }
     }
 

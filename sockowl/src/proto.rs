@@ -210,12 +210,14 @@ pub enum WriteClass {
 impl Request {
     /// The class of this request by its kind (check 8, first half). The
     /// match has no wildcard arm: a new request does not compile until it
-    /// has a class. Only the allowlist of the design is `Narrowing`;
-    /// everything else that a controller may send is `Controller`.
+    /// has a class. Only the allowlist of the design (and `StopCapture`,
+    /// owner decision 2026-12-30) is `Narrowing`; everything else that a
+    /// controller may send is `Controller`.
     pub fn write_class(&self) -> WriteClass {
         use crate::app::Answer as A;
         match self {
-            Request::ToggleBlock(_) | Request::BlockHost { .. } | Request::SetLimit { .. } => WriteClass::Narrowing,
+            // Stop needs the capture right too (`sockowl_fleet::write`).
+            Request::ToggleBlock(_) | Request::BlockHost { .. } | Request::SetLimit { .. } | Request::StopCapture { .. } => WriteClass::Narrowing,
             Request::AddRules { action: crate::rules::Action::Deny, .. } => WriteClass::Narrowing,
             Request::AddRules { action: crate::rules::Action::Allow | crate::rules::Action::Ask, .. } => WriteClass::Controller,
             Request::Answer { answer: A::Once { allow: false } | A::Rule { allow: false, .. }, .. } => WriteClass::Narrowing,
@@ -227,7 +229,6 @@ impl Request {
             | Request::LoadProfile(_)
             | Request::SaveRules
             | Request::StartCapture { .. }
-            | Request::StopCapture { .. }
             | Request::ScanDevices
             | Request::WakeDevice(_)
             | Request::CheckPorts(_) => WriteClass::Controller,
@@ -871,7 +872,7 @@ mod tests {
             .collect();
         for (r, class) in samples().iter().zip(&got) {
             let want = match r {
-                Request::ToggleBlock(_) | Request::BlockHost { .. } | Request::SetLimit { .. } => N,
+                Request::ToggleBlock(_) | Request::BlockHost { .. } | Request::SetLimit { .. } | Request::StopCapture { .. } => N,
                 Request::AddRules { action, .. } => {
                     if *action == Action::Deny { N } else { C }
                 }
@@ -888,7 +889,6 @@ mod tests {
                 | Request::LoadProfile(_)
                 | Request::SaveRules
                 | Request::StartCapture { .. }
-                | Request::StopCapture { .. }
                 | Request::ScanDevices
                 | Request::WakeDevice(_)
                 | Request::CheckPorts(_) => C,

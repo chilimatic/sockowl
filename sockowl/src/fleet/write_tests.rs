@@ -220,11 +220,158 @@ fn writes_without_rule_changes_are_known() {
     assert!(changes_no_rules(&WriteRequestV1::WakeDevice(mac)));
     assert!(changes_no_rules(&WriteRequestV1::CheckPorts(mac)));
     assert!(changes_no_rules(&WriteRequestV1::StopCapture { id: 1 }));
-    assert!(changes_no_rules(&WriteRequestV1::SaveRules));
     assert!(!changes_no_rules(&deny_curl()));
     assert!(!changes_no_rules(&WriteRequestV1::ReloadBlocklists));
     assert!(!changes_no_rules(&WriteRequestV1::SetLimit { exe: "/usr/bin/curl".into(), up_bps: Some(1_000_000), down_bps: None }));
     // Limits go from bytes per second to MB per second.
     let w = wire_request(&WriteRequestV1::SetLimit { exe: "/usr/bin/curl".into(), up_bps: Some(1_500_000), down_bps: None });
     assert_eq!(w, sockowl_proto::local::RequestV7::SetLimit { exe: "/usr/bin/curl".into(), up_mb: Some(1.5), down_mb: None });
+}
+
+/// Review L1: the outcome comes from the request, not from its text. A
+/// refusal of the request's own checks is a refusal.
+#[test]
+fn a_refused_request_is_never_applied() {
+    let d = super::tests::Dir::new("write-outcome");
+    let h = host(&d);
+    enabled(&h);
+    let (mut m, mut f) = start(&h, true);
+    let at = counter(&m);
+    let id = m.rules.rules[0].id;
+    let wrong = WriteRequestV1::RemoveRule { id, hash: sockowl_proto::Hash([9; 32]) };
+    let bytes = signed(&f, 1, Some(at), wrong, true);
+    let (msg, applied) = f.fleet_write(&bytes, &mut m, wall_ms());
+    assert!(!applied && msg.contains("refused"), "{msg}");
+    let timer = WriteRequestV1::SetRuleTimer { id: 999, hash: sockowl_proto::Hash([9; 32]), secs: Some(60) };
+    let bytes = signed(&f, 2, Some(at), timer, true);
+    let (msg, applied) = f.fleet_write(&bytes, &mut m, wall_ms());
+    assert!(!applied, "{msg}");
+    let bytes = signed(&f, 3, None, WriteRequestV1::ScanDevices, true);
+    let (msg, applied) = f.fleet_write(&bytes, &mut m, wall_ms());
+    assert!(!applied && msg.contains("device discovery is off"), "{msg}");
+    let bytes = signed(&f, 4, Some(at), deny_curl(), false);
+    let (msg, applied) = f.fleet_write(&bytes, &mut m, wall_ms());
+    assert!(applied, "{msg}");
+    assert!(m.write_gate.is_none(), "the gate is gone after the write");
+    // Review L2: text from a write that does not decode is never shown.
+    let odd = sockowl_proto::cbor::to_vec(&std::collections::BTreeMap::from([("x\nsockowld: fake", 1u8)])).unwrap();
+    let msg = send(&mut f, &mut m, odd);
+    assert_eq!(msg, "fleet write refused: malformed write");
+}
+
+/// Review M1: a write with only the request key adds at most
+/// MAX_NARROWING_RULES rules, and the rate limit counts rules.
+#[test]
+fn a_request_key_write_adds_few_rules() {
+    let d = super::tests::Dir::new("write-many");
+    let h = host(&d);
+    enabled(&h);
+    let (mut m, mut f) = start(&h, true);
+    let at = counter(&m);
+    let many = |n: usize| {
+        let rules = (0..n)
+            .map(|i| (Match { net: None, proto: None, ports: None, exe: Some(format!("/usr/bin/p{i}").as_str().into()), dir: None }, "".into()))
+            .collect();
+        WriteRequestV1::AddRules { action: Action::Deny, rules, time: RuleTime::Always, place: Place::Top }
+    };
+    let msg = write(&mut f, &mut m, 1, Some(at), many(MAX_NARROWING_RULES + 1), false);
+    assert!(msg.contains("need the controller key"), "{msg}");
+    let msg = write(&mut f, &mut m, 2, Some(at), many(MAX_NARROWING_RULES), false);
+    assert!(!msg.contains("refused"), "{msg}");
+    // 16 of 30 taken: 15 more do not fit in the minute.
+    let msg = write(&mut f, &mut m, 3, Some(at + 1), many(15), true);
+    assert!(msg.contains("rate limit"), "{msg}");
+}
+
+/// Review L4: a host whose own entry is suspended is read-only: it takes
+/// narrowing writes, but not a write that adds access.
+#[test]
+fn a_suspended_host_is_read_only() {
+    use sockowl_fleet::chain::{sign_change, ChangeV1, Diff, DiffItemV1, MemberChangedV1, MemberOp, SegmentV1};
+    let d = super::tests::Dir::new("write-suspended");
+    let h = host(&d);
+    enabled(&h);
+    let (mut m, mut f) = start(&h, true);
+    let web1 = ActorId::new("web1").unwrap();
+    let c = f.host.chain().unwrap().clone();
+    let pre = c.state().member(&web1).unwrap().hash().unwrap();
+    let change = ChangeV1 {
+        ctx: Context::Manifest,
+        fleet: c.state().fleet(),
+        id: sockowl_proto::Hash([1; 32]),
+        expiry: u64::MAX,
+        pre: [(web1.clone(), Some(pre))].into(),
+        diff: vec![DiffItemV1::new(&Diff::MemberChanged(MemberChangedV1 { name: web1.clone(), entry: None, op: Some(MemberOp::Suspend) })).unwrap()],
+    };
+    let (raw, sigs) = sign_change(&change, &[&key(KeyKind::Controller, 3)]).unwrap();
+    let v1 = c.build(raw, sigs, wall_ms()).unwrap();
+    let seg = SegmentV1::encode([v1.raw()]).unwrap();
+    let Some((Some(ToClient::Reply { msg, .. }), _)) = f.request(&Request::DeliverManifest(seg), &mut m, Instant::now()) else { panic!() };
+    assert!(msg.contains(" v1"), "{msg}");
+    let at = counter(&m);
+    let msg = write(&mut f, &mut m, 1, Some(at), allow_curl(), true);
+    assert!(msg.contains("read-only"), "{msg}");
+    let msg = write(&mut f, &mut m, 2, Some(at), deny_curl(), false);
+    assert!(!msg.contains("refused"), "{msg}");
+    let msg = write(&mut f, &mut m, 3, None, WriteRequestV1::ScanDevices, true);
+    assert!(msg.contains("read-only"), "{msg}");
+}
+
+/// Review L3: a write floor ahead of this clock refuses every write and
+/// says so in the snapshot; a damaged one too.
+#[test]
+fn a_floor_ahead_of_the_clock_is_a_problem() {
+    let d = super::tests::Dir::new("write-floor");
+    let h = host(&d);
+    enabled(&h);
+    let ahead = wall_ms() + 3_600_000;
+    std::fs::create_dir_all(&h.paths.state).unwrap();
+    write::save_floor(&h.paths.state, ahead).unwrap();
+    let (mut m, mut f) = start(&h, true);
+    let problem = m.snapshot().rules.ledger.unwrap().problem.unwrap().shown();
+    assert!(problem.contains("write floor") && problem.contains("ahead of this clock"), "{problem}");
+    let at = counter(&m);
+    let msg = write(&mut f, &mut m, 1, Some(at), deny_curl(), false);
+    assert!(msg.contains("ahead of this clock"), "{msg}");
+    drop((m, f));
+    std::fs::write(h.paths.state.join(write::FLOOR_FILE), "x").unwrap();
+    let (m, _f) = start(&h, true);
+    let problem = m.snapshot().rules.ledger.unwrap().problem.unwrap().shown();
+    assert!(problem.contains("cannot be read"), "{problem}");
+}
+
+/// Review G3: a fleet host block is in the rules file at once, though it
+/// makes no ledger entry.
+#[test]
+fn a_fleet_host_block_is_saved() {
+    let d = super::tests::Dir::new("write-save");
+    let h = host(&d);
+    enabled(&h);
+    let (mut m, mut f) = start(&h, true);
+    let at = counter(&m);
+    let block = WriteRequestV1::BlockHost { pattern: "ads.example.com".into(), comment: "".into() };
+    let msg = write(&mut f, &mut m, 1, Some(at), block, false);
+    assert!(!msg.contains("refused"), "{msg}");
+    let text = std::fs::read_to_string(&h.rules).unwrap();
+    assert!(text.contains("ads.example.com"), "{text}");
+}
+
+/// Review: an end time far ahead is refused, from the fleet and locally.
+#[test]
+fn a_rule_timer_has_a_maximum() {
+    let d = super::tests::Dir::new("write-timer");
+    let h = host(&d);
+    enabled(&h);
+    let (mut m, mut f) = start(&h, true);
+    let at = counter(&m);
+    let r = &m.rules.rules[0];
+    let (id, hash) = (r.id, r.hash().unwrap());
+    let timer = |secs| WriteRequestV1::SetRuleTimer { id, hash, secs: Some(secs) };
+    let msg = write(&mut f, &mut m, 1, Some(at), timer(u64::MAX), true);
+    assert!(msg.contains("refused") && msg.contains("days ahead"), "{msg}");
+    let msg = m.set_rule_timer(id, Some(365 * 86_400 + 1), "j");
+    assert!(msg.contains("days ahead"), "{msg}");
+    assert_eq!(counter(&m), at);
+    let msg = write(&mut f, &mut m, 2, Some(at), timer(3600), true);
+    assert!(!msg.contains("refused"), "{msg}");
 }

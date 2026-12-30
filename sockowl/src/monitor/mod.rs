@@ -425,24 +425,24 @@ impl<K: Kernel> Monitor<K> {
                     Err(e) => format!("save {} failed: {e}", path.display()),
                 }
             }
-            Request::Answer { question, exe, dest, scope, answer } => self.answer(question, &exe, dest, scope, answer, user),
+            Request::Answer { question, exe, dest, scope, answer } => text(self.answer(question, &exe, dest, scope, answer, user)),
             Request::StartCapture { target, replace } => match self.start_capture(target, replace) {
                 Ok(()) => String::new(),
                 Err(e) => format!("capture failed: {e:#}"),
             },
-            Request::StopCapture { id } => self.stop_capture(id),
+            Request::StopCapture { id } => text(self.stop_capture(id)),
             Request::AddRules { action, rules, time, place, source } => self.add_rules(action, rules, time, place, source.origin(user)),
             Request::SetLimit { exe, up_mb, down_mb } => self.change_rules(&rules::Origin::Local { user: user.to_string() }, |r| r.set_limit(&exe, up_mb, down_mb, "")),
             Request::WakeDevice(mac) => match &self.discovery {
-                Some(d) => d.wake(mac),
+                Some(d) => text(d.wake(mac)),
                 None => "device discovery is off (sockowld --no-devices)".into(),
             },
             Request::CheckPorts(mac) => match &self.discovery {
-                Some(d) => d.check_ports(mac),
+                Some(d) => text(d.check_ports(mac)),
                 None => "device discovery is off (sockowld --no-devices)".into(),
             },
             Request::ScanDevices => match &mut self.discovery {
-                Some(d) => d.scan(),
+                Some(d) => text(d.scan()),
                 None => "device discovery is off (sockowld --no-devices)".into(),
             },
             // `sockowld` answers these itself (daemon.rs) and never passes
@@ -690,6 +690,11 @@ impl<K: Kernel> Monitor<K> {
 /// SSH_CONNECTION of the session sockowl runs in. sudo usually drops it from
 /// the environment, so the parent processes (the shell, sshd's child) are
 /// asked too.
+/// The message of a handler result, for a UI: the reply text either way.
+fn text(r: Result<String, String>) -> String {
+    r.unwrap_or_else(|e| e)
+}
+
 pub(crate) fn ssh_connection() -> Option<String> {
     if let Ok(v) = std::env::var("SSH_CONNECTION") {
         return Some(v);

@@ -332,8 +332,9 @@ fn a_refused_timestamp_far_ahead_offers_the_reset() {
 }
 
 /// Step S23: a signed write of the hub goes to `sockowld` as
-/// `FleetWrite` with the same bytes, at most WRITES_PER_SECOND per second
-/// and none over the size limit; beacons are still dropped.
+/// `FleetWrite` with the same bytes, at most WRITES_PER_SECOND per second;
+/// more wait, and only a full queue or a write over the size limit drops
+/// one. Beacons are still dropped.
 #[test]
 fn signed_writes_pass_to_sockowld_within_their_limits() {
     let t0 = Instant::now();
@@ -352,24 +353,33 @@ fn signed_writes_pass_to_sockowld_within_their_limits() {
         vec![0; write::MAX_WRITE_BYTES + 1],
     )));
     let beacon = env(HubToHostV1::Beacon(sockowl_proto::cbor::Bytes(vec![7])));
-    hub.send(
-        &mut relay,
-        &[big, beacon, write.clone(), write.clone(), write.clone()],
-        t0 + S,
+    let lines = || out.with(|q| q.lines.len());
+    // Six writes in one second: four pass, two wait.
+    let mut envs = vec![big, beacon];
+    envs.extend(std::iter::repeat_n(write.clone(), 6));
+    hub.send(&mut relay, &envs, t0 + S);
+    assert_eq!(lines(), WRITES_PER_SECOND);
+    assert_eq!(relay.writes.len(), 2);
+    assert_eq!(relay.dropped_writes, 2, "the large one and the beacon");
+    assert!(
+        relay.next_wakeup(t0 + S) <= t0 + S * 2,
+        "wakes for the waiting writes"
     );
-    hub.send(
-        &mut relay,
-        &[write.clone(), write.clone(), write],
-        t0 + S * 2,
-    );
-    let lines = out.with(|q| q.lines.clone());
-    assert_eq!(lines.len(), WRITES_PER_SECOND as usize);
-    for l in &lines {
-        let req: ToDaemon = serde_json::from_slice(l).unwrap();
+    // A second later the two waiting ones pass.
+    relay.step(t0 + S * 2);
+    assert_eq!(lines(), WRITES_PER_SECOND + 2);
+    for l in out.with(|q| q.lines.clone()) {
+        let req: ToDaemon = serde_json::from_slice(&l).unwrap();
         assert!(
             matches!(&req, ToDaemon::Request(Request::FleetWrite(b)) if b.0 == [0xa4, 1, 2]),
             "{req:?}"
         );
     }
-    assert_eq!(relay.dropped_writes, 2 + 6 - u64::from(WRITES_PER_SECOND));
+    // A full queue drops one, counted. (Events take the real clock, so
+    // the step first ends the last window.)
+    relay.step(t0 + S * 3);
+    let burst = vec![write; WRITES_PER_SECOND + WRITE_QUEUE_LEN + 1];
+    hub.send(&mut relay, &burst, t0 + S * 3);
+    assert_eq!(relay.writes.len(), WRITE_QUEUE_LEN);
+    assert_eq!(relay.dropped_writes, 3);
 }

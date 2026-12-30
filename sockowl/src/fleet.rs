@@ -10,16 +10,21 @@
 //!
 //! Signed writes of the controllers (step S23) come from the relay as
 //! `FleetWrite`. `sockowld` checks them in the order of the design
-//! ("Signed writes"): checks 1 to 7 in `sockowl_fleet::write::check`;
-//! then the class by the kind of request (`Request::write_class`), the
-//! content binding of a host block removal, the rules for writes that
-//! change no rules (no `base_rev`, not on a read-only host), and the rate
-//! limit (check 10). The request then runs as a write transaction with a
-//! `WriteGate`: the class by the rule diff (check 8), the content binding
-//! of rules and answers (check 9, the monitor's own) and `base_rev`
-//! (check 11) are checked on the prepared change, before the ledger
-//! entry. Every write, applied or refused, is logged with the
-//! controller's name.
+//! ("Signed writes"): checks 1 to 7 in `sockowl_fleet::write::check` (so
+//! the nonce is used before any later refusal, also while Stuck); then
+//! that the ledger takes writes, the class by the kind of request
+//! (`Request::write_class`) and the rule count of a request-key write,
+//! the content binding of a host block removal, the rules for writes
+//! that change no rules (no `base_rev`, not on a read-only host), and the
+//! rate limit (check 10, by rules). The request then runs with a
+//! `WriteGate` (`Monitor::fleet_request`): `base_rev` (check 11), the
+//! class by the rule diff (check 8), the free rule slots and the content
+//! binding of rules and answers (check 9, the monitor's own) are checked
+//! on the prepared change, before the ledger entry. The outcome comes
+//! from the request as Ok or Err, never from its text. Every write,
+//! applied or refused, is logged with the controller's name; text from a
+//! write is escaped, and a write that does not decode is only
+//! "malformed".
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::mpsc;
@@ -27,8 +32,9 @@ use std::time::{Duration, Instant};
 
 use sockowl_common::{DIR_OUT, IPPROTO_TCP};
 use sockowl_fleet::host::{Delivered, FLEET_PORT, HostFleet, HostPaths};
-use sockowl_fleet::write::{self, HostCheck, Nonces, RateLimit, WRITES_PER_MINUTE, WriteRequestV1};
+use sockowl_fleet::write::{self, HostCheck, MAX_AHEAD_MS, MAX_NARROWING_RULES, Nonces, RateLimit, WRITES_PER_MINUTE, WriteError, WriteRequestV1};
 use sockowl_proto::Hash;
+use sockowl_proto::fsm::Membership;
 use sockowl_proto::local as wire;
 
 use crate::{
@@ -139,12 +145,11 @@ pub(crate) struct DaemonFleet {
     kept_tried: Instant,
     /// The host ledger; None in tests that do not need it.
     ledger: Option<crate::ledger::LedgerHost>,
-    /// The start of this `sockowld`, ms since the Unix epoch: no write
-    /// issued before it is accepted (check 4).
-    started_ms: u64,
-    /// The floor of `issued_at`, read from the state directory at the
-    /// first write (`write::read_floor`).
-    floor_ms: Option<u64>,
+    /// The floor of `issued_at`: the start of this `sockowld` (ms since
+    /// the Unix epoch), or the newest `issued_at` accepted before, from
+    /// the state directory (`write::read_floor`); Err: the file is
+    /// damaged. No write issued before it is accepted (check 4).
+    floor: Result<u64, String>,
     /// The newest `issued_at` stored as the floor of the next run.
     saved_issued: u64,
     nonces: Nonces,
@@ -160,29 +165,32 @@ impl DaemonFleet {
     pub(crate) fn load(paths: HostPaths, relay_allow: RelayAllow, now: Instant) -> (Option<DaemonFleet>, Vec<String>) {
         match HostFleet::load(paths) {
             Ok(None) => (None, Vec::new()),
-            Ok(Some((host, notes))) => (
-                Some(DaemonFleet {
-                    host,
-                    deliveries: Bucket { tokens: DELIVERY_BURST, last: now },
-                    allowed: None,
-                    pending: None,
-                    retry_at: None,
-                    backoff: ALLOW_RETRY,
-                    relay_allow,
-                    logged: None,
-                    skipped: 0,
-                    busy_sent: false,
-                    kept_tried: now,
-                    ledger: None,
-                    started_ms: wall_ms(),
-                    floor_ms: None,
-                    saved_issued: 0,
-                    nonces: Nonces::default(),
-                    rate: RateLimit::new(WRITES_PER_MINUTE),
-                    beacon: write::no_beacons,
-                }),
-                notes,
-            ),
+            Ok(Some((host, notes))) => {
+                let started_ms = wall_ms();
+                let floor = write::read_floor(&host.paths().state, started_ms);
+                (
+                    Some(DaemonFleet {
+                        host,
+                        deliveries: Bucket { tokens: DELIVERY_BURST, last: now },
+                        allowed: None,
+                        pending: None,
+                        retry_at: None,
+                        backoff: ALLOW_RETRY,
+                        relay_allow,
+                        logged: None,
+                        skipped: 0,
+                        busy_sent: false,
+                        kept_tried: now,
+                        ledger: None,
+                        floor,
+                        saved_issued: 0,
+                        nonces: Nonces::default(),
+                        rate: RateLimit::new(WRITES_PER_MINUTE),
+                        beacon: write::no_beacons,
+                    }),
+                    notes,
+                )
+            }
             Err(e) => (None, vec![format!("fleet off: {e}")]),
         }
     }
@@ -195,9 +203,29 @@ impl DaemonFleet {
     /// Each round of the main loop for the host ledger; whether the
     /// snapshot changed.
     pub(crate) fn ledger_round<K: Kernel>(&mut self, mon: &mut Monitor<K>, now: Instant) -> bool {
+        let problem = self.floor_problem(wall_ms());
         match &mut self.ledger {
-            Some(l) => l.round(mon, &self.host, now),
+            Some(l) => {
+                l.set_write_problem(problem);
+                l.round(mon, &self.host, now)
+            }
             None => false,
+        }
+    }
+
+    /// Why the write floor refuses every write now: the file is damaged,
+    /// or it is ahead of this clock (it was ahead when a write was
+    /// accepted, and was put right since). A red problem in the UIs.
+    fn floor_problem(&self, now_ms: u64) -> Option<String> {
+        let file = self.host.paths().state.join(write::FLOOR_FILE);
+        match &self.floor {
+            Err(e) => Some(format!("fleet writes refused: the write floor {} cannot be read: {e}", file.display())),
+            Ok(f) if *f > now_ms.saturating_add(MAX_AHEAD_MS) => Some(format!(
+                "fleet writes refused for {} s: the write floor {} is ahead of this clock (a write was accepted while the clock was ahead)",
+                (f - now_ms) / 1000,
+                file.display()
+            )),
+            Ok(_) => None,
         }
     }
 
@@ -351,7 +379,7 @@ impl DaemonFleet {
             }
             Request::FleetWrite(bytes) => {
                 let (msg, applied) = self.fleet_write(bytes, mon, wall_ms());
-                eprintln!("sockowld: {msg}");
+                eprintln!("sockowld: {}", sockowl_proto::rawstr::sanitize(&msg));
                 Some((Some(crate::daemon::fleet_write_reply(msg)), applied))
             }
             _ => None,
@@ -359,34 +387,41 @@ impl DaemonFleet {
     }
 
     /// A signed write of a controller: checks it (see the module
-    /// documentation) and runs it. The message, and whether it ran.
+    /// documentation) and runs it. The message, and whether it was done.
     fn fleet_write<K: Kernel>(&mut self, bytes: &[u8], mon: &mut Monitor<K>, now_ms: u64) -> (String, bool) {
         let refused = |why: String| (format!("fleet write refused: {why}"), false);
         let Some(ledger) = &self.ledger else {
             return refused("no host ledger in this sockowld".into());
         };
-        // An open ledger without a problem, not Stuck.
-        if let Err(e) = ledger.writable() {
-            return (e, false);
-        }
+        // Without an open ledger there is no host name to check a write
+        // against, so its nonce cannot be used: a resend within its 5
+        // minutes is the same as a late delivery, which the hub can do
+        // anyway.
         let (Some(host), Some(chain)) = (ledger.name().cloned(), self.host.chain()) else {
-            return refused("the verified manifest does not name this host".into());
+            return refused("the ledger is not open, or the verified manifest does not name this host".into());
         };
-        let floor = match self.floor_ms {
-            Some(f) => f,
-            None => match write::read_floor(&self.host.paths().state, self.started_ms) {
-                Ok(f) => *self.floor_ms.insert(f),
-                Err(e) => return refused(format!("the write floor cannot be read: {e}")),
-            },
-        };
+        if let Some(p) = self.floor_problem(now_ms) {
+            return (p, false);
+        }
+        let floor = self.floor.clone().unwrap_or(u64::MAX);
         let c = HostCheck { chain, host: &host, floor_ms: floor, now_ms, beacon: &self.beacon };
         let v = match write::check(&c, &mut self.nonces, bytes) {
             Ok(v) => v,
+            // Decode errors name parts of the input: never logged.
+            Err(WriteError::Cbor(_)) => return refused("malformed write".into()),
             Err(e) => return refused(e.to_string()),
         };
         let by = v.by.as_str().to_string();
         let refused = |why: String| (format!("fleet write by {by} refused: {why}"), false);
-        let read_only = !self.host.outdated().is_empty() || chain.state().member(&host).and_then(|e| e.member().valid_until).is_some_and(|t| t < now_ms);
+        // An open ledger without a problem, not Stuck. After check 5: the
+        // nonce is used.
+        if let Err(e) = ledger.writable() {
+            return refused(e);
+        }
+        let read_only = !self.host.outdated().is_empty()
+            || chain.state().member(&host).is_none_or(|e| {
+                e.member().valid_until.is_some_and(|t| t < now_ms) || !matches!(e.word().membership(), Membership::Active | Membership::Expiring)
+            });
         let w = &v.write;
         // Check 8 by the kind of request.
         let wire_req = wire_request(&w.request);
@@ -400,10 +435,17 @@ impl DaemonFleet {
             WriteClass::Controller if !v.controller => return refused("this request needs the controller key".into()),
             WriteClass::Controller | WriteClass::Narrowing => {}
         }
+        let rules = match &w.request {
+            WriteRequestV1::AddRules { rules, .. } => rules.len(),
+            _ => 1,
+        };
+        if !v.controller && rules > MAX_NARROWING_RULES {
+            return refused(format!("{rules} rules in one write: more than {MAX_NARROWING_RULES} need the controller key"));
+        }
         // Check 9 of a host block removal: the block the UI showed.
         if let WriteRequestV1::RemoveHost { id, name } = &w.request {
-            let rules = &mon.rules;
-            let shown = rules.hosts.iter().find(|h| h.id == *id).map(|h| h.pattern.as_bytes()).or_else(|| rules.blocklists.iter().find(|l| l.id == *id).map(|l| l.path.as_bytes()));
+            let r = &mon.rules;
+            let shown = r.hosts.iter().find(|h| h.id == *id).map(|h| h.pattern.as_bytes()).or_else(|| r.blocklists.iter().find(|l| l.id == *id).map(|l| l.path.as_bytes()));
             if shown != Some(name.as_bytes()) {
                 return refused(format!("host block {id} is not the one the UI showed: nothing done"));
             }
@@ -415,12 +457,12 @@ impl DaemonFleet {
                 return refused("base_rev is only for writes that change rules".into());
             }
             if read_only && class != WriteClass::Narrowing {
-                return refused("this host is read-only (outdated or expired): only narrowing writes and removals".into());
+                return refused("this host is read-only (outdated, expired, suspended or removed): only narrowing writes and removals".into());
             }
         }
-        // Check 10.
-        if !self.rate.take(&v.request_key, now_ms) {
-            return refused(format!("rate limit: more than {WRITES_PER_MINUTE} writes in a minute with this request key"));
+        // Check 10, by rules.
+        if !self.rate.take(&v.request_key, rules, now_ms) {
+            return refused(format!("rate limit: more than {WRITES_PER_MINUTE} rule changes in a minute with this request key"));
         }
         // No write accepted in this run may pass check 4 of the next one.
         if w.issued_at > self.saved_issued {
@@ -429,12 +471,10 @@ impl DaemonFleet {
             }
             self.saved_issued = w.issued_at;
         }
-        mon.write_gate = Some(WriteGate { name: by.clone(), controller_key: v.controller, read_only, base_rev: w.base_rev, prepared: 0 });
-        let msg = mon.request_as(req, &by);
-        mon.write_gate = None;
-        match msg.strip_prefix("fleet write refused: ") {
-            Some(why) => refused(why.to_string()),
-            None => (format!("fleet write by {by}: {msg}"), true),
+        let gate = WriteGate { name: by.clone(), controller_key: v.controller, read_only, base_rev: w.base_rev, prepared: 0, outcome: None };
+        match mon.fleet_request(req, gate) {
+            Ok(msg) => (format!("fleet write by {by}: {msg}"), true),
+            Err(why) => refused(why),
         }
     }
 }
@@ -449,7 +489,6 @@ fn changes_no_rules(r: &WriteRequestV1) -> bool {
         | WriteRequestV1::ScanDevices
         | WriteRequestV1::WakeDevice(_)
         | WriteRequestV1::CheckPorts(_)
-        | WriteRequestV1::SaveRules
         | WriteRequestV1::Answer { answer: A::Once { .. }, .. } => true,
         WriteRequestV1::ToggleBlock(_)
         | WriteRequestV1::RemoveRule { .. }
@@ -457,7 +496,6 @@ fn changes_no_rules(r: &WriteRequestV1) -> bool {
         | WriteRequestV1::BlockHost { .. }
         | WriteRequestV1::RemoveHost { .. }
         | WriteRequestV1::ReloadBlocklists
-        | WriteRequestV1::LoadProfile(_)
         | WriteRequestV1::Answer { answer: A::Rule { .. }, .. }
         | WriteRequestV1::SetLimit { .. }
         | WriteRequestV1::AddRules { .. } => false,
@@ -477,8 +515,6 @@ fn wire_request(r: &WriteRequestV1) -> wire::RequestV7 {
         WriteRequestV1::BlockHost { pattern, comment } => W::BlockHost { pattern, comment },
         WriteRequestV1::RemoveHost { id, .. } => W::RemoveHost(id),
         WriteRequestV1::ReloadBlocklists => W::ReloadBlocklists,
-        WriteRequestV1::LoadProfile(p) => W::LoadProfile(p),
-        WriteRequestV1::SaveRules => W::SaveRules,
         WriteRequestV1::Answer { question, exe, dest, scope, answer } => W::Answer { question, exe, dest, scope, answer },
         WriteRequestV1::StartCapture { target, replace } => W::StartCapture { target, replace },
         WriteRequestV1::StopCapture { id } => W::StopCapture { id },
@@ -489,6 +525,8 @@ fn wire_request(r: &WriteRequestV1) -> wire::RequestV7 {
         WriteRequestV1::AddRules { action, rules, time, place } => W::AddRules { action, rules, time, place, source: wire::RuleSource::Local },
     }
 }
+
+const _: () = assert!(MAX_NARROWING_RULES == crate::monitor::write::MAX_NARROWING_RULES);
 
 /// This clock, ms since the Unix epoch (with the test offset of
 /// `sockowl_fleet::clock`).
