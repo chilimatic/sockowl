@@ -391,6 +391,15 @@ pub fn sign<T: Serialize>(key: &SecretKey, value: T) -> Result<SignedMap<T>, Sig
     Ok(SignedMap { body, sig })
 }
 
+/// Signs map bytes that are already encoded, for a second signature over
+/// the same bytes (the controller key on a write). `raw` must be a map
+/// with `ctx` and `fleet`, and `key` must be allowed to sign that context.
+pub fn sign_bytes(key: &SecretKey, raw: &[u8]) -> Result<[u8; 64], SignError> {
+    cbor::check(raw)?;
+    let (ctx, _) = header(raw)?;
+    key.sign_for(ctx, raw)
+}
+
 /// Checks a signed structure as received and decodes it.
 ///
 /// Fails unless `key` may sign `ctx`, the map has exactly this `ctx` and

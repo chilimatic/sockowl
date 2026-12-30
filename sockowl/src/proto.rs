@@ -45,7 +45,7 @@ pub fn client_socket(path: &std::path::Path) -> std::path::PathBuf {
 pub const MAX_REQUEST_LINE: u64 = sockowl_proto::limits::MAX_LOCAL_LINE as u64;
 
 /// One line from a UI to the daemon. The first must be `Hello`. On the
-/// socket it is a `wire::ToDaemonV6`.
+/// socket it is a `wire::ToDaemonV7`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ToDaemon {
     /// `light`: the client reads only questions and messages (the
@@ -56,7 +56,7 @@ pub enum ToDaemon {
 }
 
 /// One line from the monitor to a UI. On the socket it is a
-/// `wire::ToClientV7`.
+/// `wire::ToClientV8`.
 #[derive(Clone)]
 pub enum ToClient {
     /// First line after the client's hello.
@@ -124,7 +124,7 @@ pub fn line<T: serde::Serialize>(msg: &T) -> String {
 /// exe, rule id, question id), never by their position on the screen: the
 /// monitor's data may have changed since the UI drew it.
 ///
-/// On the wire it is a `wire::RequestV6`. An exe path in a request is the
+/// On the wire it is a `wire::RequestV7`. An exe path in a request is the
 /// exact path (`ProcDetails::path`, `Snapshot::exe_paths`), never its
 /// shown form: the monitor uses it as it is.
 #[derive(Clone, Debug, PartialEq)]
@@ -187,6 +187,56 @@ pub enum Request {
     /// Root only: make the host ledger key if there is none (and the
     /// ledger directory is empty), then open the ledger.
     OpenLedger,
+    /// A signed write of a controller (`sockowl/write/signed` v1), from
+    /// the relay or root only. `sockowld` checks it itself.
+    FleetWrite(Vec<u8>),
+}
+
+/// What a request is as a fleet write (design "Who may change rules" and
+/// "Signed writes"): which keys a controller needs to send it to a host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteClass {
+    /// Never a fleet write: the reads and the requests of root and of
+    /// the fleet processes.
+    NotAWrite,
+    /// Narrowing by its kind: the request key alone is enough if the rule
+    /// diff it makes is narrowing too (added deny rules for a named
+    /// program or address, added host blocks, added or lowered limits).
+    Narrowing,
+    /// Needs the controller key too, whatever it changes.
+    Controller,
+}
+
+impl Request {
+    /// The class of this request by its kind (check 8, first half). The
+    /// match has no wildcard arm: a new request does not compile until it
+    /// has a class. Only the allowlist of the design (and `StopCapture`,
+    /// owner decision 2026-12-30) is `Narrowing`; everything else that a
+    /// controller may send is `Controller`.
+    pub fn write_class(&self) -> WriteClass {
+        use crate::app::Answer as A;
+        match self {
+            // Stop needs the capture right too (`sockowl_fleet::write`).
+            Request::ToggleBlock(_) | Request::BlockHost { .. } | Request::SetLimit { .. } | Request::StopCapture { .. } => WriteClass::Narrowing,
+            Request::AddRules { action: crate::rules::Action::Deny, .. } => WriteClass::Narrowing,
+            Request::AddRules { action: crate::rules::Action::Allow | crate::rules::Action::Ask, .. } => WriteClass::Controller,
+            Request::Answer { answer: A::Once { allow: false } | A::Rule { allow: false, .. }, .. } => WriteClass::Narrowing,
+            Request::Answer { answer: A::Once { allow: true } | A::Rule { allow: true, .. }, .. } => WriteClass::Controller,
+            Request::RemoveRule { .. }
+            | Request::SetRuleTimer { .. }
+            | Request::RemoveHost(_)
+            | Request::ReloadBlocklists
+            | Request::LoadProfile(_)
+            | Request::SaveRules
+            | Request::StartCapture { .. }
+            | Request::ScanDevices
+            | Request::WakeDevice(_)
+            | Request::CheckPorts(_) => WriteClass::Controller,
+            Request::DeliverManifest(_) | Request::ReadVerifiedHead | Request::RestartKeepRules | Request::OpenLedger | Request::FleetWrite(_) => {
+                WriteClass::NotAWrite
+            }
+        }
+    }
 }
 
 /// One destination of a question.
@@ -262,20 +312,20 @@ impl From<&Dest> for DestId {
 // types sockowl works with. Both sides have the same fields, so no
 // direction can fail.
 
-impl From<wire::ToDaemonV6> for ToDaemon {
-    fn from(w: wire::ToDaemonV6) -> Self {
+impl From<wire::ToDaemonV7> for ToDaemon {
+    fn from(w: wire::ToDaemonV7) -> Self {
         match w {
-            wire::ToDaemonV6::Hello(h) => ToDaemon::Hello { version: h.version, light: h.light },
-            wire::ToDaemonV6::Request(r) => ToDaemon::Request(r.into()),
+            wire::ToDaemonV7::Hello(h) => ToDaemon::Hello { version: h.version, light: h.light },
+            wire::ToDaemonV7::Request(r) => ToDaemon::Request(r.into()),
         }
     }
 }
 
-impl From<ToDaemon> for wire::ToDaemonV6 {
+impl From<ToDaemon> for wire::ToDaemonV7 {
     fn from(m: ToDaemon) -> Self {
         match m {
-            ToDaemon::Hello { version, light } => wire::ToDaemonV6::Hello(wire::HelloV1 { version, light }),
-            ToDaemon::Request(r) => wire::ToDaemonV6::Request(r.into()),
+            ToDaemon::Hello { version, light } => wire::ToDaemonV7::Hello(wire::HelloV1 { version, light }),
+            ToDaemon::Request(r) => wire::ToDaemonV7::Request(r.into()),
         }
     }
 }
@@ -284,8 +334,8 @@ impl From<ToDaemon> for wire::ToDaemonV6 {
 /// request is the exact path (`exe_paths`), and only UTF-8 paths are
 /// there: the lossy conversion would name another file (U+FFFD in place
 /// of the bytes). `Answer.exe` is only compared, never stored.
-pub fn check_exact_exes(r: &wire::RequestV6) -> Result<(), &'static str> {
-    use wire::RequestV6 as W;
+pub fn check_exact_exes(r: &wire::RequestV7) -> Result<(), &'static str> {
+    use wire::RequestV7 as W;
     let utf8 = |e: &sockowl_proto::RawStr| std::str::from_utf8(e.as_bytes()).is_ok();
     let ok = match r {
         W::ToggleBlock(wire::BlockTarget::Exe(e) | wire::BlockTarget::Quic(e)) | W::SetLimit { exe: e, .. } => utf8(e),
@@ -296,9 +346,9 @@ pub fn check_exact_exes(r: &wire::RequestV6) -> Result<(), &'static str> {
     if ok { Ok(()) } else { Err("exe path is not UTF-8: no rule can name it") }
 }
 
-impl From<wire::RequestV6> for Request {
-    fn from(w: wire::RequestV6) -> Self {
-        use wire::RequestV6 as W;
+impl From<wire::RequestV7> for Request {
+    fn from(w: wire::RequestV7) -> Self {
+        use wire::RequestV7 as W;
         match w {
             W::ToggleBlock(t) => Request::ToggleBlock(t.into()),
             W::RemoveRule { id, hash } => Request::RemoveRule { id, hash },
@@ -328,13 +378,14 @@ impl From<wire::RequestV6> for Request {
             W::ReadVerifiedHead => Request::ReadVerifiedHead,
             W::RestartKeepRules => Request::RestartKeepRules,
             W::OpenLedger => Request::OpenLedger,
+            W::FleetWrite(b) => Request::FleetWrite(b.0),
         }
     }
 }
 
-impl From<Request> for wire::RequestV6 {
+impl From<Request> for wire::RequestV7 {
     fn from(r: Request) -> Self {
-        use wire::RequestV6 as W;
+        use wire::RequestV7 as W;
         match r {
             Request::ToggleBlock(t) => W::ToggleBlock(t.into()),
             Request::RemoveRule { id, hash } => W::RemoveRule { id, hash },
@@ -364,6 +415,7 @@ impl From<Request> for wire::RequestV6 {
             Request::ReadVerifiedHead => W::ReadVerifiedHead,
             Request::RestartKeepRules => W::RestartKeepRules,
             Request::OpenLedger => W::OpenLedger,
+            Request::FleetWrite(b) => W::FleetWrite(wire::Bytes(b)),
         }
     }
 }
@@ -487,9 +539,9 @@ pub(crate) fn kept(r: sockowl_proto::RawStr) -> String {
     String::from_utf8(r.into_bytes()).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
-impl From<&ToClient> for wire::ToClientV7 {
+impl From<&ToClient> for wire::ToClientV8 {
     fn from(m: &ToClient) -> Self {
-        use wire::ToClientV7 as W;
+        use wire::ToClientV8 as W;
         match m {
             ToClient::Hello { version, interval_ms, warnings } => W::Hello(wire::DaemonHello {
                 version: *version,
@@ -515,9 +567,9 @@ impl From<&ToClient> for wire::ToClientV7 {
     }
 }
 
-impl From<wire::ToClientV7> for ToClient {
-    fn from(w: wire::ToClientV7) -> Self {
-        use wire::ToClientV7 as W;
+impl From<wire::ToClientV8> for ToClient {
+    fn from(w: wire::ToClientV8) -> Self {
+        use wire::ToClientV8 as W;
         match w {
             W::Hello(h) => ToClient::Hello { version: h.version, interval_ms: h.interval_ms, warnings: h.warnings.into_iter().map(kept).collect() },
             W::Error(e) => ToClient::Error(kept(e)),
@@ -540,13 +592,13 @@ impl From<wire::ToClientV7> for ToClient {
 /// Written from a reference, like the snapshot inside it.
 impl serde::Serialize for ToClient {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        wire::ToClientV7::from(self).serialize(s)
+        wire::ToClientV8::from(self).serialize(s)
     }
 }
 
 impl<'de> serde::Deserialize<'de> for ToClient {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        wire::ToClientV7::deserialize(d).map(Into::into)
+        wire::ToClientV8::deserialize(d).map(Into::into)
     }
 }
 
@@ -679,7 +731,7 @@ mod tests {
     }
 
     /// One request of each kind, in the order of the golden file
-    /// `sockowl/local/request/v6.jsonl`. The match has no wildcard arm: a
+    /// `sockowl/local/request/v7.jsonl`. The match has no wildcard arm: a
     /// new request does not compile until it has a sample here.
     fn samples() -> Vec<Request> {
         let ip: std::net::IpAddr = "192.0.2.1".parse().unwrap();
@@ -775,6 +827,7 @@ mod tests {
             Request::SetLimit { exe: "/usr/bin/cu\u{202e}rl".into(), up_mb: Some(20.0), down_mb: Some(20.0) },
             Request::RestartKeepRules,
             Request::OpenLedger,
+            Request::FleetWrite(vec![0xa4, 0x00, 0xff]),
         ];
         for r in &all {
             match r {
@@ -797,23 +850,75 @@ mod tests {
                 | Request::DeliverManifest(_)
                 | Request::ReadVerifiedHead
                 | Request::RestartKeepRules
-                | Request::OpenLedger => {}
+                | Request::OpenLedger
+                | Request::FleetWrite(_) => {}
             }
         }
         all
+    }
+
+    /// Every request has a write class (check 8 by kind): only the
+    /// allowlist of the design is narrowing, root and fleet requests are no
+    /// writes, all else needs the controller key.
+    #[test]
+    fn every_request_has_its_write_class() {
+        use WriteClass::{Controller as C, Narrowing as N, NotAWrite as X};
+        let got: Vec<(String, WriteClass)> = samples()
+            .into_iter()
+            .map(|r| {
+                let line = serde_json::to_string(&wire::RequestV7::from(r.clone())).unwrap();
+                (line.chars().take(24).collect(), r.write_class())
+            })
+            .collect();
+        for (r, class) in samples().iter().zip(&got) {
+            let want = match r {
+                Request::ToggleBlock(_) | Request::BlockHost { .. } | Request::SetLimit { .. } | Request::StopCapture { .. } => N,
+                Request::AddRules { action, .. } => {
+                    if *action == Action::Deny { N } else { C }
+                }
+                Request::Answer { answer, .. } => {
+                    let allow = match answer {
+                        crate::app::Answer::Once { allow } | crate::app::Answer::Rule { allow, .. } => *allow,
+                    };
+                    if allow { C } else { N }
+                }
+                Request::RemoveRule { .. }
+                | Request::SetRuleTimer { .. }
+                | Request::RemoveHost(_)
+                | Request::ReloadBlocklists
+                | Request::LoadProfile(_)
+                | Request::SaveRules
+                | Request::StartCapture { .. }
+                | Request::ScanDevices
+                | Request::WakeDevice(_)
+                | Request::CheckPorts(_) => C,
+                Request::DeliverManifest(_) | Request::ReadVerifiedHead | Request::RestartKeepRules | Request::OpenLedger | Request::FleetWrite(_) => X,
+            };
+            assert_eq!(class.1, want, "{}", class.0);
+        }
+        // Both answers and both kinds of rules are in the samples.
+        for want in [N, C, X] {
+            assert!(got.iter().any(|g| g.1 == want), "{want:?}");
+        }
+        let deny = Request::AddRules { action: Action::Deny, rules: Vec::new(), time: RuleTime::Always, place: Place::Top, source: RuleSource::Local };
+        assert_eq!(deny.write_class(), N);
+        let allow = Request::AddRules { action: Action::Allow, rules: Vec::new(), time: RuleTime::Always, place: Place::Top, source: RuleSource::Local };
+        assert_eq!(allow.write_class(), C);
+        let ask = Request::AddRules { action: Action::Ask, rules: Vec::new(), time: RuleTime::Always, place: Place::Top, source: RuleSource::Local };
+        assert_eq!(ask.write_class(), C);
     }
 
     /// A request goes out as the line it had before the wire structs, and
     /// `ToClient::Reply` carries it with the same bytes.
     #[test]
     fn requests_keep_their_bytes() {
-        let file = golden("request", 6);
+        let file = golden("request", 7);
         let all = samples();
         assert_eq!(all.len(), file.len(), "one sample per line of the golden file");
         for (r, want) in all.into_iter().zip(&file) {
             let reply = ToClient::Reply { req: r.clone(), msg: "m".into() };
             assert_eq!(line(&reply), format!("{{\"Reply\":{{\"req\":{want},\"msg\":\"m\"}}}}\n"), "in a reply");
-            assert_eq!(line(&wire::ToDaemonV6::from(ToDaemon::Request(r))), format!("{{\"Request\":{want}}}\n"));
+            assert_eq!(line(&wire::ToDaemonV7::from(ToDaemon::Request(r))), format!("{{\"Request\":{want}}}\n"));
         }
     }
 
@@ -823,15 +928,15 @@ mod tests {
         let hellos = [ToDaemon::Hello { version: 14, light: false }, ToDaemon::Hello { version: u32::MAX, light: true }];
         assert_eq!(hellos.len(), file.len());
         for (h, want) in hellos.into_iter().zip(&file) {
-            assert_eq!(line(&wire::ToDaemonV6::from(h)), format!("{{\"Hello\":{want}}}\n"));
+            assert_eq!(line(&wire::ToDaemonV7::from(h)), format!("{{\"Hello\":{want}}}\n"));
         }
     }
 
     #[test]
     fn golden_requests_convert_both_ways() {
-        for l in golden("request", 6) {
-            let w: wire::RequestV6 = serde_json::from_str(&l).unwrap();
-            let back = wire::RequestV6::from(Request::from(w.clone()));
+        for l in golden("request", 7) {
+            let w: wire::RequestV7 = serde_json::from_str(&l).unwrap();
+            let back = wire::RequestV7::from(Request::from(w.clone()));
             assert_eq!(back, w, "{l}");
             let reply = format!("{{\"Reply\":{{\"req\":{l},\"msg\":\"m\"}}}}");
             let Ok(ToClient::Reply { req, .. }) = serde_json::from_str::<ToClient>(&reply) else { panic!("{reply}") };
@@ -862,23 +967,23 @@ mod tests {
     /// its time as text (`connlog::Entry`), which ends in the year 9999.
     #[test]
     fn golden_to_client_lines_convert_both_ways() {
-        let norm = |w: wire::ToClientV7| match w {
-            wire::ToClientV7::Snapshot(mut s) => {
+        let norm = |w: wire::ToClientV8| match w {
+            wire::ToClientV8::Snapshot(mut s) => {
                 s.collector.counted.sort_unstable();
                 s.questions.iter_mut().for_each(|q| q.since = 0);
-                wire::ToClientV7::Snapshot(s)
+                wire::ToClientV8::Snapshot(s)
             }
-            wire::ToClientV7::Log(mut l) => {
+            wire::ToClientV8::Log(mut l) => {
                 l.iter_mut().filter(|e| e.time > 253_402_300_799).for_each(|e| e.time = 0);
-                wire::ToClientV7::Log(l)
+                wire::ToClientV8::Log(l)
             }
             other => other,
         };
-        let file = golden("to-client", 7);
-        assert_eq!(file.len(), 14, "one line of each kind, the head with and without a value, a reply to a root request");
+        let file = golden("to-client", 8);
+        assert_eq!(file.len(), 15, "one line of each kind, the head with and without a value, a reply to a root request and to a fleet write");
         for l in file {
-            let w: wire::ToClientV7 = serde_json::from_str(&l).unwrap();
-            let back = wire::ToClientV7::from(&ToClient::from(w.clone()));
+            let w: wire::ToClientV8 = serde_json::from_str(&l).unwrap();
+            let back = wire::ToClientV8::from(&ToClient::from(w.clone()));
             assert_eq!(norm(back), norm(w), "{l}");
         }
     }

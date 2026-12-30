@@ -341,8 +341,8 @@ fn request_on(mut s: std::os::unix::net::UnixStream, req: crate::proto::Request,
     use std::io::{BufRead, BufReader, Read, Write};
     s.set_read_timeout(Some(timeout))?;
     s.set_write_timeout(Some(timeout))?;
-    let hello = sockowl_proto::local::ToDaemonV6::from(ToDaemon::Hello { version: crate::proto::VERSION, light: true });
-    let line = sockowl_proto::local::ToDaemonV6::from(ToDaemon::Request(req.clone()));
+    let hello = sockowl_proto::local::ToDaemonV7::from(ToDaemon::Hello { version: crate::proto::VERSION, light: true });
+    let line = sockowl_proto::local::ToDaemonV7::from(ToDaemon::Request(req.clone()));
     s.write_all(crate::proto::line(&hello).as_bytes())?;
     s.write_all(crate::proto::line(&line).as_bytes())?;
     let mut r = BufReader::new(s.take(sockowl_proto::limits::MAX_REPLY_LINE as u64 * 4));

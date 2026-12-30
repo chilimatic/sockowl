@@ -26,6 +26,14 @@
 //! goes through [`Monitor::prepare`] and [`Monitor::commit`], so two
 //! changes never write the inactive half one after the other.
 //!
+//! A fleet write (S23) runs its request with a [`WriteGate`] set, only
+//! inside [`Monitor::with_gate`]: in step 3 `prepare` makes the change as
+//! the controller (the origin of the entry and of the new rules), checks
+//! `base_rev` (check 11), decides the class by the rule diff
+//! ([`classify`], check 8) and keeps free rule slots for local changes
+//! and the controller key, before anything is committed. The outcome of
+//! the transaction (applied or refused) is recorded in the gate.
+//!
 //! Invariant 8 by structure: the lock is a `MutexGuard` (not `Send`, so
 //! no `await` and no other thread can hold it), taken and dropped inside
 //! `commit` and `retry_kernel`, which make no socket call and wait for no
@@ -107,6 +115,270 @@ impl Tx {
     }
 }
 
+/// A fleet write being carried out (step S23), set on the monitor while
+/// its request runs: see the module documentation.
+#[cfg_attr(not(feature = "fleet"), allow(dead_code))]
+#[derive(Debug)]
+pub(crate) struct WriteGate {
+    /// The controller's member name: the origin of the change.
+    pub(crate) name: String,
+    /// The controller key signed the write too.
+    pub(crate) controller_key: bool,
+    /// The host is read-only (outdated or expired): only narrowing
+    /// writes and removals.
+    pub(crate) read_only: bool,
+    /// The revision counter the write is based on; a change of rules
+    /// without one is refused.
+    pub(crate) base_rev: Option<u64>,
+    /// Write transactions prepared for this write: a write is one.
+    pub(crate) prepared: u32,
+    /// The result of its transaction: None when the request made none
+    /// (it was refused before, or changes no rules).
+    pub(crate) outcome: Option<bool>,
+}
+
+/// Rule slots (of `MAX_RULES`), program slots and limit slots that a
+/// write with only the request key never takes: they stay for local
+/// changes and writes with the controller key.
+pub(crate) const RULE_HEADROOM: usize = 32;
+
+/// Most rules a write with only the request key adds
+/// (`sockowl_fleet::write::MAX_NARROWING_RULES`, checked equal in
+/// `fleet.rs`).
+pub(crate) const MAX_NARROWING_RULES: usize = 16;
+
+/// Is `ip/len` an address narrow enough for a deny rule without the
+/// controller key: IPv4 /24 or longer, a v4-mapped IPv6 /120 or longer,
+/// other IPv6 /48 or longer? Shorter prefixes, split in parts, would deny
+/// every address.
+fn specific(ip: &std::net::IpAddr, len: u8) -> bool {
+    match ip {
+        std::net::IpAddr::V4(_) => len >= 24,
+        std::net::IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some() => len >= 120,
+        std::net::IpAddr::V6(_) => len >= 48,
+    }
+}
+
+/// Is host pattern `p` (normal form, `rules::host_pattern`) narrow enough
+/// for a block without the controller key? Its base (without `*.`) has
+/// at least 2 labels, and at least 3 when the last label is a 2-letter
+/// country code and the one before it has at most 3 characters (`co.uk`,
+/// `com.au`, `co.jp`: a suffix, not a domain). So `*.com` or `*.co.uk`,
+/// which block a whole top-level domain, need the controller key.
+fn specific_host(p: &str) -> bool {
+    let labels: Vec<&str> = p.strip_prefix("*.").unwrap_or(p).split('.').collect();
+    match labels.as_slice() {
+        [.., second, last] if last.len() == 2 && second.len() <= 3 => labels.len() >= 3,
+        _ => labels.len() >= 2,
+    }
+}
+
+/// What a change does to the rules, for the class of a fleet write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DiffClass {
+    /// Nothing that the class looks at changed.
+    Same,
+    /// Only added deny rules that name a program or a specific address
+    /// (`specific`), added host blocks of a specific name
+    /// (`specific_host`), and added or lowered limits.
+    Narrowing,
+    /// Only removed rules, host blocks, host block lists and limits.
+    Removal,
+    /// Anything else: an allow or ask rule, a deny rule for every program
+    /// and every address, a changed or moved rule, the default, a raised
+    /// limit, the profile, the alerts, or a mix of additions and
+    /// removals.
+    Other,
+}
+
+/// The class of the change from `before` to `after` (check 8, second
+/// half). Rules, host blocks and lists are matched by id, limits by exe;
+/// hit counters and learned addresses do not count.
+pub(crate) fn classify(before: &Rules, after: &Rules) -> DiffClass {
+    use std::collections::{HashMap, HashSet};
+    let (mut narrow, mut removed, mut other) = (false, false, false);
+
+    // Rules: the ones in both keep their content and their order.
+    let same_rule = |a: &rules::Rule, b: &rules::Rule| {
+        (a.action, &a.m, &a.comment, a.temporary, a.until, &a.origin) == (b.action, &b.m, &b.comment, b.temporary, b.until, &b.origin)
+    };
+    let after_ids: HashSet<u32> = after.rules.iter().map(|r| r.id).collect();
+    let before_by: HashMap<u32, &rules::Rule> = before.rules.iter().map(|r| (r.id, r)).collect();
+    let kept_before: Vec<u32> = before.rules.iter().filter(|r| after_ids.contains(&r.id)).map(|r| r.id).collect();
+    let kept_after: Vec<u32> = after.rules.iter().filter(|r| before_by.contains_key(&r.id)).map(|r| r.id).collect();
+    other |= kept_before != kept_after;
+    removed |= kept_before.len() < before.rules.len();
+    for r in &after.rules {
+        match before_by.get(&r.id) {
+            Some(b) => other |= !same_rule(b, r),
+            None => {
+                let named = r.m.exe.is_some() || r.m.net.is_some_and(|(ip, len)| specific(&ip, len));
+                if r.action == rules::Action::Deny && named {
+                    narrow = true;
+                } else {
+                    other = true;
+                }
+            }
+        }
+    }
+
+    other |= before.default != after.default;
+    other |= before.profile != after.profile || before.alerts != after.alerts || before.profiles_dir != after.profiles_dir;
+
+    // Host blocks: added ones narrow, removed ones are removals.
+    let host = |h: &rules::HostBlock| (h.id, h.pattern.clone(), h.comment.clone());
+    let hb: Vec<_> = before.hosts.iter().map(host).collect();
+    let ha: Vec<_> = after.hosts.iter().map(host).collect();
+    let (kept_b, kept_a): (Vec<_>, Vec<_>) = (hb.iter().filter(|h| ha.contains(h)).collect(), ha.iter().filter(|h| hb.contains(h)).collect());
+    other |= kept_b != kept_a;
+    removed |= kept_b.len() < hb.len();
+    for h in ha.iter().filter(|h| !hb.contains(h)) {
+        if specific_host(&h.1) {
+            narrow = true;
+        } else {
+            other = true;
+        }
+    }
+
+    // Host block lists: only removals; a new or reloaded list is other.
+    let same_list = |a: &rules::Blocklist, b: &rules::Blocklist| {
+        (a.id, &a.path, &a.comment, &a.url) == (b.id, &b.path, &b.comment, &b.url) && std::sync::Arc::ptr_eq(&a.names, &b.names)
+    };
+    let kept_lists: Vec<&rules::Blocklist> = before.blocklists.iter().filter(|b| after.blocklists.iter().any(|a| a.id == b.id)).collect();
+    removed |= kept_lists.len() < before.blocklists.len();
+    other |= after.blocklists.len() != kept_lists.len() || !kept_lists.iter().zip(&after.blocklists).all(|(b, a)| same_list(b, a));
+
+    // Limits by exe: new or lower narrows, gone is a removal, higher or
+    // one direction less is other.
+    for b in &before.limits {
+        match after.limits.iter().find(|a| a.exe == b.exe) {
+            None => removed = true,
+            Some(a) => {
+                other |= a.comment != b.comment;
+                for (old, new) in [(b.up_mb, a.up_mb), (b.down_mb, a.down_mb)] {
+                    match (old, new) {
+                        (Some(o), Some(n)) if n < o => narrow = true,
+                        (Some(o), Some(n)) if n > o => other = true,
+                        (Some(_), Some(_)) | (None, None) => {}
+                        (None, Some(_)) => narrow = true,
+                        (Some(_), None) => other = true,
+                    }
+                }
+            }
+        }
+    }
+    narrow |= after.limits.iter().any(|a| !before.limits.iter().any(|b| b.exe == a.exe));
+
+    match (other, narrow, removed) {
+        (true, _, _) | (false, true, true) => DiffClass::Other,
+        (false, true, false) => DiffClass::Narrowing,
+        (false, false, true) => DiffClass::Removal,
+        (false, false, false) => DiffClass::Same,
+    }
+}
+
+/// Checks 11 and 8 of a fleet write on its prepared change, `before` to
+/// `after`: refused unless the write is based on the current revision,
+/// the class fits the keys and the host, and a write with only the
+/// request key adds at most `MAX_NARROWING_RULES` rules and leaves the
+/// last `RULE_HEADROOM` slots free. A change that changes nothing is
+/// checked the same way (an ack on a stale revision would be wrong).
+fn gate(g: &mut WriteGate, class: DiffClass, counter: Option<u64>, before: &Rules, after: &Rules) -> Result<(), String> {
+    g.prepared += 1;
+    if g.prepared > 1 {
+        return Err("one write makes one change".into());
+    }
+    match (g.base_rev, counter) {
+        (Some(b), Some(c)) if b == c => {}
+        (Some(b), Some(c)) => return Err(format!("conflict: based on revision {b}, the host is at {c}")),
+        (None, _) => return Err("a change of rules needs base_rev".into()),
+        (Some(_), None) => return Err("the ledger is not open".into()),
+    }
+    let narrowing = matches!(class, DiffClass::Narrowing | DiffClass::Same);
+    if !narrowing && !g.controller_key {
+        return Err(format!("the change is not narrowing ({class:?}): it needs the controller key"));
+    }
+    if g.read_only && !matches!(class, DiffClass::Narrowing | DiffClass::Removal | DiffClass::Same) {
+        return Err("this host is read-only (outdated, expired, suspended or removed): only narrowing writes and removals".into());
+    }
+    if !g.controller_key {
+        let added = after.rules.iter().filter(|r| !before.rules.iter().any(|b| b.id == r.id)).count();
+        if added > MAX_NARROWING_RULES {
+            return Err(format!("{added} rules in one write: more than {} need the controller key", MAX_NARROWING_RULES));
+        }
+        let cap = sockowl_common::MAX_RULES as usize - RULE_HEADROOM;
+        let full = |b: usize, a: usize| a > b && a > cap;
+        if full(before.rules.len(), after.rules.len()) || full(before.exe_ids().len(), after.exe_ids().len()) || full(before.limits.len(), after.limits.len()) {
+            return Err(format!("the last {RULE_HEADROOM} rule slots are for local changes and the controller key"));
+        }
+        let hosts_full = after.hosts.len() > before.hosts.len() && after.hosts.len() > rules::MAX_HOST_BLOCKS - RULE_HEADROOM;
+        if hosts_full {
+            return Err(format!("the last {RULE_HEADROOM} host block slots are for local changes and the controller key"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn gate_for_test(g: &mut WriteGate, class: DiffClass, counter: Option<u64>, before: &Rules, after: &Rules) -> Result<(), String> {
+    gate(g, class, counter, before, after)
+}
+
+#[cfg_attr(not(feature = "fleet"), allow(dead_code))]
+impl<K: Kernel> Monitor<K> {
+    /// Runs `f` with the gate of a fleet write set; after `f` the gate is
+    /// gone again, whatever `f` did. The gate as `f` left it (its outcome).
+    pub(crate) fn with_gate<T>(&mut self, g: WriteGate, f: impl FnOnce(&mut Self) -> T) -> (T, Option<WriteGate>) {
+        let before = self.write_gate.replace(g);
+        debug_assert!(before.is_none(), "a fleet write inside a fleet write");
+        let r = f(self);
+        (r, self.write_gate.take())
+    }
+
+    /// Carries out the request of a checked fleet write as the
+    /// controller of `g`: Ok when it was done, Err when it was refused
+    /// (the request's own checks, the write transaction, a capture or a
+    /// device action that failed). A rule change is done when its write
+    /// transaction is (`WriteGate::outcome`), never by its message. The
+    /// match has no wildcard arm.
+    pub(crate) fn fleet_request(&mut self, req: Request, g: WriteGate) -> Result<String, String> {
+        let name = g.name.clone();
+        let off = || "device discovery is off (sockowld --no-devices)".to_string();
+        self.with_gate(g, |m| match req {
+            Request::ToggleBlock(_)
+            | Request::RemoveRule { .. }
+            | Request::SetRuleTimer { .. }
+            | Request::BlockHost { .. }
+            | Request::RemoveHost(_)
+            | Request::ReloadBlocklists
+            | Request::SetLimit { .. }
+            | Request::AddRules { .. } => {
+                let msg = m.request_as(req, &name);
+                match m.write_gate.as_ref().and_then(|g| g.outcome) {
+                    Some(true) => Ok(msg),
+                    Some(false) | None => Err(msg),
+                }
+            }
+            Request::Answer { question, exe, dest, scope, answer } => m.answer(question, &exe, dest, scope, answer, &name),
+            Request::StartCapture { target, replace } => {
+                m.start_capture(target, replace).map(|()| "capture started".to_string()).map_err(|e| format!("capture failed: {e:#}"))
+            }
+            Request::StopCapture { id } => m.stop_capture(id).map(|_| "capture stopped".to_string()),
+            Request::ScanDevices => m.discovery.as_mut().ok_or_else(off)?.scan(),
+            Request::WakeDevice(mac) => m.discovery.as_ref().ok_or_else(off)?.wake(mac),
+            Request::CheckPorts(mac) => m.discovery.as_ref().ok_or_else(off)?.check_ports(mac),
+            Request::LoadProfile(_)
+            | Request::SaveRules
+            | Request::DeliverManifest(_)
+            | Request::ReadVerifiedHead
+            | Request::RestartKeepRules
+            | Request::OpenLedger
+            | Request::FleetWrite(_) => Err("not a fleet write".into()),
+        })
+        .0
+    }
+}
+
 /// A rule change built and checked in memory (step 3): nothing in the
 /// ledger, the kernel or the file changed. Dropping it throws it away.
 pub(crate) struct Prepared {
@@ -133,6 +405,10 @@ impl<K: Kernel> Monitor<K> {
         edit: impl FnOnce(&mut Rules) -> Result<String, String>,
     ) -> Result<Prepared, String> {
         let mut tx = Tx(WriteState::Received);
+        // A fleet write: the change is the controller's, whatever the
+        // request would name.
+        let fleet_by = self.write_gate.as_ref().map(|g| rules::Origin::Controller { name: g.name.clone() });
+        let by = fleet_by.as_ref().unwrap_or(by);
         // Stuck: only `auto` changes (a timed rule that ends) go on, so a
         // temporary rule never outlives its end. Their commit writes the
         // whole table, which ends Stuck when it works.
@@ -152,6 +428,18 @@ impl<K: Kernel> Monitor<K> {
         // A failed edit can have changed some rules of the copy already (a
         // rules file that fails at its third rule): none of it counts.
         let msg = edit(&mut rules).inspect_err(|_| tx.step(WriteEvent::Refuse))?;
+        if fleet_by.is_some() {
+            // New rules are the controller's too; then checks 8 and 11.
+            let new: Vec<u32> = rules.rules.iter().map(|r| r.id).filter(|id| !self.rules.rules.iter().any(|o| o.id == *id)).collect();
+            for id in new {
+                rules.set_origin(id, by.clone());
+            }
+            let class = classify(&self.rules, &rules);
+            let counter = self.ledger.as_ref().map(|l| l.revision().counter);
+            if let Some(g) = self.write_gate.as_mut() {
+                gate(g, class, counter, &self.rules, &rules).inspect_err(|_| tx.step(WriteEvent::Refuse))?;
+            }
+        }
         let table = Table::build(rules.entries(), rules.exe_ids(), rules.default.kernel())
             .and_then(|t| self.probe.fits(&t).map(|()| t))
             .map_err(|e| {
@@ -242,7 +530,14 @@ impl<K: Kernel> Monitor<K> {
         drop(held);
         self.crash_hook(CrashAt::Applied)?;
         let mut warn = self.after_kernel_write();
-        if recorded && let Some(e) = self.save_fold() {
+        // Host blocks and lists are not in the ledger's rule set: a change
+        // of them makes no entry, but is saved all the same, so it is not
+        // lost at a restart.
+        let blocks = |r: &Rules| -> Vec<(u32, String, String)> {
+            r.hosts.iter().map(|h| (h.id, h.pattern.clone(), h.comment.clone())).chain(r.blocklists.iter().map(|b| (b.id, b.path.clone(), b.comment.clone()))).collect()
+        };
+        let blocks_changed = blocks(&old) != blocks(&self.rules);
+        if (recorded || blocks_changed) && let Some(e) = self.save_fold() {
             warn = Some(e);
         }
         tx.step(WriteEvent::Save);

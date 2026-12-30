@@ -265,6 +265,9 @@ pub(crate) struct Monitor<K: Kernel = Probe> {
     /// Goes up with every committed rule change: a prepared change of an
     /// older count is a conflict.
     pub(crate) rules_seq: u64,
+    /// The fleet write being carried out, while its request runs
+    /// (`write::WriteGate`).
+    pub(crate) write_gate: Option<write::WriteGate>,
     /// Test hook: the write transaction stops there, as in a crash.
     #[cfg(test)]
     pub(crate) crash_at: Option<write::CrashAt>,
@@ -368,7 +371,7 @@ impl<K: Kernel> Monitor<K> {
             Err(e) => return Err((probe, anyhow::anyhow!("no random boot nonce for questions: {e}"))),
         };
         let (containers_tx, containers_rx) = container_reader();
-        let mon = Monitor { probe, collector, names, last: Instant::now(), ticks: 0, capture: None, packets: Vec::new(), owners: OwnerCache::default(), procs: ProcCache::default(), start_of: procmap::start_time, rules: Rules::default(), links: None, rules_path: rulefile::DEFAULT_PATH.into(), base_rules_path: rulefile::DEFAULT_PATH.into(), hosts: Default::default(), asks: ask::Asks::new(boot), containers: Vec::new(), containers_asked: None, containers_tx, containers_rx, sni: HashMap::new(), hello_parts: HashMap::new(), prof: crate::profile::Profile::from_env(), containers_tried: HashSet::new(), asks_tried: HashSet::new(), exe_scan_every: 1, guard: Guard::default(), blocked: HashMap::new(), kernel_blocked: HashSet::new(), trusted_hosts: Default::default(), tcp_dns_seen: HashSet::new(), sni_sig: None, ledger: None, ledger_status: None, ledger_pending: false, kernel_stale: false, stuck_tried: None, live_table: None, rule_lock: Default::default(), rules_seq: 0, #[cfg(test)] crash_at: None, listen_watch: Default::default(), new_listeners: Vec::new(), conn_log: None, usage: None, discovery: None, devices: Vec::new(), dns_log: Default::default(), new_dns: Vec::new(), dns_pending: Vec::new(), alerts: Default::default(), new_alerts: Vec::new(), log_done: HashMap::new(), log_pending: HashSet::new(), log_recent: Default::default(), new_log: Vec::new(), log_dropped: (0, None), new_usage: None };
+        let mon = Monitor { probe, collector, names, last: Instant::now(), ticks: 0, capture: None, packets: Vec::new(), owners: OwnerCache::default(), procs: ProcCache::default(), start_of: procmap::start_time, rules: Rules::default(), links: None, rules_path: rulefile::DEFAULT_PATH.into(), base_rules_path: rulefile::DEFAULT_PATH.into(), hosts: Default::default(), asks: ask::Asks::new(boot), containers: Vec::new(), containers_asked: None, containers_tx, containers_rx, sni: HashMap::new(), hello_parts: HashMap::new(), prof: crate::profile::Profile::from_env(), containers_tried: HashSet::new(), asks_tried: HashSet::new(), exe_scan_every: 1, guard: Guard::default(), blocked: HashMap::new(), kernel_blocked: HashSet::new(), trusted_hosts: Default::default(), tcp_dns_seen: HashSet::new(), sni_sig: None, ledger: None, ledger_status: None, ledger_pending: false, kernel_stale: false, stuck_tried: None, live_table: None, rule_lock: Default::default(), rules_seq: 0, write_gate: None, #[cfg(test)] crash_at: None, listen_watch: Default::default(), new_listeners: Vec::new(), conn_log: None, usage: None, discovery: None, devices: Vec::new(), dns_log: Default::default(), new_dns: Vec::new(), dns_pending: Vec::new(), alerts: Default::default(), new_alerts: Vec::new(), log_done: HashMap::new(), log_pending: HashSet::new(), log_recent: Default::default(), new_log: Vec::new(), log_dropped: (0, None), new_usage: None };
         Ok((mon, errors))
     }
 
@@ -422,29 +425,29 @@ impl<K: Kernel> Monitor<K> {
                     Err(e) => format!("save {} failed: {e}", path.display()),
                 }
             }
-            Request::Answer { question, exe, dest, scope, answer } => self.answer(question, &exe, dest, scope, answer, user),
+            Request::Answer { question, exe, dest, scope, answer } => text(self.answer(question, &exe, dest, scope, answer, user)),
             Request::StartCapture { target, replace } => match self.start_capture(target, replace) {
                 Ok(()) => String::new(),
                 Err(e) => format!("capture failed: {e:#}"),
             },
-            Request::StopCapture { id } => self.stop_capture(id),
+            Request::StopCapture { id } => text(self.stop_capture(id)),
             Request::AddRules { action, rules, time, place, source } => self.add_rules(action, rules, time, place, source.origin(user)),
             Request::SetLimit { exe, up_mb, down_mb } => self.change_rules(&rules::Origin::Local { user: user.to_string() }, |r| r.set_limit(&exe, up_mb, down_mb, "")),
             Request::WakeDevice(mac) => match &self.discovery {
-                Some(d) => d.wake(mac),
+                Some(d) => text(d.wake(mac)),
                 None => "device discovery is off (sockowld --no-devices)".into(),
             },
             Request::CheckPorts(mac) => match &self.discovery {
-                Some(d) => d.check_ports(mac),
+                Some(d) => text(d.check_ports(mac)),
                 None => "device discovery is off (sockowld --no-devices)".into(),
             },
             Request::ScanDevices => match &mut self.discovery {
-                Some(d) => d.scan(),
+                Some(d) => text(d.scan()),
                 None => "device discovery is off (sockowld --no-devices)".into(),
             },
             // `sockowld` answers these itself (daemon.rs) and never passes
             // them here; local mode and the demo have no fleet.
-            Request::DeliverManifest(_) | Request::ReadVerifiedHead | Request::RestartKeepRules | Request::OpenLedger => {
+            Request::DeliverManifest(_) | Request::ReadVerifiedHead | Request::RestartKeepRules | Request::OpenLedger | Request::FleetWrite(_) => {
                 "no fleet here: fleet requests go to sockowld".into()
             }
         }
@@ -687,6 +690,11 @@ impl<K: Kernel> Monitor<K> {
 /// SSH_CONNECTION of the session sockowl runs in. sudo usually drops it from
 /// the environment, so the parent processes (the shell, sshd's child) are
 /// asked too.
+/// The message of a handler result, for a UI: the reply text either way.
+fn text(r: Result<String, String>) -> String {
+    r.unwrap_or_else(|e| e)
+}
+
 pub(crate) fn ssh_connection() -> Option<String> {
     if let Ok(v) = std::env::var("SSH_CONNECTION") {
         return Some(v);

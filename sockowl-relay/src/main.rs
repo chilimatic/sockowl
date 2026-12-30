@@ -7,8 +7,11 @@
 //! (the read-only relay stream of `sockowld`) and sends them as updates at
 //! the steady rate of the transport. Manifest data from the hub goes to
 //! `sockowld` as bytes (`DeliverManifest`); `sockowld` checks it. Signed
-//! writes and beacons of the hub are dropped: no write passes before
-//! step S23.
+//! writes of the hub go to `sockowld` the same way (`FleetWrite`, at most
+//! [`WRITES_PER_SECOND`] and [`write::MAX_WRITE_BYTES`] each); more wait
+//! in a queue of [`WRITE_QUEUE_LEN`], and only a full queue drops one,
+//! counted and logged. `sockowld` checks them all and logs its answer. Beacons of the hub are
+//! dropped until step S25.
 //!
 //! Threads: one reads and one writes `sockowld`, one dials, and one reads
 //! and one writes each hub connection. The main loop owns all state and
@@ -42,7 +45,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use sockowl_fleet::{KeyKind, keyfile, keys};
+use sockowl_fleet::{KeyKind, keyfile, keys, write};
 use sockowl_proto::hello::ManifestHead;
 use sockowl_proto::limits::{MAX_MANIFEST, MAX_REPLY_LINE};
 use sockowl_proto::local::current::{Hello, Request, ToClient, ToDaemon, VerifiedHead};
@@ -86,6 +89,12 @@ const NET_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Manifest deliveries per second at most; more are dropped (`sockowld`
 /// checks at most 4 per second).
 const MANIFESTS_PER_SECOND: u32 = 4;
+/// Signed writes passed to `sockowld` per second at most; more wait.
+/// `sockowld` takes at most 30 rule changes a minute of one controller.
+/// The hub sends no faster (`HOST_WRITES_PER_SECOND` in sockowl-hub).
+const WRITES_PER_SECOND: usize = 4;
+/// Signed writes that wait for `sockowld` (its rate, or a reconnect).
+const WRITE_QUEUE_LEN: usize = 16;
 /// Events from the threads waiting for the main loop.
 const EVENTS: usize = 256;
 /// Longest time the main loop waits without a wakeup.
@@ -451,7 +460,8 @@ struct Relay {
     generation: u64,
     next_dial: Instant,
     backoff: Duration,
-    /// Signed writes and beacons of the hub dropped so far.
+    /// Signed writes (too many or too large) and beacons of the hub
+    /// dropped so far.
     dropped_writes: u64,
     /// Manifest data of the hub dropped so far (too many or too large).
     dropped_manifests: u64,
@@ -461,6 +471,10 @@ struct Relay {
     local_lines: u64,
     /// The start of the current second and the manifest deliveries in it.
     manifest_window: (Instant, u32),
+    /// Signed writes that wait for `sockowld`, oldest first.
+    writes: VecDeque<Vec<u8>>,
+    /// When the writes of the last second went to `sockowld`.
+    writes_passed: VecDeque<Instant>,
 }
 
 impl Relay {
@@ -486,6 +500,8 @@ impl Relay {
             dropped_requests: 0,
             local_lines: 0,
             manifest_window: (now, 0),
+            writes: VecDeque::new(),
+            writes_passed: VecDeque::new(),
         }
     }
 
@@ -520,6 +536,11 @@ impl Relay {
         }
         if self.local.is_some() {
             t = t.min(self.head_due);
+            if !self.writes.is_empty()
+                && let Some(first) = self.writes_passed.front()
+            {
+                t = t.min(*first + Duration::from_secs(1));
+            }
         }
         t.max(now)
     }
@@ -590,7 +611,8 @@ impl Relay {
             ToClient::Listener(l) => self.pending.listener(l, now),
             ToClient::Usage(u) => self.pending.usage(u),
             ToClient::Head(h) => self.on_head(h, now),
-            // Answers to manifest deliveries: the hub can make many.
+            // Answers to manifest deliveries and writes: the hub can make
+            // many.
             ToClient::Reply(r) => self.local_line(&r.msg.display()),
             ToClient::Error(e) => self.local_line(&e.display()),
             // Not in the relay stream of sockowld.
@@ -818,15 +840,17 @@ impl Relay {
                     self.deliver(bytes.0);
                     self.head_due = now;
                 }
-                HubToHostV1::Request(_) | HubToHostV1::Beacon(_) => {
-                    self.dropped_writes += 1;
-                    if log_now(self.dropped_writes) {
-                        eprintln!(
-                            "sockowl-relay: {} signed writes or beacons of the hub dropped: no write passes in this version",
-                            self.dropped_writes
-                        );
+                HubToHostV1::Request(bytes) => {
+                    if bytes.0.len() > write::MAX_WRITE_BYTES {
+                        self.drop_write("too large");
+                    } else if self.writes.len() >= WRITE_QUEUE_LEN {
+                        self.drop_write("the queue for sockowld is full");
+                    } else {
+                        self.writes.push_back(bytes.0);
+                        self.pass_writes(now);
                     }
                 }
+                HubToHostV1::Beacon(_) => self.drop_write("beacons pass from step S25 on"),
                 // Handled by the link.
                 HubToHostV1::NeedSnapshot => {}
             }
@@ -855,6 +879,7 @@ impl Relay {
             self.head_due = now + HEAD_EVERY;
             self.read_head();
         }
+        self.pass_writes(now);
         if let Some(c) = self.next.as_mut() {
             // Only its hello and heartbeats until it takes over.
             let r = c.link.poll(now, &mut Pending::default(), wall_secs());
@@ -955,19 +980,58 @@ impl Relay {
         }
     }
 
+    /// Passes the waiting writes to `sockowld`, at most WRITES_PER_SECOND
+    /// in any second. Without a `sockowld` connection they wait.
+    fn pass_writes(&mut self, now: Instant) {
+        while let Some(t) = self.writes_passed.front()
+            && now.saturating_duration_since(*t) >= Duration::from_secs(1)
+        {
+            self.writes_passed.pop_front();
+        }
+        while self.writes_passed.len() < WRITES_PER_SECOND && self.local_out().is_some() {
+            let Some(w) = self.writes.pop_front() else {
+                break;
+            };
+            self.writes_passed.push_back(now);
+            self.pass(
+                Request::FleetWrite(sockowl_proto::local::Bytes(w)),
+                "signed writes",
+            );
+        }
+    }
+
+    /// A signed write or a beacon of the hub that does not go on.
+    fn drop_write(&mut self, why: &str) {
+        self.dropped_writes += 1;
+        if log_now(self.dropped_writes) {
+            eprintln!(
+                "sockowl-relay: {} signed writes or beacons of the hub dropped ({why})",
+                self.dropped_writes
+            );
+        }
+    }
+
     /// Hands manifest data to the writer of the `sockowld` connection;
     /// never waits. A full queue drops it.
     fn deliver(&mut self, bytes: Vec<u8>) {
+        self.pass(
+            Request::DeliverManifest(sockowl_proto::local::Bytes(bytes)),
+            "manifest deliveries",
+        );
+    }
+
+    /// Hands a request with hub data to the writer of the `sockowld`
+    /// connection; never waits. A full queue drops it.
+    fn pass(&mut self, req: Request, what: &str) {
         let Some(out) = self.local_out() else { return };
-        let Some(line) = request_line(Request::DeliverManifest(sockowl_proto::local::Bytes(bytes)))
-        else {
+        let Some(line) = request_line(req) else {
             return;
         };
         if !out.push(line) {
             self.dropped_requests += 1;
             if log_now(self.dropped_requests) {
                 eprintln!(
-                    "sockowl-relay: {} manifest deliveries to sockowld dropped: it reads too slowly",
+                    "sockowl-relay: {} {what} to sockowld dropped: it reads too slowly",
                     self.dropped_requests
                 );
             }

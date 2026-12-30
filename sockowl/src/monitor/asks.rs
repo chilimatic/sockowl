@@ -123,20 +123,20 @@ impl<K: Kernel> Monitor<K> {
     /// answer must name the program `exe` of the question: the UI sends
     /// the path it showed, so its shown form (`RawStr::shown`, as a UI
     /// over the socket has it) also matches.
-    pub(crate) fn answer(&mut self, question: ask::AskId, exe: &str, dest: DestId, scope: ask::Scope, a: Answer, user: &str) -> String {
+    pub(crate) fn answer(&mut self, question: ask::AskId, exe: &str, dest: DestId, scope: ask::Scope, a: Answer, user: &str) -> Result<String, String> {
         let Some(qi) = self.asks.pending.iter().position(|p| p.id == question) else {
             if question.boot != self.asks.boot() {
-                return "question of an earlier run of the monitor: nothing done".into();
+                return Err("question of an earlier run of the monitor: nothing done".into());
             }
-            return "question already answered or timed out".into();
+            return Err("question already answered or timed out".into());
         };
         let p = &mut self.asks.pending[qi];
         if exe != p.exe && exe != sockowl_proto::RawStr::from(p.exe.as_str()).shown() {
-            return "answer for another program than the question: nothing done".into();
+            return Err("answer for another program than the question: nothing done".into());
         }
         let Some(di) = p.dests.iter().position(|d| DestId::from(d) == dest)
         else {
-            return "destination already answered or not in the question: nothing done".into();
+            return Err("destination already answered or not in the question: nothing done".into());
         };
         p.selected = di;
         p.scope = scope;
@@ -151,23 +151,23 @@ impl<K: Kernel> Monitor<K> {
                 let action = if allow { sockowl_common::ACTION_ALLOW } else { sockowl_common::ACTION_DENY };
                 self.answer_conns(&d.conns, action);
                 let target = d.host.unwrap_or_else(|| d.remote.to_string());
-                format!("{} {comm} to {target}:{} once", if allow { "allowed" } else { "denied" }, d.port)
+                Ok(format!("{} {comm} to {target}:{} once", if allow { "allowed" } else { "denied" }, d.port))
             }
             Answer::Rule { allow, time } => {
                 let Some(mut m) = p.rule_match() else {
-                    return "process unknown: pick port or destination scope with ←→, or o/x for once".into();
+                    return Err("process unknown: pick port or destination scope with ←→, or o/x for once".into());
                 };
                 // The rule names the exact file, never the shown path.
                 if m.exe.is_some() {
                     match &p.path {
                         Some(path) => m.exe = Some(path.clone()),
-                        None => return "no rule can name this program file (its path is not UTF-8 or has control characters): answer once".into(),
+                        None => return Err("no rule can name this program file (its path is not UTF-8 or has control characters): answer once".into()),
                     }
                 }
                 let action = if allow { rules::Action::Allow } else { rules::Action::Deny };
                 let label = format!("{action} {m}");
                 let origin = rules::Origin::Ask { user: user.to_string() };
-                let msg = self.change_rules(&origin.clone(), |r| {
+                let msg = self.change_rules_checked(&origin.clone(), |r| {
                     let done = r.upsert(action, m, "asked", time, rules::Place::Top, rules::unix_now(), origin)?;
                     let how = match time {
                         rules::RuleTime::Always => "always; s in Rules saves it".to_string(),

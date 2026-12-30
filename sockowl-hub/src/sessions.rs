@@ -76,6 +76,31 @@
 //! dropped and shown as `SnapshotReduced`. Each problem goes again every
 //! [`PROBLEM_REPEAT`] while it is active, so a UI can show it the same
 //! way.
+//!
+//! # Signed writes
+//!
+//! A UI's `Write` is checked with [`write::check_at_hub`] against the
+//! hub's head: the signature of the request key (and of the controller
+//! key if it is there), an active controller, the session's own member as
+//! signer, and a host of the fleet as target. The host itself checks all
+//! of it again, and the rest (times, nonce, head, class, content). A
+//! write that fails is counted as dropped; a failed signature is also a
+//! red `InvalidSignature` problem of the member, at most once per
+//! [`SIG_PROBLEM_EVERY`]. A checked write waits in a queue of its target
+//! host until a session of that host has room for it; it then goes as
+//! `HubToHostV1::Request` with the same bytes, at most
+//! [`HOST_WRITES_PER_SECOND`] per session (the rate the relay passes).
+//! A UI session sends at most [`UI_WRITES_PER_SECOND`]; more are dropped
+//! before the signature checks. The queues are bounded:
+//! [`MAX_QUEUED_WRITES`] per host, [`MAX_QUEUED_PER_SIGNER`] of one signer
+//! per host (so one key cannot take a host's queue from the other
+//! controllers), [`MAX_SIGNER_QUEUE_BYTES`] of one signer for all hosts,
+//! and [`MAX_WRITE_QUEUE_BYTES`] for all hosts together (the oldest write
+//! of the signer with the most bytes goes first). Each write waits at most [`WRITE_HOLD`], the longest
+//! life of a write; the sessions and the status drop older ones every
+//! [`WRITE_SWEEP_EVERY`]. A dropped write is counted, a full queue shows
+//! `WriteRateLimit` for the host, and the write is not answered: the UI
+//! sees the result in the host's snapshot.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
@@ -89,6 +114,7 @@ use sockowl_fleet::chain::{
     Chain, ChangeV1, Diff, MAX_FUTURE_MS, MAX_SEGMENT, MAX_SEGMENT_BYTES, SegmentV1, SigV1,
 };
 use sockowl_fleet::manifest::{Genesis, HubAddr, MemberKind};
+use sockowl_fleet::write;
 use sockowl_proto::Event;
 use sockowl_proto::Versioned;
 use sockowl_proto::cbor;
@@ -116,6 +142,38 @@ use crate::store::{Damage, HubStore};
 /// Room for the envelope and update around a manifest delivery in the
 /// send queue.
 const UPDATE_ROOM: usize = 1024;
+
+/// The checked writes that wait for one host.
+const MAX_QUEUED_WRITES: usize = 16;
+
+/// The checked writes of one signer that wait for one host.
+const MAX_QUEUED_PER_SIGNER: usize = 4;
+
+/// The bytes of all queued writes together: room for 256 writes of the
+/// largest size.
+const MAX_WRITE_QUEUE_BYTES: usize = 16 * 1024 * 1024;
+
+/// The bytes of the queued writes of one signer, for all hosts together.
+const MAX_SIGNER_QUEUE_BYTES: usize = MAX_WRITE_QUEUE_BYTES / 4;
+
+/// Writes a UI session may send per second; more are dropped before the
+/// signature check (the rate a host session sends at).
+const UI_WRITES_PER_SECOND: usize = HOST_WRITES_PER_SECOND;
+
+/// Writes a host session sends per second at most: the rate the relay
+/// passes to `sockowld` (`WRITES_PER_SECOND` in sockowl-relay).
+const HOST_WRITES_PER_SECOND: usize = 4;
+
+/// How often expired queued writes are dropped.
+const WRITE_SWEEP_EVERY: Duration = Duration::from_secs(10);
+
+/// An `InvalidSignature` problem of a member for a write is made again
+/// at most this often.
+const SIG_PROBLEM_EVERY: Duration = Duration::from_secs(60);
+
+/// How long a checked write waits for its host: the longest life of a
+/// write. After it the host would refuse it anyway.
+const WRITE_HOLD: Duration = Duration::from_millis(write::MAX_LIFETIME_MS);
 
 /// Longest time from key confirmation to the peer's hello.
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -377,6 +435,99 @@ struct State {
     /// The clock of each member in its last hello, and when it came: the
     /// member's clock now is that plus the time since.
     member_clocks: HashMap<[u8; 32], (u64, Instant)>,
+    /// Checked writes for each host, oldest first.
+    writes: HashMap<ActorId, VecDeque<Queued>>,
+    /// The bytes of all queued writes.
+    write_bytes: usize,
+    /// When the queues were last swept.
+    writes_swept: Option<Instant>,
+    /// When each member last got an `InvalidSignature` problem for a write.
+    bad_writes: HashMap<ActorId, Instant>,
+}
+
+/// A checked write that waits for its host.
+#[derive(Debug)]
+struct Queued {
+    at: Instant,
+    by: ActorId,
+    bytes: Vec<u8>,
+}
+
+/// The bytes of the queued writes of each signer.
+fn signer_bytes(st: &State) -> HashMap<ActorId, usize> {
+    let mut by: HashMap<ActorId, usize> = HashMap::new();
+    for w in st.writes.values().flatten() {
+        *by.entry(w.by.clone()).or_default() += w.bytes.len();
+    }
+    by
+}
+
+/// Keeps all queued writes together within [`MAX_WRITE_QUEUE_BYTES`]:
+/// the oldest write of the signer with the most bytes queued is dropped
+/// first, and counted. So one signer cannot push out the writes of the
+/// others.
+fn write_budget(st: &mut State) {
+    let mut evicted = 0u64;
+    while st.write_bytes > MAX_WRITE_QUEUE_BYTES {
+        let Some(largest) = signer_bytes(st)
+            .into_iter()
+            .max_by_key(|(_, n)| *n)
+            .map(|(by, _)| by)
+        else {
+            break;
+        };
+        let Some((host, i)) = st
+            .writes
+            .iter()
+            .flat_map(|(h, q)| {
+                q.iter()
+                    .enumerate()
+                    .filter(|(_, w)| w.by == largest)
+                    .map(move |(i, w)| (w.at, h.clone(), i))
+            })
+            .min_by_key(|(at, _, _)| *at)
+            .map(|(_, h, i)| (h, i))
+        else {
+            break;
+        };
+        let Some(q) = st.writes.get_mut(&host) else {
+            break;
+        };
+        let gone = q.remove(i).map_or(0, |w| w.bytes.len());
+        if q.is_empty() {
+            st.writes.remove(&host);
+        }
+        st.write_bytes = st.write_bytes.saturating_sub(gone);
+        evicted += 1;
+    }
+    st.total.dropped = st.total.dropped.saturating_add(evicted);
+}
+
+/// Drops the queued writes older than [`WRITE_HOLD`], at most every
+/// [`WRITE_SWEEP_EVERY`] unless `force`; counted as dropped.
+fn sweep_writes(st: &mut State, now: Instant, force: bool) {
+    if !force
+        && st
+            .writes_swept
+            .is_some_and(|t| now.saturating_duration_since(t) < WRITE_SWEEP_EVERY)
+    {
+        return;
+    }
+    st.writes_swept = Some(now);
+    let (mut n, mut bytes) = (0u64, 0usize);
+    st.writes.retain(|_, q| {
+        q.retain(|w| {
+            let keep = now.saturating_duration_since(w.at) < WRITE_HOLD;
+            if !keep {
+                n += 1;
+                bytes += w.bytes.len();
+            }
+            keep
+        });
+        !q.is_empty()
+    });
+    st.write_bytes = st.write_bytes.saturating_sub(bytes);
+    st.total.dropped = st.total.dropped.saturating_add(n);
 }
 
 /// The hub. See the module documentation.
@@ -490,6 +641,10 @@ impl Hub {
             closed: VecDeque::new(),
             clock_ahead: VecDeque::new(),
             member_clocks: HashMap::new(),
+            writes: HashMap::new(),
+            write_bytes: 0,
+            writes_swept: None,
+            bad_writes: HashMap::new(),
         };
         flag_suspended(&mut state, &chain, now);
         let name_of = |k: &[u8; 32]| members.get(k).map(|x| x.name.clone());
@@ -804,6 +959,7 @@ impl Hub {
             )
         };
         let mut st = lock(&self.state);
+        sweep_writes(&mut st, now, false);
         let problems = active_problems(&mut st, now)
             .into_iter()
             .map(|p| ProblemStatus {
@@ -951,6 +1107,7 @@ impl Hub {
             id: None,
             close: Arc::new(AtomicBool::new(false)),
             slot: Some(&mut slot),
+            writes_in: VecDeque::new(),
         };
         let end = sess.run();
         // Ended before the close, so the peer that sees the close also
@@ -1539,6 +1696,8 @@ struct Sess<'a> {
     id: Option<SessionId>,
     close: Arc<AtomicBool>,
     slot: Option<&'a mut PendingSlot>,
+    /// When the writes of the last second came from this UI session.
+    writes_in: VecDeque<Instant>,
 }
 
 impl Sess<'_> {
@@ -1695,6 +1854,8 @@ impl Sess<'_> {
         let mut hello_by = None;
         let mut tick_start = Instant::now();
         let mut applied = 0u32;
+        // When the writes of the last second went to the relay.
+        let mut writes_sent: VecDeque<Instant> = VecDeque::new();
         loop {
             self.evicted()?;
             let now = Instant::now();
@@ -1774,8 +1935,161 @@ impl Sess<'_> {
                     last_segment = Some(now);
                 }
             }
+            // Checked writes for this host, while the queue has room, at
+            // the rate the relay passes them on.
+            while let Some(t) = writes_sent.front()
+                && now.saturating_duration_since(*t) >= Duration::from_secs(1)
+            {
+                writes_sent.pop_front();
+            }
+            while version.is_some()
+                && writes_sent.len() < HOST_WRITES_PER_SECOND
+                && self
+                    .hub
+                    .settings
+                    .max_queued
+                    .saturating_sub(self.channel.queued())
+                    >= write::MAX_WRITE_BYTES + UPDATE_ROOM
+                && let Some(w) = self.next_write(now)
+            {
+                writes_sent.push_back(now);
+                let m = HubToHostV1::Request(cbor::Bytes(w))
+                    .to_envelope(HubToHostV1::VERSION)
+                    .map_err(|e| End::Bad(e.to_string()))?;
+                if !self.try_queue(&[m])? {
+                    self.count_dropped(1);
+                    break;
+                }
+            }
             self.flush(now)?;
         }
+    }
+
+    /// The oldest checked write for this session's host. Expired writes
+    /// are dropped first.
+    fn next_write(&self, now: Instant) -> Option<Vec<u8>> {
+        let mut st = lock(&self.hub.state);
+        sweep_writes(&mut st, now, false);
+        let q = st.writes.get_mut(&self.member.name)?;
+        let mut expired = (0u64, 0usize);
+        while let Some(w) = q.front()
+            && now.saturating_duration_since(w.at) >= WRITE_HOLD
+        {
+            expired = (expired.0 + 1, expired.1 + w.bytes.len());
+            q.pop_front();
+        }
+        let w = q.pop_front().map(|w| w.bytes);
+        if q.is_empty() {
+            st.writes.remove(&self.member.name);
+        }
+        let sent = w.as_ref().map_or(0, Vec::len);
+        st.write_bytes = st.write_bytes.saturating_sub(expired.1 + sent);
+        st.total.dropped = st.total.dropped.saturating_add(expired.0);
+        w
+    }
+
+    /// A UI's write: checked, then queued for its host (see the module
+    /// documentation).
+    fn ui_write(&mut self, bytes: Vec<u8>) {
+        let now = Instant::now();
+        // The rate of this session, before the signature checks.
+        while let Some(t) = self.writes_in.front()
+            && now.saturating_duration_since(*t) >= Duration::from_secs(1)
+        {
+            self.writes_in.pop_front();
+        }
+        if self.writes_in.len() >= UI_WRITES_PER_SECOND {
+            let mut st = lock(&self.hub.state);
+            report(
+                &mut st,
+                ProblemKind::WriteRateLimit,
+                Some(self.member.name.clone()),
+                RawStr::from("writes of this member dropped: more than 4 a second in one session"),
+                Some(HOST_PROBLEM_HOLD),
+                now,
+                now,
+            );
+            drop(st);
+            self.count_dropped(1);
+            return;
+        }
+        self.writes_in.push_back(now);
+        let checked = {
+            let c = lock(&self.hub.chain);
+            write::check_at_hub(c.0.state(), &self.member.name, &bytes)
+        };
+        let host = match checked {
+            Ok(host) => host,
+            Err(e) => {
+                if matches!(e, write::WriteError::Signature(_)) {
+                    self.bad_write_signature(now);
+                }
+                self.count_dropped(1);
+                return;
+            }
+        };
+        let mut st = lock(&self.hub.state);
+        sweep_writes(&mut st, now, false);
+        let by = self.member.name.clone();
+        let signer_full =
+            signer_bytes(&st).get(&by).copied().unwrap_or(0) + bytes.len() > MAX_SIGNER_QUEUE_BYTES;
+        let q = st.writes.entry(host.clone()).or_default();
+        let full = if signer_full {
+            Some("this controller has the most bytes queued for all hosts")
+        } else if q.len() >= MAX_QUEUED_WRITES {
+            Some("the host's queue is full")
+        } else if q.iter().filter(|w| w.by == by).count() >= MAX_QUEUED_PER_SIGNER {
+            Some("this controller has the most writes queued for the host")
+        } else {
+            None
+        };
+        if let Some(why) = full {
+            if q.is_empty() {
+                st.writes.remove(&host);
+            }
+            report(
+                &mut st,
+                ProblemKind::WriteRateLimit,
+                Some(host),
+                RawStr::from(format!("write of {} dropped: {why}", by.as_str()).as_str()),
+                Some(HOST_PROBLEM_HOLD),
+                now,
+                now,
+            );
+            drop(st);
+            self.count_dropped(1);
+            return;
+        }
+        q.push_back(Queued { at: now, by, bytes });
+        let len = q.back().map_or(0, |w| w.bytes.len());
+        st.write_bytes += len;
+        write_budget(&mut st);
+    }
+
+    /// A write of this session's member whose signature failed: a red
+    /// `InvalidSignature` problem, at most once per `SIG_PROBLEM_EVERY`.
+    fn bad_write_signature(&self, now: Instant) {
+        let mut st = lock(&self.hub.state);
+        let name = self.member.name.clone();
+        if st
+            .bad_writes
+            .get(&name)
+            .is_some_and(|t| now.saturating_duration_since(*t) < SIG_PROBLEM_EVERY)
+        {
+            return;
+        }
+        st.bad_writes.insert(name.clone(), now);
+        report(
+            &mut st,
+            ProblemKind::InvalidSignature,
+            Some(name),
+            RawStr::from(
+                "a write from this member's session has a bad signature: a broken UI or a stolen session key",
+            ),
+            Some(HOST_PROBLEM_HOLD),
+            now,
+            now,
+        );
     }
 
     /// Ends the session when a new version removed or suspended its key
@@ -1980,6 +2294,8 @@ impl Sess<'_> {
         self.still_member(&mut seen)?;
         loop {
             self.evicted()?;
+            // Expired writes of offline hosts go even when no host reads.
+            sweep_writes(&mut lock(&self.hub.state), Instant::now(), false);
             let was = seen;
             self.still_member(&mut seen)?;
             if seen != was {
@@ -2058,8 +2374,8 @@ impl Sess<'_> {
                     s.sent = 0;
                 }
             }
-            UiToHubV1::Write(_)
-            | UiToHubV1::Proposal(_)
+            UiToHubV1::Write(b) => self.ui_write(b.0),
+            UiToHubV1::Proposal(_)
             | UiToHubV1::Signature(_)
             | UiToHubV1::Beacon(_)
             | UiToHubV1::Attestation(_) => self.count_dropped(1),

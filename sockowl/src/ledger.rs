@@ -106,6 +106,11 @@ pub(crate) struct LedgerHost {
     /// The write transaction is Stuck (`Monitor::kernel_stale`): a red
     /// problem, and fleet writes are refused.
     stuck: bool,
+    /// This host's member name, once the ledger is open.
+    name: Option<sockowl_proto::event::ActorId>,
+    /// Why fleet writes are refused although the ledger is fine (the
+    /// write floor): shown last, after the ledger's own problems.
+    write_problem: Option<String>,
 }
 
 fn real_wait(d: Duration) {
@@ -135,6 +140,8 @@ impl LedgerHost {
             checked: None,
             file_problem: None,
             stuck: false,
+            name: None,
+            write_problem: None,
         };
         if let Err(e) = ledgerkey::check_systemd(&*h.creds) {
             h.fail(e.to_string());
@@ -163,8 +170,19 @@ impl LedgerHost {
         self.failed = true;
     }
 
+    /// Sets why fleet writes are refused (None: they are not); shown in
+    /// the snapshot at the next round.
+    pub(crate) fn set_write_problem(&mut self, why: Option<String>) {
+        self.write_problem = why;
+    }
+
+    /// This host's member name in the manifest; None until the ledger
+    /// is open.
+    pub(crate) fn name(&self) -> Option<&sockowl_proto::event::ActorId> {
+        self.name.as_ref()
+    }
+
     /// Fleet writes (S23) only with an open ledger and no problem.
-    #[allow(dead_code)]
     pub(crate) fn writable(&self) -> Result<(), String> {
         if self.stuck {
             return Err(format!("fleet writes refused: {}", crate::monitor::write::STUCK));
@@ -179,7 +197,7 @@ impl LedgerHost {
     /// The status for the snapshot.
     fn status(&self) -> LedgerStatusV1 {
         let stuck = self.stuck.then_some(crate::monitor::write::STUCK);
-        let problem = stuck.or(self.problem.as_deref()).or(self.file_problem.as_deref());
+        let problem = stuck.or(self.problem.as_deref()).or(self.file_problem.as_deref()).or(self.write_problem.as_deref());
         LedgerStatusV1 { revision: None, key: self.source, problem: problem.map(Into::into) }
     }
 
@@ -249,7 +267,7 @@ impl LedgerHost {
             use std::os::unix::fs::DirBuilderExt;
             let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent);
         }
-        let mut ledger = match HostLedger::open(&self.dir, key.secret(), host.pin(), name, signer) {
+        let mut ledger = match HostLedger::open(&self.dir, key.secret(), host.pin(), name.clone(), signer) {
             Ok(l) => l,
             Err(e) => return self.fail(e.to_string()),
         };
@@ -265,6 +283,7 @@ impl LedgerHost {
         let shared = Arc::new(Mutex::new(ledger));
         mon.ledger = Some(Box::new(Recorder(shared.clone())));
         self.ledger = Some(shared);
+        self.name = Some(name);
         self.problem = None;
         // The file names the revision from now on.
         let path = mon.rules_path.clone();
@@ -438,4 +457,4 @@ pub(crate) fn file_rule_set(text: &str, now: u64) -> Result<sockowl_proto::ledge
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

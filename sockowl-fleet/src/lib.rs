@@ -18,6 +18,8 @@
 //!   the host ledger).
 //! - [`ledger`]: the host ledger `ledger/<host>` in that store: signed,
 //!   hash chained entries, replayed and checked at each open.
+//! - [`write`]: signed writes (`sockowl/write/v1`): the map, the checks
+//!   of the hub and of the target host, the nonces and the rate limit.
 //! - [`clock`]: the wall clock, with a test offset under the feature
 //!   `test-clock`.
 //! - [`show_path`]: how a path is shown in every signing prompt.
@@ -35,6 +37,7 @@ pub mod manifest;
 pub mod sandbox;
 pub mod sign;
 pub mod store;
+pub mod write;
 
 pub use keyfile::{KeyFileError, Secret};
 pub use sign::{Context, KeyKind, PublicKey, SecretKey, SignError, SignedMap};

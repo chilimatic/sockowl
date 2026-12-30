@@ -1,6 +1,6 @@
 # cargo-fuzz targets of sockowl-fleet. Not part of the workspace and not
 # built in CI. Run with: cargo +nightly fuzz run genesis_file (or chain_segment,
-# ledger_entry)
+# ledger_entry, signed_write)
 [package]
 name = "sockowl-fleet-fuzz"
 version = "0.0.0"
@@ -32,6 +32,13 @@ bench = false
 [[bin]]
 name = "ledger_entry"
 path = "fuzz_targets/ledger_entry.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "signed_write"
+path = "fuzz_targets/signed_write.rs"
 test = false
 doc = false
 bench = false

@@ -718,15 +718,15 @@ impl Discovery {
     /// Asks for a sweep now.
     /// Asks for a sweep now, at most once per SCAN_GAP. Returns the
     /// status message.
-    pub(crate) fn scan(&mut self) -> String {
+    pub(crate) fn scan(&mut self) -> Result<String, String> {
         if let Some(t) = self.last_scan
             && t.elapsed() < SCAN_GAP
         {
-            return format!("the last scan was {} s ago; wait a minute between scans", t.elapsed().as_secs());
+            return Err(format!("the last scan was {} s ago; wait a minute between scans", t.elapsed().as_secs()));
         }
         self.last_scan = Some(Instant::now());
         let _ = self.scan.send(());
-        "device scan started: ARP requests to every address of the LANs".into()
+        Ok("device scan started: ARP requests to every address of the LANs".into())
     }
 
     /// What was found since the last call. Online and offline changes
@@ -775,34 +775,28 @@ impl Discovery {
 
     /// Sends a Wake-on-LAN packet for `mac` to the broadcast address of its
     /// LAN. Returns the status message.
-    pub(crate) fn wake(&self, mac: [u8; 6]) -> String {
-        let Ok(st) = lock(&self.state) else { return "device list busy".into() };
-        let (from, to) = match st.wake_target(mac) {
-            Ok(t) => t,
-            Err(e) => return e,
-        };
+    pub(crate) fn wake(&self, mac: [u8; 6]) -> Result<String, String> {
+        let Ok(st) = lock(&self.state) else { return Err("device list busy".into()) };
+        let (from, to) = st.wake_target(mac)?;
         let sent = UdpSocket::bind((from, 0)).and_then(|s| {
             s.set_broadcast(true)?;
             s.send_to(&magic_packet(&mac), (to, 9))
         });
         match sent {
-            Ok(_) => format!("Wake-on-LAN packet sent to {} via {to}", mac_text(&mac)),
-            Err(e) => format!("Wake-on-LAN failed: {e}"),
+            Ok(_) => Ok(format!("Wake-on-LAN packet sent to {} via {to}", mac_text(&mac))),
+            Err(e) => Err(format!("Wake-on-LAN failed: {e}")),
         }
     }
 
     /// Starts a check of CHECK_PORTS on the device; the result comes as a
     /// message. Returns the status message.
-    pub(crate) fn check_ports(&self, mac: [u8; 6]) -> String {
+    pub(crate) fn check_ports(&self, mac: [u8; 6]) -> Result<String, String> {
         let ip = {
-            let Ok(mut st) = lock(&self.state) else { return "device list busy".into() };
+            let Ok(mut st) = lock(&self.state) else { return Err("device list busy".into()) };
             if st.checking {
-                return "a port check runs already".into();
+                return Err("a port check runs already".into());
             }
-            let ip = match st.port_target(mac) {
-                Ok(ip) => ip,
-                Err(e) => return e,
-            };
+            let ip = st.port_target(mac)?;
             st.checking = true;
             ip
         };
@@ -830,12 +824,12 @@ impl Discovery {
             }
         });
         match spawned {
-            Ok(_) => format!("checking {} TCP ports of {ip}", CHECK_PORTS.len()),
+            Ok(_) => Ok(format!("checking {} TCP ports of {ip}", CHECK_PORTS.len())),
             Err(e) => {
                 if let Ok(mut st) = lock(&self.state) {
                     st.checking = false;
                 }
-                format!("port check failed: {e}")
+                Err(format!("port check failed: {e}"))
             }
         }
     }
@@ -1427,8 +1421,8 @@ mod tests {
         assert!(d.take(1000).changes.is_empty(), "a device that answers while learning is not 'online again'");
         d.state.lock().unwrap().learn_until = None;
         assert!(d.take(1000).changes.is_empty(), "the first take after learning only notes who is online");
-        assert!(d.scan().starts_with("device scan started"));
-        assert!(d.scan().contains("wait a minute"));
+        assert!(d.scan().unwrap().starts_with("device scan started"));
+        assert!(d.scan().unwrap_err().contains("wait a minute"));
     }
 
     #[test]

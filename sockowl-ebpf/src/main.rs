@@ -21,7 +21,7 @@ use sockowl_common::{
     DIR_OUT, FlowKey, FlowStats, GuardKey, IPPROTO_TCP, IPPROTO_UDP, LOOPBACK_IFINDEX, ListenKey,
     ListenOwner, MAX_CAPTURE_FLOWS, MAX_CONNS, NAME_DATA, NAME_DNS, NAME_RING_BYTES, NAME_TLS, NAME_TLS_CONT, MAX_HELLO_PENDING, NameEvent, MAX_EXE_PATH, MAX_FLOWS, MAX_GUARD, MAX_IFACES,
     AddrKey, CLONE_THREAD, ExeInode, MAX_BLOCKED_ADDRS, MAX_LISTENERS, MAX_MARKED_TGIDS, MAX_RULES, MAX_SOCK_OWNERS, PacketEvent, PacketSource,
-    RuleEntry, SockOwner, TraceCfg, dhcp_passes, fib_forwarded, is_loopback, is_tcp_open, is_unparsed, keep_answer, parse_packet, rule_matches,
+    RuleEntry, SockOwner, TraceCfg, dhcp_passes, fib_forwarded, guard_passes, is_loopback, is_tcp_open, is_unparsed, keep_answer, parse_packet, rule_matches,
     unmap_v4_in_place,
 };
 
@@ -276,17 +276,25 @@ fn sni_deny(key: &FlowKey, tgid: u32) {
 
 /// Is this packet over the bandwidth limit of its process's exe? Egress
 /// packets name their process by the socket (`tgid`), ingress packets by
-/// the connection state. Takes the packet's bytes from the bucket.
+/// the connection state. Takes the packet's bytes from the bucket. A
+/// connection the lockout guard lets pass (the hub, sshd, the resolvers)
+/// is never limited: a limit is a narrowing fleet write, and must not cut
+/// the host off.
 #[inline(never)]
 fn over_limit(key: &FlowKey, egress: bool, tgid: u32, len: u64) -> bool {
     if cfg(CFG_LIMITS) == 0 {
         return false;
     }
+    let mut c = ConnKey::default();
+    conn_key(key, &mut c);
+    let st = unsafe { CONNS.get(&c) };
+    let dir = st.map_or(if egress { DIR_OUT } else { DIR_IN }, |s| s.dir);
+    if limit_guarded(&c, egress, dir) {
+        return false;
+    }
     let mut tgid = tgid;
     if tgid == 0 {
-        let mut c = ConnKey::default();
-        conn_key(key, &mut c);
-        tgid = unsafe { CONNS.get(&c) }.map_or(0, |s| s.tgid);
+        tgid = st.map_or(0, |s| s.tgid);
     }
     if tgid == 0 {
         return false;
@@ -441,6 +449,17 @@ fn decide(c: &ConnKey, tgid: u32, dir: u8) -> u8 {
         bpf_loop(scan.count, scan_rule as *mut c_void, &mut scan as *mut Scan as *mut c_void, 0);
     }
     if scan.action == 0 { default_action(scan.guard.family, scan.proto, scan.dir, half) } else { scan.action }
+}
+
+/// Does the guard let connection `c` pass, for the bandwidth limits? As
+/// `decide()` (`guard_passes`), and a TCP packet sent from a guarded local
+/// port counts as inbound, as in `packet_denied`.
+#[inline(never)]
+fn limit_guarded(c: &ConnKey, egress: bool, dir: u8) -> bool {
+    if egress && c.proto == IPPROTO_TCP && guarded_local_tcp(c.local_port) {
+        return true;
+    }
+    guard_passes(|k| unsafe { GUARD.get(k) }.is_some(), c, dir)
 }
 
 /// Is `port` a guarded local TCP port (the SSH server)?

@@ -1,8 +1,8 @@
 //! Lines between a UI and `sockowld` on the local socket.
 //!
-//! Each line is one JSON object. A UI sends first a [`ToDaemonV6::Hello`],
-//! then [`ToDaemonV6::Request`]s. The daemon sends snapshots ([`SnapshotV6`])
-//! and the other messages to the UI ([`ToClientV7`]). These structs are only the wire
+//! Each line is one JSON object. A UI sends first a [`ToDaemonV7::Hello`],
+//! then [`ToDaemonV7::Request`]s. The daemon sends snapshots ([`SnapshotV6`])
+//! and the other messages to the UI ([`ToClientV8`]). These structs are only the wire
 //! format; each side converts them to its own types after it reads a line.
 //!
 //! Every string in these structs is a [`RawStr`]: it can come from a
@@ -20,7 +20,7 @@ use crate::{Hash, RawStr, cbor};
 /// Version of this protocol. Client and daemon must have the same. The
 /// lines a UI sends and the snapshots it gets are the wire structs of this
 /// module; their golden files fail when one changes without a new version.
-pub const VERSION: u32 = 22;
+pub const VERSION: u32 = 23;
 
 /// Where `sockowld` listens: in its own runtime directory, so the unit
 /// needs no write access to all of /run.
@@ -30,9 +30,9 @@ pub const DEFAULT_SOCKET: &str = "/run/sockowl/sockowl.sock";
 /// that names only these types fails to compile, not to decode, when a
 /// type gets a new version.
 pub mod current {
-    pub type ToDaemon = super::ToDaemonV6;
-    pub type Request = super::RequestV6;
-    pub type ToClient = super::ToClientV7;
+    pub type ToDaemon = super::ToDaemonV7;
+    pub type Request = super::RequestV7;
+    pub type ToClient = super::ToClientV8;
     pub type Snapshot = super::SnapshotV6;
     pub type Hello = super::HelloV1;
     pub type LogEvent = super::LogEventV1;
@@ -70,6 +70,14 @@ pub enum ToDaemonV5 {
 pub enum ToDaemonV6 {
     Hello(HelloV1),
     Request(RequestV6),
+}
+
+/// One line from a UI to the daemon. The first must be `Hello`.
+/// Version 7: the request is a [`RequestV7`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ToDaemonV7 {
+    Hello(HelloV1),
+    Request(RequestV7),
 }
 
 /// The first line of a client.
@@ -404,7 +412,7 @@ impl Upcast for RequestV2 {
         })
     }
 }
-crate::versions!(RequestV1 => RequestV2 => RequestV3 => RequestV4 => RequestV5 => RequestV6);
+crate::versions!(RequestV1 => RequestV2 => RequestV3 => RequestV4 => RequestV5 => RequestV6 => RequestV7);
 
 /// A change or a read the UI or a fleet process asks for. Version 4: the
 /// fleet requests. `DeliverManifest` and `ReadVerifiedHead` come from the
@@ -892,6 +900,170 @@ impl Upcast for RequestV5 {
     }
 }
 
+/// A change or a read the UI or a fleet process asks for. Version 7: the
+/// requests of [`RequestV6`] and [`RequestV7::FleetWrite`], a signed
+/// write of a controller that only the relay (and root) may pass on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum RequestV7 {
+    /// Block, or remove the block rule if it exists.
+    ToggleBlock(BlockTarget),
+    /// Remove rule `id` if its hash is `hash`.
+    RemoveRule {
+        id: u32,
+        hash: Hash,
+    },
+    /// Rule `id`, if its hash is `hash`, ends `secs` from now; None: it
+    /// never ends.
+    SetRuleTimer {
+        id: u32,
+        hash: Hash,
+        secs: Option<u64>,
+    },
+    /// Block a hostname pattern (`name` or `*.domain`).
+    BlockHost {
+        pattern: RawStr,
+        comment: RawStr,
+    },
+    /// Remove a host block or a host block list.
+    RemoveHost(u32),
+    /// Read the host block lists again.
+    ReloadBlocklists,
+    /// Switch to a rule profile ("default": the rules file).
+    LoadProfile(RawStr),
+    SaveRules,
+    /// Answer a question for one of its destinations. `exe` and `dest`
+    /// must be the program path and a destination of the open question
+    /// `question`.
+    Answer {
+        question: AskId,
+        exe: RawStr,
+        dest: DestId,
+        scope: Scope,
+        answer: Answer,
+    },
+    /// Start a capture of `target`. `replace` is the id of the running
+    /// capture that this one ends, as the UI showed it; None: no capture
+    /// may run. `sockowld` refuses the start when another capture runs.
+    StartCapture {
+        target: Target,
+        replace: Option<u64>,
+    },
+    /// Stop the running capture if its id is `id`; else refused.
+    StopCapture {
+        id: u64,
+    },
+    /// Send ARP requests to every address of the LANs now.
+    ScanDevices,
+    /// Send a Wake-on-LAN packet to a device, by MAC address.
+    WakeDevice([u8; 6]),
+    /// Check common TCP ports of a device.
+    CheckPorts([u8; 6]),
+    /// Sets or (both None) removes the bandwidth limit of an exe, in MB/s.
+    SetLimit {
+        exe: RawStr,
+        up_mb: Option<f64>,
+        down_mb: Option<f64>,
+    },
+    /// Adds rules with their comments, on top of the table or at its end.
+    AddRules {
+        action: Action,
+        rules: Vec<(Match, RawStr)>,
+        time: RuleTime,
+        place: Place,
+        /// Where the rules come from. The daemon adds the user.
+        source: RuleSource,
+    },
+    /// Manifest data as received from the hub: the bytes of a genesis
+    /// file (`sockowl/manifest/genesis-file` v1), at most
+    /// [`crate::limits::MAX_MANIFEST`] bytes. `sockowld` checks the
+    /// signature and the pinned fleet itself before it stores anything.
+    DeliverManifest(Bytes),
+    /// The verified manifest head; the answer is [`ToClientV8::Head`].
+    ReadVerifiedHead,
+    /// Root only: `sockowld` exits as after a crash, with exit code 75.
+    /// Its pins and rules stay in force, and `Restart=on-failure` starts
+    /// it again. The fleet CLI never uses a plain `systemctl restart`,
+    /// whose clean stop removes the rules.
+    RestartKeepRules,
+    /// Root only, on a fleet host: open the host ledger, and make the
+    /// host ledger key if `ledger.cred` does not exist and the fleet
+    /// stores are empty.
+    OpenLedger,
+    /// A signed write of a controller as the hub sent it: the bytes of a
+    /// `sockowl/write/signed` v1 (step S23). Only the relay and root may
+    /// send it; `sockowld` checks the signatures, the signer, the times,
+    /// the class and the content itself before anything changes.
+    FleetWrite(Bytes),
+}
+
+impl Versioned for RequestV7 {
+    const TYPE: &'static str = "sockowl/local/request";
+    const VERSION: u16 = 7;
+}
+
+/// Every request of version 6 is the same in version 7.
+impl Upcast for RequestV6 {
+    type Next = RequestV7;
+    fn upcast(self) -> Result<RequestV7, Refused> {
+        use RequestV7 as N;
+        Ok(match self {
+            RequestV6::ToggleBlock(t) => N::ToggleBlock(t),
+            RequestV6::RemoveRule { id, hash } => N::RemoveRule { id, hash },
+            RequestV6::SetRuleTimer { id, hash, secs } => N::SetRuleTimer { id, hash, secs },
+            RequestV6::BlockHost { pattern, comment } => N::BlockHost { pattern, comment },
+            RequestV6::RemoveHost(id) => N::RemoveHost(id),
+            RequestV6::ReloadBlocklists => N::ReloadBlocklists,
+            RequestV6::LoadProfile(p) => N::LoadProfile(p),
+            RequestV6::SaveRules => N::SaveRules,
+            RequestV6::Answer {
+                question,
+                exe,
+                dest,
+                scope,
+                answer,
+            } => N::Answer {
+                question,
+                exe,
+                dest,
+                scope,
+                answer,
+            },
+            RequestV6::StartCapture { target, replace } => N::StartCapture { target, replace },
+            RequestV6::StopCapture { id } => N::StopCapture { id },
+            RequestV6::ScanDevices => N::ScanDevices,
+            RequestV6::WakeDevice(m) => N::WakeDevice(m),
+            RequestV6::CheckPorts(m) => N::CheckPorts(m),
+            RequestV6::SetLimit {
+                exe,
+                up_mb,
+                down_mb,
+            } => N::SetLimit {
+                exe,
+                up_mb,
+                down_mb,
+            },
+            RequestV6::AddRules {
+                action,
+                rules,
+                time,
+                place,
+                source,
+            } => N::AddRules {
+                action,
+                rules,
+                time,
+                place,
+                source,
+            },
+            RequestV6::DeliverManifest(b) => N::DeliverManifest(b),
+            RequestV6::ReadVerifiedHead => N::ReadVerifiedHead,
+            RequestV6::RestartKeepRules => N::RestartKeepRules,
+            RequestV6::OpenLedger => N::OpenLedger,
+        })
+    }
+}
+
 /// Why an old process capture is refused.
 pub const UNBOUND_PROCESS_CAPTURE: &str = "process capture without the exe path";
 /// Why an old `StopCapture` is refused.
@@ -1262,7 +1434,7 @@ impl Upcast for ToClientV3 {
         })
     }
 }
-crate::versions!(ToClientV1 => ToClientV2 => ToClientV3 => ToClientV4 => ToClientV5 => ToClientV6 => ToClientV7);
+crate::versions!(ToClientV1 => ToClientV2 => ToClientV3 => ToClientV4 => ToClientV5 => ToClientV6 => ToClientV7 => ToClientV8);
 
 /// One line from the daemon to a UI. Version 5: the reply carries a
 /// [`RequestV4`], and [`ToClientV5::Head`] answers `ReadVerifiedHead`.
@@ -1392,7 +1564,7 @@ pub enum ToClientV7 {
     Snapshot(Box<SnapshotV6>),
     Packets(Vec<RawPacket>),
     /// Result of this client's request.
-    Reply(Reply),
+    Reply(ReplyV6),
     /// A problem while running, for every client.
     Status(RawStr),
     /// A program bound a port that other hosts can reach.
@@ -1425,7 +1597,7 @@ impl Upcast for ToClientV6 {
             ToClientV6::Error(e) => N::Error(e),
             ToClientV6::Snapshot(s) => N::Snapshot(Box::new(s.upcast()?)),
             ToClientV6::Packets(p) => N::Packets(p),
-            ToClientV6::Reply(r) => N::Reply(Reply {
+            ToClientV6::Reply(r) => N::Reply(ReplyV6 {
                 req: r.req.upcast()?,
                 msg: r.msg,
             }),
@@ -1436,6 +1608,65 @@ impl Upcast for ToClientV6 {
             ToClientV6::Log(l) => N::Log(l),
             ToClientV6::Usage(u) => N::Usage(u),
             ToClientV6::Head(h) => N::Head(h),
+        })
+    }
+}
+
+/// One line from the daemon to a UI. Version 8: the reply carries a
+/// [`RequestV7`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ToClientV8 {
+    /// First line after the client's hello.
+    Hello(DaemonHello),
+    /// The connection ends: wrong version or not allowed.
+    Error(RawStr),
+    Snapshot(Box<SnapshotV6>),
+    Packets(Vec<RawPacket>),
+    /// Result of this client's request.
+    Reply(Reply),
+    /// A problem while running, for every client.
+    Status(RawStr),
+    /// A program bound a port that other hosts can reach.
+    Listener(NewListener),
+    /// A rate, new-country or new-device alert.
+    Alert(RawStr),
+    /// New DNS log entries, oldest first.
+    Dns(Vec<DnsEntry>),
+    /// New connection log events, oldest first.
+    Log(Vec<LogEventV1>),
+    /// Traffic per program and destination for some days.
+    Usage(UsageV1),
+    /// The answer to `ReadVerifiedHead`, for this client only. None: this
+    /// host is in no fleet, or it has no verified manifest yet.
+    Head(Option<VerifiedHeadV1>),
+}
+
+impl Versioned for ToClientV8 {
+    const TYPE: &'static str = "sockowl/local/to-client";
+    const VERSION: u16 = 8;
+}
+
+/// The request of a reply upcast as its own type.
+impl Upcast for ToClientV7 {
+    type Next = ToClientV8;
+    fn upcast(self) -> Result<ToClientV8, Refused> {
+        use ToClientV8 as N;
+        Ok(match self {
+            ToClientV7::Hello(h) => N::Hello(h),
+            ToClientV7::Error(e) => N::Error(e),
+            ToClientV7::Snapshot(s) => N::Snapshot(s),
+            ToClientV7::Packets(p) => N::Packets(p),
+            ToClientV7::Reply(r) => N::Reply(Reply {
+                req: r.req.upcast()?,
+                msg: r.msg,
+            }),
+            ToClientV7::Status(s) => N::Status(s),
+            ToClientV7::Listener(l) => N::Listener(l),
+            ToClientV7::Alert(a) => N::Alert(a),
+            ToClientV7::Dns(d) => N::Dns(d),
+            ToClientV7::Log(l) => N::Log(l),
+            ToClientV7::Usage(u) => N::Usage(u),
+            ToClientV7::Head(h) => N::Head(h),
         })
     }
 }
@@ -1486,6 +1717,14 @@ pub struct DaemonHello {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Reply {
+    pub req: RequestV7,
+    pub msg: RawStr,
+}
+
+/// The reply of [`ToClientV7`], to a [`RequestV6`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplyV6 {
     pub req: RequestV6,
     pub msg: RawStr,
 }
@@ -2620,7 +2859,7 @@ mod tests {
         );
         assert_eq!(
             now,
-            (22, 6, 1, 6, 7, 1, 1, 1),
+            (23, 7, 1, 6, 8, 1, 1, 1),
             "a wire type version changed: raise VERSION, then update this table"
         );
     }
@@ -2630,7 +2869,7 @@ mod tests {
     #[test]
     fn golden_lines_are_far_below_the_reply_cap() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/sockowl/local");
-        for name in ["snapshot/v6.jsonl", "to-client/v7.jsonl"] {
+        for name in ["snapshot/v6.jsonl", "to-client/v8.jsonl"] {
             let file = std::fs::read_to_string(format!("{dir}/{name}")).unwrap();
             for line in file.lines() {
                 assert!(line.len() * 1024 < crate::limits::MAX_REPLY_LINE, "{name}");
@@ -2853,7 +3092,7 @@ mod tests {
     /// What the samples of version 1 or 2 become in the current version:
     /// answers and rule changes are refused, and so are process captures
     /// and stops (version 5); the rest stays.
-    fn upcast_requests(old: Vec<RequestV2>) -> Vec<Result<RequestV6, Refused>> {
+    fn upcast_requests(old: Vec<RequestV2>) -> Vec<Result<RequestV7, Refused>> {
         old.into_iter()
             .map(|r| match r {
                 RequestV2::RemoveRule(_) => Err(Refused(UNBOUND_REMOVE)),
@@ -3053,11 +3292,14 @@ mod tests {
         all
     }
 
-    /// The samples of the current request version: those of version 5,
-    /// then the root requests. The match has no wildcard arm: a new
-    /// request does not compile until it has a sample here.
-    fn requests() -> Vec<RequestV6> {
-        let mut all = up_requests(requests_v5());
+    /// The samples of version 6: those of version 5, then the root
+    /// requests. The match has no wildcard arm: a new request does not
+    /// compile until it has a sample here.
+    fn requests_v6() -> Vec<RequestV6> {
+        let mut all: Vec<RequestV6> = requests_v5()
+            .into_iter()
+            .map(|r| r.upcast().unwrap())
+            .collect();
         all.push(RequestV6::RestartKeepRules);
         all.push(RequestV6::OpenLedger);
         for r in &all {
@@ -3087,14 +3329,55 @@ mod tests {
         all
     }
 
-    fn up_requests(old: Vec<RequestV5>) -> Vec<RequestV6> {
+    /// The samples of the current request version: those of version 6,
+    /// then a signed write of the fleet (synthetic bytes: the local
+    /// protocol does not read them). The match has no wildcard arm: a new
+    /// request does not compile until it has a sample here.
+    fn requests() -> Vec<RequestV7> {
+        let mut all = up_v6(requests_v6());
+        all.push(RequestV7::FleetWrite(Bytes(vec![0xa4, 0x00, 0xff])));
+        for r in &all {
+            match r {
+                RequestV7::ToggleBlock(_)
+                | RequestV7::RemoveRule { .. }
+                | RequestV7::SetRuleTimer { .. }
+                | RequestV7::BlockHost { .. }
+                | RequestV7::RemoveHost(_)
+                | RequestV7::ReloadBlocklists
+                | RequestV7::LoadProfile(_)
+                | RequestV7::SaveRules
+                | RequestV7::Answer { .. }
+                | RequestV7::StartCapture { .. }
+                | RequestV7::StopCapture { .. }
+                | RequestV7::ScanDevices
+                | RequestV7::WakeDevice(_)
+                | RequestV7::CheckPorts(_)
+                | RequestV7::SetLimit { .. }
+                | RequestV7::AddRules { .. }
+                | RequestV7::DeliverManifest(_)
+                | RequestV7::ReadVerifiedHead
+                | RequestV7::RestartKeepRules
+                | RequestV7::OpenLedger
+                | RequestV7::FleetWrite(_) => {}
+            }
+        }
+        all
+    }
+
+    fn up_v6(old: Vec<RequestV6>) -> Vec<RequestV7> {
         old.into_iter().map(|r| r.upcast().unwrap()).collect()
     }
 
-    /// Requests of an older version as the current version, or refused.
-    fn up_results(old: Vec<Result<RequestV5, Refused>>) -> Vec<Result<RequestV6, Refused>> {
+    fn up_requests(old: Vec<RequestV5>) -> Vec<RequestV7> {
         old.into_iter()
-            .map(|r| r.map(|r| r.upcast().unwrap()))
+            .map(|r| r.upcast().unwrap().upcast().unwrap())
+            .collect()
+    }
+
+    /// Requests of an older version as the current version, or refused.
+    fn up_results(old: Vec<Result<RequestV5, Refused>>) -> Vec<Result<RequestV7, Refused>> {
+        old.into_iter()
+            .map(|r| r.map(|r| r.upcast().unwrap().upcast().unwrap()))
             .collect()
     }
 
@@ -3547,19 +3830,55 @@ mod tests {
         old.into_iter().map(|s| s.upcast().unwrap()).collect()
     }
 
-    fn up_clients(old: Vec<ToClientV6>) -> Vec<ToClientV7> {
+    fn up_clients(old: Vec<ToClientV6>) -> Vec<ToClientV8> {
+        old.into_iter()
+            .map(|m| m.upcast().unwrap().upcast().unwrap())
+            .collect()
+    }
+
+    fn up_v7(old: Vec<ToClientV7>) -> Vec<ToClientV8> {
         old.into_iter().map(|m| m.upcast().unwrap()).collect()
     }
 
-    /// The lines of the current version: those of version 6 with the
-    /// current snapshot, and a reply to a root request. The match has no
-    /// wildcard arm: a new kind does not compile until it has a sample.
-    fn to_clients() -> Vec<ToClientV7> {
-        let mut all = up_clients(to_clients_v6());
+    /// The lines of the current version: those of version 7, and a reply
+    /// to a signed write. The match has no wildcard arm: a new kind does
+    /// not compile until it has a sample.
+    fn to_clients() -> Vec<ToClientV8> {
+        let mut all = up_v7(to_clients_v7());
+        all.push(ToClientV8::Reply(Reply {
+            req: RequestV7::FleetWrite(Bytes(Vec::new())),
+            msg: "fleet write refused".into(),
+        }));
+        for m in &all {
+            match m {
+                ToClientV8::Hello(_)
+                | ToClientV8::Error(_)
+                | ToClientV8::Snapshot(_)
+                | ToClientV8::Packets(_)
+                | ToClientV8::Reply(_)
+                | ToClientV8::Status(_)
+                | ToClientV8::Listener(_)
+                | ToClientV8::Alert(_)
+                | ToClientV8::Dns(_)
+                | ToClientV8::Log(_)
+                | ToClientV8::Usage(_)
+                | ToClientV8::Head(_) => {}
+            }
+        }
+        all
+    }
+
+    /// The lines of version 7: those of version 6 with the current
+    /// snapshot, and a reply to a root request.
+    fn to_clients_v7() -> Vec<ToClientV7> {
+        let mut all: Vec<ToClientV7> = to_clients_v6()
+            .into_iter()
+            .map(|m| m.upcast().unwrap())
+            .collect();
         if let ToClientV7::Snapshot(s) = &mut all[2] {
             **s = snapshots().remove(0);
         }
-        all.push(ToClientV7::Reply(Reply {
+        all.push(ToClientV7::Reply(ReplyV6 {
             req: RequestV6::RestartKeepRules,
             msg: "restarting".into(),
         }));
@@ -3755,9 +4074,9 @@ mod tests {
     #[test]
     fn every_local_version_has_a_file() {
         every_version_has_a_file::<Json>(HelloV1::TYPE, HelloV1::VERSION).unwrap();
-        every_version_has_a_file::<Json>(RequestV6::TYPE, RequestV6::VERSION).unwrap();
+        every_version_has_a_file::<Json>(RequestV7::TYPE, RequestV7::VERSION).unwrap();
         every_version_has_a_file::<Json>(SnapshotV6::TYPE, SnapshotV6::VERSION).unwrap();
-        every_version_has_a_file::<Json>(ToClientV7::TYPE, ToClientV7::VERSION).unwrap();
+        every_version_has_a_file::<Json>(ToClientV8::TYPE, ToClientV8::VERSION).unwrap();
         every_version_has_a_file::<Json>(VerifiedHeadV1::TYPE, VerifiedHeadV1::VERSION).unwrap();
         every_version_has_a_file::<Json>(LogEventV1::TYPE, LogEventV1::VERSION).unwrap();
         every_version_has_a_file::<Json>(UsageV1::TYPE, UsageV1::VERSION).unwrap();
@@ -3775,7 +4094,8 @@ mod tests {
         decodes_or_refused::<Json, RequestV3, _>(&up_results(upcast_v4(v3))).unwrap();
         decodes_or_refused::<Json, RequestV4, _>(&up_results(upcast_v4(requests_v4()))).unwrap();
         decodes::<Json, RequestV5, _>(&up_requests(requests_v5())).unwrap();
-        decodes::<Json, RequestV6, _>(&requests()).unwrap();
+        decodes::<Json, RequestV6, _>(&up_v6(requests_v6())).unwrap();
+        decodes::<Json, RequestV7, _>(&requests()).unwrap();
         let old = |s: Vec<SnapshotV2>| {
             s.into_iter()
                 .map(|s| v5(without_fleet(with_boot(s, 0))))
@@ -3799,7 +4119,8 @@ mod tests {
         decodes::<Json, ToClientV4, _>(&old_clients(v4[0].clone())).unwrap();
         decodes::<Json, ToClientV5, _>(&up_clients(with_heads(v4[0].clone()))).unwrap();
         decodes::<Json, ToClientV6, _>(&up_clients(to_clients_v6())).unwrap();
-        decodes::<Json, ToClientV7, _>(&to_clients()).unwrap();
+        decodes::<Json, ToClientV7, _>(&up_v7(to_clients_v7())).unwrap();
+        decodes::<Json, ToClientV8, _>(&to_clients()).unwrap();
         decodes::<Json, VerifiedHeadV1, _>(&verified_heads()).unwrap();
         decodes::<Json, LogEventV1, _>(&log_events()).unwrap();
         decodes::<Json, UsageV1, _>(&usages()).unwrap();
@@ -3938,7 +4259,7 @@ mod tests {
         let old: RequestV1 = serde_json::from_str(v1).unwrap();
         assert!(matches!(
             old.to_current(),
-            Ok(RequestV6::AddRules {
+            Ok(RequestV7::AddRules {
                 place: Place::Bottom,
                 source: RuleSource::Local,
                 ..
@@ -4068,13 +4389,13 @@ mod tests {
             ),
             (
                 r#"{"ToggleBlock":{"Exe":"/usr/bin/curl"}}"#,
-                Ok(RequestV6::ToggleBlock(BlockTarget::Exe(
+                Ok(RequestV7::ToggleBlock(BlockTarget::Exe(
                     "/usr/bin/curl".into(),
                 ))),
             ),
             (
                 r#"{"StartCapture":{"Interface":{"index":2,"name":"eth0"}}}"#,
-                Ok(RequestV6::StartCapture {
+                Ok(RequestV7::StartCapture {
                     target: Target::Interface {
                         index: 2,
                         name: "eth0".into(),

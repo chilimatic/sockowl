@@ -83,6 +83,8 @@ pub(crate) struct Fake {
     /// `set_limits` fails: a warning after the rule table is written.
     pub(crate) fail_limits: bool,
     fail_capture: bool,
+    /// `capture_off` fails (the capture stays as it is).
+    fail_off: bool,
     marked: Vec<(u32, u32)>,
     blocked: HashSet<std::net::IpAddr>,
     limits: Vec<(u32, u64, u64)>,
@@ -134,6 +136,9 @@ impl Kernel for Fake {
         Ok(())
     }
     fn capture_off(&mut self) -> anyhow::Result<()> {
+        if self.fail_off {
+            anyhow::bail!("map busy");
+        }
         self.mode = Mode::Off;
         Ok(())
     }
@@ -263,6 +268,7 @@ pub(crate) fn monitor() -> (Monitor<Fake>, Instant) {
         flips: 0,
         fail_limits: false,
         fail_capture: false,
+        fail_off: false,
         marked: Vec::new(),
         blocked: HashSet::new(),
         guard: HashSet::new(),
@@ -294,7 +300,27 @@ fn a_capture_that_fails_to_start_leaves_none_running() {
     m.probe.fail_capture = false;
     m.tick_at(secs(t0, 2));
     assert_eq!(m.probe.mode, Mode::Off, "the old process capture does not come back");
-    assert_eq!(m.stop_capture(id), "no capture running");
+    assert_eq!(m.stop_capture(id), Err("no capture running".into()));
+}
+
+/// Review N5: a stop that fails changes nothing; the capture still runs
+/// and the answer is a refusal. A stop that works is Ok.
+#[test]
+fn a_failed_stop_leaves_the_capture_running() {
+    let (mut m, t0) = monitor();
+    m.probe.flows = vec![(key(50001), tx(10))];
+    m.tick_at(secs(t0, 1));
+    m.collector.flows.get_mut(&key(50001)).unwrap().owner = Some(curl_owner());
+    m.start_capture(curl_target(), None).unwrap();
+    let id = m.capture.as_ref().unwrap().info.id;
+    m.probe.fail_off = true;
+    assert!(m.stop_capture(id).unwrap_err().contains("stop failed"));
+    assert!(m.capture.as_ref().unwrap().info.running);
+    assert_ne!(m.probe.mode, Mode::Off);
+    m.probe.fail_off = false;
+    assert!(m.stop_capture(id).is_ok());
+    assert!(!m.capture.as_ref().unwrap().info.running);
+    assert_eq!(m.probe.mode, Mode::Off);
 }
 
 /// pid 4242 running /usr/bin/curl, with the exact path a process capture names.
@@ -1160,8 +1186,8 @@ fn snapshot_and_requests_survive_json() {
         Request::StopCapture { id: 3 },
         Request::ToggleBlock(BlockTarget::Exe("/usr/bin/cu\u{202e}rl".into())),
     ] {
-        let json = serde_json::to_string(&sockowl_proto::local::RequestV6::from(req.clone())).unwrap();
-        let back: sockowl_proto::local::RequestV6 = serde_json::from_str(&json).unwrap();
+        let json = serde_json::to_string(&sockowl_proto::local::RequestV7::from(req.clone())).unwrap();
+        let back: sockowl_proto::local::RequestV7 = serde_json::from_str(&json).unwrap();
         assert_eq!(Request::from(back), req, "{json}");
     }
 }
@@ -2219,4 +2245,156 @@ fn blocklist_changes_are_write_transactions() {
     assert!(m.remove_host(id).starts_with("removed blocklist"));
     assert!(m.rules.blocklists.is_empty());
     assert_eq!(m.rules_seq, seq + 2);
+}
+
+/// A rule for the diff tests.
+fn diff_rule(id: u32, action: rules::Action, m: rules::Match) -> rules::Rule {
+    rules::Rule { id, action, m, comment: String::new(), hits: 0, hits_base: 0, temporary: false, until: None, origin: rules::Origin::Local { user: String::new() } }
+}
+
+fn exe(path: &str) -> rules::Match {
+    rules::Match { exe: Some(path.into()), ..rules::Match::default() }
+}
+
+/// Check 8 by the resulting diff, for every kind of change: only added
+/// deny rules naming a program or an address, added host blocks and
+/// added or lowered limits are narrowing; removals are removals; the rest
+/// (and a mix) needs the controller key.
+#[test]
+fn every_kind_of_rule_diff_has_its_class() {
+    use write::{DiffClass as D, classify};
+    use rules::Action::{Allow, Ask, Deny};
+    let mut base = Rules::default();
+    base.rules = vec![diff_rule(1, Deny, exe("/usr/bin/a")), diff_rule(2, Allow, exe("/usr/bin/b"))];
+    base.hosts = vec![rules::HostBlock { id: 1, pattern: "ads.example.com".into(), ..Default::default() }];
+    base.blocklists = vec![rules::Blocklist { id: 2, path: "/etc/sockowl/ads.txt".into(), ..Default::default() }];
+    base.limits = vec![rules::BandwidthLimit { id: 1, exe: "/usr/bin/c".into(), up_mb: Some(2.0), down_mb: None, comment: String::new() }];
+    let with = |f: &dyn Fn(&mut Rules)| {
+        let mut r = base.clone();
+        f(&mut r);
+        classify(&base, &r)
+    };
+    let net = |ip: &str, len: u8| rules::Match { net: Some((ip.parse().unwrap(), len)), ..rules::Match::default() };
+
+    assert_eq!(with(&|_| {}), D::Same);
+    assert_eq!(with(&|r| r.rules[0].hits = 9), D::Same, "hit counters do not count");
+    // Added rules.
+    assert_eq!(with(&|r| r.rules.insert(0, diff_rule(3, Deny, exe("/usr/bin/x")))), D::Narrowing);
+    assert_eq!(with(&|r| r.rules.push(diff_rule(3, Deny, net("192.0.2.0", 24)))), D::Narrowing);
+    assert_eq!(with(&|r| r.rules.push(diff_rule(3, Deny, net("0.0.0.0", 0)))), D::Other, "deny every address");
+    // Only a specific address is narrowing: IPv4 /24, v4-mapped /120,
+    // IPv6 /48 or longer.
+    assert_eq!(with(&|r| r.rules.push(diff_rule(3, Deny, net("192.0.2.0", 23)))), D::Other);
+    assert_eq!(with(&|r| r.rules.push(diff_rule(3, Deny, net("10.0.0.0", 8)))), D::Other);
+    assert_eq!(with(&|r| r.rules.push(diff_rule(3, Deny, net("2001:db8::", 48)))), D::Narrowing);
+    assert_eq!(with(&|r| r.rules.push(diff_rule(3, Deny, net("2001:db8::", 47)))), D::Other);
+    assert_eq!(with(&|r| r.rules.push(diff_rule(3, Deny, net("::ffff:192.0.2.0", 120)))), D::Narrowing);
+    assert_eq!(with(&|r| r.rules.push(diff_rule(3, Deny, net("::ffff:0:0", 96)))), D::Other, "every v4-mapped address");
+    assert_eq!(with(&|r| r.rules.push(diff_rule(3, Deny, net("::ffff:192.0.0.0", 104)))), D::Other);
+    // The four /1 rules that together deny every address, in one write.
+    let halves = |r: &mut Rules| {
+        for (i, (ip, len)) in [("0.0.0.0", 1), ("128.0.0.0", 1), ("::", 1), ("8000::", 1)].into_iter().enumerate() {
+            r.rules.push(diff_rule(10 + i as u32, Deny, net(ip, len)));
+        }
+    };
+    assert_eq!(with(&halves), D::Other);
+    // Review N1: a host block needs a specific name (2 labels, 3 under a
+    // country suffix such as co.uk).
+    let block = |p: &'static str| move |r: &mut Rules| {
+        r.add_host(p, "").unwrap();
+    };
+    for p in ["*.com", "com", "*.co.uk", "co.uk", "*.com.au"] {
+        assert_eq!(with(&block(p)), D::Other, "{p}");
+    }
+    for p in ["*.example.com", "example.com", "*.bbc.co.uk", "bbc.co.uk", "example.de", "*.example.io"] {
+        assert_eq!(with(&block(p)), D::Narrowing, "{p}");
+    }
+    // A program with a short prefix still names the program.
+    assert_eq!(with(&|r| r.rules.push(diff_rule(3, Deny, rules::Match { net: Some(("0.0.0.0".parse().unwrap(), 1)), exe: Some("/usr/bin/x".into()), ..rules::Match::default() }))), D::Narrowing);
+    assert_eq!(with(&|r| r.rules.push(diff_rule(3, Deny, rules::Match { ports: Some((25, 25)), ..rules::Match::default() }))), D::Other, "deny for every program");
+    assert_eq!(with(&|r| r.rules.push(diff_rule(3, Allow, exe("/usr/bin/x")))), D::Other);
+    assert_eq!(with(&|r| r.rules.push(diff_rule(3, Ask, exe("/usr/bin/x")))), D::Other);
+    // Changed, moved and removed rules.
+    assert_eq!(with(&|r| r.rules[0].action = Allow), D::Other);
+    assert_eq!(with(&|r| r.rules[1].action = Deny), D::Other, "even allow to deny is an edit");
+    assert_eq!(with(&|r| r.rules[0].until = Some(5)), D::Other, "a timer");
+    assert_eq!(with(&|r| r.rules[0].comment = "c".into()), D::Other);
+    assert_eq!(with(&|r| r.rules.swap(0, 1)), D::Other, "a move");
+    assert_eq!(with(&|r| { r.rules.remove(1); }), D::Removal);
+    assert_eq!(with(&|r| { r.rules.remove(1); r.rules.push(diff_rule(3, Deny, exe("/usr/bin/x"))); }), D::Other, "a mix");
+    // The default and the rest.
+    assert_eq!(with(&|r| r.default = Deny), D::Other);
+    assert_eq!(with(&|r| r.profile = "work".into()), D::Other);
+    // Host blocks and lists.
+    assert_eq!(with(&|r| r.hosts.push(rules::HostBlock { id: 3, pattern: "*.example.net".into(), ..Default::default() })), D::Narrowing);
+    assert_eq!(with(&|r| r.hosts[0].addrs = vec!["192.0.2.1".parse().unwrap()]), D::Same, "learned addresses do not count");
+    assert_eq!(with(&|r| r.hosts[0].pattern = "*.example.com".into()), D::Other);
+    assert_eq!(with(&|r| r.hosts.clear()), D::Removal);
+    assert_eq!(with(&|r| r.blocklists.clear()), D::Removal);
+    assert_eq!(with(&|r| r.blocklists.push(rules::Blocklist { id: 4, path: "/etc/sockowl/more.txt".into(), ..Default::default() })), D::Other, "a new list");
+    assert_eq!(with(&|r| r.blocklists[0].names = std::sync::Arc::new(["x.example".to_string()].into())), D::Other, "a reload");
+    // Limits.
+    let lim = |exe: &str, up, down| rules::BandwidthLimit { id: 2, exe: exe.into(), up_mb: up, down_mb: down, comment: String::new() };
+    assert_eq!(with(&|r| r.limits.push(lim("/usr/bin/d", Some(1.0), None))), D::Narrowing);
+    assert_eq!(with(&|r| r.limits[0].up_mb = Some(1.0)), D::Narrowing, "lowered");
+    assert_eq!(with(&|r| r.limits[0].down_mb = Some(1.0)), D::Narrowing, "a limit in a new direction");
+    assert_eq!(with(&|r| r.limits[0].up_mb = Some(3.0)), D::Other, "raised");
+    assert_eq!(with(&|r| { r.limits[0].up_mb = None; r.limits[0].down_mb = Some(1.0); }), D::Other, "one direction removed");
+    assert_eq!(with(&|r| r.limits.clear()), D::Removal);
+}
+
+/// Checks 11 and 8 on a prepared change, in that order, also for a
+/// change that changes nothing; a write is one change; a write with
+/// only the request key adds few rules and leaves free slots.
+#[test]
+fn the_write_gate_needs_the_revision_the_keys_and_the_host() {
+    use write::{DiffClass as D, WriteGate};
+    let gate = |controller_key, read_only, base_rev| WriteGate { name: "ctl".into(), controller_key, read_only, base_rev, prepared: 0, outcome: None };
+    let r = Rules::default();
+    let run = |mut g: WriteGate, class, counter| write::gate_for_test(&mut g, class, counter, &r, &r);
+    assert_eq!(run(gate(false, false, Some(4)), D::Narrowing, Some(4)), Ok(()));
+    assert!(run(gate(false, false, Some(4)), D::Removal, Some(4)).unwrap_err().contains("controller key"));
+    assert!(run(gate(false, false, Some(4)), D::Other, Some(4)).unwrap_err().contains("controller key"));
+    assert_eq!(run(gate(true, false, Some(4)), D::Other, Some(4)), Ok(()));
+    assert_eq!(run(gate(true, true, Some(4)), D::Removal, Some(4)), Ok(()), "a read-only host takes removals");
+    assert_eq!(run(gate(false, true, Some(4)), D::Narrowing, Some(4)), Ok(()));
+    assert!(run(gate(true, true, Some(4)), D::Other, Some(4)).unwrap_err().contains("read-only"));
+    assert!(run(gate(true, false, Some(3)), D::Other, Some(4)).unwrap_err().contains("conflict"));
+    assert!(run(gate(true, false, None), D::Other, Some(4)).unwrap_err().contains("needs base_rev"));
+    assert!(run(gate(true, false, Some(4)), D::Other, None).unwrap_err().contains("not open"));
+    // No change: the revision is checked all the same (an ack of S24).
+    assert_eq!(run(gate(false, false, Some(4)), D::Same, Some(4)), Ok(()));
+    assert!(run(gate(false, false, Some(3)), D::Same, Some(4)).unwrap_err().contains("conflict"));
+    assert!(run(gate(false, false, None), D::Same, Some(4)).unwrap_err().contains("needs base_rev"));
+    let mut g = gate(true, false, Some(4));
+    assert_eq!(write::gate_for_test(&mut g, D::Same, Some(4), &r, &r), Ok(()));
+    assert!(write::gate_for_test(&mut g, D::Same, Some(4), &r, &r).unwrap_err().contains("one change"));
+
+    // Rule count and headroom, for a write with only the request key.
+    let deny = |n: u32| diff_rule(n, rules::Action::Deny, exe(&format!("/usr/bin/p{n}")));
+    let mut many = Rules::default();
+    many.rules = (1..=write::MAX_NARROWING_RULES as u32 + 1).map(deny).collect();
+    let refused = write::gate_for_test(&mut gate(false, false, Some(4)), D::Narrowing, Some(4), &r, &many).unwrap_err();
+    assert!(refused.contains("need the controller key"), "{refused}");
+    assert_eq!(write::gate_for_test(&mut gate(true, false, Some(4)), D::Narrowing, Some(4), &r, &many), Ok(()));
+    let cap = sockowl_common::MAX_RULES - write::RULE_HEADROOM as u32;
+    let mut near = Rules::default();
+    near.rules = (1..=cap).map(|n| diff_rule(n, rules::Action::Deny, rules::Match { proto: Some(6), ports: Some((n as u16, n as u16)), ..rules::Match::default() })).collect();
+    let mut over = near.clone();
+    over.rules.push(deny(cap + 1));
+    let refused = write::gate_for_test(&mut gate(false, false, Some(4)), D::Narrowing, Some(4), &near, &over).unwrap_err();
+    assert!(refused.contains("rule slots"), "{refused}");
+    assert_eq!(write::gate_for_test(&mut gate(true, false, Some(4)), D::Narrowing, Some(4), &near, &over), Ok(()));
+
+    // Review N2: the same headroom for host blocks.
+    let mut near = Rules::default();
+    for n in 0..rules::MAX_HOST_BLOCKS - write::RULE_HEADROOM {
+        near.add_host(&format!("h{n}.example.com"), "").unwrap();
+    }
+    let mut over = near.clone();
+    over.add_host("one-more.example.com", "").unwrap();
+    let refused = write::gate_for_test(&mut gate(false, false, Some(4)), D::Narrowing, Some(4), &near, &over).unwrap_err();
+    assert!(refused.contains("host block slots"), "{refused}");
+    assert_eq!(write::gate_for_test(&mut gate(true, false, Some(4)), D::Narrowing, Some(4), &near, &over), Ok(()));
+    assert_eq!(write::gate_for_test(&mut gate(false, false, Some(4)), D::Narrowing, Some(4), &Rules::default(), &near), Ok(()), "below the headroom");
 }

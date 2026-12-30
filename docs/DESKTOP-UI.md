@@ -2323,6 +2323,10 @@ gaps of U2, U8, U11 and U12-S4 and the capture gaps of U11.
     first; S21 renumbered to `VERSION` 22 (`RequestV6`, `ToDaemonV6`,
     `SnapshotV6` with `exe_paths` and the ledger status, `ToClientV7`)
     and left the U13 types and golden files as they are.
+  - Step S23 took local `VERSION` 23 (`RequestV7` with `FleetWrite`,
+    `ToDaemonV7`, `ToClientV8`). The desktop and `sockowl-client` needed
+    no change: they use the current names (`local::current`), and they
+    never send `FleetWrite`.
 
 ### U9-U12 – The rest
 
