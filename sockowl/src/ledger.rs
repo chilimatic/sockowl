@@ -25,6 +25,16 @@
 //! - Any problem (no key, a damaged ledger, systemd too old) is shown red
 //!   in the UIs; `sockowld` runs on as a local firewall and
 //!   [`LedgerHost::writable`] refuses fleet writes.
+//! - Each recorded revision is also written in plain to [`REVISION_FILE`]
+//!   in the fleet state directory, before the kernel write (review SEC-7
+//!   of S22). After a crash between the kernel write and the save of the
+//!   rules file, the file names an older revision than this mark. At the
+//!   start, before the key opens, that is a red problem, and rule changes
+//!   wait (`ledger_pending`) until the ledger opens and its rules win. A
+//!   file at the mark's counter with another hash is the same. A mark
+//!   that cannot be written is red until a later write succeeds; a mark
+//!   ahead of the ledger at its open (a ledger rolled back or lost) is red
+//!   too, and is not overwritten (review S25-SEC-9).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
@@ -48,13 +58,55 @@ use crate::rules::{self, Rules};
 /// How often the rules file is checked for an edit outside sockowl.
 pub(crate) const WATCH_EVERY: Duration = Duration::from_secs(5);
 
-/// The open ledger as `Monitor::change_rules` sees it.
-struct Recorder(Arc<Mutex<HostLedger>>);
+/// The file in the fleet state directory with the newest recorded
+/// revision, in plain (`<counter> <hash>`): readable without the ledger
+/// key (review SEC-7 of S22).
+pub(crate) const REVISION_FILE: &str = "rules.revision";
+
+/// Why the revision mark is not right: it could not be written, or it was
+/// ahead of the ledger at the open. Shared by the ledger host and the
+/// recorder; a red problem until a later write of the mark succeeds.
+type MarkProblem = Arc<Mutex<Option<String>>>;
+
+/// Writes `rev` to the mark file `path` (0600). The entry is already
+/// durable, so a failure does not fail the change: it is logged and set
+/// in `problem` (red) until a later write succeeds.
+fn mark_revision(path: &Path, rev: &RevisionV1, problem: &MarkProblem) {
+    let text = format!("{} {}\n", rev.counter, rev.hash);
+    let result = keyfile::write_file(path, text.as_bytes(), 0o600, keyfile::Replace::Yes).map_err(|e| {
+        eprintln!("sockowld: host ledger: revision mark {}: {e}", path.display());
+        format!("the revision mark {} cannot be written ({e}): after a crash a rules file behind the ledger is not found", path.display())
+    });
+    if let Ok(mut p) = problem.lock() {
+        *p = result.err();
+    }
+}
+
+/// The revision in the mark file `path`: None when there is none; Err
+/// when it cannot be read.
+fn read_mark(path: &Path) -> Result<Option<(u64, Hash)>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(t) => {
+            let (n, h) = t.trim().split_once(' ').ok_or_else(|| format!("{}: damaged", path.display()))?;
+            Ok(Some((n.parse().map_err(|_| format!("{}: damaged", path.display()))?, h.parse().map_err(|_| format!("{}: damaged", path.display()))?)))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// The open ledger as `Monitor::change_rules` sees it, the path of the
+/// revision mark and its problem.
+struct Recorder(Arc<Mutex<HostLedger>>, PathBuf, MarkProblem);
 
 impl RuleLedger for Recorder {
     fn record(&mut self, by: &rules::Origin, rules: &Rules) -> Result<bool, String> {
         let mut l = self.0.lock().map_err(|_| "ledger lock poisoned".to_string())?;
-        l.record(&by.into(), &rules.ledger_set()).map(|r| r.is_some()).map_err(|e| e.to_string())
+        let rev = l.record(&by.into(), &rules.ledger_set()).map_err(|e| e.to_string())?;
+        if let Some(rev) = &rev {
+            mark_revision(&self.1, rev, &self.2);
+        }
+        Ok(rev.is_some())
     }
 
     fn revision(&self) -> RevisionV1 {
@@ -68,7 +120,9 @@ impl RuleLedger for Recorder {
     fn accept(&mut self, by: &rules::Origin, rev: &RevisionV1) -> Result<RevisionV1, String> {
         use sockowl_proto::ledger::{BaselineAcceptedV1, Change};
         let mut l = self.0.lock().map_err(|_| "ledger lock poisoned".to_string())?;
-        l.append(&by.into(), Change::BaselineAccepted(BaselineAcceptedV1 { accepted: *rev })).map_err(|e| e.to_string())
+        let rev = l.append(&by.into(), Change::BaselineAccepted(BaselineAcceptedV1 { accepted: *rev })).map_err(|e| e.to_string())?;
+        mark_revision(&self.1, &rev, &self.2);
+        Ok(rev)
     }
 }
 
@@ -117,6 +171,15 @@ pub(crate) struct LedgerHost {
     /// Why fleet writes are refused although the ledger is fine (the
     /// write floor): shown last, after the ledger's own problems.
     write_problem: Option<String>,
+    /// SEC-7: the rules file names an older revision than the mark, so a
+    /// recorded change may not be in force. Shown red and rule changes
+    /// wait until the ledger opens. None once checked and fine, or open.
+    behind: Option<String>,
+    /// The mark was compared with the rules file at the start.
+    behind_checked: bool,
+    /// The revision mark could not be written, or was ahead of the ledger
+    /// at its open (S25-SEC-9): red.
+    mark_problem: MarkProblem,
 }
 
 fn real_wait(d: Duration) {
@@ -148,6 +211,9 @@ impl LedgerHost {
             stuck: false,
             name: None,
             write_problem: None,
+            behind: None,
+            behind_checked: false,
+            mark_problem: MarkProblem::default(),
         };
         if let Err(e) = ledgerkey::check_systemd(&*h.creds) {
             h.fail(e.to_string());
@@ -240,11 +306,64 @@ impl LedgerHost {
         }
     }
 
+    /// The newest revision of the open ledger; None while it is not open.
+    pub(crate) fn revision(&self) -> Option<RevisionV1> {
+        Some(self.ledger.as_ref()?.lock().ok()?.revision())
+    }
+
+    /// Signs a state statement (S25) with the host key, with the revision
+    /// of the ledger now. None without an open ledger, or when it cannot
+    /// be signed (logged).
+    pub(crate) fn sign_state(&self, mut s: sockowl_fleet::statement::StateV1) -> Option<Vec<u8>> {
+        let l = self.ledger.as_ref()?.lock().ok()?;
+        s.rev = l.revision();
+        sockowl_fleet::statement::sign_state(&l, s).inspect_err(|e| eprintln!("sockowld: state statement not signed: {e}")).ok()
+    }
+
+    /// The path of the revision mark.
+    fn mark_path(&self) -> PathBuf {
+        self.dir.parent().unwrap_or(&self.dir).join(REVISION_FILE)
+    }
+
+    /// SEC-7 at the start: whether the rules file in force names an older
+    /// revision than the mark.
+    fn check_behind(&mut self, rules_path: &Path) {
+        self.behind_checked = true;
+        let mark = match read_mark(&self.mark_path()) {
+            Ok(Some(m)) => m,
+            Ok(None) => return,
+            Err(e) => {
+                self.behind = Some(format!("rule changes wait for the host ledger: the revision mark cannot be read ({e})"));
+                return;
+            }
+        };
+        let file = std::fs::read_to_string(rules_path).ok().and_then(|t| rulefile::read_revision(&t));
+        let (n, hash) = file.map_or((0, None), |(n, h)| (n, Some(h)));
+        if n < mark.0 {
+            self.behind = Some(format!(
+                "the rules file {} names revision {n}, the ledger recorded {}: the last change may not be in force until the ledger opens; rule changes wait for it",
+                rules_path.display(),
+                mark.0
+            ));
+        } else if n == mark.0 && hash != Some(mark.1) {
+            self.behind = Some(format!(
+                "the rules file {} names revision {n} with another hash than the ledger recorded: the rules in force may not be the recorded ones until the ledger opens; rule changes wait for it",
+                rules_path.display()
+            ));
+        }
+    }
+
     /// The status for the snapshot.
     fn status(&self) -> LedgerStatusV1 {
         let stuck = self.stuck.then_some(crate::monitor::write::STUCK);
-        let problem = stuck.or(self.problem.as_deref()).or(self.file_problem.as_deref()).or(self.write_problem.as_deref());
-        LedgerStatusV1 { revision: None, key: self.source, problem: problem.map(Into::into) }
+        let behind = self.behind.as_deref().filter(|_| self.ledger.is_none());
+        let mark = self.mark_problem.lock().ok().and_then(|p| p.clone());
+        // All present problems in this order, so none hides another
+        // (S25-R2-6).
+        let all: Vec<&str> =
+            [stuck, behind, self.problem.as_deref(), mark.as_deref(), self.file_problem.as_deref(), self.write_problem.as_deref()].into_iter().flatten().collect();
+        let problem = (!all.is_empty()).then(|| all.join("; "));
+        LedgerStatusV1 { revision: None, key: self.source, problem: problem.map(|p| p.as_str().into()) }
     }
 
     /// Each round of the main loop: takes the key, opens the ledger,
@@ -275,7 +394,16 @@ impl LedgerHost {
         // While the key is decrypted, rule changes wait (`record_change`):
         // none may go unrecorded. A ledger that fails for good is a red
         // problem, and the host runs on as a local firewall.
-        mon.ledger_pending = self.key_rx.is_some();
+        if !self.behind_checked {
+            let path = mon.rules_path.clone();
+            self.check_behind(&path);
+            if let Some(b) = &self.behind {
+                eprintln!("sockowld: host ledger: {b}");
+            }
+        }
+        // SEC-7: a rules file behind the mark holds rule changes until
+        // the ledger opens, also when the key fails.
+        mon.ledger_pending = self.key_rx.is_some() || (self.ledger.is_none() && self.behind.is_some());
         self.stuck = mon.kernel_stale;
         if self.ledger.is_some() && self.checked.is_none_or(|t| now.saturating_duration_since(t) >= WATCH_EVERY) {
             self.checked = Some(now);
@@ -327,7 +455,26 @@ impl LedgerHost {
         }
         let rev = ledger.revision();
         let shared = Arc::new(Mutex::new(ledger));
-        mon.ledger = Some(Box::new(Recorder(shared.clone())));
+        // A mark ahead of the ledger, or at its counter with another hash:
+        // the ledger was rolled back or lost. Red, and the mark stays as
+        // the evidence until the next recorded change (S25-SEC-9).
+        match read_mark(&self.mark_path()) {
+            Ok(Some((n, h))) if n > rev.counter || (n == rev.counter && h != rev.hash) => {
+                let why = format!(
+                    "the revision mark {} names revision {n} {h}, the ledger has {} {}: the ledger may have been rolled back or lost",
+                    self.mark_path().display(),
+                    rev.counter,
+                    rev.hash
+                );
+                eprintln!("sockowld: host ledger: {why}");
+                if let Ok(mut p) = self.mark_problem.lock() {
+                    *p = Some(why);
+                }
+            }
+            _ => mark_revision(&self.mark_path(), &rev, &self.mark_problem),
+        }
+        mon.ledger = Some(Box::new(Recorder(shared.clone(), self.mark_path(), self.mark_problem.clone())));
+        self.behind = None;
         self.ledger = Some(shared);
         self.name = Some(name);
         self.problem = None;

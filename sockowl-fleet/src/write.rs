@@ -18,15 +18,16 @@
 //! 3. the target host id;
 //! 4. the times: `issued_at` not before the floor (the start of
 //!    `sockowld`, or later, see [`read_floor`]), not more than
-//!    [`MAX_AHEAD_MS`] after this clock; `expiry` not past and at most
+//!    [`HostCheck::max_ahead_ms`] after this clock; `expiry` not past and at most
 //!    [`MAX_LIFETIME_MS`] after `issued_at`;
 //! 5. the nonce was not seen since the start ([`Nonces`]);
 //! 6. the signer's head: the host's head, else "stale head" (an older
 //!    version of this chain) or "unknown head" (the host does not have
-//!    it yet);
-//! 7. a head beacon of an active controller in the last
-//!    [`BEACON_MAX_AGE_MS`]. Beacons come with step S25; until then the
-//!    caller passes a check that refuses.
+//!    it yet). An unknown head is found before check 5 and does not use
+//!    the nonce: the host fetches that head and checks the write again;
+//! 7. a head beacon of an active controller in the beacon window
+//!    (`crate::statement::Timing::beacon_window`). The caller measures
+//!    this window with a monotonic clock.
 //!
 //! The class (check 8), the content binding (9), the rate limit (10,
 //! [`RateLimit`]) and `base_rev` (11) need the rules of the host: the
@@ -47,18 +48,13 @@ use sockowl_proto::local::{
 };
 use sockowl_proto::{Hash, RawStr, Versioned};
 
-use crate::chain::{Chain, ManifestState};
+use crate::chain::{Chain, Entry, ManifestState};
 use crate::keyfile::{self, Replace};
 use crate::manifest::{MemberKind, MemberV1, Role};
 use crate::sign::{self, Context, KeyKind, PublicKey, SecretKey, SignError};
 
 /// Longest time from `issued_at` to `expiry`.
 pub const MAX_LIFETIME_MS: u64 = 5 * 60 * 1000;
-
-/// How far `issued_at` may be ahead of the host's clock. Without this
-/// bound a write signed with a clock far ahead would pass check 4 again
-/// after a restart of `sockowld`.
-pub const MAX_AHEAD_MS: u64 = 60 * 1000;
 
 /// Longest [`SignedWriteV1`] in bytes, checked before it is decoded.
 pub const MAX_WRITE_BYTES: usize = 64 * 1024;
@@ -72,9 +68,6 @@ pub const WRITES_PER_MINUTE: usize = 30;
 /// Most rules in one write that has only the request key. More rules in
 /// one write need the controller key too.
 pub const MAX_NARROWING_RULES: usize = 16;
-
-/// A head beacon must be at most this old (check 7).
-pub const BEACON_MAX_AGE_MS: u64 = 10 * 60 * 1000;
 
 /// Most nonces a host keeps. Each is kept until its write expires, so at
 /// most [`WRITES_PER_MINUTE`] times 5 per request key: this is room for
@@ -388,11 +381,7 @@ fn verify_signer(
     let write = sign::verify::<WriteV1>(&key, Context::Write, fleet, w.write.0.clone(), &w.sig.0)?
         .into_parts()
         .1;
-    if m.kind != MemberKind::User
-        || m.role != Role::Control
-        || entry.word().role() != FsmRole::Controller
-        || !entry.word().may_sign()
-    {
+    if !active_controller(entry) {
         return Err(WriteError::NotController);
     }
     let controller = match &w.controller_sig {
@@ -420,6 +409,18 @@ fn verify_signer(
         },
         m.clone(),
     ))
+}
+
+/// Whether `e` is an active controller: a user with the role `control`
+/// whose state word is a controller that may sign (not suspended, not
+/// dormant, not removed). Writes and head beacons count only from one.
+pub fn active_controller(e: &Entry) -> bool {
+    let m = e.member();
+    !e.is_removed()
+        && m.kind == MemberKind::User
+        && m.role == Role::Control
+        && e.word().role() == FsmRole::Controller
+        && e.word().may_sign()
 }
 
 /// The hub's check before it forwards a write: the signer is the member
@@ -453,9 +454,14 @@ pub struct HostCheck<'a> {
     pub floor_ms: u64,
     /// This clock, ms since the Unix epoch.
     pub now_ms: u64,
-    /// Check 7: a head beacon of an active controller arrived in the last
-    /// [`BEACON_MAX_AGE_MS`]. Until step S25 `sockowld` passes a check
-    /// that refuses.
+    /// How far `issued_at` may be ahead of this clock
+    /// (`crate::statement::Timing::max_ahead`). Without this bound a write
+    /// signed with a clock far ahead would pass check 4 again after a
+    /// restart of `sockowld`.
+    pub max_ahead_ms: u64,
+    /// Check 7: a head beacon of an active controller arrived in the
+    /// beacon window. `sockowld` measures it with `Instant`, so a step of
+    /// the wall clock does not open or close the window.
     pub beacon: &'a dyn Fn(u64) -> bool,
 }
 
@@ -471,10 +477,8 @@ pub fn check(c: &HostCheck<'_>, nonces: &mut Nonces, bytes: &[u8]) -> Result<Ver
     if w.issued_at < c.floor_ms {
         return Err(WriteError::Time("issued before the start of sockowld"));
     }
-    if w.issued_at > c.now_ms.saturating_add(MAX_AHEAD_MS) {
-        return Err(WriteError::Time(
-            "issued more than a minute ahead of this clock",
-        ));
+    if w.issued_at > c.now_ms.saturating_add(c.max_ahead_ms) {
+        return Err(WriteError::Time("issued too far ahead of this clock"));
     }
     if w.expiry < w.issued_at || w.expiry - w.issued_at > MAX_LIFETIME_MS {
         return Err(WriteError::Time(
@@ -484,14 +488,17 @@ pub fn check(c: &HostCheck<'_>, nonces: &mut Nonces, bytes: &[u8]) -> Result<Ver
     if c.now_ms > w.expiry {
         return Err(WriteError::Time("expired"));
     }
+    // Check 6 for a head the host does not have runs before check 5: the
+    // host fetches that head and checks the write again (step S25), so
+    // its nonce is not used yet. A stale head uses it.
+    let older =
+        w.head != c.chain.head() && (0..c.chain.seq()).any(|s| c.chain.hash_at(s) == Some(w.head));
+    if w.head != c.chain.head() && !older {
+        return Err(WriteError::UnknownHead);
+    }
     nonces.insert(w.nonce, w.expiry, c.now_ms)?;
-    if w.head != c.chain.head() {
-        let older = (0..c.chain.seq()).any(|s| c.chain.hash_at(s) == Some(w.head));
-        return Err(if older {
-            WriteError::StaleHead
-        } else {
-            WriteError::UnknownHead
-        });
+    if older {
+        return Err(WriteError::StaleHead);
     }
     if !(c.beacon)(c.now_ms) {
         return Err(WriteError::NoBeacon);
@@ -499,8 +506,7 @@ pub fn check(c: &HostCheck<'_>, nonces: &mut Nonces, bytes: &[u8]) -> Result<Ver
     Ok(v)
 }
 
-/// The beacon check until step S25: there are no beacons yet, so it
-/// refuses every write.
+/// A beacon check that refuses every write (no beacon seen).
 pub fn no_beacons(_now_ms: u64) -> bool {
     false
 }

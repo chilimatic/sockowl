@@ -408,15 +408,16 @@ impl HostLedger {
     }
 
     /// Signs `value` with the host key: only the host contexts of a write
-    /// answer, `sockowl/ack/v1` and `sockowl/conflict/v1`, may be signed
-    /// here (`crate::ack`). The signed map and the signature.
+    /// answer, `sockowl/ack/v1` and `sockowl/conflict/v1` (`crate::ack`),
+    /// and the state statement `sockowl/state/v1` (`crate::statement`)
+    /// may be signed here. The signed map and the signature.
     pub(crate) fn sign_answer<T: serde::Serialize>(
         &self,
         value: T,
     ) -> Result<(Vec<u8>, [u8; 64]), sign::SignError> {
         let s = sign::sign(&self.signer, value)?;
         let ctx = sign::context_of(s.raw())?;
-        if !matches!(ctx, Context::Ack | Context::Conflict) {
+        if !matches!(ctx, Context::Ack | Context::Conflict | Context::State) {
             return Err(sign::SignError::WrongContext);
         }
         Ok((s.raw().to_vec(), *s.sig()))

@@ -63,19 +63,24 @@ pub struct MemberStatus {
     pub log_events: u64,
     pub alerts: u64,
     pub listeners: u64,
-    /// Messages the hub cannot act on yet (acks, state statements,
-    /// writes, proposals, signatures, beacons, attestations: phase 1b),
-    /// and log events, alerts, listeners and usage, which no UI message
-    /// carries yet.
+    /// Messages the hub did not take: proposals, signatures and
+    /// attestations (phase 1b), usage, and writes, answers, state
+    /// statements and beacons that failed their checks or limits.
     pub dropped: u64,
     /// Bytes per second from this member, on the stream.
     pub bytes_per_second: u64,
     pub bytes: u64,
     /// The member's manifest head against the hub's: `current`,
-    /// `behind` or `none`; None before a hello.
+    /// `behind`, `ahead`, `other` or `none`; None before a hello. From the
+    /// hello, then from each state statement.
     pub head: Option<String>,
-    /// Seconds since the last head beacon (phase 1b; always None now).
+    /// Seconds since the last head beacon: of a controller, since the hub
+    /// took one; of a host, since the hub passed one to it.
     pub last_beacon_s: Option<u64>,
+    /// Seconds since a host's head is behind the hub's; None when it is
+    /// current or not known.
+    #[serde(default)]
+    pub head_lag_s: Option<u64>,
 }
 
 /// The metrics of the whole hub.

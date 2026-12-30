@@ -3644,7 +3644,332 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   without a beacon for 10 minutes is refused; a held-back head shows
   "head lags".
 - Proto and versions: `sockowl/state/v1`, `sockowl/beacon/v1`.
-- Risks: time values are settings (open questions in the design).
+- Risks: time values are settings (local per process, owner decision
+  2026-12-30).
+- As-built (worktree `.claude/worktrees/fleet-s25`, branch
+  `feature/fleet-s25`, not yet merged):
+  - Statements (`sockowl-fleet/src/statement.rs`, new). `StateV1`
+    (`sockowl/state/v1`: fleet, host, revision, head, time, counter) is
+    signed with the host key through `HostLedger::sign_answer`, which
+    now also takes the state context. `BeaconV1` (`sockowl/beacon/v1`:
+    fleet, signer, head, time, counter) is signed with the request key.
+    Both go in `SignedStatementV1` (`sockowl/statement/signed` v1: the
+    signed map and the signature), at most 1 KiB. `verify_state` checks
+    that the signer is a host member with a host key (and, at the hub,
+    the host of the session). `verify_beacon` checks that the signer has
+    a request key and is an active controller (`write::active_controller`,
+    the same test as check 3 of a write); else `NotController`.
+  - Time values are local settings of each process (owner decision
+    2026-12-30), in one struct `statement::Timing` with the defaults and
+    the bounds (`Timing::validate`). A value out of its bounds is refused
+    at the start. They are not signed and not forced to be the same on
+    every host. The values (default, bounds):
+    - state interval 60 s (10 to 600 s): `state_every_s` of `sockowld`;
+    - beacon interval 60 s (10 to 600 s): `sockowl fleet beacon
+      --every`;
+    - beacon window 10 minutes (120 to 3600 s): `beacon_window_s` of
+      `sockowld`, `--beacon-window` of the hub;
+    - head lag limit 5 minutes (60 to 3600 s): `--head-lag-limit` of the
+      hub;
+    - max beacon age 2 minutes (30 to 600 s, at most the beacon window):
+      `max_beacon_age_s`, `--max-beacon-age`;
+    - max ahead 60 s (5 to 120 s; the upper bound was 600 s before review
+      round 2, S25-R2-2), for the beacon time and the
+      `issued_at` of a write (check 4, now `HostCheck::max_ahead_ms`,
+      the constant `write::MAX_AHEAD_MS` is gone): `max_ahead_s`,
+      `--max-ahead`.
+  - The beacon window of the hosts and the hub must be at least twice
+    the beacon interval of the controllers, or hosts refuse writes
+    between two beacons. Nothing checks this across processes.
+  - `sockowld` reads its settings from `/etc/sockowl/fleet/fleet.toml`,
+    a `[timing]` table with the four keys above. No file is the
+    defaults; an unknown key or table is an error. The file is read with
+    `rulefile::read`: root's, not writable by group or others, and the
+    same for its directory. Any error keeps the fleet on with the default
+    values (never the bad ones) and shows a red ledger-status problem
+    "<path> invalid: <reason>; using defaults" (review round 2,
+    S25-R2-4), so the ledger still records every change. The owner named `/etc/sockowl/fleet.toml`; the file is in
+    the fleet directory instead, next to the pin and the keys: it exists
+    only on a fleet host, it is root's already, and the tests can use a
+    temporary `HostPaths`. The controller-managed rules file is not used.
+  - Clocks. The beacon window (check 7) is measured with the monotonic
+    clock: `sockowld` keeps the `Instant` at which it counted the last
+    beacon of each controller, so a step of the wall clock cannot open or
+    close the window. The wall clock only bounds which beacons count: a
+    beacon's own time must be at most 1 minute ahead of and at most 2
+    minutes behind the host clock (`beacon_time`). A host whose clock is
+    off by more than that counts no beacon and refuses every write (the
+    bounds are the settings max ahead and max beacon age). So a beacon
+    keeps writes open for at most max beacon age + beacon window (+ max
+    ahead) after it was signed: 12 minutes by default, 13 with the clock
+    ahead (review round 2, S25-R2-3). Controllers have no `valid_until`:
+    whether a controller is active goes by its state word
+    (`write::active_controller`). Only the host's own `valid_until` is
+    compared with the wall clock (its read-only test in `sockowld`).
+  - Head beacons in `sockowld` (`sockowl/src/fleet/beacons.rs`). The
+    relay passes `HubToHostV1::Beacon` as the new local request
+    `FleetBeacon` (relay or root only). `sockowld` checks at most 4 a
+    second (the delivery rate; over it, no reply), then
+    `verify_beacon` on its own head, the time bounds and a counter above
+    the last one checked of that controller (kept in memory, owner
+    decision 2026-12-30). Only a beacon for the host's head counts. A
+    beacon for a head the host does not have does not count: it makes the
+    host fetch that head, and keeps its counter (review round 1,
+    S25-SEC-7). The next beacon counts once the head is here. A beacon for
+    a head older than the host's does not count (that controller must
+    sync first). Check 7 passes while a beacon of a member that is an
+    active controller on the host's current head came in the beacon
+    window. `write::no_beacons` stays for tests.
+  - Ledger status: after the first beacon window of a run without a
+    counted beacon, the ledger status shows red "fleet writes refused: no
+    head beacon of a controller in the last 600 s" (the window in
+    seconds; after the write floor problem, which comes first).
+  - Fetching a newer head (check 6). An unknown head no longer uses the
+    nonce: `write::check` returns `UnknownHead` before check 5, so the
+    same write can be checked again. `sockowld` keeps such a write (its
+    signature checked) and answers the relay with the text "fleet write
+    waits". At most 16 writes wait, 4 per signer, each only once (by
+    signer and hash of the signed map), for at most 30 s and never past
+    its expiry. A write over these bounds is refused at once with a
+    signed answer ("unknown head: ... too many writes wait"). To fetch,
+    the host sends an early state statement: the hub sees that the head
+    in it is behind its own and sends the versions after it again (no
+    new net type). When a new head is in force (a delivery or a kept
+    version), the waiting writes are checked again; one whose wait ends
+    is refused with a signed "unknown head" answer. These later answers
+    go to the relay stream (`WriteAck`) without a request.
+  - State statements. Each round of the main loop, `sockowld` sends a
+    statement with the ledger's revision and its head: at the start,
+    every state interval, and after a change of revision or head or for a
+    fetch, but at most every 5 s. Its counter is the larger of the stored
+    one plus 1 and the wall clock in ms (review round 1, S25-SEC-8), so a
+    lost counter file does not start again at 1. It is in `state.counter`
+    in the fleet state directory (0600), written before the statement is
+    signed, so it never goes down, also over a restart. A damaged counter
+    file stops the statements and shows a red problem. Statements need an open
+    ledger (no host name and no key before). They go as
+    `ToClient::State` to the relay stream only; the relay sends them to
+    the hub as `HostToHubV1::State`, in order with the other items. The
+    full and light client streams do not get `State` or `WriteAck`.
+  - SEC-7 (from the S22 review). Each recorded revision is also written
+    in plain to `rules.revision` in the fleet state directory (`<counter>
+    <hash>`, 0600): at the open of the ledger, and after each ledger
+    entry of `record` and `accept`, before the kernel write. At the start,
+    before the ledger key opens, `sockowld` compares it with the
+    revision in the first line of the rules file. When the file is
+    behind, the ledger status shows red ("the rules file ... names
+    revision N, the ledger recorded M: the last change may not be in
+    force until the ledger opens") and all rule changes but `auto` wait
+    (`ledger_pending`), also when the key fails, until the ledger opens
+    and its rules win. A mark that cannot be read is red too and holds
+    changes. The design named "a revision the hub acknowledged" as an
+    example; a local mark needs no network and is written on the same
+    path as the entry. Fleet writes are refused anyway while the ledger
+    is not open. Holding all rule changes but `auto`, local ones too, is
+    an owner decision of 2026-12-30.
+  - The mark (review round 1, S25-SEC-9). A rules file at the mark's
+    counter with another hash is red and holds rule changes like one
+    behind it. A mark that cannot be written is only logged (the entry is
+    durable), but shows red ("the revision mark ... cannot be written")
+    until a later write of it succeeds. At the open of the ledger, a mark
+    ahead of the ledger's revision, or at its counter with another hash
+    (a ledger rolled back or lost), shows red and is not overwritten; the
+    next recorded change writes it again and the problem goes.
+  - A crash between the ledger entry and the write of the mark leaves
+    the rules file and the mark equal but one revision behind the
+    ledger. SEC-7 does not see that small window; the ledger wins at the
+    next open (review round 2, S25-R2-7).
+  - The ledger status joins all present problems with "; " (the stuck
+    write, a rules file behind the mark, the ledger's own problem, the
+    mark, the rules file, the write floor, `fleet.toml`, the beacons, the
+    statement counter), so none hides another (S25-R2-6).
+  - Hub (`sockowl-hub/src/sessions.rs`). A `HostToHubV1::State` is
+    checked with `verify_state` against the hub's head and the session's
+    host, at most one per 2 s of a host, with a counter above the stored
+    one (read from the store once per host, then kept), stored with
+    `put_state`, and sent to the UIs subscribed to that host as
+    `HubToUiV1::State` (the newest only). Its head sets the member's
+    `head` (`current`, `behind`, `other`); a head behind the hub's makes
+    the session send the versions after it again. A new hub version
+    makes every host with a known head behind until its next statement.
+    A `UiToHubV1::Beacon` is checked with `verify_beacon` (the session's
+    member), its time with `beacon_time` on the hub clock, at most one
+    per 5 s of a member, with a counter above the stored one
+    (`put_beacon_counter`, stored before it is used). A UI session gets
+    one beacon checked per 5 s, counted before the decode, the signature
+    check and the chain lock; the rest is dropped (review round 1,
+    S25-SEC-1). The counter check and the store of a state statement are
+    one step under the store lock (`Hub::store_state`), so two sessions
+    of one host (a relay rekey) cannot store a lower counter
+    (S25-SEC-4). A host session gets one statement checked per 2 s,
+    before its decode and the chain lock (review round 2, S25-R2-5). A
+    session sends the versions again for a stated head only when that
+    head changed since its last resend, or 30 s after it (S25-SEC-5), and
+    for any head at most every 5 s (S25-R2-5). The hub keeps the newest beacon of each controller and
+    sends each new one to every host session while its own time passes
+    the time bounds a host checks (`Timing::beacon_time` on the hub clock;
+    an older one is not sent and does not count as passed for
+    `NoHeadBeacon`, review round 2, S25-R2-1), sharing the 4 per second of the writes: beacons go first,
+    and leave one of the 4 to the writes (S25-SEC-3). Problems: `HeadLag`
+    (yellow) for a host behind the hub's head for the head lag limit,
+    and `NoHeadBeacon` (red) for a host that has had a session for the
+    beacon window without a beacon passed to it in that time; both only
+    while the host has a session. `NoHeadBeacon` is red for every online
+    host while no controller sends beacons (owner decision 2026-12-30).
+    The hub's settings are in `Limits::timing` (flags `--head-lag-limit`,
+    `--beacon-window`, `--max-beacon-age`, `--max-ahead`, checked at the
+    start and again in `Hub::new`). Metrics: `last_beacon_s` (of
+    a controller since the hub took its beacon, of a host since one was
+    passed to it) and the new `head_lag_s` of a host. A statement or
+    beacon that fails is counted as dropped.
+  - Relay: `HubToHostV1::Beacon` (at most 1 KiB) shares the rate (4 a
+    second) of the writes but has a queue of its own (4) that goes first,
+    so a flood of writes cannot crowd it out (review round 1,
+    S25-SEC-3); it goes to `sockowld` as `FleetBeacon`. `ToClient::State`
+    goes to the hub as `HostToHubV1::State`. Only the newest statement is
+    kept, in a slot of its own like the snapshot and the usage, and it
+    goes after the queued items that fit in the update (S25-SEC-2): in a
+    hub outage statements cannot push write answers out of the queue, and
+    no backlog of old statements follows.
+  - `sockowl fleet beacon [--dir DIR] [--head HEX] [--chain DIR]
+    [--loop] [--every SECS]` (the beacon sender before the S38 client).
+    It signs a
+    beacon with the request key of the key directory for `--head` (the
+    genesis by default; `--chain` as in `fleet write`), refuses when that
+    member is not an active controller at that head, and sends it through
+    the hub with `fleet_send` (same Noise key and timestamps). With
+    `--loop` it sends one every `--every` seconds (default 60, 10 to 600)
+    on one session until an error. The
+    counter is the larger of the stored one plus 1 and the clock in ms,
+    stored in `beacon.counter` in the key directory (0600) before the
+    beacon is signed, so two machines of one member still send growing
+    counters.
+  - Local protocol: `VERSION` 25. `RequestV8` adds `FleetBeacon(bytes)`
+    (`ToDaemonV8`); `ToClientV10` adds `State(bytes)` and its `Reply`
+    carries `RequestV8` (`ReplyV7` keeps the old reply for V8 and V9).
+    New golden files `request/v8.jsonl` and `to-client/v10.jsonl`.
+    `sockowl-client` ignores `State`; the desktop needed no change.
+  - Fuzz target `signed_write` also decodes `StateV1`, `BeaconV1` and
+    `SignedStatementV1` and runs `verify_state` and `verify_beacon`.
+- Proto and versions (as built): `sockowl/state/v1`,
+  `sockowl/beacon/v1`, `sockowl/statement/signed` v1 (golden files in
+  `sockowl-fleet/testdata/sockowl/state/`, `beacon/` and `statement/`);
+  local `VERSION` 25 with `RequestV8`, `ToDaemonV8`, `ToClientV10`. The
+  net types are unchanged; `MemberStatus` gains `head_lag_s` (serde
+  default).
+- Tests: `sockowl-fleet`: state and beacon sign and verify, only an
+  active controller's beacon counts (a view user's does not), the beacon
+  time bounds (also with other settings), golden files; an unknown head
+  does not use the nonce; the timing defaults, each bound and the beacon
+  age over the window; the `fleet.toml` text (defaults, unknown keys and
+  tables, hub-only keys, bad values).
+  `sockowl`: a controller's beacon lets writes in, a view user's, a
+  malformed one, a replay and one over the rate do not; a beacon with an
+  unknown head asks for an early statement; statements carry the
+  revision and the head, verify with the host key and grow their
+  counter; a write with a newer head waits, is applied once the new head
+  is delivered (its signed ack goes to the relay stream), and one whose
+  head never comes is refused with a signed answer when its wait ends;
+  waiting writes are bounded; the counter file never goes down, and a
+  lost one goes on from the clock (SEC-8); a beacon for an unknown head
+  does not count and cannot be replayed, the next for the host's head
+  counts (SEC-7); `fleet.toml` sets the timing, a bad value, an unknown
+  key or a file others may write keeps the defaults with a problem
+  (R2-4); a damaged statement counter stays visible next to the beacon
+  problem (R2-6); `fleet beacon
+  --every` is bounded; a rules file behind the mark holds rule changes
+  (also when the key fails) and shows red until the ledger opens; a mark
+  at the file or no mark holds nothing; a file with another hash at the
+  mark holds changes, a failed mark write is red until one succeeds, a
+  mark ahead of the ledger is red at the open and kept (SEC-9).
+  `sockowl-relay`: beacons pass with their size limit, in a queue of
+  their own that goes before a flood of writes and is bounded (SEC-3);
+  statements keep only the newest and push no write answer out (SEC-2);
+  the write rate cannot fill the host's nonces (R2-2).
+  `sockowl-hub`: a beacon goes to the host session with the same bytes,
+  a bad signature, a too early one and a replay (also after a restart)
+  are dropped, a good beacon right after a bad one in one session is
+  dropped (SEC-1), a beacon past the max beacon age is not sent and not
+  passed (R2-1), `last_beacon_s`; a state statement goes to the
+  subscribed UI, sets `current`/`behind`, a behind head gets the
+  versions again but not a second time soon after for the same head
+  (SEC-5), resends at most every 5 s for any head and one statement per
+  2 s of a session before its decode (R2-5), a replay is dropped,
+  `head_lag_s`; statements stored from
+  many threads at once leave the highest counter (SEC-4); beacons go
+  before a flood of writes and leave one of the rate to writes (SEC-3);
+  `HeadLag` and `NoHeadBeacon` show only while the host has a session
+  and follow the settings; a bad timing is refused by `Hub::new`; the
+  time flags and their bounds. `fleet beacon` through a fake hub sends
+  growing, stored counters.
+- Not verified: beacons, statements and a fetch end to end over real
+  hub, relay and `sockowld` processes (each hop is tested on its own);
+  `fleet beacon` against `sockowl-hub` (only a fake hub in a test); the
+  fuzz target was only compiled, not run.
+- Owner decisions (2026-12-30):
+  - The time values are local settings of each process, with today's
+    values as defaults and bounds checked at the start (not fleet-wide
+    signed values). Built as above.
+  - `NoHeadBeacon` stays red for every online host while no controller
+    UI runs.
+  - `sockowld` keeps the beacon counters in memory only (S25-SEC-6).
+  - SEC-7 holds all rule changes but `auto`, local ones too, while the
+    rules file is behind the mark.
+- Security review round 1:
+  - S25-SEC-1: fixed. A UI session gets one beacon checked per 5 s,
+    before the decode, the signature check and the chain lock.
+  - S25-SEC-2: fixed. The relay keeps only the newest state statement in
+    a slot of its own; statements no longer push write answers out.
+  - S25-SEC-3: fixed. The hub sends beacons before writes and leaves one
+    of the 4 a second to writes; the relay has a beacon queue of its own
+    that goes first.
+  - S25-SEC-4: fixed. The hub checks and stores a statement's counter in
+    one step under the store lock.
+  - S25-SEC-5: fixed. A session sends the versions again for the same
+    stated head at most every 30 s.
+  - S25-SEC-6: accepted by the owner. The beacon counters of `sockowld`
+    stay in memory; after a restart a beacon up to the max beacon age
+    old can count again.
+  - S25-SEC-7: fixed (the stricter variant). A beacon for a head the
+    host does not have only makes it fetch that head; it does not count.
+  - S25-SEC-8: fixed. The statement counter is the larger of the stored
+    one plus 1 and the clock in ms.
+  - S25-SEC-9: fixed. A failed mark write is red until one succeeds; a
+    mark ahead of the ledger at its open is red and kept; equal counters
+    with another hash are red and hold changes.
+  - S25-SEC-10: no change.
+- Security review round 2:
+  - S25-R2-1: fixed. The hub sends a stored beacon to hosts only while
+    its own time passes `Timing::beacon_time`, and sets `beacon_passed`
+    only then.
+  - S25-R2-2: fixed. The upper bound of max ahead is 120 s
+    (`MAX_AHEAD_LIMIT_S`); a test asserts that 4 writes a second for 120
+    s plus the 5 minute life stay below `MAX_NONCES`.
+  - S25-R2-3: docs. The worst-case beacon staleness (12 minutes by
+    default) is stated; the text on `valid_until` now says only the
+    host's own is checked, controllers go by their state word.
+  - S25-R2-4: fixed. A bad `fleet.toml` keeps the fleet on with the
+    defaults and shows a red problem.
+  - S25-R2-5: fixed. One statement per host session is checked per 2 s
+    before its decode; resends go at most every 5 s for any head.
+  - S25-R2-6: fixed. The fleet write problems and the ledger status
+    join all present problems.
+  - S25-R2-7: docs. The crash window between the entry and the mark is
+    described.
+- Open owner questions (safe defaults in place):
+  - A beacon for a head older than the host's does not count. Is that
+    right, or should any beacon of an active controller count?
+  - Beacon counter of `fleet beacon`: the larger of the stored one plus
+    1 and the clock in ms, so several machines of one member work. OK?
+  - Head lag is computed at the hub from the statements. A UI-side
+    comparison waits for S38.
+  - The fetch of a newer head is an early state statement (no new net
+    type). OK, or a request type of its own?
+  - Waiting writes: 16 in all, 4 per signer, 30 s. OK?
+  - A beacon that fails its check at the hub is only counted as
+    dropped, not shown as `InvalidSignature` as a write is. Show it?
+  - The settings file of `sockowld` is `/etc/sockowl/fleet/fleet.toml`
+    (in the fleet directory), not `/etc/sockowl/fleet.toml` as named. OK?
 
 ### S26 – Drift and baseline
 

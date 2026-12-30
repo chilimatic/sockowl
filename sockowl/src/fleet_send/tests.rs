@@ -33,8 +33,9 @@ fn fleet(d: &Path) -> (std::path::PathBuf, Genesis) {
 
 /// The hub side: one session; every write gets an answer to another
 /// write first (with a bad signature), then an `Applied` ack of web1.
-/// Ends when the client closes.
-fn fake_hub(l: std::net::TcpListener, genesis: Genesis) {
+/// Ends when the client closes, with the beacons it got.
+fn fake_hub(l: std::net::TcpListener, genesis: Genesis) -> Vec<Vec<u8>> {
+    let mut beacons = Vec::new();
     let (mut s, peer) = l.accept().unwrap();
     s.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
     let mut buf = [0u8; 64 * 1024];
@@ -57,14 +58,14 @@ fn fake_hub(l: std::net::TcpListener, genesis: Genesis) {
     loop {
         for w in ch.poll_send(Instant::now()).unwrap() {
             if s.write_all(&w).is_err() {
-                return;
+                return beacons;
             }
         }
         match s.read(&mut buf) {
-            Ok(0) => return,
+            Ok(0) => return beacons,
             Ok(n) => spare.extend_from_slice(&buf[..n]),
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
-            Err(_) => return,
+            Err(_) => return beacons,
         }
         loop {
             let (n, m) = r.feed(&spare, Instant::now()).unwrap();
@@ -72,7 +73,14 @@ fn fake_hub(l: std::net::TcpListener, genesis: Genesis) {
             let Some(m) = m else { break };
             let Some(u) = ch.receive(&m, Instant::now()).unwrap() else { continue };
             for e in net::read_update(&u).unwrap() {
-                let Ok(UiToHubV1::Write(w)) = UiToHubV1::from_envelope(&e, UiToHubV1::VERSION) else { continue };
+                let w = match UiToHubV1::from_envelope(&e, UiToHubV1::VERSION) {
+                    Ok(UiToHubV1::Write(w)) => w,
+                    Ok(UiToHubV1::Beacon(b)) => {
+                        beacons.push(b.0);
+                        continue;
+                    }
+                    _ => continue,
+                };
                 let (by, write) = ack::write_ref(&w.0).unwrap();
                 let a = AckV1 {
                     ctx: Context::Ack,
@@ -154,4 +162,36 @@ fn a_head_after_the_genesis_needs_the_chain() {
     let e = crate::fleet_cli::chain_at(&genesis, sockowl_proto::Hash([3; 32]), Some(&d.0)).unwrap_err();
     assert!(e.to_string().contains("is not in the versions"), "{e}");
     assert_eq!(crate::fleet_cli::chain_at(&genesis, genesis.fingerprint(), None).unwrap().seq(), 0);
+}
+
+/// `fleet beacon`: the beacons go to the hub on one session; each is
+/// signed by the controller for the head, and the counter grows and is
+/// stored, also over two runs.
+#[test]
+fn beacons_go_to_the_hub_with_a_growing_counter() {
+    let d = crate::fleet::tests::Dir::new("cli-beacon");
+    let (dir, genesis) = fleet(&d.0);
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let g = genesis.clone();
+    let hub = std::thread::spawn(move || fake_hub(l, g));
+    let hub_key = x25519_public(&Secret::from_bytes([5; 32]));
+    let chain = Chain::new(genesis.clone()).unwrap();
+    let rk = SecretKey::new(KeyKind::Request, &keyfile::read_plain(&dir.join(sockowl_fleet::keys::REQUEST_KEY), KeyKind::Request).unwrap()).unwrap();
+    let mut n = 0;
+    let next = || {
+        n += 1;
+        if n > 3 {
+            anyhow::bail!("stop");
+        }
+        let counter = crate::fleet_cli::next_beacon_counter(&dir, 5).unwrap();
+        let b = sockowl_fleet::statement::BeaconV1 { ctx: Context::Beacon, fleet: genesis.fingerprint(), by: ActorId::new("ctl").unwrap(), head: genesis.fingerprint(), time: 1, counter };
+        Ok(sockowl_fleet::statement::sign_beacon(&rk, b).unwrap())
+    };
+    let e = beacons_via(&dir, &[addr], &hub_key, next, true, Duration::from_millis(50)).unwrap_err();
+    assert_eq!(e.to_string(), "stop");
+    let got = hub.join().unwrap();
+    let counters: Vec<u64> = got.iter().map(|b| sockowl_fleet::statement::verify_beacon(chain.state(), None, b).unwrap().counter).collect();
+    assert_eq!(counters, [5, 6, 7], "at least the clock, then growing");
+    assert_eq!(crate::fleet_cli::next_beacon_counter(&dir, 0).unwrap(), 8, "stored");
 }

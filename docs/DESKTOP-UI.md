@@ -2327,6 +2327,10 @@ gaps of U2, U8, U11 and U12-S4 and the capture gaps of U11.
     `ToDaemonV7`, `ToClientV8`). The desktop and `sockowl-client` needed
     no change: they use the current names (`local::current`), and they
     never send `FleetWrite`.
+  - Step S25 took local `VERSION` 25 (`RequestV8` with `FleetBeacon`,
+    `ToDaemonV8`, `ToClientV10` with `State`). `sockowl-client` ignores
+    `State` and `WriteAck` (relay-only lines); the desktop needed no
+    change.
 
 ### U9-U12 – The rest
 

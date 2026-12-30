@@ -175,12 +175,15 @@ fn item_size(item: &Item) -> usize {
 }
 
 /// What `sockowld` sent and the hub has not got yet. Only the latest
-/// snapshot and the latest usage are kept; log events, alerts and
-/// listeners queue up to [`MAX_PENDING`] items and [`MAX_PENDING_BYTES`].
+/// snapshot, the latest usage and the latest state statement are kept;
+/// log events, alerts, listeners and write answers queue up to
+/// [`MAX_PENDING`] items and [`MAX_PENDING_BYTES`].
 #[derive(Default)]
 pub struct Pending {
     snapshot: Option<Taken>,
     usage: Option<Usage>,
+    /// The newest signed state statement (S25).
+    state: Option<Vec<u8>>,
     items: VecDeque<(Item, Instant)>,
     /// The [`item_size`] of all items.
     bytes: usize,
@@ -213,6 +216,15 @@ impl Pending {
     /// order with the other items.
     pub fn ack(&mut self, bytes: Vec<u8>, at: Instant) {
         self.push(Item::Ack(bytes), at);
+    }
+
+    /// The host's signed state statement; it replaces one that was not
+    /// sent (review S25-SEC-2): statements do not queue with the write
+    /// answers, so in a hub outage they cannot push answers out, and only
+    /// the newest goes when the hub is back. It goes after the queued
+    /// items that fit in the same update.
+    pub fn state(&mut self, bytes: Vec<u8>) {
+        self.state = Some(bytes);
     }
 
     /// The usage; it replaces one that was not sent.
@@ -257,7 +269,10 @@ impl Pending {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.items.is_empty() && self.snapshot.is_none() && self.usage.is_none()
+        self.items.is_empty()
+            && self.snapshot.is_none()
+            && self.usage.is_none()
+            && self.state.is_none()
     }
 }
 
@@ -555,6 +570,24 @@ impl Link {
         }
         if !logs.is_empty() {
             envs.push(HostToHubV1::Log(logs).to_envelope(up)?);
+        }
+        // The newest state statement after the items that fit; one that
+        // does not fit waits for the next update.
+        if let Some(b) = pending.state.take()
+            && !add(
+                &HostToHubV1::State(cbor::Bytes(b.clone())),
+                up,
+                &mut envs,
+                &mut size,
+                false,
+            )?
+        {
+            if envs.is_empty() {
+                self.notes
+                    .push("state statement too large for an update, not sent".into());
+            } else {
+                pending.state = Some(b);
+            }
         }
         if envs.is_empty() {
             return Ok(None);

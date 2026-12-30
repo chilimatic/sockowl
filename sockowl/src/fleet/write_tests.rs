@@ -34,7 +34,7 @@ fn start(h: &Host, beacons: bool) -> (Monitor<Kern>, DaemonFleet) {
     }
     f.ledger.as_ref().unwrap().writable().unwrap();
     if beacons {
-        f.beacon = |_| true;
+        f.beacons.seen_at(ActorId::new("ctl").unwrap(), Instant::now());
     }
     (m, f)
 }
@@ -177,8 +177,8 @@ fn base_rev_must_be_the_current_revision() {
     assert_eq!(counter(&m), at);
 }
 
-/// A write is used once, also after a restart of `sockowld`; until S25
-/// sends beacons every write is refused (check 7); a Stuck host refuses
+/// A write is used once, also after a restart of `sockowld`; without a
+/// counted beacon every write is refused (check 7); a Stuck host refuses
 /// every write.
 #[test]
 fn replays_beacons_and_stuck_are_refused() {
@@ -192,7 +192,7 @@ fn replays_beacons_and_stuck_are_refused() {
     let msg = send(&mut f, &mut m, bytes.clone());
     assert!(msg.contains("replay"), "{msg}");
 
-    // A new sockowld without beacons (the default until S25): the nonces
+    // A new sockowld without beacons (none counted yet): the nonces
     // are gone, the floor file is not, and check 4 comes before check 7.
     drop((m, f));
     let (mut m, mut f) = start(&h, false);
@@ -203,7 +203,7 @@ fn replays_beacons_and_stuck_are_refused() {
     assert!(msg.contains("no head beacon"), "{msg}");
 
     // Stuck.
-    f.beacon = |_| true;
+    f.beacons.seen_at(ActorId::new("ctl").unwrap(), Instant::now());
     m.kernel_stale = true;
     f.ledger_round(&mut m, Instant::now());
     let at = counter(&m);
@@ -254,7 +254,7 @@ fn writes_without_rule_changes_are_known() {
     assert!(!changes_no_rules(&WriteRequestV1::SetLimit { exe: "/usr/bin/curl".into(), up_bps: Some(1_000_000), down_bps: None }));
     // Limits go from bytes per second to MB per second.
     let w = wire_request(&WriteRequestV1::SetLimit { exe: "/usr/bin/curl".into(), up_bps: Some(1_500_000), down_bps: None });
-    assert_eq!(w, Some(sockowl_proto::local::RequestV7::SetLimit { exe: "/usr/bin/curl".into(), up_mb: Some(1.5), down_mb: None }));
+    assert_eq!(w, Some(sockowl_proto::local::RequestV8::SetLimit { exe: "/usr/bin/curl".into(), up_mb: Some(1.5), down_mb: None }));
     assert!(!changes_no_rules(&WriteRequestV1::AcceptBaseline { rev: sockowl_proto::ledger::RevisionV1 { counter: 1, hash: sockowl_proto::Hash([1; 32]) } }));
     assert_eq!(wire_request(&WriteRequestV1::ReplaceRules { rules: Default::default() }), None, "no local request");
 }
@@ -272,17 +272,17 @@ fn a_refused_request_is_never_applied() {
     let id = m.rules.rules[0].id;
     let wrong = WriteRequestV1::RemoveRule { id, hash: sockowl_proto::Hash([9; 32]) };
     let bytes = signed(&f, 1, Some(at), wrong, true);
-    let (msg, outcome) = f.fleet_write(&bytes, &mut m, wall_ms(), &mut false);
+    let (msg, outcome) = f.fleet_write(&bytes, &mut m, wall_ms(), Instant::now(), &mut false);
     assert!(matches!(outcome, Outcome::Refused(_)) && msg.contains("refused"), "{msg}");
     let timer = WriteRequestV1::SetRuleTimer { id: 999, hash: sockowl_proto::Hash([9; 32]), secs: Some(60) };
     let bytes = signed(&f, 2, Some(at), timer, true);
-    let (msg, outcome) = f.fleet_write(&bytes, &mut m, wall_ms(), &mut false);
+    let (msg, outcome) = f.fleet_write(&bytes, &mut m, wall_ms(), Instant::now(), &mut false);
     assert!(matches!(outcome, Outcome::Refused(_)), "{msg}");
     let bytes = signed(&f, 3, None, WriteRequestV1::ScanDevices, true);
-    let (msg, outcome) = f.fleet_write(&bytes, &mut m, wall_ms(), &mut false);
+    let (msg, outcome) = f.fleet_write(&bytes, &mut m, wall_ms(), Instant::now(), &mut false);
     assert!(matches!(&outcome, Outcome::Refused(r) if r.contains("device discovery is off")), "{msg}");
     let bytes = signed(&f, 4, Some(at), deny_curl(), false);
-    let (msg, outcome) = f.fleet_write(&bytes, &mut m, wall_ms(), &mut false);
+    let (msg, outcome) = f.fleet_write(&bytes, &mut m, wall_ms(), Instant::now(), &mut false);
     assert_eq!(outcome, Outcome::Applied, "{msg}");
     assert!(m.write_gate.is_none(), "the gate is gone after the write");
     // Review L2: text from a write that does not decode is never shown,
@@ -656,4 +656,256 @@ fn controller_in_the_ack_comes_from_the_check() {
     let bytes = signed(&f, 2, None, WriteRequestV1::ScanDevices, true);
     let Ok(ack::Reply::Ack(a)) = answer(&mut f, &mut m, bytes) else { panic!() };
     assert!(a.controller);
+}
+
+/// A beacon of `by` signed with the request key `seed`, for `head`.
+fn beacon(f: &DaemonFleet, by: &str, seed: u8, head: sockowl_proto::Hash, counter: u64) -> Vec<u8> {
+    let b = sockowl_fleet::statement::BeaconV1 {
+        ctx: Context::Beacon,
+        fleet: f.host.chain().unwrap().state().fleet(),
+        by: ActorId::new(by).unwrap(),
+        head,
+        time: wall_ms(),
+        counter,
+    };
+    sockowl_fleet::statement::sign_beacon(&key(KeyKind::Request, seed), b).unwrap()
+}
+
+/// The reply to a beacon, at the time of the last one (so the beacon
+/// rate gets no new tokens).
+fn send_beacon(f: &mut DaemonFleet, m: &mut Monitor<Kern>, bytes: Vec<u8>) -> String {
+    let at = f.beacon_rate.last;
+    match f.request(&Request::FleetBeacon(bytes), m, at) {
+        Some((Some(ToClient::Reply { req: Request::FleetBeacon(b), msg }), false)) if b.is_empty() => msg,
+        _ => panic!("no beacon reply"),
+    }
+}
+
+/// S25 check 7: a beacon of an active controller lets writes in; a
+/// replayed beacon, one of a member that is no controller and one with an
+/// older head do not count. A beacon with an unknown head asks the hub
+/// for that head (an early state statement).
+#[test]
+fn a_controller_beacon_lets_writes_in() {
+    let d = super::tests::Dir::new("beacon-count");
+    let h = host(&d);
+    enabled(&h);
+    let (mut m, mut f) = start(&h, false);
+    let head = f.host.chain().unwrap().head();
+    let at = counter(&m);
+    let msg = write(&mut f, &mut m, 1, Some(at), deny_curl(), false);
+    assert!(msg.contains("no head beacon"), "{msg}");
+    let b = beacon(&f, "viewer", 9, head, 1);
+    let msg = send_beacon(&mut f, &mut m, b);
+    assert!(msg.contains("not an active controller"), "{msg}");
+    let msg = send_beacon(&mut f, &mut m, b"junk".to_vec());
+    assert_eq!(msg, "beacon refused: malformed beacon");
+    let msg = write(&mut f, &mut m, 2, Some(at), deny_curl(), false);
+    assert!(msg.contains("no head beacon"), "{msg}");
+    let b = beacon(&f, "ctl", 2, head, 5);
+    let msg = send_beacon(&mut f, &mut m, b);
+    assert_eq!(msg, "beacon of ctl counted");
+    let msg = write(&mut f, &mut m, 3, Some(at), deny_curl(), false);
+    assert_eq!(msg, "applied");
+    let b = beacon(&f, "ctl", 2, head, 5);
+    let msg = send_beacon(&mut f, &mut m, b);
+    assert!(msg.contains("replay"), "{msg}");
+    // Over the rate (as many per second as deliveries): no reply.
+    let b = beacon(&f, "ctl", 2, head, 6);
+    let at = f.beacon_rate.last;
+    assert!(f.request(&Request::FleetBeacon(b), &mut m, at).is_some_and(|r| r.0.is_none()));
+    // A head the host does not have: the next statement goes out early.
+    let t = Instant::now();
+    f.statement_round(&mut m, t);
+    assert_eq!(f.take_out().len(), 1, "the first statement");
+    let b = beacon(&f, "ctl", 2, sockowl_proto::Hash([9; 32]), 7);
+    let at = f.beacon_rate.last + Duration::from_secs(1);
+    let Some((Some(ToClient::Reply { msg, .. }), false)) = f.request(&Request::FleetBeacon(b), &mut m, at) else { panic!() };
+    assert!(msg.contains("asked the hub"), "{msg}");
+    f.statement_round(&mut m, t + Duration::from_secs(1));
+    assert!(f.take_out().is_empty(), "not before the gap");
+    f.statement_round(&mut m, t + beacons::STATE_MIN_GAP);
+    assert!(matches!(&f.take_out()[..], [ToClient::State(_)]), "the fetch");
+}
+
+/// S25-SEC-7: a beacon for a head the host does not have does not count
+/// for check 7 (it only makes the host fetch that head), and its counter
+/// cannot be sent again; the next beacon for the host's head counts.
+#[test]
+fn a_beacon_for_an_unknown_head_does_not_count() {
+    let d = super::tests::Dir::new("beacon-unknown-head");
+    let h = host(&d);
+    enabled(&h);
+    let (mut m, mut f) = start(&h, false);
+    let head = f.host.chain().unwrap().head();
+    let at = counter(&m);
+    let newer = beacon(&f, "ctl", 2, sockowl_proto::Hash([9; 32]), 7);
+    let msg = send_beacon(&mut f, &mut m, newer.clone());
+    assert!(msg.contains("not counted") && msg.contains("asked the hub"), "{msg}");
+    let msg = write(&mut f, &mut m, 1, Some(at), deny_curl(), false);
+    assert!(msg.contains("no head beacon"), "{msg}");
+    assert!(f.beacon_problem(f.started + f.timing.beacon_window).is_some(), "still red");
+    let at_rate = f.beacon_rate.last + Duration::from_secs(1);
+    let Some((Some(ToClient::Reply { msg, .. }), false)) = f.request(&Request::FleetBeacon(newer), &mut m, at_rate) else { panic!() };
+    assert!(msg.contains("replay"), "{msg}");
+    let b = beacon(&f, "ctl", 2, head, 8);
+    assert_eq!(send_beacon(&mut f, &mut m, b), "beacon of ctl counted");
+    assert_eq!(write(&mut f, &mut m, 2, Some(at), deny_curl(), false), "applied");
+}
+
+/// S25: the host's state statement names its revision and head, is
+/// signed with the host key, and its counter grows.
+#[test]
+fn state_statements_carry_the_revision_and_the_head() {
+    let d = super::tests::Dir::new("state-statement");
+    let h = host(&d);
+    enabled(&h);
+    let (mut m, mut f) = start(&h, true);
+    let t = Instant::now();
+    f.statement_round(&mut m, t);
+    let [ToClient::State(b)] = &f.take_out()[..] else { panic!("one statement") };
+    let chain = f.host.chain().unwrap();
+    let s = sockowl_fleet::statement::verify_state(chain.state(), Some(&ActorId::new("web1").unwrap()), b).unwrap();
+    assert_eq!(s.head, chain.head());
+    assert_eq!(s.rev.counter, counter(&m));
+    // At least the clock in ms (S25-SEC-8).
+    assert!(s.counter >= 1_798_329_600_000, "{}", s.counter);
+    let first = s.counter;
+    // A rule change: the next one goes out after the gap.
+    let at = counter(&m);
+    assert_eq!(write(&mut f, &mut m, 1, Some(at), deny_curl(), false), "applied");
+    f.statement_round(&mut m, t + beacons::STATE_MIN_GAP);
+    let [ToClient::State(b)] = &f.take_out()[..] else { panic!("one statement") };
+    let chain = f.host.chain().unwrap();
+    let s = sockowl_fleet::statement::verify_state(chain.state(), None, b).unwrap();
+    assert_eq!(s.rev.counter, at + 1);
+    assert!(s.counter > first);
+}
+
+/// S25 check 6: a write with a head the host does not have waits for it
+/// (the hub is asked with an early statement) and is checked again when
+/// a new head is in force; one whose head never comes is refused with a
+/// signed answer when its wait ends. Its nonce is not used meanwhile.
+#[test]
+fn a_write_with_a_newer_head_waits_for_it() {
+    use sockowl_fleet::chain::{Chain, ChangeV1, Diff, DiffItemV1, MemberChangedV1, SegmentV1, sign_change};
+    let d = super::tests::Dir::new("write-newer-head");
+    let h = host(&d);
+    enabled(&h);
+    let (mut m, mut f) = start(&h, true);
+    let t = Instant::now();
+    f.statement_round(&mut m, t);
+    f.take_out();
+    // The next version of the chain, not delivered yet.
+    let chain = Chain::new(f.host.chain().unwrap().genesis().clone()).unwrap();
+    let hub = chain.state().member(&ActorId::new("hub").unwrap()).unwrap();
+    let mut moved = hub.member().clone();
+    moved.addrs = vec![sockowl_fleet::manifest::HubAddr("198.51.100.7".parse().unwrap())];
+    let change = ChangeV1 {
+        ctx: Context::Manifest,
+        fleet: chain.state().fleet(),
+        id: sockowl_proto::Hash([1; 32]),
+        expiry: u64::MAX,
+        pre: [(moved.name.clone(), Some(hub.hash().unwrap()))].into(),
+        diff: vec![DiffItemV1::new(&Diff::MemberChanged(MemberChangedV1 { name: moved.name.clone(), entry: Some(moved), op: None })).unwrap()],
+    };
+    let (raw, sigs) = sign_change(&change, &[&key(KeyKind::Controller, 3)]).unwrap();
+    let v1 = chain.build(raw, sigs, 1_798_329_600_000).unwrap();
+    let at = counter(&m);
+    let sign_for = |head, n: u8| {
+        let now = wall_ms();
+        let w = WriteV1 {
+            ctx: Context::Write,
+            fleet: chain.state().fleet(),
+            host: ActorId::new("web1").unwrap(),
+            base_rev: Some(at),
+            head,
+            issued_at: now,
+            nonce: Nonce([n; 16]),
+            expiry: now + 60_000,
+            request: deny_curl(),
+        };
+        write::sign(ActorId::new("ctl").unwrap(), w, &key(KeyKind::Request, 2), None).unwrap()
+    };
+    let waits = sign_for(v1.hash(), 1);
+    let never = sign_for(sockowl_proto::Hash([9; 32]), 2);
+    for b in [&waits, &never] {
+        let msg = send(&mut f, &mut m, b.clone());
+        assert!(msg.starts_with("fleet write waits: "), "{msg}");
+    }
+    // The same write again waits once.
+    assert!(send(&mut f, &mut m, waits.clone()).starts_with("fleet write waits: "));
+    assert_eq!(f.parked.len(), 2);
+    f.statement_round(&mut m, t + beacons::STATE_MIN_GAP);
+    assert!(matches!(&f.take_out()[..], [ToClient::State(_)]), "asks the hub for the head");
+    // The new head comes: the waiting write is checked again and applied.
+    let seg = SegmentV1::encode([v1.raw()]).unwrap();
+    let Some((Some(ToClient::Reply { msg, .. }), true)) = f.request(&Request::DeliverManifest(seg), &mut m, t) else { panic!() };
+    assert!(msg.contains(" v1"), "{msg}");
+    f.beacons.seen_at(ActorId::new("ctl").unwrap(), Instant::now());
+    f.statement_round(&mut m, t + beacons::STATE_MIN_GAP);
+    let acks: Vec<_> = f.take_out().into_iter().filter_map(|o| if let ToClient::WriteAck(b) = o { Some(b) } else { None }).collect();
+    assert_eq!(acks.len(), 1, "only the write whose head came");
+    let r = ack::verify_reply(f.host.chain().unwrap().state(), None, &acks[0]).unwrap();
+    let ack::Reply::Ack(a) = r else { panic!() };
+    assert_eq!(a.result, ack::AckResultV1::Applied);
+    assert_eq!(f.parked.len(), 1);
+    // The other one is refused when its wait ends, with a signed answer.
+    f.statement_round(&mut m, Instant::now() + beacons::FETCH_WAIT);
+    let out = f.take_out();
+    let Some(ToClient::WriteAck(b)) = out.iter().find(|o| matches!(o, ToClient::WriteAck(_))) else { panic!("{}", out.len()) };
+    let ack::Reply::Ack(a) = ack::verify_reply(f.host.chain().unwrap().state(), None, b).unwrap() else { panic!() };
+    assert!(matches!(&a.result, ack::AckResultV1::Refused(r) if r.as_bytes().starts_with(b"unknown")), "{:?}", a.result);
+    assert_eq!(f.parked.len(), 0);
+    // The first write is done: sent again, it is a replay.
+    let msg = send(&mut f, &mut m, waits);
+    assert!(msg.contains("replay"), "{msg}");
+}
+
+/// S25: the queue of waiting writes is bounded per signer; a write over
+/// the bound is refused at once with a signed answer.
+#[test]
+fn waiting_writes_are_bounded() {
+    let d = super::tests::Dir::new("write-park-bound");
+    let h = host(&d);
+    enabled(&h);
+    let (mut m, mut f) = start(&h, true);
+    let c = f.host.chain().unwrap();
+    let fleet = c.state().fleet();
+    let mk = |n: u8| {
+        let now = wall_ms();
+        let w = WriteV1 {
+            ctx: Context::Write,
+            fleet,
+            host: ActorId::new("web1").unwrap(),
+            base_rev: None,
+            head: sockowl_proto::Hash([9; 32]),
+            issued_at: now,
+            nonce: Nonce([n; 16]),
+            expiry: now + 60_000,
+            request: WriteRequestV1::ScanDevices,
+        };
+        write::sign(ActorId::new("ctl").unwrap(), w, &key(KeyKind::Request, 2), None).unwrap()
+    };
+    for n in 0..beacons::MAX_PARKED_PER_SIGNER as u8 {
+        assert!(send(&mut f, &mut m, mk(n)).starts_with("fleet write waits: "));
+    }
+    let msg = send(&mut f, &mut m, mk(99));
+    assert!(msg.starts_with("refused: unknown") && msg.contains("too many writes"), "{msg}");
+}
+
+/// S25-R2-6: the problems of the fleet writes do not hide each other: a
+/// damaged statement counter stays visible while no beacon came.
+#[test]
+fn fleet_write_problems_are_all_shown() {
+    let d = super::tests::Dir::new("write-problems-joined");
+    let h = host(&d);
+    enabled(&h);
+    std::fs::create_dir_all(&h.paths.state).unwrap();
+    std::fs::write(h.paths.state.join(beacons::STATE_FILE), "x").unwrap();
+    let (mut m, mut f) = start(&h, false);
+    let at = f.started + f.timing.beacon_window;
+    f.ledger_round(&mut m, at);
+    let p = m.snapshot().rules.ledger.unwrap().problem.unwrap().display().to_string();
+    assert!(p.contains("no head beacon") && p.contains("no state statements"), "{p}");
 }

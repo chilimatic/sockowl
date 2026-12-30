@@ -25,6 +25,15 @@
 //! applied or refused, is logged with the controller's name; text from a
 //! write is escaped, and a write that does not decode is only
 //! "malformed".
+//!
+//! Step S25 (`beacons`): head beacons of the controllers come from the
+//! relay as `FleetBeacon`; check 7 passes while an active controller's
+//! beacon came in the last 10 minutes, by the monotonic clock. A write or
+//! a beacon with a head this host does not have makes it ask the hub for
+//! that head: an early state statement, after which the hub sends the
+//! versions it lacks. Such a write waits (bounded) and is checked again
+//! with the new head. Every minute, and soon after a change, the host
+//! sends its signed state statement (revision and head) to the relay.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::mpsc;
@@ -33,7 +42,8 @@ use std::time::{Duration, Instant};
 use sockowl_common::{DIR_OUT, IPPROTO_TCP};
 use sockowl_fleet::host::{Delivered, FLEET_PORT, HostFleet, HostPaths};
 use sockowl_fleet::ack::AnswerConflictV1;
-use sockowl_fleet::write::{self, HostCheck, MAX_AHEAD_MS, MAX_NARROWING_RULES, Nonces, RateLimit, WRITES_PER_MINUTE, WriteError, WriteRequestV1};
+use sockowl_fleet::statement::{HOST_SETTINGS_FILE, StateV1, Timing};
+use sockowl_fleet::write::{self, HostCheck, MAX_NARROWING_RULES, Nonces, RateLimit, WRITES_PER_MINUTE, WriteError, WriteRequestV1};
 use sockowl_proto::Hash;
 use sockowl_proto::fsm::Membership;
 use sockowl_proto::local as wire;
@@ -155,8 +165,26 @@ pub(crate) struct DaemonFleet {
     saved_issued: u64,
     nonces: Nonces,
     rate: RateLimit,
-    /// Check 7. There are no head beacons before step S25: it refuses.
-    beacon: fn(u64) -> bool,
+    /// Check 7: the head beacons counted (S25).
+    beacons: beacons::Beacons,
+    /// Beacons checked per second, like deliveries.
+    beacon_rate: Bucket,
+    statements: beacons::Statements,
+    /// Writes that wait for a newer manifest head.
+    parked: beacons::Parked,
+    /// A new head is in force: the parked writes are checked again.
+    new_head: bool,
+    /// Lines for the relay stream that are no reply: signed answers to
+    /// parked writes and state statements.
+    out: Vec<ToClient>,
+    /// The start of this `sockowld`: no beacon problem before the beacon
+    /// window has passed.
+    started: Instant,
+    /// The time values, from `HOST_SETTINGS_FILE` (defaults without it,
+    /// or when it is bad).
+    timing: Timing,
+    /// Why `HOST_SETTINGS_FILE` was not used: a red problem.
+    settings_problem: Option<String>,
 }
 
 impl DaemonFleet {
@@ -167,7 +195,23 @@ impl DaemonFleet {
         match HostFleet::load(paths) {
             Ok(None) => (None, Vec::new()),
             Ok(Some((host, notes))) => {
+                let file = host.paths().config.join(HOST_SETTINGS_FILE);
+                let timing = match crate::rulefile::read(&file, false) {
+                    Ok(None) => Ok(Timing::default()),
+                    Ok(Some(text)) => Timing::parse_host(&text),
+                    Err(e) => Err(e),
+                };
+                // A bad file never sets its values: the defaults, and a red
+                // problem (S25-R2-4). The fleet stays on, so the ledger
+                // still records every change.
+                let (timing, settings_problem) = match timing {
+                    Ok(t) => (t, None),
+                    Err(e) => (Timing::default(), Some(format!("{} invalid: {e}; using defaults", file.display()))),
+                };
+                let mut notes = notes;
+                notes.extend(settings_problem.clone());
                 let started_ms = wall_ms();
+                let statements = beacons::Statements::load(&host.paths().state);
                 let floor = write::read_floor(&host.paths().state, started_ms);
                 (
                     Some(DaemonFleet {
@@ -187,7 +231,15 @@ impl DaemonFleet {
                         saved_issued: 0,
                         nonces: Nonces::default(),
                         rate: RateLimit::new(WRITES_PER_MINUTE),
-                        beacon: write::no_beacons,
+                        beacons: beacons::Beacons::default(),
+                        beacon_rate: Bucket { tokens: DELIVERY_BURST, last: now },
+                        statements,
+                        parked: beacons::Parked::default(),
+                        new_head: false,
+                        out: Vec::new(),
+                        started: now,
+                        timing,
+                        settings_problem,
                     }),
                     notes,
                 )
@@ -204,7 +256,10 @@ impl DaemonFleet {
     /// Each round of the main loop for the host ledger; whether the
     /// snapshot changed.
     pub(crate) fn ledger_round<K: Kernel>(&mut self, mon: &mut Monitor<K>, now: Instant) -> bool {
-        let problem = self.floor_problem(wall_ms());
+        // All present problems, so none hides another (S25-R2-6).
+        let problems: Vec<String> =
+            [self.floor_problem(wall_ms()), self.settings_problem.clone(), self.beacon_problem(now), self.statements.problem()].into_iter().flatten().collect();
+        let problem = (!problems.is_empty()).then(|| problems.join("; "));
         match &mut self.ledger {
             Some(l) => {
                 l.set_write_problem(problem);
@@ -214,6 +269,75 @@ impl DaemonFleet {
         }
     }
 
+    /// Check 7 for the UIs: red when no active controller sent a head
+    /// beacon in the beacon window (not in the first window after the
+    /// start, when none can have come yet).
+    fn beacon_problem(&self, now: Instant) -> Option<String> {
+        let chain = self.host.chain()?;
+        let window = self.timing.beacon_window;
+        if now.saturating_duration_since(self.started) < window || self.beacons.recent(chain, now, window) {
+            return None;
+        }
+        Some(format!("fleet writes refused: no head beacon of a controller in the last {} s", window.as_secs()))
+    }
+
+    /// Each round of the main loop, after `ledger_round`: the writes that
+    /// waited for a newer head (checked again after a new head, refused
+    /// when their wait ends), and the state statement when one is due.
+    /// Whether the snapshot changed.
+    pub(crate) fn statement_round<K: Kernel>(&mut self, mon: &mut Monitor<K>, now: Instant) -> bool {
+        let mut changed = false;
+        let due = if std::mem::take(&mut self.new_head) { self.parked.take_all() } else { self.parked.expired(now) };
+        for w in due {
+            changed |= self.recheck(w, mon, now);
+        }
+        let Some(l) = &self.ledger else {
+            return changed;
+        };
+        let (Some(host), Some(chain), Some(rev)) = (l.name().cloned(), self.host.chain(), l.revision()) else {
+            return changed;
+        };
+        let head = chain.head();
+        let Some(counter) = self.statements.next(rev, head, now, wall_ms(), self.timing.state_every) else {
+            return changed;
+        };
+        let s = StateV1 { ctx: sockowl_fleet::Context::State, fleet: self.host.pin(), host, rev, head, time: wall_ms(), counter };
+        if let Some(b) = l.sign_state(s) {
+            self.out.push(ToClient::State(b));
+        }
+        changed
+    }
+
+    /// A parked write: checked again. One that still waits goes back
+    /// until its time ends; then it is refused with "unknown head".
+    fn recheck<K: Kernel>(&mut self, w: beacons::Waiting, mon: &mut Monitor<K>, now: Instant) -> bool {
+        let mut controller = false;
+        let (mut msg, mut outcome) = self.fleet_write(&w.bytes, mon, wall_ms(), now, &mut controller);
+        let bytes = w.bytes.clone();
+        if outcome == Outcome::Waits {
+            if now < w.until && self.parked.park(w).is_ok() {
+                return false;
+            }
+            let why = WriteError::UnknownHead.to_string();
+            msg = format!("fleet write refused: {why}");
+            outcome = Outcome::Refused(why);
+        }
+        eprintln!("sockowld: {}", sockowl_proto::rawstr::sanitize(&msg));
+        let changed = matches!(outcome, Outcome::Applied | Outcome::CommittedNotApplied);
+        // Not the bytes of the write: they were checked, and the answer
+        // names the write. A write with no signed answer gets none here
+        // (the relay logged its first text reply).
+        if let Some(b) = self.sign_answer(&bytes, outcome, controller) {
+            self.out.push(ToClient::WriteAck(b));
+        }
+        changed
+    }
+
+    /// The lines for the relay stream since the last call.
+    pub(crate) fn take_out(&mut self) -> Vec<ToClient> {
+        std::mem::take(&mut self.out)
+    }
+
     /// Why the write floor refuses every write now: the file is damaged,
     /// or it is ahead of this clock (it was ahead when a write was
     /// accepted, and was put right since). A red problem in the UIs.
@@ -221,7 +345,7 @@ impl DaemonFleet {
         let file = self.host.paths().state.join(write::FLOOR_FILE);
         match &self.floor {
             Err(e) => Some(format!("fleet writes refused: the write floor {} cannot be read: {e}", file.display())),
-            Ok(f) if *f > now_ms.saturating_add(MAX_AHEAD_MS) => Some(format!(
+            Ok(f) if *f > now_ms.saturating_add(self.timing.max_ahead_ms()) => Some(format!(
                 "fleet writes refused for {} s: the write floor {} is ahead of this clock (a write was accepted while the clock was ahead)",
                 (f - now_ms) / 1000,
                 file.display()
@@ -308,6 +432,7 @@ impl DaemonFleet {
         let Some(Delivered::NewHead { refused }) = self.host.retry() else {
             return false;
         };
+        self.new_head = true;
         let rev = self.host.verified_head().map_or(0, |h| h.rev);
         let mut msg = format!("kept manifest versions applied: fleet {} v{rev}", self.host.pin());
         if let Some(why) = refused {
@@ -362,6 +487,7 @@ impl DaemonFleet {
                     Ok(Delivered::Unchanged) => ("unchanged".to_string(), false),
                     Ok(Delivered::Gap { need }) => (format!("kept: waits for manifest v{need}"), false),
                     Ok(Delivered::NewHead { refused }) => {
+                        self.new_head = true;
                         let rev = self.host.verified_head().map_or(0, |h| h.rev);
                         let mut msg = format!("stored: fleet {} v{rev}", self.host.pin());
                         if let Some(why) = refused {
@@ -378,9 +504,39 @@ impl DaemonFleet {
                 self.log(now, &msg);
                 Some((Some(delivery_reply(msg)), changed))
             }
+            Request::FleetBeacon(bytes) => {
+                if !self.beacon_rate.take(now) {
+                    return Some((None, false));
+                }
+                let msg = match self.host.chain() {
+                    None => "beacon not checked: no verified manifest".to_string(),
+                    Some(chain) => match self.beacons.take(chain, bytes, now, wall_ms(), &self.timing) {
+                        Ok((by, beacons::Counted::Current)) => format!("beacon of {} counted", by.as_str()),
+                        Ok((by, beacons::Counted::Newer)) => {
+                            self.statements.want_head();
+                            format!("beacon of {} not counted: it names a newer manifest head: asked the hub for it", by.as_str())
+                        }
+                        Err(e) => format!("beacon refused: {e}"),
+                    },
+                };
+                self.log(now, &msg);
+                Some((Some(ToClient::Reply { req: Request::FleetBeacon(Vec::new()), msg }), false))
+            }
             Request::FleetWrite(bytes) => {
                 let mut controller = false;
-                let (msg, outcome) = self.fleet_write(bytes, mon, wall_ms(), &mut controller);
+                let (mut msg, mut outcome) = self.fleet_write(bytes, mon, wall_ms(), now, &mut controller);
+                if outcome == Outcome::Waits {
+                    match self.park(bytes, now) {
+                        Ok(()) => {
+                            eprintln!("sockowld: {}", sockowl_proto::rawstr::sanitize(&msg));
+                            return Some((Some(crate::daemon::fleet_write_reply(msg)), false));
+                        }
+                        Err(why) => {
+                            msg = format!("fleet write refused: {}: {why}", WriteError::UnknownHead);
+                            outcome = Outcome::Refused(format!("{}: {why}", WriteError::UnknownHead));
+                        }
+                    }
+                }
                 eprintln!("sockowld: {}", sockowl_proto::rawstr::sanitize(&msg));
                 let changed = matches!(outcome, Outcome::Applied | Outcome::CommittedNotApplied);
                 let reply = match self.sign_answer(bytes, outcome, controller) {
@@ -393,12 +549,24 @@ impl DaemonFleet {
         }
     }
 
+    /// Keeps a write whose head this host does not have (its signature
+    /// checked), and asks the hub for that head. It waits at most
+    /// `FETCH_WAIT`, and not past its expiry.
+    fn park(&mut self, bytes: &[u8], now: Instant) -> Result<(), &'static str> {
+        let (by, write) = sockowl_fleet::ack::write_ref(bytes).ok_or("malformed write")?;
+        let left = expiry_of(bytes).map_or(0, |e| e.saturating_sub(wall_ms()));
+        let until = now + beacons::FETCH_WAIT.min(Duration::from_millis(left));
+        self.parked.park(beacons::Waiting { bytes: bytes.to_vec(), by, write, until })?;
+        self.statements.want_head();
+        Ok(())
+    }
+
     /// A signed write of a controller: checks it (see the module
     /// documentation) and runs it. The message for the log, and what
     /// became of it. `controller` is set when the controller key
     /// signature of the write checked; it stays false for a write that
     /// fails before that.
-    fn fleet_write<K: Kernel>(&mut self, bytes: &[u8], mon: &mut Monitor<K>, now_ms: u64, controller: &mut bool) -> (String, Outcome) {
+    fn fleet_write<K: Kernel>(&mut self, bytes: &[u8], mon: &mut Monitor<K>, now_ms: u64, now: Instant, controller: &mut bool) -> (String, Outcome) {
         let unsigned = |why: String| (format!("fleet write refused: {why}"), Outcome::Unsigned);
         let Some(ledger) = &self.ledger else {
             return unsigned("no host ledger in this sockowld".into());
@@ -416,13 +584,18 @@ impl DaemonFleet {
             return (p, Outcome::Unsigned);
         }
         let floor = self.floor.clone().unwrap_or(u64::MAX);
-        let c = HostCheck { chain, host: &host, floor_ms: floor, now_ms, beacon: &self.beacon };
+        let (seen, window) = (&self.beacons, self.timing.beacon_window);
+        let beacon = move |_: u64| seen.recent(chain, now, window);
+        let c = HostCheck { chain, host: &host, floor_ms: floor, now_ms, max_ahead_ms: self.timing.max_ahead_ms(), beacon: &beacon };
         let refused = |why: String| (format!("fleet write refused: {why}"), Outcome::Refused(why));
         let v = match write::check(&c, &mut self.nonces, bytes) {
             Ok(v) => v,
             // Decode errors name parts of the input: never logged.
             Err(WriteError::Cbor(_)) => return unsigned("malformed write".into()),
             Err(e @ (WriteError::TooLarge | WriteError::UnknownSigner | WriteError::Signature(_))) => return unsigned(e.to_string()),
+            // Signed by a member, with a head this host does not have:
+            // it waits for that head (S25).
+            Err(WriteError::UnknownHead) => return (format!("fleet write waits: {}: asked the hub for it", WriteError::UnknownHead), Outcome::Waits),
             Err(e) => return refused(e.to_string()),
         };
         *controller = v.controller;
@@ -550,7 +723,7 @@ impl DaemonFleet {
         let fleet = self.host.pin();
         let rev = sockowl_proto::ledger::RevisionV1 { counter: 0, hash: Hash::ZERO };
         let result = match outcome {
-            Outcome::Unsigned => return None,
+            Outcome::Unsigned | Outcome::Waits => return None,
             Outcome::Applied => AckResultV1::Applied,
             Outcome::CommittedNotApplied => AckResultV1::CommittedNotApplied,
             Outcome::Refused(why) => AckResultV1::Refused(ack::reason(&sockowl_proto::rawstr::sanitize(&why))),
@@ -597,6 +770,17 @@ pub(crate) enum Outcome {
     /// `base_rev` is not the revision counter, `AcceptBaseline` names
     /// another revision, or a question was answered before (`answer`).
     Conflict { base_rev: Option<u64>, answer: Option<sockowl_fleet::ack::AnswerConflictV1> },
+    /// Signed, with a head this host does not have yet: it waits for it
+    /// (S25). No answer yet.
+    Waits,
+}
+
+/// The expiry of a signed write (ms since the Unix epoch); only read
+/// after `write::check` verified its signature.
+fn expiry_of(bytes: &[u8]) -> Option<u64> {
+    let s: write::SignedWriteV1 = sockowl_proto::cbor::from_slice(bytes).ok()?;
+    let w: write::WriteV1 = sockowl_proto::cbor::from_slice(&s.write.0).ok()?;
+    Some(w.expiry)
 }
 
 /// Whether a write request never changes the rules: no `base_rev`, and
@@ -628,8 +812,8 @@ fn changes_no_rules(r: &WriteRequestV1) -> bool {
 /// `ReplaceRules` and `AcceptBaseline`. Limits go from bytes to MB per
 /// second. The rules it adds are `Local` here; the write gate makes them
 /// the controller's.
-fn wire_request(r: &WriteRequestV1) -> Option<wire::RequestV7> {
-    use wire::RequestV7 as W;
+fn wire_request(r: &WriteRequestV1) -> Option<wire::RequestV8> {
+    use wire::RequestV8 as W;
     let mb = |b: &Option<u64>| b.map(|b| b as f64 / 1e6);
     Some(match r.clone() {
         WriteRequestV1::ToggleBlock(t) => W::ToggleBlock(t),
@@ -708,6 +892,7 @@ pub(crate) fn busctl_runner() -> Runner {
     })
 }
 
+mod beacons;
 #[cfg(test)]
 mod write_tests;
 
@@ -844,6 +1029,39 @@ pub(crate) mod tests {
         let (fleet, notes) = DaemonFleet::load(p, allow, now());
         assert!(fleet.is_none());
         assert!(notes[0].starts_with("fleet off:"), "{notes:?}");
+    }
+
+    /// The timing settings of `sockowld` come from `fleet.toml` in the
+    /// fleet directory; no file is the defaults. A bad value, an unknown
+    /// key or a file others may write keeps the fleet on with the defaults
+    /// and a problem (S25-R2-4).
+    #[test]
+    fn timing_settings_come_from_the_fleet_directory() {
+        crate::rulefile::TRUST_OWN_FILES.with(|t| t.set(true));
+        let d = Dir::new("timing");
+        let g = genesis(&["192.0.2.10"]);
+        let p = paths(&d.0, &g);
+        let file = p.config.join(HOST_SETTINGS_FILE);
+        let load = || DaemonFleet::load(p.clone(), runner(Arc::default()).0, now());
+        assert_eq!(load().0.unwrap().timing, Timing::default());
+        std::fs::write(&file, "[timing]\nbeacon_window_s = 1200\nmax_ahead_s = 10\n").unwrap();
+        let t = load().0.unwrap().timing;
+        assert_eq!((t.beacon_window.as_secs(), t.max_ahead.as_secs(), t.state_every.as_secs()), (1200, 10, 60));
+        // A bad file: the fleet stays on with the defaults, and a problem.
+        std::fs::write(&file, "[timing]\nbeacon_window_s = 60\nmax_ahead_s = 10\n").unwrap();
+        let (fleet, notes) = load();
+        let f = fleet.unwrap();
+        assert_eq!(f.timing, Timing::default(), "never the bad values");
+        let p = f.settings_problem.clone().unwrap();
+        assert!(p.contains("invalid: beacon window must be 120 to 3600 s") && p.ends_with("; using defaults"), "{p}");
+        assert!(notes.contains(&p), "{notes:?}");
+        std::fs::write(&file, "[timing]\nwhat = 1\n").unwrap();
+        assert!(load().0.unwrap().settings_problem.is_some(), "unknown key");
+        std::fs::write(&file, "").unwrap();
+        std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o666)).unwrap();
+        let p = load().0.unwrap().settings_problem.unwrap();
+        assert!(p.contains("writable by group or others"), "{p}");
+        crate::rulefile::TRUST_OWN_FILES.with(|t| t.set(false));
     }
 
     fn now() -> Instant {

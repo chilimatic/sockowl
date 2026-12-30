@@ -267,9 +267,13 @@ impl State {
             ToClient::Alert(a) => self.notes.extend([Note::Alert(a)]),
             ToClient::Listener(l) => self.notes.extend([Note::Listener(l)]),
             // The desktop never asks for the verified head (fleet requests
-            // wait for a phase 2 desktop plan, docs/DESKTOP-UI.md).
-            ToClient::Hello(_) | ToClient::Error(_) | ToClient::Head(_) | ToClient::WriteAck(_) => {
-            }
+            // wait for a phase 2 desktop plan, docs/DESKTOP-UI.md); write
+            // answers and state statements go to the relay only.
+            ToClient::Hello(_)
+            | ToClient::Error(_)
+            | ToClient::Head(_)
+            | ToClient::WriteAck(_)
+            | ToClient::State(_) => {}
         }
     }
 

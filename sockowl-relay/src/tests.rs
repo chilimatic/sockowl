@@ -366,6 +366,7 @@ fn log_events_alerts_listeners_and_usage_follow() {
     pending.alert("rate".into(), t0);
     pending.listener(listener.clone(), t0);
     pending.ack(vec![0xa2, 1, 2], t0);
+    pending.state(vec![0xa2, 3]);
     pending.log(vec![event], t0);
     pending.usage(Usage {
         today: "2026-12-29".into(),
@@ -382,11 +383,13 @@ fn log_events_alerts_listeners_and_usage_follow() {
             HostToHubV1::Listener(l) => format!("listener {}", l.listener.comm.display()),
             HostToHubV1::Usage(_) => "usage".into(),
             HostToHubV1::Ack(b) => format!("ack {:?}", b.0),
+            HostToHubV1::State(b) => format!("state {:?}", b.0),
             m => format!("{m:?}"),
         })
         .collect();
     // All in one update, in order: the alert ends the first log batch. A
-    // signed write answer (S24) goes as `sockowld` signed it.
+    // signed write answer (S24) and a state statement (S25) go as
+    // `sockowld` signed them; the statement after the queued items.
     assert_eq!(
         kinds,
         [
@@ -395,11 +398,39 @@ fn log_events_alerts_listeners_and_usage_follow() {
             "alert 0",
             "listener nc",
             "ack [162, 1, 2]",
-            "log 1"
+            "log 1",
+            "state [162, 3]"
         ]
     );
     assert!(matches!(&msgs[3], HostToHubV1::Listener(l) if l.listener == listener));
     assert!(pending.is_empty() && pending.bytes() == 0);
+}
+
+/// S25-SEC-2: state statements do not queue with the write answers: in a
+/// hub outage they cannot push answers out of the queue, and only the
+/// newest goes when the hub is back.
+#[test]
+fn state_statements_keep_only_the_newest_and_evict_no_answers() {
+    let t0 = Instant::now();
+    let (mut link, mut hub) = ready(t0);
+    let mut pending = Pending::default();
+    pending.ack(vec![0xa2, 1], t0);
+    for n in 0..MAX_PENDING as u16 + 10 {
+        pending.state(n.to_be_bytes().to_vec());
+    }
+    assert_eq!((pending.len(), pending.dropped()), (1, 0), "the answer stays");
+    hub.relay_tick(&mut link, &mut pending, t0);
+    let got = hub.relay_tick(&mut link, &mut pending, t0 + S);
+    let msgs = hub.decode(&got[0], t0 + S);
+    let last = (MAX_PENDING as u16 + 9).to_be_bytes().to_vec();
+    assert_eq!(
+        msgs,
+        [
+            HostToHubV1::Ack(cbor::Bytes(vec![0xa2, 1])),
+            HostToHubV1::State(cbor::Bytes(last))
+        ]
+    );
+    assert!(pending.is_empty());
 }
 
 fn log_event() -> LogEvent {

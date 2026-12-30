@@ -80,9 +80,13 @@ fn host_check<'a>(
         host,
         floor_ms: NOW - 1000,
         now_ms: NOW,
+        max_ahead_ms: MAX_AHEAD_MS,
         beacon,
     }
 }
+
+/// The default of `Timing::max_ahead`.
+const MAX_AHEAD_MS: u64 = 60_000;
 
 fn run(c: &Chain, bytes: &[u8]) -> Result<Verified, WriteError> {
     let host = id("db1");
@@ -368,7 +372,7 @@ fn host_times_nonce_head_and_beacon_in_order() {
         ok(&|w| w.head = Hash([9; 32])),
         Err(WriteError::UnknownHead)
     );
-    // The beacon stub of S25 refuses everything.
+    // No beacon: refused.
     let host = id("db1");
     let r = check(
         &host_check(&c, &host, &no_beacons),
@@ -392,6 +396,14 @@ fn a_nonce_is_used_once_and_kept_until_it_expires() {
         check(&hc, &mut n, &signed(write(&c, 1), true)),
         Err(WriteError::Replay)
     );
+    // An unknown head does not use the nonce: the host fetches that head
+    // and checks the same write again (S25).
+    let mut w = write(&c, 3);
+    w.head = Hash([9; 32]);
+    let unknown = signed(w, false);
+    assert_eq!(check(&hc, &mut n, &unknown), Err(WriteError::UnknownHead));
+    assert_eq!(check(&hc, &mut n, &unknown), Err(WriteError::UnknownHead));
+    assert_eq!(n.len(), 1, "only the first write's nonce");
     // A refused write keeps its nonce: a stale head is not tried again.
     let mut w = write(&c, 2);
     w.head = c.hash_at(1).unwrap();

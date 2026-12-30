@@ -328,7 +328,7 @@ fn run_tui(
                     ToClient::Usage(u) => app.add_usage(u),
                     ToClient::Error(e) => bail!("sockowld: {e}"),
                     // The TUI never asks for the verified head.
-                    ToClient::Hello { .. } | ToClient::Head(_) | ToClient::WriteAck(_) => {}
+                    ToClient::Hello { .. } | ToClient::Head(_) | ToClient::WriteAck(_) | ToClient::State(_) => {}
                 }
             }
         }
