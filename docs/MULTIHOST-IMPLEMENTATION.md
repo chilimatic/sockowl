@@ -3746,35 +3746,47 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     fails (`UnknownSigner`, `NotController` or a bad signature) and the
     write names a head the host does not have, `write::check` returns
     `SignerAtUnknownHead` before check 5, so the nonce stays unused.
-    The write waits like one with `UnknownHead` (code review, CR-4),
-    marked as not checked (CR-6, CR-7). Each parked write is known by
-    the hash of all its bytes, signatures too, so a forged copy (same
-    map, another signature) cannot hide the real write. Checked writes
-    (`UnknownHead`) keep the bounds of 16 in all and 4 per signer;
-    unchecked ones have their own room of 4 in all and do not count per
-    signer, so forged frames that claim a controller cannot block its
-    real writes. All wait at most 30 s and not past their expiry.
     `sockowld` asks for the head with the early state statement (at most
-    one per 5 s, whatever head the write names), also when a write gets
-    no room, and answers "fleet write waits". When a new head is in
-    force the write is checked in full again, its signature too. One
-    whose head did not come (also when the signer is now known but no
-    controller) keeps waiting until its time ends. A host-signed answer
-    goes only to a write whose signature checked, when it was parked or
-    in a later check (CR-6): a checked write is never dropped without a
-    signed answer (it gets the signed "unknown head" refusal on the
-    relay stream when its wait ends, and a later refusal before the
-    signature check becomes a signed one, CR-5); an unchecked write
-    whose check fails at the signer or signature, whose head never
-    comes, or that gets no room, is dropped with a log line only.
-    Accepted residual risk (lead, CR-4, CR-6): an unchecked write is
-    parked before its signature could be checked. Writes reach
-    `sockowld` only through the hub, which checks the signer at its own
-    head, and through the relay's rate and queue limits; the worst a
-    hostile hub can do is fill the 4 unchecked slots for 30 s (writes of
-    members new in a head then wait for a resend), and it can drop
-    writes anyway. It cannot take the room of checked writes or get a
-    host-signed answer for a write it forged.
+    one per 5 s, whatever head the write names) and drops the write
+    without a signed answer: "fleet write dropped: signer not known at
+    this host's head; asked the hub for the newer head" (a log line and
+    a text reply only). The host keeps no unchecked write (owner
+    decision 2026-12-30): the hub sends it again once the host states
+    that head (below). Only checked writes (`UnknownHead`) wait: 16 in
+    all, 4 per signer, once per signer and hash of the signed map, at
+    most 30 s and not past their expiry. A recheck of a waiting write
+    always ends in a signed answer (CR-5): the signed "unknown head"
+    refusal when its wait ends, and a later refusal before the signature
+    check becomes a signed one.
+  - The hub sends a write again (owner decision 2026-12-30). When the
+    hub passes a write on to a host that had not stated the write's
+    head (or a later one), the record it keeps for the answer also
+    keeps the write's bytes (all such bytes together at most 4 MiB; one
+    that does not fit is not kept for this). When the host's next state
+    statement shows that head or a later one, the write is queued for
+    the host again, once, within the 5 minutes of its first queueing and
+    the host's queue limits, and goes at the host's 4 a second like any
+    write. The record stays for the answer.
+  - Forged writes and beacons (owner decision 2026-12-30). A write or
+    beacon whose signer is known at the host's head (and that names a
+    head the host has) but whose signature fails is a forgery: the hub
+    checks signatures before it passes them on, so a hub or relay
+    changed it, or there is a bug. `sockowld` logs a journal warning
+    (`<4>` priority prefix) with the claimed signer, the kind and the
+    write's hash, at most one line per 10 s (the next counts the lines
+    not logged), and shows a red ledger problem "N fleet writes/beacons
+    with a bad signature since <time>, last claimed signer X: the hub or
+    relay may be compromised", joined with the other problems, until 24
+    h after the last one (monotonic clock; kept in memory). Frames that
+    cannot be checked (`SignerAtUnknownHead`, a beacon of a signer not
+    known at the host's head) are no forgery: a log line only. At the
+    hub, a UI's head beacon or a host's state statement with a bad
+    signature is shown like a bad write: a red `InvalidSignature`
+    problem for that member and a journal warning, at most once per
+    60 s per member (the next warning counts the others).
+    Residual risk: the host keeps no unchecked write, so a hostile hub
+    can only drop or delay writes (it can do that anyway) and raise the
+    red forgery problem.
   - State statements. Each round of the main loop, `sockowld` sends a
     statement with the ledger's revision and its head: at the start,
     every state interval, and after a change of revision or head or for a
@@ -3920,17 +3932,15 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   does not count and cannot be replayed, the next for the host's head
   counts (SEC-7); a beacon of a member new in a head the host does not
   have asks for that head and after it came is checked with the new
-  member (CR-1); a write of such a member waits, asks for the head and,
-  after it came, is checked in full with a signed answer on the relay
-  stream (CR-4; a controller cannot be added before S29, so the test
-  adds a view user and the answer is a refusal); one whose head never
-  comes stays parked when another version comes and is dropped without
-  a signed answer when its wait ends (CR-6); a forged copy sent first
-  does not hide the real write, which is applied with a signed ack while
-  the forged one gets no signed answer (CR-6); forged writes that claim
-  a controller fill only the unchecked room, one over it gets no signed
-  answer but the head is still asked for, and the controller's real
-  writes still wait (CR-7); `fleet.toml` sets the timing, a bad value, an unknown
+  member (CR-1); a write of such a member is dropped without a signed
+  answer, is not kept, asks for the head and is no forgery, and sent
+  again after the head came it is checked in full with the new key (a
+  controller cannot be added before S29, so the test adds a view user
+  and the answer is a refusal); a write and a beacon of a known signer
+  with a bad signature get no signed answer and show the red forgery
+  problem with the count and the claimed signer, and the real write
+  still passes; the forgery warning goes at most every 10 s with the
+  count of the others, and the problem goes 24 h after the last one; `fleet.toml` sets the timing, a bad value, an unknown
   key or a file others may write keeps the defaults with a problem
   (R2-4); a damaged statement counter stays visible next to the beacon
   problem (R2-6); `fleet beacon
@@ -3946,7 +3956,12 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   statement goes first in the next update and no answer is pushed out
   (CR-2). `sockowl-fleet`: `SignerAtUnknownHead` only for a head the host
   does not have, the nonce unused (CR-1).
-  `sockowl-hub`: a beacon goes to the host session with the same bytes,
+  `sockowl-hub`: a write that went to a host behind goes again, once,
+  when the host states its head, and the host's answer then goes to the
+  UI session; one whose host states the head only after the write hold
+  does not go again; a UI beacon and a host statement with a bad
+  signature show `InvalidSignature` for their member;
+  a beacon goes to the host session with the same bytes,
   a bad signature, a too early one and a replay (also after a restart)
   are dropped, a good beacon right after a bad one in one session is
   dropped (SEC-1), a beacon past the max beacon age is not sent and not
@@ -3977,6 +3992,11 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   - `sockowld` keeps the beacon counters in memory only (S25-SEC-6).
   - SEC-7 holds all rule changes but `auto`, local ones too, while the
     rules file is behind the mark.
+  - Unchecked writes: the hub resends (2026-12-30). A host drops a write
+    of a signer it does not know at its head and asks for the head; the
+    hub sends the write again once the host states that head.
+  - Forged writes/beacons raise a red warning (2026-12-30), at the host
+    and at the hub (also for beacons and state statements there).
 - Security review round 1:
   - S25-SEC-1: fixed. A UI session gets one beacon checked per 5 s,
     before the decode, the signature check and the chain lock.
@@ -4046,6 +4066,19 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   - CR-7: fixed. Unchecked writes have their own room (4 in all) and do
     not count per signer, so forged frames cannot block a controller's
     real writes; the head is asked for also when a write gets no room.
+  - CR-4, CR-6 and CR-7 are replaced by the owner decision of
+    2026-12-30: the host keeps no unchecked write and the hub sends it
+    again. The findings of the review of 72678ba:
+  - CR-8: fixed. Two byte forms of one checked write (for example with
+    the controller signature removed) could both wait and get signed
+    answers that contradict each other: waiting writes are known by
+    signer and hash of the signed map again, as before CR-6.
+  - CR-9: closed. The order of writes parked again in a recheck
+    mattered only with the unchecked path, which is gone.
+  - CR-10: closed. The `verified` flag (never reset) is gone with the
+    unchecked path.
+  - CR-11: closed. The unchecked room without a bound per signer is
+    gone with the unchecked path.
 - Open owner questions (safe defaults in place):
   - A beacon for a head older than the host's does not count. Is that
     right, or should any beacon of an active controller count?
@@ -4056,8 +4089,6 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   - The fetch of a newer head is an early state statement (no new net
     type). OK, or a request type of its own?
   - Waiting writes: 16 in all, 4 per signer, 30 s. OK?
-  - A beacon that fails its check at the hub is only counted as
-    dropped, not shown as `InvalidSignature` as a write is. Show it?
   - The settings file of `sockowld` is `/etc/sockowl/fleet/fleet.toml`
     (in the fleet directory), not `/etc/sockowl/fleet.toml` as named. OK?
 

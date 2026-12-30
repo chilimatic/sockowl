@@ -122,6 +122,19 @@
 //! go. An answer without a record, a second one, one that fails its
 //! check, or one that is dropped is counted as dropped.
 //!
+//! A write whose head the host had not stated (or a later one) when the
+//! write went may be dropped by the host unchecked: `sockowld` drops a
+//! write of a signer it does not know at its own head, and asks for the
+//! newer head. The record then keeps the write's bytes (all such bytes
+//! together at most [`MAX_RESEND_BYTES`]), and when the host states that
+//! head or a later one the write is queued for it again, once, within
+//! [`WRITE_HOLD`] of its first queueing and the host's queue limits
+//! (owner decision 2026-12-30).
+//!
+//! A write, head beacon or state statement with a bad signature gives a
+//! red `InvalidSignature` problem for its member and a journal warning,
+//! at most once per [`SIG_PROBLEM_EVERY`] (owner decision 2026-12-30).
+//!
 //! # State statements, head beacons and head lag (S25)
 //!
 //! A host's `HostToHubV1::State` is checked with
@@ -213,6 +226,11 @@ const MAX_WRITE_QUEUE_BYTES: usize = 16 * 1024 * 1024;
 
 /// The bytes of the queued writes of one signer, for all hosts together.
 const MAX_SIGNER_QUEUE_BYTES: usize = MAX_WRITE_QUEUE_BYTES / 4;
+
+/// The bytes of all forwarded writes kept to send again once their host
+/// states their head (owner decision 2026-12-30): room for 64 writes of
+/// the largest size. One that does not fit is not kept for that.
+const MAX_RESEND_BYTES: usize = MAX_WRITE_QUEUE_BYTES / 4;
 
 /// Writes a UI session may send per second; more are dropped before the
 /// signature check (the rate a host session sends at).
@@ -514,6 +532,8 @@ struct HostView {
     behind_since: Option<Instant>,
     /// The head of its last state statement taken.
     stated_head: Option<Hash>,
+    /// Its place in the hub's chain, if the hub has it.
+    stated_seq: Option<u64>,
     /// When a head beacon for its stated head went to it last (code
     /// review CR-3: a beacon for another head does not count).
     beacon_passed: Option<Instant>,
@@ -563,8 +583,10 @@ struct State {
     write_bytes: usize,
     /// When the queues were last swept.
     writes_swept: Option<Instant>,
-    /// When each member last got an `InvalidSignature` problem for a write.
-    bad_writes: HashMap<ActorId, Instant>,
+    /// When each member last got an `InvalidSignature` problem for a
+    /// write, head beacon or state statement, and the bad signatures not
+    /// logged since.
+    bad_writes: HashMap<ActorId, (Instant, u64)>,
     /// The writes passed on to their host that wait for an answer, by
     /// host and hash of the signed map.
     forwarded: HashMap<(ActorId, Hash), Forwarded>,
@@ -580,6 +602,14 @@ struct State {
     timing: Timing,
 }
 
+/// What a member sent with a bad signature.
+#[derive(Debug, Clone, Copy)]
+enum Signed {
+    Write,
+    Beacon,
+    State,
+}
+
 /// A write passed on to its host: who signed it and which UI session
 /// sent it.
 #[derive(Debug)]
@@ -587,6 +617,21 @@ struct Forwarded {
     at: Instant,
     by: ActorId,
     session: Option<SessionId>,
+    /// Kept to send it again: its host had not stated its head (or a
+    /// later one) when it went, so the host may drop it unchecked.
+    resend: Option<Resend>,
+}
+
+/// A forwarded write to send again once its host states its head (owner
+/// decision 2026-12-30): `sockowld` drops a write of a signer it does not
+/// know at its own head, and asks for the newer head.
+#[derive(Debug)]
+struct Resend {
+    /// When it was queued first: it waits [`WRITE_HOLD`] from then.
+    queued: Instant,
+    /// The place of its head in the hub's chain.
+    head_seq: u64,
+    bytes: Vec<u8>,
 }
 
 /// A checked write answer that waits for a UI session of its signer.
@@ -605,6 +650,8 @@ struct Queued {
     by: ActorId,
     /// The hash of the signed map.
     write: Hash,
+    /// The place of its head in the hub's chain when it was checked.
+    head_seq: Option<u64>,
     /// The UI session that sent it.
     session: Option<SessionId>,
     bytes: Vec<u8>,
@@ -685,6 +732,51 @@ fn sweep_writes(st: &mut State, now: Instant, force: bool) {
     });
     st.write_bytes = st.write_bytes.saturating_sub(bytes);
     st.total.dropped = st.total.dropped.saturating_add(n);
+}
+
+/// Queues again for `host` the forwarded writes kept to send again whose
+/// head is at or before `stated` (the place of the head the host now
+/// states), once each, within [`WRITE_HOLD`] of their first queueing and
+/// the host's queue limits; one that does not fit is counted as dropped.
+/// The record stays for the answer.
+fn resend_writes(st: &mut State, host: &ActorId, stated: u64, now: Instant) {
+    sweep_answers(st, now);
+    let mut due: Vec<(Hash, ActorId, Option<SessionId>, Resend)> = Vec::new();
+    for ((h, write), f) in st.forwarded.iter_mut() {
+        if h == host
+            && f.resend.as_ref().is_some_and(|r| r.head_seq <= stated)
+            && let Some(r) = f.resend.take()
+        {
+            due.push((*write, f.by.clone(), f.session, r));
+        }
+    }
+    due.sort_by_key(|(_, _, _, r)| r.queued);
+    let mut dropped = 0u64;
+    for (write, by, session, r) in due {
+        if now.saturating_duration_since(r.queued) >= WRITE_HOLD {
+            continue;
+        }
+        let signer_full = signer_bytes(st).get(&by).copied().unwrap_or(0) + r.bytes.len() > MAX_SIGNER_QUEUE_BYTES;
+        let q = st.writes.entry(host.clone()).or_default();
+        if signer_full || q.len() >= MAX_QUEUED_WRITES || q.iter().filter(|w| w.by == by).count() >= MAX_QUEUED_PER_SIGNER {
+            if q.is_empty() {
+                st.writes.remove(host);
+            }
+            dropped += 1;
+            continue;
+        }
+        st.write_bytes += r.bytes.len();
+        q.push_back(Queued {
+            at: r.queued,
+            by,
+            write,
+            head_seq: Some(r.head_seq),
+            session,
+            bytes: r.bytes,
+        });
+    }
+    write_budget(st);
+    st.total.dropped = st.total.dropped.saturating_add(dropped);
 }
 
 /// Drops the write answers older than [`WRITE_HOLD`]; counted as
@@ -2415,13 +2507,32 @@ impl Sess<'_> {
         if q.is_empty() {
             st.writes.remove(&self.member.name);
         }
+        // Kept to send again when the host had not stated the write's
+        // head (or a later one), within MAX_RESEND_BYTES.
+        let stated = st.hosts.get(&self.member.name).and_then(|h| h.stated_seq);
+        let kept: usize = st
+            .forwarded
+            .values()
+            .filter_map(|f| f.resend.as_ref())
+            .map(|r| r.bytes.len())
+            .sum();
         let w = w.map(|w| {
+            let resend = w
+                .head_seq
+                .filter(|h| stated.is_none_or(|s| s < *h))
+                .filter(|_| kept + w.bytes.len() <= MAX_RESEND_BYTES)
+                .map(|head_seq| Resend {
+                    queued: w.at,
+                    head_seq,
+                    bytes: w.bytes.clone(),
+                });
             st.forwarded.insert(
                 (self.member.name.clone(), w.write),
                 Forwarded {
                     at: now,
                     by: w.by,
                     session: w.session,
+                    resend,
                 },
             );
             w.bytes
@@ -2458,9 +2569,13 @@ impl Sess<'_> {
             return;
         }
         self.writes_in.push_back(now);
-        let checked = {
+        let (checked, head_seq) = {
             let c = lock(&self.hub.chain);
-            write::check_at_hub(c.0.state(), &self.member.name, &bytes)
+            let head = write::unchecked_head(&bytes);
+            (
+                write::check_at_hub(c.0.state(), &self.member.name, &bytes),
+                head.and_then(|h| (0..=c.0.seq()).find(|q| c.0.hash_at(*q) == Some(h))),
+            )
         };
         let host = match checked.map(|h| (h, ack::write_ref(&bytes))) {
             Ok((host, Some((_, write)))) => (host, write),
@@ -2470,7 +2585,7 @@ impl Sess<'_> {
             }
             Err(e) => {
                 if matches!(e, write::WriteError::Signature(_)) {
-                    self.bad_write_signature(now);
+                    self.bad_signature(Signed::Write, now);
                 }
                 self.count_dropped(1);
                 return;
@@ -2513,6 +2628,7 @@ impl Sess<'_> {
             at: now,
             by,
             write,
+            head_seq,
             session: self.id,
             bytes,
         });
@@ -2521,26 +2637,34 @@ impl Sess<'_> {
         write_budget(&mut st);
     }
 
-    /// A write of this session's member whose signature failed: a red
-    /// `InvalidSignature` problem, at most once per `SIG_PROBLEM_EVERY`.
-    fn bad_write_signature(&self, now: Instant) {
+    /// A write, head beacon or state statement of this session's member
+    /// whose signature failed: a red `InvalidSignature` problem and a
+    /// journal warning, at most once per `SIG_PROBLEM_EVERY` (the next
+    /// warning counts the others).
+    fn bad_signature(&self, what: Signed, now: Instant) {
         let mut st = lock(&self.hub.state);
         let name = self.member.name.clone();
-        if st
-            .bad_writes
-            .get(&name)
-            .is_some_and(|t| now.saturating_duration_since(*t) < SIG_PROBLEM_EVERY)
+        if let Some((t, n)) = st.bad_writes.get_mut(&name)
+            && now.saturating_duration_since(*t) < SIG_PROBLEM_EVERY
         {
+            *n += 1;
             return;
         }
-        st.bad_writes.insert(name.clone(), now);
+        let more = st.bad_writes.insert(name.clone(), (now, 0)).map_or(0, |(_, n)| n);
+        let why = match what {
+            Signed::Write => "a write from this member's session has a bad signature: a broken UI or a stolen session key",
+            Signed::Beacon => "a head beacon from this member's session has a bad signature: a broken UI or a stolen session key",
+            Signed::State => "a state statement from this host has a bad signature: a broken sockowld or relay, or a stolen session key",
+        };
+        match more {
+            0 => eprintln!("<4>sockowl-hub: warning: {}: {why}", name.as_str()),
+            n => eprintln!("<4>sockowl-hub: warning: {}: {why} ({n} more not logged)", name.as_str()),
+        }
         report(
             &mut st,
             ProblemKind::InvalidSignature,
             Some(name),
-            RawStr::from(
-                "a write from this member's session has a bad signature: a broken UI or a stolen session key",
-            ),
+            RawStr::from(why),
             Some(HOST_PROBLEM_HOLD),
             now,
             now,
@@ -2725,18 +2849,29 @@ impl Sess<'_> {
                 (s, at, c.0.seq())
             })
         };
-        let Ok((s, at, head)) = checked else {
-            self.count_dropped(1);
-            return None;
+        let (s, at, head) = match checked {
+            Ok(x) => x,
+            Err(e) => {
+                if matches!(e, statement::StatementError::Signature(sockowl_fleet::sign::SignError::BadSignature)) {
+                    // Shown like a bad write (owner decision 2026-12-30).
+                    self.bad_signature(Signed::State, now);
+                }
+                self.count_dropped(1);
+                return None;
+            }
         };
         if !self.hub.store_state(&self.key, name, s.counter, &bytes, now) {
             self.count_dropped(1);
             return None;
         }
         let mut st = lock(&self.hub.state);
+        if let Some(q) = at {
+            resend_writes(&mut st, name, q, now);
+        }
         let h = st.hosts.entry(name.clone()).or_default();
         h.statement = Some(Arc::new(bytes));
         h.stated_head = Some(s.head);
+        h.stated_seq = at;
         h.state_gen = h.state_gen.wrapping_add(1);
         let label = match at {
             Some(q) if q == head => {
@@ -2778,6 +2913,12 @@ impl Sess<'_> {
         // review CR-3): hosts on the hub's head would refuse it.
         let b = match checked {
             Ok((b, head)) if b.head == head => b,
+            Err(statement::StatementError::Signature(sockowl_fleet::sign::SignError::BadSignature)) => {
+                // Shown like a bad write (owner decision 2026-12-30).
+                self.bad_signature(Signed::Beacon, now);
+                self.count_dropped(1);
+                return;
+            }
             _ => {
                 self.count_dropped(1);
                 return;

@@ -910,6 +910,43 @@ fn fleet_write_problems_are_all_shown() {
     assert!(p.contains("no head beacon") && p.contains("no state statements"), "{p}");
 }
 
+/// Owner decision 2026-12-30: a write or beacon of a signer known at the
+/// host's head with a bad signature is a forgery: no signed answer, and a
+/// red ledger problem that names the count and the last claimed signer.
+#[test]
+fn forged_writes_and_beacons_show_a_red_problem() {
+    let d = super::tests::Dir::new("write-forged");
+    let h = host(&d);
+    enabled(&h);
+    let (mut m, mut f) = start(&h, true);
+    let now = wall_ms();
+    let w = WriteV1 {
+        ctx: Context::Write,
+        fleet: f.host.chain().unwrap().state().fleet(),
+        host: ActorId::new("web1").unwrap(),
+        base_rev: Some(counter(&m)),
+        head: f.host.chain().unwrap().head(),
+        issued_at: now,
+        nonce: Nonce([3; 16]),
+        expiry: now + 60_000,
+        request: deny_curl(),
+    };
+    let real = write::sign(ActorId::new("ctl").unwrap(), w, &key(KeyKind::Request, 2), None).unwrap();
+    let mut forged: write::SignedWriteV1 = sockowl_proto::cbor::from_slice(&real).unwrap();
+    forged.sig.0.iter_mut().for_each(|b| *b ^= 0x55);
+    let msg = send(&mut f, &mut m, sockowl_proto::cbor::to_vec(&forged).unwrap());
+    assert!(msg.starts_with("fleet write refused: ") && msg.contains("signature"), "no signed answer: {msg}");
+    let head = f.host.chain().unwrap().head();
+    let b = beacon(&f, "ctl", 0x43, head, 1);
+    let msg = send_beacon(&mut f, &mut m, b);
+    assert_eq!(msg, "beacon refused: bad signature, claimed signer ctl");
+    f.ledger_round(&mut m, Instant::now());
+    let p = m.snapshot().rules.ledger.unwrap().problem.unwrap().display().to_string();
+    assert!(p.contains("2 fleet writes/beacons with a bad signature since ") && p.contains("last claimed signer ctl: the hub or relay may be compromised"), "{p}");
+    // The real write still passes: the forged copy used no nonce.
+    assert_eq!(send(&mut f, &mut m, real), "applied");
+}
+
 /// Version 1 of the chain of `f`, not delivered: a new view user `phone`
 /// with the request key of seed 0x42. (A controller cannot be added or
 /// changed in a manifest version before S29, and keys never change; a new
@@ -933,45 +970,14 @@ fn new_request_key_version(f: &DaemonFleet) -> sockowl_proto::event::Event {
     chain.build(raw, sigs, 1_798_329_600_000).unwrap()
 }
 
-/// The signed answers in the relay lines of `f` since the last call,
-/// checked against its manifest.
-fn signed_acks(f: &mut DaemonFleet) -> Vec<ack::AckResultV1> {
-    f.take_out()
-        .into_iter()
-        .filter_map(|o| if let ToClient::WriteAck(b) = o { Some(b) } else { None })
-        .map(|b| match ack::verify_reply(f.host.chain().unwrap().state(), None, &b).unwrap() {
-            ack::Reply::Ack(a) => a.result,
-            ack::Reply::Conflict(_) => panic!("conflict"),
-        })
-        .collect()
-}
-
-/// A write of the view user `phone` (new in `new_request_key_version`)
-/// at `head`.
-fn phone_write(f: &DaemonFleet, m: &Monitor<Kern>, head: sockowl_proto::Hash, n: u8) -> Vec<u8> {
-    let now = wall_ms();
-    let w = WriteV1 {
-        ctx: Context::Write,
-        fleet: f.host.chain().unwrap().state().fleet(),
-        host: ActorId::new("web1").unwrap(),
-        base_rev: Some(counter(m)),
-        head,
-        issued_at: now,
-        nonce: Nonce([n; 16]),
-        expiry: now + 60_000,
-        request: deny_curl(),
-    };
-    write::sign(ActorId::new("phone").unwrap(), w, &key(KeyKind::Request, 0x42), None).unwrap()
-}
-
-/// Code review CR-1, CR-4: a write signed with a key that is new in a head
-/// the host does not have waits for that head (parked like any write with
-/// an unknown head) and makes the host fetch it; once the head came it is
-/// checked in full, with the new key, and gets a signed answer on the
-/// relay stream. (Here a refusal: `phone` is no controller, and a new
-/// controller cannot be added before S29.)
+/// Code review CR-1, owner decision 2026-12-30: a write signed with a key
+/// that is new in a head the host does not have is dropped without a
+/// signed answer, not kept, and makes the host fetch that head; it is no
+/// forgery. Sent again after the head came (the hub does that), it is
+/// checked with the new key (and refused here only because `phone` is no
+/// controller).
 #[test]
-fn a_write_of_a_signer_new_in_a_newer_head_waits_for_it() {
+fn a_write_of_a_signer_new_in_a_newer_head_fetches_it() {
     use sockowl_fleet::chain::SegmentV1;
     let d = super::tests::Dir::new("write-signer-newer-head");
     let h = host(&d);
@@ -981,135 +987,31 @@ fn a_write_of_a_signer_new_in_a_newer_head_waits_for_it() {
     f.statement_round(&mut m, t);
     f.take_out();
     let v1 = new_request_key_version(&f);
-    let bytes = phone_write(&f, &m, v1.hash(), 7);
-    let msg = send(&mut f, &mut m, bytes.clone());
-    assert!(msg.starts_with("fleet write waits: ") && msg.contains("signer not known at this host's head"), "{msg}");
-    assert_eq!(f.parked.len(), 1);
-    f.statement_round(&mut m, t + beacons::STATE_MIN_GAP);
-    assert!(matches!(&f.take_out()[..], [ToClient::State(_)]), "asks the hub for the head");
-    let seg = SegmentV1::encode([v1.raw()]).unwrap();
-    let Some((Some(ToClient::Reply { msg, .. }), true)) = f.request(&Request::DeliverManifest(seg), &mut m, t) else { panic!() };
-    assert!(msg.contains(" v1"), "{msg}");
-    f.statement_round(&mut m, t + beacons::STATE_MIN_GAP);
-    let acks = signed_acks(&mut f);
-    assert!(
-        matches!(&acks[..], [ack::AckResultV1::Refused(r)] if String::from_utf8_lossy(r.as_bytes()).contains("not an active controller")),
-        "checked in full with the new key: {acks:?}"
-    );
-    assert_eq!(f.parked.len(), 0);
-}
-
-/// Code review CR-4, CR-6: a write of a signer not known at the host's
-/// head waits for its head; a version that comes but is not that head
-/// (the signer is now known, and no controller) keeps it waiting. When its
-/// wait ends it is dropped without a signed answer: its signature never
-/// checked.
-#[test]
-fn an_unchecked_write_whose_head_never_comes_gets_no_signed_answer() {
-    use sockowl_fleet::chain::SegmentV1;
-    let d = super::tests::Dir::new("write-signer-head-never");
-    let h = host(&d);
-    enabled(&h);
-    let (mut m, mut f) = start(&h, true);
-    let t = Instant::now();
-    f.statement_round(&mut m, t);
-    f.take_out();
-    let v1 = new_request_key_version(&f);
-    let bytes = phone_write(&f, &m, sockowl_proto::Hash([9; 32]), 8);
-    assert!(send(&mut f, &mut m, bytes).starts_with("fleet write waits: "));
-    // v1 comes, not the write's head: it still waits.
-    let seg = SegmentV1::encode([v1.raw()]).unwrap();
-    let Some((Some(ToClient::Reply { .. }), true)) = f.request(&Request::DeliverManifest(seg), &mut m, t) else { panic!() };
-    f.statement_round(&mut m, t + beacons::STATE_MIN_GAP);
-    assert!(signed_acks(&mut f).is_empty());
-    assert_eq!(f.parked.len(), 1, "still waits");
-    // Its wait ends: dropped, no signed answer.
-    f.statement_round(&mut m, Instant::now() + beacons::FETCH_WAIT);
-    assert!(signed_acks(&mut f).is_empty());
-    assert_eq!(f.parked.len(), 0);
-}
-
-/// A write of `ctl` at `head` with nonce `n`, and a forged copy: the same
-/// map with a garbage signature.
-fn ctl_write_and_forgery(f: &DaemonFleet, m: &Monitor<Kern>, head: sockowl_proto::Hash, n: u8) -> (Vec<u8>, Vec<u8>) {
+    let at = counter(&m);
     let now = wall_ms();
     let w = WriteV1 {
         ctx: Context::Write,
         fleet: f.host.chain().unwrap().state().fleet(),
         host: ActorId::new("web1").unwrap(),
-        base_rev: Some(counter(m)),
-        head,
+        base_rev: Some(at),
+        head: v1.hash(),
         issued_at: now,
-        nonce: Nonce([n; 16]),
+        nonce: Nonce([7; 16]),
         expiry: now + 60_000,
         request: deny_curl(),
     };
-    let real = write::sign(ActorId::new("ctl").unwrap(), w, &key(KeyKind::Request, 2), None).unwrap();
-    let mut s: write::SignedWriteV1 = sockowl_proto::cbor::from_slice(&real).unwrap();
-    s.sig.0.iter_mut().for_each(|b| *b ^= 0x55);
-    (real.clone(), sockowl_proto::cbor::to_vec(&s).unwrap())
-}
-
-/// Code review CR-6: a forged copy of a write (same map, bad signature)
-/// that arrives first does not hide the real one: both wait, apart. Once
-/// the head came the real write is applied with a signed ack, and the
-/// forged one gets no signed answer.
-#[test]
-fn a_forged_copy_does_not_shadow_the_real_write() {
-    use sockowl_fleet::chain::SegmentV1;
-    let d = super::tests::Dir::new("write-forged-copy");
-    let h = host(&d);
-    enabled(&h);
-    let (mut m, mut f) = start(&h, true);
-    let t = Instant::now();
-    f.statement_round(&mut m, t);
-    f.take_out();
-    let v1 = new_request_key_version(&f);
-    let (real, forged) = ctl_write_and_forgery(&f, &m, v1.hash(), 11);
-    assert!(send(&mut f, &mut m, forged).starts_with("fleet write waits: "));
-    assert!(send(&mut f, &mut m, real.clone()).starts_with("fleet write waits: "));
-    assert_eq!(f.parked.len(), 2);
+    let bytes = write::sign(ActorId::new("phone").unwrap(), w, &key(KeyKind::Request, 0x42), None).unwrap();
+    let msg = send(&mut f, &mut m, bytes.clone());
+    assert_eq!(msg, "fleet write dropped: signer not known at this host's head; asked the hub for the newer head");
+    assert_eq!(f.parked.len(), 0, "not kept: its signature was not checked");
+    assert_eq!(f.forgeries.problem(Instant::now()), None, "not a forgery");
+    f.statement_round(&mut m, t + beacons::STATE_MIN_GAP);
+    assert!(matches!(&f.take_out()[..], [ToClient::State(_)]), "asks the hub for the head");
     let seg = SegmentV1::encode([v1.raw()]).unwrap();
-    let Some((Some(ToClient::Reply { .. }), true)) = f.request(&Request::DeliverManifest(seg), &mut m, t) else { panic!() };
-    f.beacons.seen_at(ActorId::new("ctl").unwrap(), Instant::now());
-    f.statement_round(&mut m, t + beacons::STATE_MIN_GAP);
-    assert_eq!(signed_acks(&mut f), [ack::AckResultV1::Applied], "only the real write is answered");
-    assert_eq!(f.parked.len(), 0);
-    // The real write ran: sent again, it is a replay.
-    assert!(send(&mut f, &mut m, real).contains("replay"));
-}
-
-/// Code review CR-7: forged writes that claim a controller take only the
-/// room of unchecked writes; the controller's real writes still wait. A
-/// write over the unchecked room gets no signed answer, and the head is
-/// still asked for.
-#[test]
-fn forged_writes_do_not_block_a_controller() {
-    let d = super::tests::Dir::new("write-park-bound-unknown");
-    let h = host(&d);
-    enabled(&h);
-    let (mut m, mut f) = start(&h, true);
-    let t = Instant::now();
-    f.statement_round(&mut m, t);
-    f.take_out();
-    let head = sockowl_proto::Hash([9; 32]);
-    for n in 0..beacons::MAX_PARKED_UNVERIFIED as u8 {
-        let (_, forged) = ctl_write_and_forgery(&f, &m, head, n);
-        assert!(send(&mut f, &mut m, forged).starts_with("fleet write waits: "));
-    }
-    f.statement_round(&mut m, t + beacons::STATE_MIN_GAP);
-    f.take_out();
-    let (_, forged) = ctl_write_and_forgery(&f, &m, head, 50);
-    let msg = send(&mut f, &mut m, forged);
-    assert!(msg.starts_with("fleet write refused: ") && msg.contains("too many writes of signers not known"), "no signed answer: {msg}");
-    f.statement_round(&mut m, t + beacons::STATE_MIN_GAP * 2);
-    assert!(matches!(&f.take_out()[..], [ToClient::State(_)]), "the head is still asked for");
-    for n in 0..beacons::MAX_PARKED_PER_SIGNER as u8 {
-        let (real, _) = ctl_write_and_forgery(&f, &m, head, 100 + n);
-        let msg = send(&mut f, &mut m, real);
-        assert!(msg.starts_with("fleet write waits: "), "{msg}");
-    }
-    assert_eq!(f.parked.len(), beacons::MAX_PARKED_UNVERIFIED + beacons::MAX_PARKED_PER_SIGNER);
+    let Some((Some(ToClient::Reply { msg, .. }), true)) = f.request(&Request::DeliverManifest(seg), &mut m, t) else { panic!() };
+    assert!(msg.contains(" v1"), "{msg}");
+    let msg = send(&mut f, &mut m, bytes);
+    assert!(msg.contains("not an active controller"), "{msg}");
 }
 
 /// Code review CR-1: a beacon signed with a key that is new in a head the

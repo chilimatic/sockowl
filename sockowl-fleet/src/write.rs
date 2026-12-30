@@ -298,8 +298,9 @@ pub enum WriteError {
     /// Check 1 or 2 failed (the signer is not known, has another key or
     /// is no controller at the host's head) and the write names a head
     /// the host does not have: the signer may be new in that head. The
-    /// host waits for that head as for `UnknownHead` and checks the write
-    /// in full once it is here.
+    /// host asks for that head and drops the write without a signed
+    /// answer (its signature could not be checked); the hub sends it
+    /// again once the host states that head (owner decision 2026-12-30).
     SignerAtUnknownHead,
     /// Check 7: no recent head beacon.
     NoBeacon,
@@ -331,7 +332,7 @@ impl fmt::Display for WriteError {
                 "unknown head: the host does not have the signer's manifest version yet",
             ),
             WriteError::SignerAtUnknownHead => f.write_str(
-                "unknown head: signer not known at this host's head; it waits for the newer head",
+                "signer not known at this host's head; asked the hub for the newer head",
             ),
             WriteError::NoBeacon => {
                 f.write_str("no head beacon of an active controller in the beacon window")
@@ -528,8 +529,9 @@ pub fn check(c: &HostCheck<'_>, nonces: &mut Nonces, bytes: &[u8]) -> Result<Ver
 }
 
 /// The `head` a write names, read without checking its signature: only
-/// to decide whether the host should fetch a newer head.
-fn unchecked_head(bytes: &[u8]) -> Option<Hash> {
+/// to decide whether the host should fetch a newer head, or (for a write
+/// the hub checked) when the hub sends it again.
+pub fn unchecked_head(bytes: &[u8]) -> Option<Hash> {
     let w: SignedWriteV1 = cbor::from_slice(bytes).ok()?;
     cbor::from_slice::<WriteV1>(&w.write.0).ok().map(|w| w.head)
 }

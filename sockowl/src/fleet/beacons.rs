@@ -13,11 +13,16 @@
 //!   host asks the hub for the newer head (an early state statement: the
 //!   hub sends the versions after the head it names) and checks each such
 //!   write again when a new head is in force. At most [`MAX_PARKED`]
-//!   writes whose signature checked, [`MAX_PARKED_PER_SIGNER`] of one
-//!   signer, and apart from them [`MAX_PARKED_UNVERIFIED`] whose signer
-//!   is not known at the host's head yet (code review CR-7), each for at
-//!   most [`FETCH_WAIT`]; then it is refused with "unknown head" (only a
-//!   checked one with a signed answer).
+//!   writes, [`MAX_PARKED_PER_SIGNER`] of one signer, each for at most
+//!   [`FETCH_WAIT`]; then it is refused with "unknown head". Only writes
+//!   whose signature checked wait: one whose signer is not known at the
+//!   host's head is dropped, and the hub sends it again once the host
+//!   states the newer head (owner decision 2026-12-30).
+//! - [`Forgeries`]: writes and beacons whose signer is known at the
+//!   host's head but whose signature fails. The hub checks signatures
+//!   before it passes them on, so each one means a hub or relay that
+//!   changed them, or a bug: a journal warning and a red problem (owner
+//!   decision 2026-12-30).
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -45,15 +50,38 @@ pub(crate) const MAX_PARKED: usize = 16;
 /// Writes of one signer that wait for a newer head.
 pub(crate) const MAX_PARKED_PER_SIGNER: usize = 4;
 
-/// Writes whose signature could not be checked yet (the signer is not
-/// known at the host's head) that wait for a newer head, in all. Apart
-/// from the checked ones, so forged frames that claim a signer cannot
-/// take the room of its real writes (code review CR-7).
-pub(crate) const MAX_PARKED_UNVERIFIED: usize = 4;
-
 /// Longest wait of a write for its head: then it is refused with
 /// "unknown head". Far below the life of a write (5 minutes).
 pub(crate) const FETCH_WAIT: Duration = Duration::from_secs(30);
+
+/// How long the red problem of a bad signature stays after the last one.
+pub(crate) const FORGED_SHOWN: Duration = Duration::from_secs(24 * 3600);
+
+/// At most one journal warning of bad signatures per this time; the
+/// next one counts the lines not logged.
+pub(crate) const FORGED_LOG_EVERY: Duration = Duration::from_secs(10);
+
+/// Why a beacon is not taken.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Refused {
+    /// Bad for a reason that names no forgery.
+    Bad(String),
+    /// Its signer is known at the host's head, its signature fails: the
+    /// claimed signer.
+    Forged(ActorId),
+}
+
+impl From<String> for Refused {
+    fn from(why: String) -> Self {
+        Refused::Bad(why)
+    }
+}
+
+impl From<&str> for Refused {
+    fn from(why: &str) -> Self {
+        Refused::Bad(why.to_string())
+    }
+}
 
 /// What a checked beacon says about its head.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,18 +112,23 @@ impl Beacons {
     /// head and the beacon names a head the host does not have; the signer
     /// may be new there, so the host fetches that head. Nothing of such a
     /// beacon is kept: its signature could not be checked.
-    pub(crate) fn take(&mut self, chain: &Chain, bytes: &[u8], now: Instant, now_ms: u64, timing: &Timing) -> Result<Option<(ActorId, Counted)>, String> {
+    pub(crate) fn take(&mut self, chain: &Chain, bytes: &[u8], now: Instant, now_ms: u64, timing: &Timing) -> Result<Option<(ActorId, Counted)>, Refused> {
         use statement::StatementError as E;
+        let unchecked = statement::unchecked_beacon_ref(bytes);
         let b: BeaconV1 = match statement::verify_beacon(chain.state(), None, bytes) {
             Ok(b) => b,
             Err(E::UnknownSigner | E::NotController | E::Signature(_))
-                if statement::unchecked_beacon_head(bytes).is_some_and(|h| !write::knows_head(chain, &h)) =>
+                if unchecked.as_ref().is_some_and(|(_, h)| !write::knows_head(chain, h)) =>
             {
                 return Ok(None);
             }
+            // The signer is known at a head the host has: a forgery.
+            Err(E::Signature(sockowl_fleet::sign::SignError::BadSignature)) if let Some((by, _)) = unchecked => {
+                return Err(Refused::Forged(by));
+            }
             // Decode errors name parts of the input: never logged.
-            Err(E::Cbor(_)) => return Err("malformed beacon".to_string()),
-            Err(e) => return Err(e.to_string()),
+            Err(E::Cbor(_)) => return Err("malformed beacon".into()),
+            Err(e) => return Err(e.to_string().into()),
         };
         timing.beacon_time(b.time, now_ms)?;
         if self.seen.get(&b.by).is_some_and(|(_, c)| b.counter <= *c) {
@@ -202,19 +235,69 @@ impl Statements {
     }
 }
 
+/// The writes and beacons with a bad signature of a signer known at the
+/// host's head, kept in memory.
+#[derive(Debug, Default)]
+pub(crate) struct Forgeries {
+    /// Since the first one after a quiet `FORGED_SHOWN`.
+    n: u64,
+    since_ms: u64,
+    last: Option<Instant>,
+    last_by: String,
+    logged: Option<Instant>,
+    not_logged: u64,
+}
+
+impl Forgeries {
+    /// Records one: a `kind` ("write" or "beacon") that claims `by`, with
+    /// the hash of its signed map if a write. The journal warning when one
+    /// is due (at most one per `FORGED_LOG_EVERY`).
+    pub(crate) fn record(&mut self, kind: &str, by: &ActorId, write: Option<Hash>, now: Instant, now_ms: u64) -> Option<String> {
+        if self.last.is_none_or(|t| now.saturating_duration_since(t) >= FORGED_SHOWN) {
+            self.n = 0;
+            self.since_ms = now_ms;
+        }
+        self.n += 1;
+        self.last = Some(now);
+        self.last_by = by.as_str().to_string();
+        if self.logged.is_some_and(|t| now.saturating_duration_since(t) < FORGED_LOG_EVERY) {
+            self.not_logged += 1;
+            return None;
+        }
+        self.logged = Some(now);
+        let hash = write.map(|h| format!(" {h}")).unwrap_or_default();
+        let more = match std::mem::take(&mut self.not_logged) {
+            0 => String::new(),
+            n => format!(" ({n} more not logged)"),
+        };
+        Some(format!(
+            "fleet {kind}{hash} with a bad signature, claimed signer {}: the hub or relay may be compromised{more}",
+            sockowl_proto::rawstr::sanitize(by.as_str())
+        ))
+    }
+
+    /// The red problem while the last one is less than `FORGED_SHOWN` ago.
+    pub(crate) fn problem(&self, now: Instant) -> Option<String> {
+        let last = self.last?;
+        if now.saturating_duration_since(last) >= FORGED_SHOWN {
+            return None;
+        }
+        Some(format!(
+            "{} fleet writes/beacons with a bad signature since {}, last claimed signer {}: the hub or relay may be compromised",
+            self.n,
+            crate::rulefile::utc(self.since_ms / 1000),
+            sockowl_proto::rawstr::sanitize(&self.last_by)
+        ))
+    }
+}
+
 /// A signed write that waits for its head.
 #[derive(Debug)]
 pub(crate) struct Waiting {
     pub(crate) bytes: Vec<u8>,
-    /// The signer it names (checked only when `verified`).
     pub(crate) by: ActorId,
-    /// The hash of all its bytes, the signatures too: a forged copy of a
-    /// write (same map, another signature) is not the same entry (code
-    /// review CR-6).
-    pub(crate) id: Hash,
-    /// Its signature checked when it was parked (or in a later check).
-    /// Only then may it get a signed answer.
-    pub(crate) verified: bool,
+    /// The hash of the signed map.
+    pub(crate) write: Hash,
     pub(crate) until: Instant,
 }
 
@@ -225,22 +308,17 @@ pub(crate) struct Parked {
 }
 
 impl Parked {
-    /// Keeps a write until a new head is in force, at most until
-    /// `until`. Err with the reason when there is no room; the same bytes
-    /// are not kept twice (Ok). Checked writes and unchecked ones have
-    /// their own room; only checked ones count per signer.
+    /// Keeps a write of `by` (hash `write`) until a new head is in force,
+    /// at most until `until`. Err with the reason when there is no room;
+    /// a write that waits already is not kept twice (Ok).
     pub(crate) fn park(&mut self, w: Waiting) -> Result<(), &'static str> {
-        if self.q.iter().any(|x| x.id == w.id) {
+        if self.q.iter().any(|x| x.by == w.by && x.write == w.write) {
             return Ok(());
         }
-        let same = || self.q.iter().filter(|x| x.verified == w.verified);
-        if !w.verified {
-            if same().count() >= MAX_PARKED_UNVERIFIED {
-                return Err("too many writes of signers not known at this host's head wait for a newer manifest head");
-            }
-        } else if same().count() >= MAX_PARKED {
+        if self.q.len() >= MAX_PARKED {
             return Err("too many writes wait for a newer manifest head");
-        } else if same().filter(|x| x.by == w.by).count() >= MAX_PARKED_PER_SIGNER {
+        }
+        if self.q.iter().filter(|x| x.by == w.by).count() >= MAX_PARKED_PER_SIGNER {
             return Err("too many writes of this controller wait for a newer manifest head");
         }
         self.q.push_back(w);
@@ -270,7 +348,7 @@ mod tests {
     use super::*;
 
     fn w(by: &str, n: u8, until: Instant) -> Waiting {
-        Waiting { bytes: vec![n], by: ActorId::new(by).unwrap(), id: Hash([n; 32]), verified: true, until }
+        Waiting { bytes: vec![n], by: ActorId::new(by).unwrap(), write: Hash([n; 32]), until }
     }
 
     /// The queue of waiting writes is bounded in all and per signer, keeps
@@ -288,7 +366,7 @@ mod tests {
         for (i, n) in (100..).take(MAX_PARKED - MAX_PARKED_PER_SIGNER).enumerate() {
             p.park(w(&format!("b{}", i / MAX_PARKED_PER_SIGNER), n, t0)).unwrap();
         }
-        assert!(p.park(w("z", 200, t0)).is_err(), "in all");
+        assert!(p.park(w("z", 1, t0)).is_err(), "in all");
         let gone = p.expired(t0);
         assert_eq!(gone.len(), MAX_PARKED - MAX_PARKED_PER_SIGNER);
         assert_eq!(p.len(), MAX_PARKED_PER_SIGNER);
@@ -296,26 +374,29 @@ mod tests {
         assert_eq!(p.len(), 0);
     }
 
-    /// Code review CR-6, CR-7: unchecked writes have their own room and do
-    /// not count per signer; checked writes of the signer they claim still
-    /// park; a forged copy (other bytes) does not hide the real write.
+    /// Owner decision 2026-12-30: a bad signature gives a journal warning
+    /// at most every FORGED_LOG_EVERY (the next counts the others) and a
+    /// red problem that names the count, the first time and the last
+    /// claimed signer, and goes FORGED_SHOWN after the last one.
     #[test]
-    fn unchecked_writes_do_not_take_the_room_of_checked_ones() {
+    fn forgeries_warn_and_stay_shown_for_a_day() {
         let t0 = Instant::now();
-        let mut p = Parked::default();
-        let forged = |n: u8| Waiting { verified: false, ..w("alice", n, t0) };
-        for n in 0..MAX_PARKED_UNVERIFIED as u8 {
-            p.park(forged(n)).unwrap();
-        }
-        assert!(p.park(forged(50)).is_err(), "unchecked room");
-        for n in 0..MAX_PARKED_PER_SIGNER as u8 {
-            p.park(w("alice", 100 + n, t0)).unwrap();
-        }
-        assert_eq!(p.len(), MAX_PARKED_UNVERIFIED + MAX_PARKED_PER_SIGNER);
-        let mut p = Parked::default();
-        p.park(forged(1)).unwrap();
-        p.park(Waiting { id: Hash([2; 32]), ..w("alice", 1, t0) }).unwrap();
-        assert_eq!(p.len(), 2, "the forged copy does not shadow the real one");
+        let mut f = Forgeries::default();
+        assert_eq!(f.problem(t0), None);
+        let a = ActorId::new("alice").unwrap();
+        let line = f.record("write", &a, Some(Hash([1; 32])), t0, 0).unwrap();
+        assert!(line.contains("write 0101") && line.contains("alice") && line.contains("compromised"), "{line}");
+        assert_eq!(f.record("beacon", &ActorId::new("bob").unwrap(), None, t0 + Duration::from_secs(1), 1000), None);
+        let line = f.record("beacon", &a, None, t0 + FORGED_LOG_EVERY, 10_000).unwrap();
+        assert!(line.ends_with("(1 more not logged)"), "{line}");
+        let p = f.problem(t0 + FORGED_LOG_EVERY).unwrap();
+        assert!(p.starts_with("3 fleet writes/beacons with a bad signature since 1970-01-01T00:00:00Z, last claimed signer alice"), "{p}");
+        assert!(f.problem(t0 + FORGED_LOG_EVERY + FORGED_SHOWN - Duration::from_secs(1)).is_some());
+        assert_eq!(f.problem(t0 + FORGED_LOG_EVERY + FORGED_SHOWN), None);
+        // After a quiet day the count starts again.
+        let later = t0 + FORGED_LOG_EVERY + FORGED_SHOWN;
+        f.record("write", &a, None, later, 90_000_000);
+        assert!(f.problem(later).unwrap().starts_with("1 fleet writes/beacons with a bad signature since 1970-01-02T01:00:00Z"));
     }
 
     /// The counter is stored before a statement goes out and grows over a

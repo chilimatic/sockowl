@@ -1674,6 +1674,7 @@ fn queued(at: Instant, by: &str, len: usize) -> Queued {
         at,
         by: ActorId::new(by).unwrap(),
         write: sockowl_proto::Hash([0; 32]),
+        head_seq: None,
         session: None,
         bytes: vec![0; len],
     }
@@ -1967,6 +1968,7 @@ fn write_answers_have_a_budget_per_host() {
                 at,
                 by: laptop.clone(),
                 session,
+                resend: None,
             },
         );
     };
@@ -2453,6 +2455,133 @@ fn a_beacon_counts_as_passed_only_for_the_hosts_stated_head() {
     let got = host.pump_until("the beacon", |g| !beacons_of(g).is_empty());
     assert_eq!(beacons_of(&got), [good]);
     assert_eq!(lock(&hub.state).hosts[&ActorId::new("web1").unwrap()].beacon_passed, None);
+    drop((host, ui));
+    stop(hub, flag);
+}
+
+/// The writes in the hub's messages to a host.
+fn requests_of(updates: &[Vec<NetEnvelopeV1>]) -> Vec<Vec<u8>> {
+    hub_messages(updates)
+        .into_iter()
+        .filter_map(|m| match m {
+            HubToHostV1::Request(b) => Some(b.0),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A hub at v1 with web1 connected on the genesis and behind; a UI
+/// session sent a write for v1, which went to web1 once.
+fn write_to_a_host_behind(t: &TempDir) -> (Arc<Hub>, Arc<AtomicBool>, Client, Client, Vec<u8>) {
+    let hub = hub_at(&t.0.join("store"), Limits::default());
+    let g = hub.head();
+    assert_eq!(add_web3(&hub), 1);
+    let (addr, flag) = listen(&hub);
+    let mut host = Client::connect(addr, HOST).unwrap();
+    host.hello(Some(g));
+    host.send(&[host_env(HostToHubV1::State(cbor::Bytes(state_for(&hub, g.hash, 5))))]);
+    host.pump_until_status(&hub, "behind", |s| {
+        member_status(s, "web1").head.as_deref() == Some("behind")
+    });
+    let mut ui = Client::connect(addr, USER).unwrap();
+    ui.hello(None);
+    let w = write_for(&hub, "web1", 1);
+    ui.send(&[UiToHubV1::Write(cbor::Bytes(w.clone())).to_envelope(1).unwrap()]);
+    ui.pump(Duration::from_millis(300)).unwrap();
+    let got = host.pump_until("the write", |g| !requests_of(g).is_empty());
+    assert_eq!(requests_of(&got), std::slice::from_ref(&w));
+    assert!(lock(&hub.state).forwarded.values().all(|f| f.resend.is_some()), "kept to send again");
+    (hub, flag, host, ui, w)
+}
+
+/// Owner decision 2026-12-30: a write that went to a host that had not
+/// stated its head (the host drops a write of a signer it does not know
+/// yet, and asks for the head) goes again, once, when the host states
+/// that head; the host's answer then goes to the UI session.
+#[test]
+fn a_write_goes_again_when_its_host_states_its_head() {
+    let t = TempDir::new("sess-resend");
+    let (hub, flag, mut host, mut ui, w) = write_to_a_host_behind(&t);
+    std::thread::sleep(STATE_MIN_GAP);
+    let v1 = hub.head().hash;
+    host.send(&[host_env(HostToHubV1::State(cbor::Bytes(state_for(&hub, v1, 6))))]);
+    let got = host.pump_until("the write again", |g| !requests_of(g).is_empty());
+    assert_eq!(requests_of(&got), std::slice::from_ref(&w));
+    assert_eq!(lock(&hub.state).forwarded.len(), 1, "the record stays for the answer");
+    assert!(lock(&hub.state).forwarded.values().all(|f| f.resend.is_none()), "once");
+    // A later statement of the same head: not again.
+    std::thread::sleep(STATE_MIN_GAP);
+    host.send(&[host_env(HostToHubV1::State(cbor::Bytes(state_for(&hub, v1, 7))))]);
+    let more = host.pump(Duration::from_millis(500)).unwrap();
+    assert!(requests_of(&more).is_empty());
+    // The host's signed answer goes to the UI session.
+    let applied = answer_for(&hub, &w, false, 0x07);
+    host.send(&[host_env(HostToHubV1::Ack(cbor::Bytes(applied.clone())))]);
+    host.pump_until_status(&hub, "answer taken", |_| lock(&hub.state).forwarded.is_empty());
+    let got = ui.pump_until("the answer", |g| {
+        ui_messages(g).iter().flatten().any(|m| matches!(m, HubToUiV1::Ack { .. }))
+    });
+    assert!(ui_messages(&got).iter().flatten().any(|m| matches!(m, HubToUiV1::Ack { ack, .. } if ack.0 == applied)));
+    drop((host, ui));
+    stop(hub, flag);
+}
+
+/// Owner decision 2026-12-30: a write whose host states its head only
+/// after WRITE_HOLD does not go again.
+#[test]
+fn a_write_does_not_go_again_after_the_write_hold() {
+    let t = TempDir::new("sess-resend-late");
+    let (hub, flag, mut host, ui, _) = write_to_a_host_behind(&t);
+    {
+        let mut st = lock(&hub.state);
+        let old = Instant::now().checked_sub(WRITE_HOLD).unwrap();
+        for f in st.forwarded.values_mut() {
+            f.at = old;
+            if let Some(r) = &mut f.resend {
+                r.queued = old;
+            }
+        }
+    }
+    std::thread::sleep(STATE_MIN_GAP);
+    let v1 = hub.head().hash;
+    host.send(&[host_env(HostToHubV1::State(cbor::Bytes(state_for(&hub, v1, 6))))]);
+    host.pump_until_status(&hub, "current", |s| {
+        member_status(s, "web1").head.as_deref() == Some("current")
+    });
+    let more = host.pump(Duration::from_millis(500)).unwrap();
+    assert!(requests_of(&more).is_empty(), "not again");
+    let st = lock(&hub.state);
+    assert!(st.forwarded.is_empty() && st.writes.is_empty());
+    drop(st);
+    drop((host, ui));
+    stop(hub, flag);
+}
+
+/// Owner decision 2026-12-30: a head beacon of a UI or a state statement
+/// of a host with a bad signature is shown like a bad write: a red
+/// `InvalidSignature` problem for that member.
+#[test]
+fn bad_beacon_and_statement_signatures_are_shown() {
+    let t = TempDir::new("sess-bad-sigs");
+    let hub = hub_at(&t.0.join("store"), Limits::default());
+    let (addr, flag) = listen(&hub);
+    let mut host = Client::connect(addr, HOST).unwrap();
+    host.hello(Some(head()));
+    let mut bad_state: SignedStatementV1 = cbor::from_slice(&state_for(&hub, hub.head().hash, 5)).unwrap();
+    bad_state.sig.0[0] ^= 1;
+    host.send(&[host_env(HostToHubV1::State(cbor::Bytes(cbor::to_vec(&bad_state).unwrap())))]);
+    let has = |s: &StatusV1, who: &str| s.problems.iter().any(|p| p.kind == "InvalidSignature" && p.subject.as_deref() == Some(who));
+    host.pump_until_status(&hub, "the statement shown", |s| has(s, "web1"));
+    let mut ui = Client::connect(addr, USER).unwrap();
+    ui.hello(None);
+    let bad_beacon = {
+        let fleet = lock(&hub.chain).0.state().fleet();
+        let b = BeaconV1 { ctx: Context::Beacon, fleet, by: ActorId::new("laptop").unwrap(), head: hub.head().hash, time: wall_ms(), counter: 1 };
+        sign_beacon(&SecretKey::new(KeyKind::Request, &secret(0x05)).unwrap(), b).unwrap()
+    };
+    ui.send(&[UiToHubV1::Beacon(cbor::Bytes(bad_beacon)).to_envelope(1).unwrap()]);
+    ui.pump_until_status(&hub, "both shown", |s| has(s, "laptop") && has(s, "web1"));
+    assert!(lock(&hub.state).beacons.is_empty());
     drop((host, ui));
     stop(hub, flag);
 }
