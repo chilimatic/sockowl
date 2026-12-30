@@ -379,10 +379,11 @@ impl DaemonFleet {
                 Some((Some(delivery_reply(msg)), changed))
             }
             Request::FleetWrite(bytes) => {
-                let (msg, outcome) = self.fleet_write(bytes, mon, wall_ms());
+                let mut controller = false;
+                let (msg, outcome) = self.fleet_write(bytes, mon, wall_ms(), &mut controller);
                 eprintln!("sockowld: {}", sockowl_proto::rawstr::sanitize(&msg));
                 let changed = matches!(outcome, Outcome::Applied | Outcome::CommittedNotApplied);
-                let reply = match self.sign_answer(bytes, outcome) {
+                let reply = match self.sign_answer(bytes, outcome, controller) {
                     Some(signed) => ToClient::WriteAck(signed),
                     None => crate::daemon::fleet_write_reply(msg),
                 };
@@ -394,8 +395,10 @@ impl DaemonFleet {
 
     /// A signed write of a controller: checks it (see the module
     /// documentation) and runs it. The message for the log, and what
-    /// became of it.
-    fn fleet_write<K: Kernel>(&mut self, bytes: &[u8], mon: &mut Monitor<K>, now_ms: u64) -> (String, Outcome) {
+    /// became of it. `controller` is set when the controller key
+    /// signature of the write checked; it stays false for a write that
+    /// fails before that.
+    fn fleet_write<K: Kernel>(&mut self, bytes: &[u8], mon: &mut Monitor<K>, now_ms: u64, controller: &mut bool) -> (String, Outcome) {
         let unsigned = |why: String| (format!("fleet write refused: {why}"), Outcome::Unsigned);
         let Some(ledger) = &self.ledger else {
             return unsigned("no host ledger in this sockowld".into());
@@ -422,6 +425,7 @@ impl DaemonFleet {
             Err(e @ (WriteError::TooLarge | WriteError::UnknownSigner | WriteError::Signature(_))) => return unsigned(e.to_string()),
             Err(e) => return refused(e.to_string()),
         };
+        *controller = v.controller;
         let by = v.by.as_str().to_string();
         let refused = |why: String| (format!("fleet write by {by} refused: {why}"), Outcome::Refused(why));
         // An open ledger without a problem, not Stuck. After check 5: the
@@ -535,14 +539,14 @@ impl DaemonFleet {
 
     /// The signed answer to the write `bytes`: an ack or a conflict with
     /// the host key. None when there is none (no open ledger, bytes that
-    /// are no write): the relay then gets the message only.
-    fn sign_answer(&self, bytes: &[u8], outcome: Outcome) -> Option<Vec<u8>> {
+    /// are no write): the relay then gets the message only. `controller`:
+    /// the controller key signature of the write checked.
+    fn sign_answer(&self, bytes: &[u8], outcome: Outcome, controller: bool) -> Option<Vec<u8>> {
         use sockowl_fleet::ack::{self, AckResultV1, AckV1, ConflictV1};
         let ledger = self.ledger.as_ref()?;
         let host = ledger.name()?.clone();
         let head = self.host.chain()?.head();
         let (by, write) = ack::write_ref(bytes)?;
-        let controller = ack::has_controller_sig(bytes);
         let fleet = self.host.pin();
         let rev = sockowl_proto::ledger::RevisionV1 { counter: 0, hash: Hash::ZERO };
         let result = match outcome {
@@ -750,7 +754,7 @@ pub(crate) mod tests {
     }
 
     /// A synthetic genesis from fixed seeds: a controller, a hub with
-    /// `hubs` addresses, one host.
+    /// `hubs` addresses, one host, and a user that is no controller.
     pub(crate) fn genesis(hubs: &[&str]) -> Genesis {
         let mut ctl = member("ctl", MemberKind::User, Role::Control, x(1));
         ctl.request_key = Some(ed(KeyKind::Request, 2));
@@ -760,8 +764,12 @@ pub(crate) mod tests {
         hub.addrs = hubs.iter().map(|a| HubAddr(a.parse().unwrap())).collect();
         let mut host = member("web1", MemberKind::Host, Role::None, x(6));
         host.host_key = Some(ed(KeyKind::Host, 7));
+        // A user that is no controller: request key seed 9, no
+        // controller key.
+        let mut viewer = member("viewer", MemberKind::User, Role::View, x(10));
+        viewer.request_key = Some(ed(KeyKind::Request, 9));
         let key = SecretKey::new(KeyKind::Controller, &Secret::from_bytes([3; 32])).unwrap();
-        Genesis::sign(1_798_329_600_000, ed(KeyKind::Recovery, 8), vec![ctl, hub, host], &key).unwrap()
+        Genesis::sign(1_798_329_600_000, ed(KeyKind::Recovery, 8), vec![ctl, hub, host, viewer], &key).unwrap()
     }
 
     /// Fleet paths under `dir` with the pin of `g`.

@@ -3338,9 +3338,13 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     (`sockowl/ack/v1`) or a `ConflictV1` (`sockowl/conflict/v1`). Both
     name the write by its signer and the BLAKE3 hash of the signed write
     map (`write_ref`), and carry the host's revision after the write and
-    its manifest head. Both say in `controller` whether the write carried
-    a controller key signature: the hash covers only the map, so this
-    tells the UI which envelope of it the host saw. The ack result is
+    its manifest head. Both say in `controller` whether the controller
+    key signature of the write checked: the hash covers only the map, so
+    this tells the UI which envelope of it the host saw. The value comes
+    from the verified write (`Verified.controller`), not from the bytes:
+    a write that fails before its controller signature checked (for
+    example a signer that is no controller) is answered with `false`
+    (review round 2, R2-1). The ack result is
     typed: `Applied`, `CommittedNotApplied` or `Refused(reason)`. The
     reason is escaped and cut to 1 KiB. The host key may sign only the
     ack and conflict contexts through `HostLedger::sign_answer`.
@@ -3440,6 +3444,16 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     path exists or what it is; the reason goes to the log.
     `sockowl-blocklist-update` runs curl with `--proto =https` and
     `--proto-redir =https` (before: `=https,file`).
+  - Accepted residual risk (review round 2, R2-2, accepted by the lead
+    2026-12-30; the owner has not confirmed it yet). A controller can
+    set an `https://` URL for a list, new or existing, in `/etc/sockowl/lists/`. The update timer then makes
+    the host send a blind HTTPS GET to that URL: the response is only
+    read as a list, and only name counts show. A controller can also
+    replace the content of an existing list in `/etc/sockowl/lists/`
+    this way. That changes only which names are blocked, which a
+    controller can do anyway. The updater can write only to
+    `/etc/sockowl/lists/`. A later step can add an allow list of hosts
+    for URLs that a fleet write sets.
   - Local protocol: `VERSION` 24, `ToClientV9` adds `WriteAck(bytes)`,
     for the client that sent the `FleetWrite` only (the relay). Golden
     file `to-client/v9.jsonl`. The request version is unchanged.
@@ -3546,7 +3560,9 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   later replace keeps it; an end time over a year is refused;
   `read_list_file` refuses a link, a FIFO and `/proc/self/pagemap` and
   stops at the size bound; the updater refuses a `file://` URL; a
-  request-key write gets a short conflict; `fleet write` skips an answer
+  request-key write gets a short conflict; a write of a member that is
+  no controller with a controller signature is refused with `controller`
+  false (round 2); `fleet write` skips an answer
   to another write (with a bad signature), refuses the answer when the
   target is not the host that signed it, and needs `--chain` for a head
   after the genesis; `reply_ref`, `has_controller_sig`, golden files with
@@ -3662,6 +3678,18 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     who, when and how; `auto` changes in grey.
   - Accept on the controller's own machine over the local socket, with
     the controller key, without check 7.
+  - Hardening from S24 review round 2 (R2-3), where list files are
+    read: `rulefile::read_list_file` follows links in the directories
+    above the file (`O_NOFOLLOW` covers only the last part, and the
+    directory check is by path after the open). If root sets a local
+    list path below a directory that a user can write, that user can
+    make `sockowld` read another root-owned file as a list (only valid
+    hostnames are used; the snapshot shows the fixed text or a count).
+    Fleet paths are not affected (fixed under the root-owned
+    `/etc/sockowl/lists/`). Open the parent with
+    `O_DIRECTORY|O_NOFOLLOW`, check it with `fstat`, then `openat` the
+    file name; or refuse a list path below a directory that is not
+    root-owned.
 - Tests and acceptance: a `rules.toml` edit, a local ask answer and a
   learned rule show as drift with a diff; `AcceptBaseline` raises the
   counter; a revert signed on the old state gets a conflict.
@@ -4010,6 +4038,11 @@ until a phase 2 desktop plan (`docs/DESKTOP-UI.md`, "Multi-host").
   make the CLI accept answers of another fleet. The UI session here, and
   the signing UI of S40, must take the head from a verified chain with a
   pin the user set once, not from a file next to the keys.
+- From S24 review round 2 (R2-4): the S24 CLI stops with an error when
+  an answer names its write but fails `verify_reply`. Only the hub can
+  send such an answer now, so this adds no risk. The UI client here
+  skips such an answer (and logs it) and goes on waiting for a valid
+  one until its time is up.
 
 ### S39 – Host column, host filter, ids with a host part
 

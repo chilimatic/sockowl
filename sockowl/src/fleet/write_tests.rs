@@ -272,17 +272,17 @@ fn a_refused_request_is_never_applied() {
     let id = m.rules.rules[0].id;
     let wrong = WriteRequestV1::RemoveRule { id, hash: sockowl_proto::Hash([9; 32]) };
     let bytes = signed(&f, 1, Some(at), wrong, true);
-    let (msg, outcome) = f.fleet_write(&bytes, &mut m, wall_ms());
+    let (msg, outcome) = f.fleet_write(&bytes, &mut m, wall_ms(), &mut false);
     assert!(matches!(outcome, Outcome::Refused(_)) && msg.contains("refused"), "{msg}");
     let timer = WriteRequestV1::SetRuleTimer { id: 999, hash: sockowl_proto::Hash([9; 32]), secs: Some(60) };
     let bytes = signed(&f, 2, Some(at), timer, true);
-    let (msg, outcome) = f.fleet_write(&bytes, &mut m, wall_ms());
+    let (msg, outcome) = f.fleet_write(&bytes, &mut m, wall_ms(), &mut false);
     assert!(matches!(outcome, Outcome::Refused(_)), "{msg}");
     let bytes = signed(&f, 3, None, WriteRequestV1::ScanDevices, true);
-    let (msg, outcome) = f.fleet_write(&bytes, &mut m, wall_ms());
+    let (msg, outcome) = f.fleet_write(&bytes, &mut m, wall_ms(), &mut false);
     assert!(matches!(&outcome, Outcome::Refused(r) if r.contains("device discovery is off")), "{msg}");
     let bytes = signed(&f, 4, Some(at), deny_curl(), false);
-    let (msg, outcome) = f.fleet_write(&bytes, &mut m, wall_ms());
+    let (msg, outcome) = f.fleet_write(&bytes, &mut m, wall_ms(), &mut false);
     assert_eq!(outcome, Outcome::Applied, "{msg}");
     assert!(m.write_gate.is_none(), "the gate is gone after the write");
     // Review L2: text from a write that does not decode is never shown,
@@ -621,4 +621,39 @@ fn a_fleet_write_adds_lists_only_in_the_lists_folder() {
     let msg = write(&mut f, &mut m, 22, Some(now), WriteRequestV1::ReplaceRules { rules: set }, true);
     assert!(!msg.contains("blocklist"), "{msg}");
     assert_eq!(m.rules.blocklists[0].url, ok_url);
+}
+
+/// S24 review round 2 (R2-1): the signed `controller` field says that the
+/// controller key signature checked, not that the write carried one. A
+/// member that is no controller signs a write with a controller key
+/// signature: the ack is a refusal with `controller` false.
+#[test]
+fn controller_in_the_ack_comes_from_the_check() {
+    let d = super::tests::Dir::new("write-ctl-field");
+    let h = host(&d);
+    enabled(&h);
+    let (mut m, mut f) = start(&h, true);
+    let c = f.host.chain().unwrap();
+    let now = wall_ms();
+    let w = WriteV1 {
+        ctx: Context::Write,
+        fleet: c.state().fleet(),
+        host: ActorId::new("web1").unwrap(),
+        base_rev: None,
+        head: c.head(),
+        issued_at: now,
+        nonce: Nonce([1; 16]),
+        expiry: now + 60_000,
+        request: WriteRequestV1::ScanDevices,
+    };
+    let ck = key(KeyKind::Controller, 3);
+    let bytes = write::sign(ActorId::new("viewer").unwrap(), w, &key(KeyKind::Request, 9), Some(&ck)).unwrap();
+    assert!(ack::has_controller_sig(&bytes));
+    let Ok(ack::Reply::Ack(a)) = answer(&mut f, &mut m, bytes) else { panic!() };
+    assert!(matches!(a.result, ack::AckResultV1::Refused(_)), "{:?}", a.result);
+    assert!(!a.controller);
+    // A write of ctl with its controller key: the field is true.
+    let bytes = signed(&f, 2, None, WriteRequestV1::ScanDevices, true);
+    let Ok(ack::Reply::Ack(a)) = answer(&mut f, &mut m, bytes) else { panic!() };
+    assert!(a.controller);
 }
