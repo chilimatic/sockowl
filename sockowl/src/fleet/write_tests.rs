@@ -933,13 +933,45 @@ fn new_request_key_version(f: &DaemonFleet) -> sockowl_proto::event::Event {
     chain.build(raw, sigs, 1_798_329_600_000).unwrap()
 }
 
-/// Code review CR-1: a write signed with a key that is new in a head the
-/// host does not have is refused without a signed answer and makes the
-/// host fetch that head; sent again after the head came, it is checked
-/// with the new key (and refused here only because `viewer` is no
-/// controller) without a fetch.
+/// The signed answers in the relay lines of `f` since the last call,
+/// checked against its manifest.
+fn signed_acks(f: &mut DaemonFleet) -> Vec<ack::AckResultV1> {
+    f.take_out()
+        .into_iter()
+        .filter_map(|o| if let ToClient::WriteAck(b) = o { Some(b) } else { None })
+        .map(|b| match ack::verify_reply(f.host.chain().unwrap().state(), None, &b).unwrap() {
+            ack::Reply::Ack(a) => a.result,
+            ack::Reply::Conflict(_) => panic!("conflict"),
+        })
+        .collect()
+}
+
+/// A write of the view user `phone` (new in `new_request_key_version`)
+/// at `head`.
+fn phone_write(f: &DaemonFleet, m: &Monitor<Kern>, head: sockowl_proto::Hash, n: u8) -> Vec<u8> {
+    let now = wall_ms();
+    let w = WriteV1 {
+        ctx: Context::Write,
+        fleet: f.host.chain().unwrap().state().fleet(),
+        host: ActorId::new("web1").unwrap(),
+        base_rev: Some(counter(m)),
+        head,
+        issued_at: now,
+        nonce: Nonce([n; 16]),
+        expiry: now + 60_000,
+        request: deny_curl(),
+    };
+    write::sign(ActorId::new("phone").unwrap(), w, &key(KeyKind::Request, 0x42), None).unwrap()
+}
+
+/// Code review CR-1, CR-4: a write signed with a key that is new in a head
+/// the host does not have waits for that head (parked like any write with
+/// an unknown head) and makes the host fetch it; once the head came it is
+/// checked in full, with the new key, and gets a signed answer on the
+/// relay stream. (Here a refusal: `phone` is no controller, and a new
+/// controller cannot be added before S29.)
 #[test]
-fn a_write_of_a_signer_new_in_a_newer_head_fetches_it() {
+fn a_write_of_a_signer_new_in_a_newer_head_waits_for_it() {
     use sockowl_fleet::chain::SegmentV1;
     let d = super::tests::Dir::new("write-signer-newer-head");
     let h = host(&d);
@@ -949,30 +981,92 @@ fn a_write_of_a_signer_new_in_a_newer_head_fetches_it() {
     f.statement_round(&mut m, t);
     f.take_out();
     let v1 = new_request_key_version(&f);
-    let at = counter(&m);
-    let now = wall_ms();
-    let w = WriteV1 {
-        ctx: Context::Write,
-        fleet: f.host.chain().unwrap().state().fleet(),
-        host: ActorId::new("web1").unwrap(),
-        base_rev: Some(at),
-        head: v1.hash(),
-        issued_at: now,
-        nonce: Nonce([7; 16]),
-        expiry: now + 60_000,
-        request: deny_curl(),
-    };
-    let bytes = write::sign(ActorId::new("phone").unwrap(), w, &key(KeyKind::Request, 0x42), None).unwrap();
+    let bytes = phone_write(&f, &m, v1.hash(), 7);
     let msg = send(&mut f, &mut m, bytes.clone());
-    assert!(msg.contains("signer not known at this host's head") && msg.contains("send again"), "{msg}");
-    assert_eq!(f.parked.len(), 0, "not kept: its signature was not checked");
+    assert!(msg.starts_with("fleet write waits: ") && msg.contains("signer not known at this host's head"), "{msg}");
+    assert_eq!(f.parked.len(), 1);
     f.statement_round(&mut m, t + beacons::STATE_MIN_GAP);
     assert!(matches!(&f.take_out()[..], [ToClient::State(_)]), "asks the hub for the head");
     let seg = SegmentV1::encode([v1.raw()]).unwrap();
     let Some((Some(ToClient::Reply { msg, .. }), true)) = f.request(&Request::DeliverManifest(seg), &mut m, t) else { panic!() };
     assert!(msg.contains(" v1"), "{msg}");
-    let msg = send(&mut f, &mut m, bytes);
-    assert!(msg.contains("not an active controller"), "{msg}");
+    f.statement_round(&mut m, t + beacons::STATE_MIN_GAP);
+    let acks = signed_acks(&mut f);
+    assert!(
+        matches!(&acks[..], [ack::AckResultV1::Refused(r)] if String::from_utf8_lossy(r.as_bytes()).contains("not an active controller")),
+        "checked in full with the new key: {acks:?}"
+    );
+    assert_eq!(f.parked.len(), 0);
+}
+
+/// Code review CR-4, CR-5: a write of a signer not known at the host's
+/// head waits for its head; a version that comes but is not that head
+/// (the signer is now known, and no controller) keeps it waiting, and when
+/// its wait ends it gets the signed "unknown head" refusal: it is never
+/// dropped without a signed answer.
+#[test]
+fn a_write_of_an_unknown_signer_whose_head_never_comes_gets_a_signed_refusal() {
+    use sockowl_fleet::chain::SegmentV1;
+    let d = super::tests::Dir::new("write-signer-head-never");
+    let h = host(&d);
+    enabled(&h);
+    let (mut m, mut f) = start(&h, true);
+    let t = Instant::now();
+    f.statement_round(&mut m, t);
+    f.take_out();
+    let v1 = new_request_key_version(&f);
+    let bytes = phone_write(&f, &m, sockowl_proto::Hash([9; 32]), 8);
+    assert!(send(&mut f, &mut m, bytes).starts_with("fleet write waits: "));
+    // v1 comes, not the write's head: it still waits.
+    let seg = SegmentV1::encode([v1.raw()]).unwrap();
+    let Some((Some(ToClient::Reply { .. }), true)) = f.request(&Request::DeliverManifest(seg), &mut m, t) else { panic!() };
+    f.statement_round(&mut m, t + beacons::STATE_MIN_GAP);
+    assert!(signed_acks(&mut f).is_empty());
+    assert_eq!(f.parked.len(), 1, "still waits");
+    // Its wait ends: a signed refusal.
+    f.statement_round(&mut m, Instant::now() + beacons::FETCH_WAIT);
+    let acks = signed_acks(&mut f);
+    assert!(matches!(&acks[..], [ack::AckResultV1::Refused(r)] if r.as_bytes().starts_with(b"unknown head")), "{acks:?}");
+    assert_eq!(f.parked.len(), 0);
+}
+
+/// Code review CR-4: writes whose signature could not be checked yet keep
+/// the bounds of the waiting writes: per claimed signer and in total; one
+/// over a bound is refused at once with a signed answer.
+#[test]
+fn waiting_writes_of_unknown_signers_are_bounded() {
+    let d = super::tests::Dir::new("write-park-bound-unknown");
+    let h = host(&d);
+    enabled(&h);
+    let (mut m, mut f) = start(&h, true);
+    let fleet = f.host.chain().unwrap().state().fleet();
+    let mk = |by: &str, n: u8| {
+        let now = wall_ms();
+        let w = WriteV1 {
+            ctx: Context::Write,
+            fleet,
+            host: ActorId::new("web1").unwrap(),
+            base_rev: None,
+            head: sockowl_proto::Hash([9; 32]),
+            issued_at: now,
+            nonce: Nonce([n; 16]),
+            expiry: now + 60_000,
+            request: WriteRequestV1::ScanDevices,
+        };
+        write::sign(ActorId::new(by).unwrap(), w, &key(KeyKind::Request, 0x50), None).unwrap()
+    };
+    for n in 0..beacons::MAX_PARKED_PER_SIGNER as u8 {
+        assert!(send(&mut f, &mut m, mk("nobody", n)).starts_with("fleet write waits: "));
+    }
+    let msg = send(&mut f, &mut m, mk("nobody", 99));
+    assert!(msg.starts_with("refused: unknown") && msg.contains("too many writes of this controller"), "{msg}");
+    let mut n = 0u8;
+    while f.parked.len() < beacons::MAX_PARKED {
+        assert!(send(&mut f, &mut m, mk(&format!("nobody{n}"), n)).starts_with("fleet write waits: "));
+        n += 1;
+    }
+    let msg = send(&mut f, &mut m, mk("someone", 98));
+    assert!(msg.starts_with("refused: unknown") && msg.contains("too many writes wait"), "{msg}");
 }
 
 /// Code review CR-1: a beacon signed with a key that is new in a head the

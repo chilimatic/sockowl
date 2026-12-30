@@ -3746,12 +3746,23 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     fails (`UnknownSigner`, `NotController` or a bad signature) and the
     write names a head the host does not have, `write::check` returns
     `SignerAtUnknownHead` before check 5, so the nonce stays unused.
-    `sockowld` asks for the head with the early state statement (at most
-    one per 5 s, whatever head the write names) and refuses the write
-    without a signed answer: "unknown head: signer not known at this
-    host's head; fetching the newer head, send again". The write is not
-    kept: its signature could not be checked. The controller sends it
-    again after the head came.
+    The write waits like one with `UnknownHead` (code review, CR-4): it
+    is parked in the same set with the same bounds (16 in all, 4 per
+    claimed signer, once per signer and write hash, at most 30 s and not
+    past its expiry), `sockowld` asks for the head with the early state
+    statement (at most one per 5 s, whatever head the write names) and
+    answers "fleet write waits". When a new head is in force the write
+    is checked in full again, its signature too. One whose head did not
+    come (also when the signer is now known but no controller) keeps
+    waiting; when its wait ends it gets the signed "unknown head"
+    refusal on the relay stream. A parked write is never dropped without
+    a signed answer: a refusal before the signature checked becomes a
+    signed refusal there (CR-5).
+    Accepted residual risk (lead, CR-4): such a write is parked before
+    its signature could be checked. Writes reach `sockowld` only through
+    the hub, which checks the signer at its own head, and through the
+    relay's rate and queue limits; the worst a hostile hub can do is
+    fill the 16 slots for 30 s, and it can drop writes anyway.
   - State statements. Each round of the main loop, `sockowld` sends a
     statement with the ledger's revision and its head: at the start,
     every state interval, and after a change of revision or head or for a
@@ -3895,10 +3906,15 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   waiting writes are bounded; the counter file never goes down, and a
   lost one goes on from the clock (SEC-8); a beacon for an unknown head
   does not count and cannot be replayed, the next for the host's head
-  counts (SEC-7); a write and a beacon of a member new in a head the host
-  does not have ask for that head and after it came are checked with the
-  new member (CR-1; a controller cannot be added before S29, so the test
-  adds a view user); `fleet.toml` sets the timing, a bad value, an unknown
+  counts (SEC-7); a beacon of a member new in a head the host does not
+  have asks for that head and after it came is checked with the new
+  member (CR-1); a write of such a member waits, asks for the head and,
+  after it came, is checked in full with a signed answer on the relay
+  stream (CR-4; a controller cannot be added before S29, so the test
+  adds a view user and the answer is a refusal); one whose head never
+  comes stays parked when another version comes and gets the signed
+  "unknown head" refusal when its wait ends (CR-5); waiting writes of
+  unknown signers keep the per-signer and total bounds (CR-4); `fleet.toml` sets the timing, a bad value, an unknown
   key or a file others may write keeps the defaults with a problem
   (R2-4); a damaged statement counter stays visible next to the beacon
   problem (R2-6); `fleet beacon
@@ -3989,14 +4005,23 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
 - Code review (PR #57):
   - CR-1: fixed. A write or beacon whose signer fails at the host's head
     and that names a head the host does not have makes the host fetch
-    that head (the rate-limited early statement); the write is refused
-    unsigned before the nonce check, nothing is kept.
+    that head (the rate-limited early statement), before the nonce
+    check; nothing of the beacon is kept (the write: see CR-4).
   - CR-2: fixed. The relay sends the newest state statement before the
     queued items.
   - CR-3: fixed. The hub drops beacons for another head than its own and
     counts a beacon as passed only for the host's stated head. `fleet
     beacon --loop` keeps its fixed head; the help says to restart it
     after the head moves (the simpler option).
+  - CR-4: fixed. A write with `SignerAtUnknownHead` is parked like one
+    with `UnknownHead` (same bounds), not refused unsigned (that reply
+    only reached the relay log, so the write was lost); it is checked in
+    full once a new head is in force, and refused with a signed "unknown
+    head" when its wait ends. Parking before the signature check is an
+    accepted residual risk (see As-built).
+  - CR-5: fixed. A parked write checked again while its head is still
+    unknown keeps waiting until its time ends; no recheck drops a parked
+    write without a signed answer.
 - Open owner questions (safe defaults in place):
   - A beacon for a head older than the host's does not count. Is that
     right, or should any beacon of an active controller count?

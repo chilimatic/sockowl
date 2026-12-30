@@ -298,8 +298,8 @@ pub enum WriteError {
     /// Check 1 or 2 failed (the signer is not known, has another key or
     /// is no controller at the host's head) and the write names a head
     /// the host does not have: the signer may be new in that head. The
-    /// host fetches the head; the write is not kept (its signature could
-    /// not be checked) and must be sent again.
+    /// host waits for that head as for `UnknownHead` and checks the write
+    /// in full once it is here.
     SignerAtUnknownHead,
     /// Check 7: no recent head beacon.
     NoBeacon,
@@ -331,7 +331,7 @@ impl fmt::Display for WriteError {
                 "unknown head: the host does not have the signer's manifest version yet",
             ),
             WriteError::SignerAtUnknownHead => f.write_str(
-                "unknown head: signer not known at this host's head; fetching the newer head, send again",
+                "unknown head: signer not known at this host's head; it waits for the newer head",
             ),
             WriteError::NoBeacon => {
                 f.write_str("no head beacon of an active controller in the beacon window")

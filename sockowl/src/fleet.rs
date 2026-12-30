@@ -308,8 +308,10 @@ impl DaemonFleet {
         changed
     }
 
-    /// A parked write: checked again. One that still waits goes back
-    /// until its time ends; then it is refused with "unknown head".
+    /// A parked write: checked again. One that still waits (also one
+    /// whose signer is still not known at this host's head, CR-5) goes
+    /// back until its time ends; then it is refused with a signed
+    /// "unknown head".
     fn recheck<K: Kernel>(&mut self, w: beacons::Waiting, mon: &mut Monitor<K>, now: Instant) -> bool {
         let mut controller = false;
         let (mut msg, mut outcome) = self.fleet_write(&w.bytes, mon, wall_ms(), now, &mut controller);
@@ -321,6 +323,13 @@ impl DaemonFleet {
             let why = WriteError::UnknownHead.to_string();
             msg = format!("fleet write refused: {why}");
             outcome = Outcome::Refused(why);
+        }
+        // A parked write got a first reply that it waits: it is never
+        // dropped without a signed answer (code review CR-5). One refused
+        // before its signature checked (a signer not in the new head
+        // either) gets a signed refusal too, when one can be signed.
+        if outcome == Outcome::Unsigned {
+            outcome = Outcome::Refused(msg.strip_prefix("fleet write refused: ").unwrap_or(&msg).to_string());
         }
         eprintln!("sockowld: {}", sockowl_proto::rawstr::sanitize(&msg));
         let changed = matches!(outcome, Outcome::Applied | Outcome::CommittedNotApplied);
@@ -554,7 +563,8 @@ impl DaemonFleet {
     }
 
     /// Keeps a write whose head this host does not have (its signature
-    /// checked), and asks the hub for that head. It waits at most
+    /// checked, or not known at this host's head: `SignerAtUnknownHead`),
+    /// and asks the hub for that head. It waits at most
     /// `FETCH_WAIT`, and not past its expiry.
     fn park(&mut self, bytes: &[u8], now: Instant) -> Result<(), &'static str> {
         let (by, write) = sockowl_fleet::ack::write_ref(bytes).ok_or("malformed write")?;
@@ -599,14 +609,14 @@ impl DaemonFleet {
             Err(e @ (WriteError::TooLarge | WriteError::UnknownSigner | WriteError::Signature(_))) => return unsigned(e.to_string()),
             // Signed by a member, with a head this host does not have:
             // it waits for that head (S25).
-            Err(WriteError::UnknownHead) => return (format!("fleet write waits: {}: asked the hub for it", WriteError::UnknownHead), Outcome::Waits),
             // The signer may be new in a head this host does not have
-            // (code review CR-1): fetch it; the write is not kept, its
-            // signature could not be checked. The early statement is
-            // rate-limited, whatever head the write names.
-            Err(e @ WriteError::SignerAtUnknownHead) => {
-                self.statements.want_head();
-                return unsigned(e.to_string());
+            // (code review CR-1, CR-4): it waits for that head like the
+            // above, with the same bounds, and is checked in full (its
+            // signature too) once a new head is in force. Its signature
+            // could not be checked yet: an accepted risk, as writes come
+            // only from the hub, which checked the signer at its head.
+            Err(e @ (WriteError::UnknownHead | WriteError::SignerAtUnknownHead)) => {
+                return (format!("fleet write waits: {e}: asked the hub for it"), Outcome::Waits);
             }
             Err(e) => return refused(e.to_string()),
         };
