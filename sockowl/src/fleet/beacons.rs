@@ -70,13 +70,24 @@ impl Beacons {
     /// is refused: a bad signature or signer (only an active controller
     /// counts), a time outside the bounds of this clock, a counter not
     /// above the last checked one of its signer, or a head older than the
-    /// host's (that controller has to sync first).
-    pub(crate) fn take(&mut self, chain: &Chain, bytes: &[u8], now: Instant, now_ms: u64, timing: &Timing) -> Result<(ActorId, Counted), String> {
-        let b: BeaconV1 = statement::verify_beacon(chain.state(), None, bytes).map_err(|e| match e {
+    /// host's (that controller has to sync first). Ok(None): the signer
+    /// is not known (or no controller, or has another key) at the host's
+    /// head and the beacon names a head the host does not have; the signer
+    /// may be new there, so the host fetches that head. Nothing of such a
+    /// beacon is kept: its signature could not be checked.
+    pub(crate) fn take(&mut self, chain: &Chain, bytes: &[u8], now: Instant, now_ms: u64, timing: &Timing) -> Result<Option<(ActorId, Counted)>, String> {
+        use statement::StatementError as E;
+        let b: BeaconV1 = match statement::verify_beacon(chain.state(), None, bytes) {
+            Ok(b) => b,
+            Err(E::UnknownSigner | E::NotController | E::Signature(_))
+                if statement::unchecked_beacon_head(bytes).is_some_and(|h| !write::knows_head(chain, &h)) =>
+            {
+                return Ok(None);
+            }
             // Decode errors name parts of the input: never logged.
-            statement::StatementError::Cbor(_) => "malformed beacon".to_string(),
-            e => e.to_string(),
-        })?;
+            Err(E::Cbor(_)) => return Err("malformed beacon".to_string()),
+            Err(e) => return Err(e.to_string()),
+        };
         timing.beacon_time(b.time, now_ms)?;
         if self.seen.get(&b.by).is_some_and(|(_, c)| b.counter <= *c) {
             return Err("beacon counter not above the last one of this controller (replay)".into());
@@ -93,7 +104,7 @@ impl Beacons {
         if counted == Counted::Current {
             e.0 = Some(now);
         }
-        Ok((b.by, counted))
+        Ok(Some((b.by, counted)))
     }
 
     /// Check 7: a beacon of a controller that is active on `chain` came

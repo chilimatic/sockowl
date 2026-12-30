@@ -389,20 +389,20 @@ fn log_events_alerts_listeners_and_usage_follow() {
         .collect();
     // All in one update, in order: the alert ends the first log batch. A
     // signed write answer (S24) and a state statement (S25) go as
-    // `sockowld` signed them; the statement after the queued items.
+    // `sockowld` signed them; the statement before the queued items.
     assert_eq!(
         kinds,
         [
             "usage",
+            "state [162, 3]",
             "log 2",
             "alert 0",
             "listener nc",
             "ack [162, 1, 2]",
-            "log 1",
-            "state [162, 3]"
+            "log 1"
         ]
     );
-    assert!(matches!(&msgs[3], HostToHubV1::Listener(l) if l.listener == listener));
+    assert!(matches!(&msgs[4], HostToHubV1::Listener(l) if l.listener == listener));
     assert!(pending.is_empty() && pending.bytes() == 0);
 }
 
@@ -426,11 +426,47 @@ fn state_statements_keep_only_the_newest_and_evict_no_answers() {
     assert_eq!(
         msgs,
         [
-            HostToHubV1::Ack(cbor::Bytes(vec![0xa2, 1])),
-            HostToHubV1::State(cbor::Bytes(last))
+            HostToHubV1::State(cbor::Bytes(last)),
+            HostToHubV1::Ack(cbor::Bytes(vec![0xa2, 1]))
         ]
     );
     assert!(pending.is_empty());
+}
+
+/// Code review CR-2: on a busy host whose queued items fill every update,
+/// the newest state statement still goes in the next update, and the
+/// write answers are not pushed out of the queue.
+#[test]
+fn a_state_statement_goes_out_on_a_busy_host() {
+    let t0 = Instant::now();
+    let (mut link, mut hub) = ready(t0);
+    let mut pending = Pending::default();
+    pending.ack(vec![0xa2, 1], t0);
+    // Far more than one update holds, within the queue's limits.
+    let n = MAX_PENDING_BYTES * 3 / 4 / 1200;
+    for _ in 0..n {
+        pending.alert(RawStr::from("x".repeat(1000).as_str()), t0);
+    }
+    pending.state(vec![0xa2, 7]);
+    assert_eq!(pending.dropped(), 0);
+    // The first update the hub gets; a full one takes a few polls of the
+    // steady rate.
+    let mut msgs = Vec::new();
+    for i in 0..600 {
+        let got = hub.relay_tick(&mut link, &mut pending, t0 + Duration::from_millis(100 * i));
+        if let Some(first) = got.first() {
+            msgs = hub.decode(first, t0 + Duration::from_millis(100 * i));
+            break;
+        }
+    }
+    assert_eq!(msgs[0], HostToHubV1::State(cbor::Bytes(vec![0xa2, 7])));
+    assert_eq!(msgs[1], HostToHubV1::Ack(cbor::Bytes(vec![0xa2, 1])));
+    let alerts = msgs.iter().filter(|m| matches!(m, HostToHubV1::Alert(_))).count();
+    // A statement over the limit is not kept.
+    pending.state(vec![0; sockowl_fleet::statement::MAX_STATEMENT_BYTES + 1]);
+    assert!(pending.state.is_none());
+    assert!(alerts < n, "the update was full: items wait ({alerts} of {n})");
+    assert_eq!(pending.dropped(), 0);
 }
 
 fn log_event() -> LogEvent {

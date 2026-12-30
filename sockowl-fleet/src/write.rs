@@ -295,6 +295,12 @@ pub enum WriteError {
     StaleHead,
     /// Check 6: the host does not have the signer's head.
     UnknownHead,
+    /// Check 1 or 2 failed (the signer is not known, has another key or
+    /// is no controller at the host's head) and the write names a head
+    /// the host does not have: the signer may be new in that head. The
+    /// host fetches the head; the write is not kept (its signature could
+    /// not be checked) and must be sent again.
+    SignerAtUnknownHead,
     /// Check 7: no recent head beacon.
     NoBeacon,
     /// Hub: the session's member is not the signer.
@@ -324,8 +330,11 @@ impl fmt::Display for WriteError {
             WriteError::UnknownHead => f.write_str(
                 "unknown head: the host does not have the signer's manifest version yet",
             ),
+            WriteError::SignerAtUnknownHead => f.write_str(
+                "unknown head: signer not known at this host's head; fetching the newer head, send again",
+            ),
             WriteError::NoBeacon => {
-                f.write_str("no head beacon of an active controller in the last 10 minutes")
+                f.write_str("no head beacon of an active controller in the beacon window")
             }
             WriteError::NotSigner => {
                 f.write_str("the write is not signed by this session's member")
@@ -469,7 +478,19 @@ pub struct HostCheck<'a> {
 /// into `nonces` at check 5, so a later refusal does not free it.
 pub fn check(c: &HostCheck<'_>, nonces: &mut Nonces, bytes: &[u8]) -> Result<Verified, WriteError> {
     let st = c.chain.state();
-    let (v, _) = verify_signer(st, &st.fleet(), bytes)?;
+    let (v, _) = match verify_signer(st, &st.fleet(), bytes) {
+        Ok(x) => x,
+        // The signer may be new (or have a new key) in a head this host
+        // does not have yet: it fetches that head (step S25, code review
+        // CR-1). Before check 5, so the nonce is not used.
+        Err(e @ (WriteError::UnknownSigner | WriteError::NotController | WriteError::Signature(_))) => {
+            return Err(match unchecked_head(bytes) {
+                Some(h) if !knows_head(c.chain, &h) => WriteError::SignerAtUnknownHead,
+                _ => e,
+            });
+        }
+        Err(e) => return Err(e),
+    };
     let w = &v.write;
     if &w.host != c.host {
         return Err(WriteError::WrongHost);
@@ -504,6 +525,18 @@ pub fn check(c: &HostCheck<'_>, nonces: &mut Nonces, bytes: &[u8]) -> Result<Ver
         return Err(WriteError::NoBeacon);
     }
     Ok(v)
+}
+
+/// The `head` a write names, read without checking its signature: only
+/// to decide whether the host should fetch a newer head.
+fn unchecked_head(bytes: &[u8]) -> Option<Hash> {
+    let w: SignedWriteV1 = cbor::from_slice(bytes).ok()?;
+    cbor::from_slice::<WriteV1>(&w.write.0).ok().map(|w| w.head)
+}
+
+/// Whether `head` is a version of `chain` (the head or an older one).
+pub fn knows_head(chain: &Chain, head: &Hash) -> bool {
+    (0..=chain.seq()).any(|s| chain.hash_at(s) == Some(*head))
 }
 
 /// A beacon check that refuses every write (no beacon seen).

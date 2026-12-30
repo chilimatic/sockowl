@@ -909,3 +909,102 @@ fn fleet_write_problems_are_all_shown() {
     let p = m.snapshot().rules.ledger.unwrap().problem.unwrap().display().to_string();
     assert!(p.contains("no head beacon") && p.contains("no state statements"), "{p}");
 }
+
+/// Version 1 of the chain of `f`, not delivered: a new view user `phone`
+/// with the request key of seed 0x42. (A controller cannot be added or
+/// changed in a manifest version before S29, and keys never change; a new
+/// member takes the same path through check 1.)
+fn new_request_key_version(f: &DaemonFleet) -> sockowl_proto::event::Event {
+    use sockowl_fleet::chain::{Chain, ChangeV1, Diff, DiffItemV1, MemberAddedV1, sign_change};
+    let chain = Chain::new(f.host.chain().unwrap().genesis().clone()).unwrap();
+    let mut phone = chain.state().member(&ActorId::new("viewer").unwrap()).unwrap().member().clone();
+    phone.name = ActorId::new("phone").unwrap();
+    phone.noise = sockowl_fleet::manifest::Key32(sockowl_fleet::keys::x25519_public(&Secret::from_bytes([0x41; 32])));
+    phone.request_key = Some(sockowl_fleet::manifest::Key32(key(KeyKind::Request, 0x42).public().to_bytes()));
+    let change = ChangeV1 {
+        ctx: Context::Manifest,
+        fleet: chain.state().fleet(),
+        id: sockowl_proto::Hash([2; 32]),
+        expiry: u64::MAX,
+        pre: [(phone.name.clone(), None)].into(),
+        diff: vec![DiffItemV1::new(&Diff::MemberAdded(MemberAddedV1 { member: phone })).unwrap()],
+    };
+    let (raw, sigs) = sign_change(&change, &[&key(KeyKind::Controller, 3)]).unwrap();
+    chain.build(raw, sigs, 1_798_329_600_000).unwrap()
+}
+
+/// Code review CR-1: a write signed with a key that is new in a head the
+/// host does not have is refused without a signed answer and makes the
+/// host fetch that head; sent again after the head came, it is checked
+/// with the new key (and refused here only because `viewer` is no
+/// controller) without a fetch.
+#[test]
+fn a_write_of_a_signer_new_in_a_newer_head_fetches_it() {
+    use sockowl_fleet::chain::SegmentV1;
+    let d = super::tests::Dir::new("write-signer-newer-head");
+    let h = host(&d);
+    enabled(&h);
+    let (mut m, mut f) = start(&h, true);
+    let t = Instant::now();
+    f.statement_round(&mut m, t);
+    f.take_out();
+    let v1 = new_request_key_version(&f);
+    let at = counter(&m);
+    let now = wall_ms();
+    let w = WriteV1 {
+        ctx: Context::Write,
+        fleet: f.host.chain().unwrap().state().fleet(),
+        host: ActorId::new("web1").unwrap(),
+        base_rev: Some(at),
+        head: v1.hash(),
+        issued_at: now,
+        nonce: Nonce([7; 16]),
+        expiry: now + 60_000,
+        request: deny_curl(),
+    };
+    let bytes = write::sign(ActorId::new("phone").unwrap(), w, &key(KeyKind::Request, 0x42), None).unwrap();
+    let msg = send(&mut f, &mut m, bytes.clone());
+    assert!(msg.contains("signer not known at this host's head") && msg.contains("send again"), "{msg}");
+    assert_eq!(f.parked.len(), 0, "not kept: its signature was not checked");
+    f.statement_round(&mut m, t + beacons::STATE_MIN_GAP);
+    assert!(matches!(&f.take_out()[..], [ToClient::State(_)]), "asks the hub for the head");
+    let seg = SegmentV1::encode([v1.raw()]).unwrap();
+    let Some((Some(ToClient::Reply { msg, .. }), true)) = f.request(&Request::DeliverManifest(seg), &mut m, t) else { panic!() };
+    assert!(msg.contains(" v1"), "{msg}");
+    let msg = send(&mut f, &mut m, bytes);
+    assert!(msg.contains("not an active controller"), "{msg}");
+}
+
+/// Code review CR-1: a beacon signed with a key that is new in a head the
+/// host does not have does not count and makes the host fetch that head;
+/// once the head is here the next beacon is checked with the new key.
+#[test]
+fn a_beacon_of_a_signer_new_in_a_newer_head_fetches_it() {
+    use sockowl_fleet::chain::SegmentV1;
+    let d = super::tests::Dir::new("beacon-signer-newer-head");
+    let h = host(&d);
+    enabled(&h);
+    let (mut m, mut f) = start(&h, false);
+    let t = Instant::now();
+    f.statement_round(&mut m, t);
+    f.take_out();
+    let v1 = new_request_key_version(&f);
+    let b = beacon(&f, "phone", 0x42, v1.hash(), 1);
+    let msg = send_beacon(&mut f, &mut m, b);
+    assert!(msg.contains("signer not known") && msg.contains("asked the hub"), "{msg}");
+    assert!(!f.beacons.recent(f.host.chain().unwrap(), Instant::now(), f.timing.beacon_window));
+    f.statement_round(&mut m, t + beacons::STATE_MIN_GAP);
+    assert!(matches!(&f.take_out()[..], [ToClient::State(_)]), "asks the hub for the head");
+    let seg = SegmentV1::encode([v1.raw()]).unwrap();
+    let Some((Some(ToClient::Reply { .. }), true)) = f.request(&Request::DeliverManifest(seg), &mut m, t) else { panic!() };
+    let b = beacon(&f, "phone", 0x42, v1.hash(), 2);
+    let at = f.beacon_rate.last + Duration::from_secs(1);
+    let Some((Some(ToClient::Reply { msg, .. }), false)) = f.request(&Request::FleetBeacon(b), &mut m, at) else { panic!() };
+    assert!(msg.contains("not an active controller"), "checked with the new key: {msg}");
+    // A beacon with a wrong key at a head the host knows is refused as
+    // before: no fetch.
+    let b = beacon(&f, "ctl", 0x43, v1.hash(), 3);
+    let at = at + Duration::from_secs(1);
+    let Some((Some(ToClient::Reply { msg, .. }), false)) = f.request(&Request::FleetBeacon(b), &mut m, at) else { panic!() };
+    assert!(msg.starts_with("beacon refused:"), "{msg}");
+}

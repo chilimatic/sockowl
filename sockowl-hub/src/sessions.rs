@@ -512,7 +512,10 @@ struct HostView {
     /// Since when its head is behind the hub's; None when current or
     /// not known.
     behind_since: Option<Instant>,
-    /// When a head beacon went to it last.
+    /// The head of its last state statement taken.
+    stated_head: Option<Hash>,
+    /// When a head beacon for its stated head went to it last (code
+    /// review CR-3: a beacon for another head does not count).
     beacon_passed: Option<Instant>,
 }
 
@@ -520,6 +523,8 @@ struct HostView {
 #[derive(Debug)]
 struct Beacon {
     at: Instant,
+    /// The manifest head it names (the hub's head when it was taken).
+    head: Hash,
     /// The beacon's own time (ms since the Unix epoch): it goes to hosts
     /// only while it passes `Timing::beacon_time` on the hub clock, as
     /// the hosts check it.
@@ -2340,7 +2345,7 @@ impl Sess<'_> {
             // of the rate to writes (S25-SEC-3): a flood of writes cannot
             // hold them back, nor many beacons the writes.
             if version.is_some() && writes_sent.len() < HOST_WRITES_PER_SECOND - 1 {
-                for (seq_no, b) in self.new_beacons(beacons_sent) {
+                for (seq_no, head, b) in self.new_beacons(beacons_sent) {
                     if writes_sent.len() >= HOST_WRITES_PER_SECOND - 1
                         || self
                             .hub
@@ -2359,7 +2364,12 @@ impl Sess<'_> {
                     }
                     writes_sent.push_back(now);
                     beacons_sent = seq_no;
-                    if let Some(h) = lock(&self.hub.state).hosts.get_mut(&self.member.name) {
+                    // Passed only for the head the host stated: a host
+                    // behind gets it for the fetch, but it does not count
+                    // (code review CR-3).
+                    if let Some(h) = lock(&self.hub.state).hosts.get_mut(&self.member.name)
+                        && h.stated_head == Some(head)
+                    {
                         h.beacon_passed = Some(now);
                     }
                 }
@@ -2726,6 +2736,7 @@ impl Sess<'_> {
         let mut st = lock(&self.hub.state);
         let h = st.hosts.entry(name.clone()).or_default();
         h.statement = Some(Arc::new(bytes));
+        h.stated_head = Some(s.head);
         h.state_gen = h.state_gen.wrapping_add(1);
         let label = match at {
             Some(q) if q == head => {
@@ -2761,10 +2772,16 @@ impl Sess<'_> {
         let checked = {
             let c = lock(&self.hub.chain);
             statement::verify_beacon(c.0.state(), Some(&self.member.name), &bytes)
+                .map(|b| (b, c.0.head()))
         };
-        let Ok(b) = checked else {
-            self.count_dropped(1);
-            return;
+        // A beacon for another head than the hub's is dropped too (code
+        // review CR-3): hosts on the hub's head would refuse it.
+        let b = match checked {
+            Ok((b, head)) if b.head == head => b,
+            _ => {
+                self.count_dropped(1);
+                return;
+            }
         };
         let early = lock(&self.hub.state)
             .beacons
@@ -2799,6 +2816,7 @@ impl Sess<'_> {
             b.by,
             Beacon {
                 at: now,
+                head: b.head,
                 time: b.time,
                 seq_no,
                 bytes: Arc::new(bytes),
@@ -2809,16 +2827,16 @@ impl Sess<'_> {
     /// The beacons newer than `after` whose own time still passes the
     /// time bounds a host checks (S25-R2-1: an older one would be dropped
     /// by the host and must not count as passed), oldest first.
-    fn new_beacons(&self, after: u64) -> Vec<(u64, Arc<Vec<u8>>)> {
+    fn new_beacons(&self, after: u64) -> Vec<(u64, Hash, Arc<Vec<u8>>)> {
         let st = lock(&self.hub.state);
         let wall = wall_ms();
-        let mut v: Vec<(u64, Arc<Vec<u8>>)> = st
+        let mut v: Vec<(u64, Hash, Arc<Vec<u8>>)> = st
             .beacons
             .values()
             .filter(|b| b.seq_no > after && self.hub.limits.timing.beacon_time(b.time, wall).is_ok())
-            .map(|b| (b.seq_no, b.bytes.clone()))
+            .map(|b| (b.seq_no, b.head, b.bytes.clone()))
             .collect();
-        v.sort_by_key(|(g, _)| *g);
+        v.sort_by_key(|(g, _, _)| *g);
         v
     }
 

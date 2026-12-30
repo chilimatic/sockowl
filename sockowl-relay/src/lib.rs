@@ -221,10 +221,14 @@ impl Pending {
     /// The host's signed state statement; it replaces one that was not
     /// sent (review S25-SEC-2): statements do not queue with the write
     /// answers, so in a hub outage they cannot push answers out, and only
-    /// the newest goes when the hub is back. It goes after the queued
-    /// items that fit in the same update.
+    /// the newest goes when the hub is back. It goes before the queued
+    /// items, so it is never starved by them (code review CR-2); one
+    /// over the statement limit (1 KiB) is not kept, so that room is all
+    /// it takes from the items.
     pub fn state(&mut self, bytes: Vec<u8>) {
-        self.state = Some(bytes);
+        if bytes.len() <= sockowl_fleet::statement::MAX_STATEMENT_BYTES {
+            self.state = Some(bytes);
+        }
     }
 
     /// The usage; it replaces one that was not sent.
@@ -516,6 +520,25 @@ impl Link {
                 pending.usage = Some(u);
             }
         }
+        // The newest state statement (at most 1 KiB) before the queued
+        // items, so a busy host whose items fill every update still sends
+        // it (code review CR-2); one that does not fit waits.
+        if let Some(b) = pending.state.take()
+            && !add(
+                &HostToHubV1::State(cbor::Bytes(b.clone())),
+                up,
+                &mut envs,
+                &mut size,
+                false,
+            )?
+        {
+            if envs.is_empty() {
+                self.notes
+                    .push("state statement too large for an update, not sent".into());
+            } else {
+                pending.state = Some(b);
+            }
+        }
         // The items in order while they fit: log events in batches of up
         // to LOG_BATCH, alerts and listeners one each.
         let mut logs: Vec<NetLogEvent> = Vec::new();
@@ -570,24 +593,6 @@ impl Link {
         }
         if !logs.is_empty() {
             envs.push(HostToHubV1::Log(logs).to_envelope(up)?);
-        }
-        // The newest state statement after the items that fit; one that
-        // does not fit waits for the next update.
-        if let Some(b) = pending.state.take()
-            && !add(
-                &HostToHubV1::State(cbor::Bytes(b.clone())),
-                up,
-                &mut envs,
-                &mut size,
-                false,
-            )?
-        {
-            if envs.is_empty() {
-                self.notes
-                    .push("state statement too large for an update, not sent".into());
-            } else {
-                pending.state = Some(b);
-            }
         }
         if envs.is_empty() {
             return Ok(None);

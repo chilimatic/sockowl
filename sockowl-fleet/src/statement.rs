@@ -333,6 +333,21 @@ fn decode(bytes: &[u8]) -> Result<SignedStatementV1, StatementError> {
     Ok(cbor::from_slice(bytes)?)
 }
 
+/// The `head` a beacon names, read without checking its signature: only
+/// to decide whether the receiver should fetch a newer head when the
+/// signer is not known at its own head (code review CR-1).
+pub fn unchecked_beacon_head(bytes: &[u8]) -> Option<Hash> {
+    let s = decode(bytes).ok()?;
+    #[derive(Deserialize)]
+    struct Head {
+        head: Hash,
+    }
+    if sign::context_of(&s.body.0).ok()? != Context::Beacon {
+        return None;
+    }
+    cbor::from_slice::<Head>(&s.body.0).ok().map(|h| h.head)
+}
+
 /// Checks a state statement against the manifest state `st`: the host it
 /// names is a host member with a host key (`from`, if given, must be that
 /// host), and the host key signature checks. The checked statement.

@@ -511,8 +511,12 @@ impl DaemonFleet {
                 let msg = match self.host.chain() {
                     None => "beacon not checked: no verified manifest".to_string(),
                     Some(chain) => match self.beacons.take(chain, bytes, now, wall_ms(), &self.timing) {
-                        Ok((by, beacons::Counted::Current)) => format!("beacon of {} counted", by.as_str()),
-                        Ok((by, beacons::Counted::Newer)) => {
+                        Ok(Some((by, beacons::Counted::Current))) => format!("beacon of {} counted", by.as_str()),
+                        Ok(None) => {
+                            self.statements.want_head();
+                            "beacon not counted: signer not known at this host's head and it names a newer manifest head: asked the hub for it".to_string()
+                        }
+                        Ok(Some((by, beacons::Counted::Newer))) => {
                             self.statements.want_head();
                             format!("beacon of {} not counted: it names a newer manifest head: asked the hub for it", by.as_str())
                         }
@@ -596,6 +600,14 @@ impl DaemonFleet {
             // Signed by a member, with a head this host does not have:
             // it waits for that head (S25).
             Err(WriteError::UnknownHead) => return (format!("fleet write waits: {}: asked the hub for it", WriteError::UnknownHead), Outcome::Waits),
+            // The signer may be new in a head this host does not have
+            // (code review CR-1): fetch it; the write is not kept, its
+            // signature could not be checked. The early statement is
+            // rate-limited, whatever head the write names.
+            Err(e @ WriteError::SignerAtUnknownHead) => {
+                self.statements.want_head();
+                return unsigned(e.to_string());
+            }
             Err(e) => return refused(e.to_string()),
         };
         *controller = v.controller;

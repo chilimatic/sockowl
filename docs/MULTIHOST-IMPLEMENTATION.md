@@ -3717,7 +3717,11 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     host fetch that head, and keeps its counter (review round 1,
     S25-SEC-7). The next beacon counts once the head is here. A beacon for
     a head older than the host's does not count (that controller must
-    sync first). Check 7 passes while a beacon of a member that is an
+    sync first). A beacon whose signer is not known (or has another key,
+    or is no controller) at the host's head, and that names a head the
+    host does not have, does not count, keeps nothing (its signature
+    could not be checked) and makes the host fetch that head (code
+    review, CR-1). Check 7 passes while a beacon of a member that is an
     active controller on the host's current head came in the beacon
     window. `write::no_beacons` stays for tests.
   - Ledger status: after the first beacon window of a run without a
@@ -3738,6 +3742,16 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     version), the waiting writes are checked again; one whose wait ends
     is refused with a signed "unknown head" answer. These later answers
     go to the relay stream (`WriteAck`) without a request.
+  - A signer new in a newer head (code review, CR-1). When check 1 or 2
+    fails (`UnknownSigner`, `NotController` or a bad signature) and the
+    write names a head the host does not have, `write::check` returns
+    `SignerAtUnknownHead` before check 5, so the nonce stays unused.
+    `sockowld` asks for the head with the early state statement (at most
+    one per 5 s, whatever head the write names) and refuses the write
+    without a signed answer: "unknown head: signer not known at this
+    host's head; fetching the newer head, send again". The write is not
+    kept: its signature could not be checked. The controller sends it
+    again after the head came.
   - State statements. Each round of the main loop, `sockowld` sends a
     statement with the ledger's revision and its head: at the start,
     every state interval, and after a change of revision or head or for a
@@ -3809,7 +3823,12 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     sends each new one to every host session while its own time passes
     the time bounds a host checks (`Timing::beacon_time` on the hub clock;
     an older one is not sent and does not count as passed for
-    `NoHeadBeacon`, review round 2, S25-R2-1), sharing the 4 per second of the writes: beacons go first,
+    `NoHeadBeacon`, review round 2, S25-R2-1), sharing the 4 per second
+    of the writes. A beacon for another head than the hub's is dropped,
+    and a beacon counts as passed to a host (for `NoHeadBeacon`) only
+    when it names the head of the host's last statement; a host behind
+    gets it for the fetch, but it does not count (code review, CR-3).
+    Beacons go first,
     and leave one of the 4 to the writes (S25-SEC-3). Problems: `HeadLag`
     (yellow) for a host behind the hub's head for the head lag limit,
     and `NoHeadBeacon` (red) for a host that has had a session for the
@@ -3828,8 +3847,9 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     S25-SEC-3); it goes to `sockowld` as `FleetBeacon`. `ToClient::State`
     goes to the hub as `HostToHubV1::State`. Only the newest statement is
     kept, in a slot of its own like the snapshot and the usage, and it
-    goes after the queued items that fit in the update (S25-SEC-2): in a
-    hub outage statements cannot push write answers out of the queue, and
+    goes before the queued items (S25-SEC-2; code review CR-2: after
+    them it was never sent on a busy host whose items fill every
+    update), at most 1 KiB: in a hub outage statements cannot push write answers out of the queue, and
     no backlog of old statements follows.
   - `sockowl fleet beacon [--dir DIR] [--head HEX] [--chain DIR]
     [--loop] [--every SECS]` (the beacon sender before the S38 client).
@@ -3839,7 +3859,9 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     member is not an active controller at that head, and sends it through
     the hub with `fleet_send` (same Noise key and timestamps). With
     `--loop` it sends one every `--every` seconds (default 60, 10 to 600)
-    on one session until an error. The
+    on one session until an error. Every beacon names the fixed
+    `--head`, so a `--loop` must be restarted after the manifest head
+    moves (the hub drops beacons for other heads; the help says so). The
     counter is the larger of the stored one plus 1 and the clock in ms,
     stored in `beacon.counter` in the key directory (0600) before the
     beacon is signed, so two machines of one member still send growing
@@ -3873,7 +3895,10 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   waiting writes are bounded; the counter file never goes down, and a
   lost one goes on from the clock (SEC-8); a beacon for an unknown head
   does not count and cannot be replayed, the next for the host's head
-  counts (SEC-7); `fleet.toml` sets the timing, a bad value, an unknown
+  counts (SEC-7); a write and a beacon of a member new in a head the host
+  does not have ask for that head and after it came are checked with the
+  new member (CR-1; a controller cannot be added before S29, so the test
+  adds a view user); `fleet.toml` sets the timing, a bad value, an unknown
   key or a file others may write keeps the defaults with a problem
   (R2-4); a damaged statement counter stays visible next to the beacon
   problem (R2-6); `fleet beacon
@@ -3885,7 +3910,10 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   `sockowl-relay`: beacons pass with their size limit, in a queue of
   their own that goes before a flood of writes and is bounded (SEC-3);
   statements keep only the newest and push no write answer out (SEC-2);
-  the write rate cannot fill the host's nonces (R2-2).
+  the write rate cannot fill the host's nonces (R2-2); on a busy host the
+  statement goes first in the next update and no answer is pushed out
+  (CR-2). `sockowl-fleet`: `SignerAtUnknownHead` only for a head the host
+  does not have, the nonce unused (CR-1).
   `sockowl-hub`: a beacon goes to the host session with the same bytes,
   a bad signature, a too early one and a replay (also after a restart)
   are dropped, a good beacon right after a bad one in one session is
@@ -3898,6 +3926,8 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   `head_lag_s`; statements stored from
   many threads at once leave the highest counter (SEC-4); beacons go
   before a flood of writes and leave one of the rate to writes (SEC-3);
+  a beacon for another head than the hub's is dropped, and one for a
+  head the host did not state is sent but not passed (CR-3);
   `HeadLag` and `NoHeadBeacon` show only while the host has a session
   and follow the settings; a bad timing is refused by `Hub::new`; the
   time flags and their bounds. `fleet beacon` through a fake hub sends
@@ -3956,6 +3986,17 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     join all present problems.
   - S25-R2-7: docs. The crash window between the entry and the mark is
     described.
+- Code review (PR #57):
+  - CR-1: fixed. A write or beacon whose signer fails at the host's head
+    and that names a head the host does not have makes the host fetch
+    that head (the rate-limited early statement); the write is refused
+    unsigned before the nonce check, nothing is kept.
+  - CR-2: fixed. The relay sends the newest state statement before the
+    queued items.
+  - CR-3: fixed. The hub drops beacons for another head than its own and
+    counts a beacon as passed only for the host's stated head. `fleet
+    beacon --loop` keeps its fixed head; the help says to restart it
+    after the head moves (the simpler option).
 - Open owner questions (safe defaults in place):
   - A beacon for a head older than the host's does not count. Is that
     right, or should any beacon of an active controller count?

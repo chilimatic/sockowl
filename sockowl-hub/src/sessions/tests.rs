@@ -1783,7 +1783,7 @@ fn beacons_pass_a_flood_of_writes() {
             let seq_no = st.beacon_gen;
             st.beacons.insert(
                 ActorId::new(&format!("ctl{n}")).unwrap(),
-                Beacon { at: Instant::now(), time: wall_ms(), seq_no, bytes: Arc::new(vec![n as u8]) },
+                Beacon { at: Instant::now(), head: hub.head().hash, time: wall_ms(), seq_no, bytes: Arc::new(vec![n as u8]) },
             );
         }
     }
@@ -2116,6 +2116,11 @@ fn a_beacon_goes_to_the_hosts_and_a_bad_one_is_dropped() {
     let (addr, flag) = listen(&hub);
     let mut host = Client::connect(addr, HOST).unwrap();
     host.hello(Some(head()));
+    // The host states the hub's head: a beacon for it counts as passed.
+    host.send(&[host_env(HostToHubV1::State(cbor::Bytes(state_for(&hub, hub.head().hash, 5))))]);
+    host.pump_until_status(&hub, "current", |s| {
+        member_status(s, "web1").head.as_deref() == Some("current")
+    });
     let mut ui = Client::connect(addr, USER).unwrap();
     ui.hello(None);
     let good = beacon_for(&hub, 10);
@@ -2367,7 +2372,7 @@ fn a_stale_beacon_is_not_passed() {
         let old = wall_ms() - 3 * 60 * 1000;
         st.beacons.insert(
             ActorId::new("laptop").unwrap(),
-            Beacon { at: Instant::now(), time: old, seq_no, bytes: Arc::new(vec![1]) },
+            Beacon { at: Instant::now(), head: hub.head().hash, time: old, seq_no, bytes: Arc::new(vec![1]) },
         );
     }
     let (addr, flag) = listen(&hub);
@@ -2408,4 +2413,46 @@ fn state_statements_of_two_sessions_never_store_a_lower_counter() {
     assert_eq!(Some(&stored), taken.iter().max(), "{taken:?}");
     let late = state_for(&hub, head, stored - 1);
     assert!(!hub.store_state(&key, &web1, stored - 1, &late, t0 + STATE_MIN_GAP * 40));
+}
+
+/// Code review CR-3: a beacon for another head than the hub's is dropped;
+/// a host whose stated head is not the beacon's gets the beacon (for the
+/// fetch) but it does not count as passed, so `NoHeadBeacon` stays.
+#[test]
+fn a_beacon_counts_as_passed_only_for_the_hosts_stated_head() {
+    let t = TempDir::new("sess-beacon-head");
+    let hub = hub_at(&t.0.join("store"), Limits::default());
+    let g = hub.head();
+    assert_eq!(add_web3(&hub), 1);
+    let (addr, flag) = listen(&hub);
+    let mut host = Client::connect(addr, HOST).unwrap();
+    host.hello(Some(g));
+    // The host states the genesis: behind the hub's head.
+    host.send(&[host_env(HostToHubV1::State(cbor::Bytes(state_for(&hub, g.hash, 5))))]);
+    host.pump_until_status(&hub, "behind", |s| {
+        member_status(s, "web1").head.as_deref() == Some("behind")
+    });
+    let mut ui = Client::connect(addr, USER).unwrap();
+    ui.hello(None);
+    // A beacon for the genesis (not the hub's head): dropped.
+    let old = {
+        let fleet = lock(&hub.chain).0.state().fleet();
+        let b = BeaconV1 { ctx: Context::Beacon, fleet, by: ActorId::new("laptop").unwrap(), head: g.hash, time: wall_ms(), counter: 1 };
+        sign_beacon(&SecretKey::new(KeyKind::Request, &secret(0x02)).unwrap(), b).unwrap()
+    };
+    ui.send(&[UiToHubV1::Beacon(cbor::Bytes(old)).to_envelope(1).unwrap()]);
+    ui.pump_until_status(&hub, "dropped", |s| member_status(s, "laptop").dropped == 1);
+    assert!(lock(&hub.state).beacons.is_empty());
+    drop(ui);
+    // A beacon for the hub's head goes to the host, but is not passed.
+    let mut ui = Client::connect(addr, USER).unwrap();
+    ui.hello(None);
+    let good = beacon_for(&hub, 2);
+    ui.send(&[UiToHubV1::Beacon(cbor::Bytes(good.clone())).to_envelope(1).unwrap()]);
+    ui.pump_until_status(&hub, "taken", |_| !lock(&hub.state).beacons.is_empty());
+    let got = host.pump_until("the beacon", |g| !beacons_of(g).is_empty());
+    assert_eq!(beacons_of(&got), [good]);
+    assert_eq!(lock(&hub.state).hosts[&ActorId::new("web1").unwrap()].beacon_passed, None);
+    drop((host, ui));
+    stop(hub, flag);
 }

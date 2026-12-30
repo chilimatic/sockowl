@@ -87,7 +87,9 @@ enum Cmd {
     /// of an active controller in its beacon window (default 10 minutes).
     /// Sends one, or with --loop one every --every seconds until stopped.
     /// The beacon window of the hosts and the hub must be at least twice
-    /// --every.
+    /// --every. Every beacon names the fixed --head: the hub drops beacons
+    /// for any other head than its own, so restart a --loop after the
+    /// manifest head moves.
     Beacon {
         /// Key directory. Default ~/.config/sockowl/fleet.
         #[arg(long, value_name = "DIR")]

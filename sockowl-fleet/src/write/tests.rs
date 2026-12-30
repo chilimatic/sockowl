@@ -296,6 +296,35 @@ fn only_an_active_controller_may_write() {
     assert_eq!(run(&c, &bytes), Err(WriteError::UnknownSigner));
 }
 
+/// Code review CR-1: a signer that fails check 1 or 2 at the host's head,
+/// with a write that names a head the host does not have, may be new in
+/// that head: `SignerAtUnknownHead` (the host fetches it), before check 5
+/// so the nonce stays unused. At a known head the refusal is as before.
+#[test]
+fn a_signer_unknown_at_the_hosts_head_with_a_newer_head_asks_for_it() {
+    let c = chain();
+    let host = id("db1");
+    let mut nonces = Nonces::default();
+    let newer = |by: &str, key: &SecretKey| {
+        let mut w = write(&c, 1);
+        w.head = Hash([9; 32]);
+        sign(id(by), w, key, None).unwrap()
+    };
+    let v = ed(KeyKind::Request, 0x31);
+    for bytes in [newer("nobody", &rk()), newer("laptop-j", &ed(KeyKind::Request, 0x55)), newer("phone-v", &v)] {
+        assert_eq!(check(&host_check(&c, &host, &yes), &mut nonces, &bytes), Err(WriteError::SignerAtUnknownHead));
+    }
+    // The nonce was not used: the same write with a known signer passes.
+    let mut w = write(&c, 1);
+    w.head = c.head();
+    assert!(check(&host_check(&c, &host, &yes), &mut nonces, &signed(w, false)).is_ok());
+    // An older head of this chain: the usual refusal.
+    let mut w = write(&c, 2);
+    w.head = c.hash_at(0).unwrap();
+    let bytes = sign(id("nobody"), w, &rk(), None).unwrap();
+    assert_eq!(run(&c, &bytes), Err(WriteError::UnknownSigner));
+}
+
 #[test]
 fn capture_needs_the_capture_right() {
     let c = chain();
