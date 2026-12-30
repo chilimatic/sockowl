@@ -999,13 +999,13 @@ fn a_write_of_a_signer_new_in_a_newer_head_waits_for_it() {
     assert_eq!(f.parked.len(), 0);
 }
 
-/// Code review CR-4, CR-5: a write of a signer not known at the host's
+/// Code review CR-4, CR-6: a write of a signer not known at the host's
 /// head waits for its head; a version that comes but is not that head
-/// (the signer is now known, and no controller) keeps it waiting, and when
-/// its wait ends it gets the signed "unknown head" refusal: it is never
-/// dropped without a signed answer.
+/// (the signer is now known, and no controller) keeps it waiting. When its
+/// wait ends it is dropped without a signed answer: its signature never
+/// checked.
 #[test]
-fn a_write_of_an_unknown_signer_whose_head_never_comes_gets_a_signed_refusal() {
+fn an_unchecked_write_whose_head_never_comes_gets_no_signed_answer() {
     use sockowl_fleet::chain::SegmentV1;
     let d = super::tests::Dir::new("write-signer-head-never");
     let h = host(&d);
@@ -1023,50 +1023,93 @@ fn a_write_of_an_unknown_signer_whose_head_never_comes_gets_a_signed_refusal() {
     f.statement_round(&mut m, t + beacons::STATE_MIN_GAP);
     assert!(signed_acks(&mut f).is_empty());
     assert_eq!(f.parked.len(), 1, "still waits");
-    // Its wait ends: a signed refusal.
+    // Its wait ends: dropped, no signed answer.
     f.statement_round(&mut m, Instant::now() + beacons::FETCH_WAIT);
-    let acks = signed_acks(&mut f);
-    assert!(matches!(&acks[..], [ack::AckResultV1::Refused(r)] if r.as_bytes().starts_with(b"unknown head")), "{acks:?}");
+    assert!(signed_acks(&mut f).is_empty());
     assert_eq!(f.parked.len(), 0);
 }
 
-/// Code review CR-4: writes whose signature could not be checked yet keep
-/// the bounds of the waiting writes: per claimed signer and in total; one
-/// over a bound is refused at once with a signed answer.
+/// A write of `ctl` at `head` with nonce `n`, and a forged copy: the same
+/// map with a garbage signature.
+fn ctl_write_and_forgery(f: &DaemonFleet, m: &Monitor<Kern>, head: sockowl_proto::Hash, n: u8) -> (Vec<u8>, Vec<u8>) {
+    let now = wall_ms();
+    let w = WriteV1 {
+        ctx: Context::Write,
+        fleet: f.host.chain().unwrap().state().fleet(),
+        host: ActorId::new("web1").unwrap(),
+        base_rev: Some(counter(m)),
+        head,
+        issued_at: now,
+        nonce: Nonce([n; 16]),
+        expiry: now + 60_000,
+        request: deny_curl(),
+    };
+    let real = write::sign(ActorId::new("ctl").unwrap(), w, &key(KeyKind::Request, 2), None).unwrap();
+    let mut s: write::SignedWriteV1 = sockowl_proto::cbor::from_slice(&real).unwrap();
+    s.sig.0.iter_mut().for_each(|b| *b ^= 0x55);
+    (real.clone(), sockowl_proto::cbor::to_vec(&s).unwrap())
+}
+
+/// Code review CR-6: a forged copy of a write (same map, bad signature)
+/// that arrives first does not hide the real one: both wait, apart. Once
+/// the head came the real write is applied with a signed ack, and the
+/// forged one gets no signed answer.
 #[test]
-fn waiting_writes_of_unknown_signers_are_bounded() {
+fn a_forged_copy_does_not_shadow_the_real_write() {
+    use sockowl_fleet::chain::SegmentV1;
+    let d = super::tests::Dir::new("write-forged-copy");
+    let h = host(&d);
+    enabled(&h);
+    let (mut m, mut f) = start(&h, true);
+    let t = Instant::now();
+    f.statement_round(&mut m, t);
+    f.take_out();
+    let v1 = new_request_key_version(&f);
+    let (real, forged) = ctl_write_and_forgery(&f, &m, v1.hash(), 11);
+    assert!(send(&mut f, &mut m, forged).starts_with("fleet write waits: "));
+    assert!(send(&mut f, &mut m, real.clone()).starts_with("fleet write waits: "));
+    assert_eq!(f.parked.len(), 2);
+    let seg = SegmentV1::encode([v1.raw()]).unwrap();
+    let Some((Some(ToClient::Reply { .. }), true)) = f.request(&Request::DeliverManifest(seg), &mut m, t) else { panic!() };
+    f.beacons.seen_at(ActorId::new("ctl").unwrap(), Instant::now());
+    f.statement_round(&mut m, t + beacons::STATE_MIN_GAP);
+    assert_eq!(signed_acks(&mut f), [ack::AckResultV1::Applied], "only the real write is answered");
+    assert_eq!(f.parked.len(), 0);
+    // The real write ran: sent again, it is a replay.
+    assert!(send(&mut f, &mut m, real).contains("replay"));
+}
+
+/// Code review CR-7: forged writes that claim a controller take only the
+/// room of unchecked writes; the controller's real writes still wait. A
+/// write over the unchecked room gets no signed answer, and the head is
+/// still asked for.
+#[test]
+fn forged_writes_do_not_block_a_controller() {
     let d = super::tests::Dir::new("write-park-bound-unknown");
     let h = host(&d);
     enabled(&h);
     let (mut m, mut f) = start(&h, true);
-    let fleet = f.host.chain().unwrap().state().fleet();
-    let mk = |by: &str, n: u8| {
-        let now = wall_ms();
-        let w = WriteV1 {
-            ctx: Context::Write,
-            fleet,
-            host: ActorId::new("web1").unwrap(),
-            base_rev: None,
-            head: sockowl_proto::Hash([9; 32]),
-            issued_at: now,
-            nonce: Nonce([n; 16]),
-            expiry: now + 60_000,
-            request: WriteRequestV1::ScanDevices,
-        };
-        write::sign(ActorId::new(by).unwrap(), w, &key(KeyKind::Request, 0x50), None).unwrap()
-    };
+    let t = Instant::now();
+    f.statement_round(&mut m, t);
+    f.take_out();
+    let head = sockowl_proto::Hash([9; 32]);
+    for n in 0..beacons::MAX_PARKED_UNVERIFIED as u8 {
+        let (_, forged) = ctl_write_and_forgery(&f, &m, head, n);
+        assert!(send(&mut f, &mut m, forged).starts_with("fleet write waits: "));
+    }
+    f.statement_round(&mut m, t + beacons::STATE_MIN_GAP);
+    f.take_out();
+    let (_, forged) = ctl_write_and_forgery(&f, &m, head, 50);
+    let msg = send(&mut f, &mut m, forged);
+    assert!(msg.starts_with("fleet write refused: ") && msg.contains("too many writes of signers not known"), "no signed answer: {msg}");
+    f.statement_round(&mut m, t + beacons::STATE_MIN_GAP * 2);
+    assert!(matches!(&f.take_out()[..], [ToClient::State(_)]), "the head is still asked for");
     for n in 0..beacons::MAX_PARKED_PER_SIGNER as u8 {
-        assert!(send(&mut f, &mut m, mk("nobody", n)).starts_with("fleet write waits: "));
+        let (real, _) = ctl_write_and_forgery(&f, &m, head, 100 + n);
+        let msg = send(&mut f, &mut m, real);
+        assert!(msg.starts_with("fleet write waits: "), "{msg}");
     }
-    let msg = send(&mut f, &mut m, mk("nobody", 99));
-    assert!(msg.starts_with("refused: unknown") && msg.contains("too many writes of this controller"), "{msg}");
-    let mut n = 0u8;
-    while f.parked.len() < beacons::MAX_PARKED {
-        assert!(send(&mut f, &mut m, mk(&format!("nobody{n}"), n)).starts_with("fleet write waits: "));
-        n += 1;
-    }
-    let msg = send(&mut f, &mut m, mk("someone", 98));
-    assert!(msg.starts_with("refused: unknown") && msg.contains("too many writes wait"), "{msg}");
+    assert_eq!(f.parked.len(), beacons::MAX_PARKED_UNVERIFIED + beacons::MAX_PARKED_PER_SIGNER);
 }
 
 /// Code review CR-1: a beacon signed with a key that is new in a head the

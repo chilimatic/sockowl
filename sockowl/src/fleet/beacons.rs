@@ -13,8 +13,11 @@
 //!   host asks the hub for the newer head (an early state statement: the
 //!   hub sends the versions after the head it names) and checks each such
 //!   write again when a new head is in force. At most [`MAX_PARKED`]
-//!   writes, [`MAX_PARKED_PER_SIGNER`] of one signer, each for at most
-//!   [`FETCH_WAIT`]; then it is refused with "unknown head".
+//!   writes whose signature checked, [`MAX_PARKED_PER_SIGNER`] of one
+//!   signer, and apart from them [`MAX_PARKED_UNVERIFIED`] whose signer
+//!   is not known at the host's head yet (code review CR-7), each for at
+//!   most [`FETCH_WAIT`]; then it is refused with "unknown head" (only a
+//!   checked one with a signed answer).
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -41,6 +44,12 @@ pub(crate) const MAX_PARKED: usize = 16;
 
 /// Writes of one signer that wait for a newer head.
 pub(crate) const MAX_PARKED_PER_SIGNER: usize = 4;
+
+/// Writes whose signature could not be checked yet (the signer is not
+/// known at the host's head) that wait for a newer head, in all. Apart
+/// from the checked ones, so forged frames that claim a signer cannot
+/// take the room of its real writes (code review CR-7).
+pub(crate) const MAX_PARKED_UNVERIFIED: usize = 4;
 
 /// Longest wait of a write for its head: then it is refused with
 /// "unknown head". Far below the life of a write (5 minutes).
@@ -197,9 +206,15 @@ impl Statements {
 #[derive(Debug)]
 pub(crate) struct Waiting {
     pub(crate) bytes: Vec<u8>,
+    /// The signer it names (checked only when `verified`).
     pub(crate) by: ActorId,
-    /// The hash of the signed map.
-    pub(crate) write: Hash,
+    /// The hash of all its bytes, the signatures too: a forged copy of a
+    /// write (same map, another signature) is not the same entry (code
+    /// review CR-6).
+    pub(crate) id: Hash,
+    /// Its signature checked when it was parked (or in a later check).
+    /// Only then may it get a signed answer.
+    pub(crate) verified: bool,
     pub(crate) until: Instant,
 }
 
@@ -210,17 +225,22 @@ pub(crate) struct Parked {
 }
 
 impl Parked {
-    /// Keeps a write of `by` (hash `write`) until a new head is in force,
-    /// at most until `until`. Err with the reason when there is no room;
-    /// a write that waits already is not kept twice (Ok).
+    /// Keeps a write until a new head is in force, at most until
+    /// `until`. Err with the reason when there is no room; the same bytes
+    /// are not kept twice (Ok). Checked writes and unchecked ones have
+    /// their own room; only checked ones count per signer.
     pub(crate) fn park(&mut self, w: Waiting) -> Result<(), &'static str> {
-        if self.q.iter().any(|x| x.by == w.by && x.write == w.write) {
+        if self.q.iter().any(|x| x.id == w.id) {
             return Ok(());
         }
-        if self.q.len() >= MAX_PARKED {
+        let same = || self.q.iter().filter(|x| x.verified == w.verified);
+        if !w.verified {
+            if same().count() >= MAX_PARKED_UNVERIFIED {
+                return Err("too many writes of signers not known at this host's head wait for a newer manifest head");
+            }
+        } else if same().count() >= MAX_PARKED {
             return Err("too many writes wait for a newer manifest head");
-        }
-        if self.q.iter().filter(|x| x.by == w.by).count() >= MAX_PARKED_PER_SIGNER {
+        } else if same().filter(|x| x.by == w.by).count() >= MAX_PARKED_PER_SIGNER {
             return Err("too many writes of this controller wait for a newer manifest head");
         }
         self.q.push_back(w);
@@ -250,7 +270,7 @@ mod tests {
     use super::*;
 
     fn w(by: &str, n: u8, until: Instant) -> Waiting {
-        Waiting { bytes: vec![n], by: ActorId::new(by).unwrap(), write: Hash([n; 32]), until }
+        Waiting { bytes: vec![n], by: ActorId::new(by).unwrap(), id: Hash([n; 32]), verified: true, until }
     }
 
     /// The queue of waiting writes is bounded in all and per signer, keeps
@@ -268,12 +288,34 @@ mod tests {
         for (i, n) in (100..).take(MAX_PARKED - MAX_PARKED_PER_SIGNER).enumerate() {
             p.park(w(&format!("b{}", i / MAX_PARKED_PER_SIGNER), n, t0)).unwrap();
         }
-        assert!(p.park(w("z", 1, t0)).is_err(), "in all");
+        assert!(p.park(w("z", 200, t0)).is_err(), "in all");
         let gone = p.expired(t0);
         assert_eq!(gone.len(), MAX_PARKED - MAX_PARKED_PER_SIGNER);
         assert_eq!(p.len(), MAX_PARKED_PER_SIGNER);
         assert_eq!(p.take_all().len(), MAX_PARKED_PER_SIGNER);
         assert_eq!(p.len(), 0);
+    }
+
+    /// Code review CR-6, CR-7: unchecked writes have their own room and do
+    /// not count per signer; checked writes of the signer they claim still
+    /// park; a forged copy (other bytes) does not hide the real write.
+    #[test]
+    fn unchecked_writes_do_not_take_the_room_of_checked_ones() {
+        let t0 = Instant::now();
+        let mut p = Parked::default();
+        let forged = |n: u8| Waiting { verified: false, ..w("alice", n, t0) };
+        for n in 0..MAX_PARKED_UNVERIFIED as u8 {
+            p.park(forged(n)).unwrap();
+        }
+        assert!(p.park(forged(50)).is_err(), "unchecked room");
+        for n in 0..MAX_PARKED_PER_SIGNER as u8 {
+            p.park(w("alice", 100 + n, t0)).unwrap();
+        }
+        assert_eq!(p.len(), MAX_PARKED_UNVERIFIED + MAX_PARKED_PER_SIGNER);
+        let mut p = Parked::default();
+        p.park(forged(1)).unwrap();
+        p.park(Waiting { id: Hash([2; 32]), ..w("alice", 1, t0) }).unwrap();
+        assert_eq!(p.len(), 2, "the forged copy does not shadow the real one");
     }
 
     /// The counter is stored before a statement goes out and grows over a

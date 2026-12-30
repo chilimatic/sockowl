@@ -3746,23 +3746,35 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     fails (`UnknownSigner`, `NotController` or a bad signature) and the
     write names a head the host does not have, `write::check` returns
     `SignerAtUnknownHead` before check 5, so the nonce stays unused.
-    The write waits like one with `UnknownHead` (code review, CR-4): it
-    is parked in the same set with the same bounds (16 in all, 4 per
-    claimed signer, once per signer and write hash, at most 30 s and not
-    past its expiry), `sockowld` asks for the head with the early state
-    statement (at most one per 5 s, whatever head the write names) and
-    answers "fleet write waits". When a new head is in force the write
-    is checked in full again, its signature too. One whose head did not
-    come (also when the signer is now known but no controller) keeps
-    waiting; when its wait ends it gets the signed "unknown head"
-    refusal on the relay stream. A parked write is never dropped without
-    a signed answer: a refusal before the signature checked becomes a
-    signed refusal there (CR-5).
-    Accepted residual risk (lead, CR-4): such a write is parked before
-    its signature could be checked. Writes reach `sockowld` only through
-    the hub, which checks the signer at its own head, and through the
-    relay's rate and queue limits; the worst a hostile hub can do is
-    fill the 16 slots for 30 s, and it can drop writes anyway.
+    The write waits like one with `UnknownHead` (code review, CR-4),
+    marked as not checked (CR-6, CR-7). Each parked write is known by
+    the hash of all its bytes, signatures too, so a forged copy (same
+    map, another signature) cannot hide the real write. Checked writes
+    (`UnknownHead`) keep the bounds of 16 in all and 4 per signer;
+    unchecked ones have their own room of 4 in all and do not count per
+    signer, so forged frames that claim a controller cannot block its
+    real writes. All wait at most 30 s and not past their expiry.
+    `sockowld` asks for the head with the early state statement (at most
+    one per 5 s, whatever head the write names), also when a write gets
+    no room, and answers "fleet write waits". When a new head is in
+    force the write is checked in full again, its signature too. One
+    whose head did not come (also when the signer is now known but no
+    controller) keeps waiting until its time ends. A host-signed answer
+    goes only to a write whose signature checked, when it was parked or
+    in a later check (CR-6): a checked write is never dropped without a
+    signed answer (it gets the signed "unknown head" refusal on the
+    relay stream when its wait ends, and a later refusal before the
+    signature check becomes a signed one, CR-5); an unchecked write
+    whose check fails at the signer or signature, whose head never
+    comes, or that gets no room, is dropped with a log line only.
+    Accepted residual risk (lead, CR-4, CR-6): an unchecked write is
+    parked before its signature could be checked. Writes reach
+    `sockowld` only through the hub, which checks the signer at its own
+    head, and through the relay's rate and queue limits; the worst a
+    hostile hub can do is fill the 4 unchecked slots for 30 s (writes of
+    members new in a head then wait for a resend), and it can drop
+    writes anyway. It cannot take the room of checked writes or get a
+    host-signed answer for a write it forged.
   - State statements. Each round of the main loop, `sockowld` sends a
     statement with the ledger's revision and its head: at the start,
     every state interval, and after a change of revision or head or for a
@@ -3912,9 +3924,13 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   after it came, is checked in full with a signed answer on the relay
   stream (CR-4; a controller cannot be added before S29, so the test
   adds a view user and the answer is a refusal); one whose head never
-  comes stays parked when another version comes and gets the signed
-  "unknown head" refusal when its wait ends (CR-5); waiting writes of
-  unknown signers keep the per-signer and total bounds (CR-4); `fleet.toml` sets the timing, a bad value, an unknown
+  comes stays parked when another version comes and is dropped without
+  a signed answer when its wait ends (CR-6); a forged copy sent first
+  does not hide the real write, which is applied with a signed ack while
+  the forged one gets no signed answer (CR-6); forged writes that claim
+  a controller fill only the unchecked room, one over it gets no signed
+  answer but the head is still asked for, and the controller's real
+  writes still wait (CR-7); `fleet.toml` sets the timing, a bad value, an unknown
   key or a file others may write keeps the defaults with a problem
   (R2-4); a damaged statement counter stays visible next to the beacon
   problem (R2-6); `fleet beacon
@@ -4017,11 +4033,19 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     with `UnknownHead` (same bounds), not refused unsigned (that reply
     only reached the relay log, so the write was lost); it is checked in
     full once a new head is in force, and refused with a signed "unknown
-    head" when its wait ends. Parking before the signature check is an
-    accepted residual risk (see As-built).
+    head" when its wait ends (refined by CR-6: only once its signature
+    checked). Parking before the signature check is an accepted
+    residual risk (see As-built).
   - CR-5: fixed. A parked write checked again while its head is still
-    unknown keeps waiting until its time ends; no recheck drops a parked
-    write without a signed answer.
+    unknown keeps waiting until its time ends; no recheck drops a
+    checked parked write without a signed answer (refined by CR-6).
+  - CR-6: fixed. Parked writes are known by the hash of all their bytes
+    (a forged copy cannot hide the real write) and marked checked or
+    not; a write whose signature never checked never gets a host-signed
+    answer, it is dropped with a log line only.
+  - CR-7: fixed. Unchecked writes have their own room (4 in all) and do
+    not count per signer, so forged frames cannot block a controller's
+    real writes; the head is asked for also when a write gets no room.
 - Open owner questions (safe defaults in place):
   - A beacon for a head older than the host's does not count. Is that
     right, or should any beacon of an active controller count?

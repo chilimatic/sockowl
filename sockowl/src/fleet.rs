@@ -316,19 +316,23 @@ impl DaemonFleet {
         let mut controller = false;
         let (mut msg, mut outcome) = self.fleet_write(&w.bytes, mon, wall_ms(), now, &mut controller);
         let bytes = w.bytes.clone();
-        if outcome == Outcome::Waits {
-            if now < w.until && self.parked.park(w).is_ok() {
+        let was_verified = w.verified;
+        if let Outcome::Waits { verified } = outcome {
+            // Checked now (`UnknownHead` after a good signature) or when
+            // it was parked.
+            let verified = was_verified || verified;
+            if now < w.until && self.parked.park(beacons::Waiting { verified, ..w }).is_ok() {
                 return false;
             }
             let why = WriteError::UnknownHead.to_string();
             msg = format!("fleet write refused: {why}");
-            outcome = Outcome::Refused(why);
+            outcome = if verified { Outcome::Refused(why) } else { Outcome::Unsigned };
         }
-        // A parked write got a first reply that it waits: it is never
-        // dropped without a signed answer (code review CR-5). One refused
-        // before its signature checked (a signer not in the new head
-        // either) gets a signed refusal too, when one can be signed.
-        if outcome == Outcome::Unsigned {
+        // A write whose signature checked when it was parked got a first
+        // reply that it waits: it is never dropped without a signed
+        // answer (code review CR-5). One whose signature never checked
+        // gets no signed answer at all (CR-6): only the log line.
+        if outcome == Outcome::Unsigned && was_verified {
             outcome = Outcome::Refused(msg.strip_prefix("fleet write refused: ").unwrap_or(&msg).to_string());
         }
         eprintln!("sockowld: {}", sockowl_proto::rawstr::sanitize(&msg));
@@ -538,15 +542,21 @@ impl DaemonFleet {
             Request::FleetWrite(bytes) => {
                 let mut controller = false;
                 let (mut msg, mut outcome) = self.fleet_write(bytes, mon, wall_ms(), now, &mut controller);
-                if outcome == Outcome::Waits {
-                    match self.park(bytes, now) {
+                if let Outcome::Waits { verified } = outcome {
+                    match self.park(bytes, now, verified) {
                         Ok(()) => {
                             eprintln!("sockowld: {}", sockowl_proto::rawstr::sanitize(&msg));
                             return Some((Some(crate::daemon::fleet_write_reply(msg)), false));
                         }
-                        Err(why) => {
+                        Err(why) if verified => {
                             msg = format!("fleet write refused: {}: {why}", WriteError::UnknownHead);
                             outcome = Outcome::Refused(format!("{}: {why}", WriteError::UnknownHead));
+                        }
+                        // No signed answer: its signature did not check
+                        // (code review CR-6).
+                        Err(why) => {
+                            msg = format!("fleet write refused: {}: {why}", WriteError::SignerAtUnknownHead);
+                            outcome = Outcome::Unsigned;
                         }
                     }
                 }
@@ -566,13 +576,14 @@ impl DaemonFleet {
     /// checked, or not known at this host's head: `SignerAtUnknownHead`),
     /// and asks the hub for that head. It waits at most
     /// `FETCH_WAIT`, and not past its expiry.
-    fn park(&mut self, bytes: &[u8], now: Instant) -> Result<(), &'static str> {
-        let (by, write) = sockowl_fleet::ack::write_ref(bytes).ok_or("malformed write")?;
+    /// `verified`: its signature checked. The head is asked for also
+    /// when there is no room for the write (code review CR-7).
+    fn park(&mut self, bytes: &[u8], now: Instant, verified: bool) -> Result<(), &'static str> {
+        self.statements.want_head();
+        let (by, _) = sockowl_fleet::ack::write_ref(bytes).ok_or("malformed write")?;
         let left = expiry_of(bytes).map_or(0, |e| e.saturating_sub(wall_ms()));
         let until = now + beacons::FETCH_WAIT.min(Duration::from_millis(left));
-        self.parked.park(beacons::Waiting { bytes: bytes.to_vec(), by, write, until })?;
-        self.statements.want_head();
-        Ok(())
+        self.parked.park(beacons::Waiting { bytes: bytes.to_vec(), by, id: Hash::of(bytes), verified, until })
     }
 
     /// A signed write of a controller: checks it (see the module
@@ -616,7 +627,8 @@ impl DaemonFleet {
             // could not be checked yet: an accepted risk, as writes come
             // only from the hub, which checked the signer at its head.
             Err(e @ (WriteError::UnknownHead | WriteError::SignerAtUnknownHead)) => {
-                return (format!("fleet write waits: {e}: asked the hub for it"), Outcome::Waits);
+                let verified = matches!(e, WriteError::UnknownHead);
+                return (format!("fleet write waits: {e}: asked the hub for it"), Outcome::Waits { verified });
             }
             Err(e) => return refused(e.to_string()),
         };
@@ -745,7 +757,7 @@ impl DaemonFleet {
         let fleet = self.host.pin();
         let rev = sockowl_proto::ledger::RevisionV1 { counter: 0, hash: Hash::ZERO };
         let result = match outcome {
-            Outcome::Unsigned | Outcome::Waits => return None,
+            Outcome::Unsigned | Outcome::Waits { .. } => return None,
             Outcome::Applied => AckResultV1::Applied,
             Outcome::CommittedNotApplied => AckResultV1::CommittedNotApplied,
             Outcome::Refused(why) => AckResultV1::Refused(ack::reason(&sockowl_proto::rawstr::sanitize(&why))),
@@ -793,8 +805,9 @@ pub(crate) enum Outcome {
     /// another revision, or a question was answered before (`answer`).
     Conflict { base_rev: Option<u64>, answer: Option<sockowl_fleet::ack::AnswerConflictV1> },
     /// Signed, with a head this host does not have yet: it waits for it
-    /// (S25). No answer yet.
-    Waits,
+    /// (S25). No answer yet. `verified`: its signature checked (false for
+    /// a signer not known at this host's head, code review CR-6).
+    Waits { verified: bool },
 }
 
 /// The expiry of a signed write (ms since the Unix epoch); only read
