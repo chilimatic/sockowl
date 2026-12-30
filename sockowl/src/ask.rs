@@ -171,10 +171,29 @@ pub enum Added {
     Full,
 }
 
+/// Answers kept for a late answer of a controller (step S24): the first
+/// valid answer wins, a later one gets a `conflict` with this record.
+pub const MAX_CLOSED: usize = 256;
+
+/// An answer that closed a destination of a question.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Closed {
+    pub id: AskId,
+    pub dest: sockowl_proto::local::DestId,
+    /// Who answered: `ask` for a local user, `controller` for a fleet
+    /// write.
+    pub by: sockowl_proto::local::Origin,
+    pub answer: sockowl_proto::local::Answer,
+    /// The rule the answer made; None for an answer once.
+    pub rule: Option<sockowl_proto::ledger::LedgerRuleV1>,
+}
+
 #[derive(Default)]
 pub struct Asks {
     /// Oldest first; the first is the one shown.
     pub pending: VecDeque<Prompt>,
+    /// The newest answers, at most [`MAX_CLOSED`], oldest first.
+    pub closed: VecDeque<Closed>,
     /// The boot nonce in every id: random per start of the monitor.
     boot: u64,
     next_id: u64,
@@ -188,6 +207,25 @@ impl Asks {
 
     pub fn boot(&self) -> u64 {
         self.boot
+    }
+
+    /// Keeps an answer for later answers to the same destination.
+    pub fn close(&mut self, c: Closed) {
+        if self.closed.len() >= MAX_CLOSED {
+            self.closed.pop_front();
+        }
+        self.closed.push_back(c);
+    }
+
+    /// The answer that closed destination `dest` of question `id`: its
+    /// own answer, or else a rule of an answer to the same question (a
+    /// rule decides the other destinations it covers too).
+    #[cfg_attr(not(feature = "fleet"), allow(dead_code))]
+    pub fn closed_by(&self, id: AskId, dest: &sockowl_proto::local::DestId) -> Option<&Closed> {
+        self.closed
+            .iter()
+            .find(|c| c.id == id && c.dest == *dest)
+            .or_else(|| self.closed.iter().find(|c| c.id == id && c.rule.is_some()))
     }
 
     /// Adds a connection of process `pid` running `exe`. `info` describes

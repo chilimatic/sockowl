@@ -2,7 +2,7 @@
 //!
 //! Each line is one JSON object. A UI sends first a [`ToDaemonV7::Hello`],
 //! then [`ToDaemonV7::Request`]s. The daemon sends snapshots ([`SnapshotV6`])
-//! and the other messages to the UI ([`ToClientV8`]). These structs are only the wire
+//! and the other messages to the UI ([`ToClientV9`]). These structs are only the wire
 //! format; each side converts them to its own types after it reads a line.
 //!
 //! Every string in these structs is a [`RawStr`]: it can come from a
@@ -20,7 +20,7 @@ use crate::{Hash, RawStr, cbor};
 /// Version of this protocol. Client and daemon must have the same. The
 /// lines a UI sends and the snapshots it gets are the wire structs of this
 /// module; their golden files fail when one changes without a new version.
-pub const VERSION: u32 = 23;
+pub const VERSION: u32 = 24;
 
 /// Where `sockowld` listens: in its own runtime directory, so the unit
 /// needs no write access to all of /run.
@@ -32,7 +32,7 @@ pub const DEFAULT_SOCKET: &str = "/run/sockowl/sockowl.sock";
 pub mod current {
     pub type ToDaemon = super::ToDaemonV7;
     pub type Request = super::RequestV7;
-    pub type ToClient = super::ToClientV8;
+    pub type ToClient = super::ToClientV9;
     pub type Snapshot = super::SnapshotV6;
     pub type Hello = super::HelloV1;
     pub type LogEvent = super::LogEventV1;
@@ -979,7 +979,7 @@ pub enum RequestV7 {
     /// [`crate::limits::MAX_MANIFEST`] bytes. `sockowld` checks the
     /// signature and the pinned fleet itself before it stores anything.
     DeliverManifest(Bytes),
-    /// The verified manifest head; the answer is [`ToClientV8::Head`].
+    /// The verified manifest head; the answer is [`ToClientV9::Head`].
     ReadVerifiedHead,
     /// Root only: `sockowld` exits as after a crash, with exit code 75.
     /// Its pins and rules stay in force, and `Restart=on-failure` starts
@@ -1434,7 +1434,7 @@ impl Upcast for ToClientV3 {
         })
     }
 }
-crate::versions!(ToClientV1 => ToClientV2 => ToClientV3 => ToClientV4 => ToClientV5 => ToClientV6 => ToClientV7 => ToClientV8);
+crate::versions!(ToClientV1 => ToClientV2 => ToClientV3 => ToClientV4 => ToClientV5 => ToClientV6 => ToClientV7 => ToClientV8 => ToClientV9);
 
 /// One line from the daemon to a UI. Version 5: the reply carries a
 /// [`RequestV4`], and [`ToClientV5::Head`] answers `ReadVerifiedHead`.
@@ -1667,6 +1667,67 @@ impl Upcast for ToClientV7 {
             ToClientV7::Log(l) => N::Log(l),
             ToClientV7::Usage(u) => N::Usage(u),
             ToClientV7::Head(h) => N::Head(h),
+        })
+    }
+}
+
+/// One line from the daemon to a UI. Version 9: the signed answer to a
+/// fleet write (step S24).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ToClientV9 {
+    /// First line after the client's hello.
+    Hello(DaemonHello),
+    /// The connection ends: wrong version or not allowed.
+    Error(RawStr),
+    Snapshot(Box<SnapshotV6>),
+    Packets(Vec<RawPacket>),
+    /// Result of this client's request.
+    Reply(Reply),
+    /// A problem while running, for every client.
+    Status(RawStr),
+    /// A program bound a port that other hosts can reach.
+    Listener(NewListener),
+    /// A rate, new-country or new-device alert.
+    Alert(RawStr),
+    /// New DNS log entries, oldest first.
+    Dns(Vec<DnsEntry>),
+    /// New connection log events, oldest first.
+    Log(Vec<LogEventV1>),
+    /// Traffic per program and destination for some days.
+    Usage(UsageV1),
+    /// The answer to `ReadVerifiedHead`, for this client only. None: this
+    /// host is in no fleet, or it has no verified manifest yet.
+    Head(Option<VerifiedHeadV1>),
+    /// The answer to a `FleetWrite`, for this client only: the signed
+    /// ack or conflict of the host (`sockowl/write/reply`), which the
+    /// relay passes to the hub. A write that cannot be answered with a
+    /// signature (no open ledger, bytes that are no write) gets a
+    /// [`Reply`] instead.
+    WriteAck(Bytes),
+}
+
+impl Versioned for ToClientV9 {
+    const TYPE: &'static str = "sockowl/local/to-client";
+    const VERSION: u16 = 9;
+}
+
+impl Upcast for ToClientV8 {
+    type Next = ToClientV9;
+    fn upcast(self) -> Result<ToClientV9, Refused> {
+        use ToClientV9 as N;
+        Ok(match self {
+            ToClientV8::Hello(h) => N::Hello(h),
+            ToClientV8::Error(e) => N::Error(e),
+            ToClientV8::Snapshot(s) => N::Snapshot(s),
+            ToClientV8::Packets(p) => N::Packets(p),
+            ToClientV8::Reply(r) => N::Reply(r),
+            ToClientV8::Status(s) => N::Status(s),
+            ToClientV8::Listener(l) => N::Listener(l),
+            ToClientV8::Alert(a) => N::Alert(a),
+            ToClientV8::Dns(d) => N::Dns(d),
+            ToClientV8::Log(l) => N::Log(l),
+            ToClientV8::Usage(u) => N::Usage(u),
+            ToClientV8::Head(h) => N::Head(h),
         })
     }
 }
@@ -2859,7 +2920,7 @@ mod tests {
         );
         assert_eq!(
             now,
-            (23, 7, 1, 6, 8, 1, 1, 1),
+            (24, 7, 1, 6, 9, 1, 1, 1),
             "a wire type version changed: raise VERSION, then update this table"
         );
     }
@@ -3830,21 +3891,55 @@ mod tests {
         old.into_iter().map(|s| s.upcast().unwrap()).collect()
     }
 
-    fn up_clients(old: Vec<ToClientV6>) -> Vec<ToClientV8> {
+    fn up_clients(old: Vec<ToClientV6>) -> Vec<ToClientV9> {
+        old.into_iter()
+            .map(|m| m.upcast().unwrap().upcast().unwrap().upcast().unwrap())
+            .collect()
+    }
+
+    fn up_v7(old: Vec<ToClientV7>) -> Vec<ToClientV9> {
         old.into_iter()
             .map(|m| m.upcast().unwrap().upcast().unwrap())
             .collect()
     }
 
-    fn up_v7(old: Vec<ToClientV7>) -> Vec<ToClientV8> {
+    fn up_v8(old: Vec<ToClientV8>) -> Vec<ToClientV9> {
         old.into_iter().map(|m| m.upcast().unwrap()).collect()
     }
 
-    /// The lines of the current version: those of version 7, and a reply
-    /// to a signed write. The match has no wildcard arm: a new kind does
-    /// not compile until it has a sample.
-    fn to_clients() -> Vec<ToClientV8> {
-        let mut all = up_v7(to_clients_v7());
+    /// The lines of the current version: those of version 8, and the
+    /// signed answer to a fleet write. The match has no wildcard arm: a
+    /// new kind does not compile until it has a sample.
+    fn to_clients() -> Vec<ToClientV9> {
+        let mut all = up_v8(to_clients_v8());
+        all.push(ToClientV9::WriteAck(Bytes(vec![0xa2, 0x00, 0xff])));
+        for m in &all {
+            match m {
+                ToClientV9::Hello(_)
+                | ToClientV9::Error(_)
+                | ToClientV9::Snapshot(_)
+                | ToClientV9::Packets(_)
+                | ToClientV9::Reply(_)
+                | ToClientV9::Status(_)
+                | ToClientV9::Listener(_)
+                | ToClientV9::Alert(_)
+                | ToClientV9::Dns(_)
+                | ToClientV9::Log(_)
+                | ToClientV9::Usage(_)
+                | ToClientV9::Head(_)
+                | ToClientV9::WriteAck(_) => {}
+            }
+        }
+        all
+    }
+
+    /// The lines of version 8: those of version 7, and a reply to a
+    /// signed write.
+    fn to_clients_v8() -> Vec<ToClientV8> {
+        let mut all: Vec<ToClientV8> = to_clients_v7()
+            .into_iter()
+            .map(|m| m.upcast().unwrap())
+            .collect();
         all.push(ToClientV8::Reply(Reply {
             req: RequestV7::FleetWrite(Bytes(Vec::new())),
             msg: "fleet write refused".into(),
@@ -4076,7 +4171,7 @@ mod tests {
         every_version_has_a_file::<Json>(HelloV1::TYPE, HelloV1::VERSION).unwrap();
         every_version_has_a_file::<Json>(RequestV7::TYPE, RequestV7::VERSION).unwrap();
         every_version_has_a_file::<Json>(SnapshotV6::TYPE, SnapshotV6::VERSION).unwrap();
-        every_version_has_a_file::<Json>(ToClientV8::TYPE, ToClientV8::VERSION).unwrap();
+        every_version_has_a_file::<Json>(ToClientV9::TYPE, ToClientV9::VERSION).unwrap();
         every_version_has_a_file::<Json>(VerifiedHeadV1::TYPE, VerifiedHeadV1::VERSION).unwrap();
         every_version_has_a_file::<Json>(LogEventV1::TYPE, LogEventV1::VERSION).unwrap();
         every_version_has_a_file::<Json>(UsageV1::TYPE, UsageV1::VERSION).unwrap();
@@ -4120,7 +4215,8 @@ mod tests {
         decodes::<Json, ToClientV5, _>(&up_clients(with_heads(v4[0].clone()))).unwrap();
         decodes::<Json, ToClientV6, _>(&up_clients(to_clients_v6())).unwrap();
         decodes::<Json, ToClientV7, _>(&up_v7(to_clients_v7())).unwrap();
-        decodes::<Json, ToClientV8, _>(&to_clients()).unwrap();
+        decodes::<Json, ToClientV8, _>(&up_v8(to_clients_v8())).unwrap();
+        decodes::<Json, ToClientV9, _>(&to_clients()).unwrap();
         decodes::<Json, VerifiedHeadV1, _>(&verified_heads()).unwrap();
         decodes::<Json, LogEventV1, _>(&log_events()).unwrap();
         decodes::<Json, UsageV1, _>(&usages()).unwrap();

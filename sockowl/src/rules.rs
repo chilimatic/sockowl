@@ -507,41 +507,53 @@ fn ledger_bps(mb: f64) -> u64 {
     (mb * 1e6).round() as u64
 }
 
+/// A rule as the host ledger keeps it.
+pub fn ledger_rule(r: &Rule) -> sockowl_proto::ledger::LedgerRuleV1 {
+    sockowl_proto::ledger::LedgerRuleV1 {
+        action: r.action.into(),
+        m: r.m.clone().into(),
+        comment: r.comment.as_str().into(),
+        temporary: r.temporary,
+        until: r.until,
+        origin: (&r.origin).into(),
+    }
+}
+
 impl Rules {
     /// The part of the rules the host ledger records and the revision
-    /// hashes: the rules in table order, the default and the limits (sorted
-    /// by exe). Hosts, blocklists, alerts and the profile are not in it.
-    pub fn ledger_set(&self) -> sockowl_proto::ledger::RuleSetV1 {
-        use sockowl_proto::ledger::{LedgerLimitV1, LedgerRuleV1, RuleSetV1};
+    /// hashes: the rules in table order, the default, the limits (sorted
+    /// by exe), and since S24 the host blocks (sorted by pattern) and the
+    /// host block lists (sorted by path, without their names). The alerts
+    /// and the profile are not in it.
+    pub fn ledger_set(&self) -> sockowl_proto::ledger::RuleSetV2 {
+        use sockowl_proto::ledger::{LedgerHostV1, LedgerLimitV1, LedgerListV1, RuleSetV2};
         let mut limits: Vec<LedgerLimitV1> = self
             .limits
             .iter()
             .map(|l| LedgerLimitV1 { exe: l.exe.as_str().into(), up_bps: l.up_mb.map(ledger_bps), down_bps: l.down_mb.map(ledger_bps), comment: l.comment.as_str().into() })
             .collect();
-        RuleSetV1::sort_limits(&mut limits);
-        RuleSetV1 {
-            rules: self
-                .rules
-                .iter()
-                .map(|r| LedgerRuleV1 {
-                    action: r.action.into(),
-                    m: r.m.clone().into(),
-                    comment: r.comment.as_str().into(),
-                    temporary: r.temporary,
-                    until: r.until,
-                    origin: (&r.origin).into(),
-                })
-                .collect(),
-            default: self.default.into(),
-            limits,
-        }
+        RuleSetV2::sort_limits(&mut limits);
+        let mut hosts: Vec<LedgerHostV1> = self.hosts.iter().map(|h| LedgerHostV1 { pattern: h.pattern.as_str().into(), comment: h.comment.as_str().into() }).collect();
+        let mut lists: Vec<LedgerListV1> =
+            self.blocklists.iter().map(|l| LedgerListV1 { path: l.path.as_str().into(), comment: l.comment.as_str().into(), url: l.url.as_str().into() }).collect();
+        RuleSetV2::sort_hosts(&mut hosts, &mut lists);
+        RuleSetV2 { rules: self.rules.iter().map(ledger_rule).collect(), default: self.default.into(), limits, hosts, lists }
     }
 
-    /// Puts the rules, default and limits of `set` in place of the current
-    /// ones (the fold of the host ledger wins). Every rule and limit is
-    /// checked as from a UI; on an error the rules are half changed, so
-    /// the caller runs this in `change_rules`, which then keeps the old.
-    pub fn set_ledger_set(&mut self, set: &sockowl_proto::ledger::RuleSetV1) -> Result<(), String> {
+    /// Puts the rules, default, limits, host blocks and lists of `set` in
+    /// place of the current ones (the fold of the host ledger wins, or a
+    /// `ReplaceRules` of a controller). Every rule, limit and host block
+    /// is checked as from a UI; a timed rule keeps its end time and every
+    /// rule its origin. A host block or list that stays keeps its id (and
+    /// a list its names); a new list gets its names from `read_list`
+    /// (path to names, as a reload). On an error the rules are half
+    /// changed, so the caller runs this in `change_rules`, which then
+    /// keeps the old.
+    pub fn set_ledger_set(
+        &mut self,
+        set: &sockowl_proto::ledger::RuleSetV2,
+        mut read_list: impl FnMut(&str) -> Result<(std::collections::HashSet<String>, usize), String>,
+    ) -> Result<(), String> {
         let ids: Vec<u32> = self.rules.iter().map(|r| r.id).collect();
         for id in ids {
             self.remove(id);
@@ -562,6 +574,25 @@ impl Rules {
         for l in &set.limits {
             let mb = |b: Option<u64>| b.map(|b| b as f64 / 1e6);
             self.set_limit(&kept(l.exe.clone()), mb(l.up_bps), mb(l.down_bps), &kept(l.comment.clone()))?;
+        }
+        // Host blocks by pattern, lists by path: the ones that stay keep
+        // their id, so a UI's selection and a list's names stay.
+        let want: Vec<(String, String)> = set.hosts.iter().map(|h| (kept(h.pattern.clone()), kept(h.comment.clone()))).collect();
+        self.hosts.retain(|h| want.iter().any(|(p, c)| *p == h.pattern && *c == h.comment));
+        for (p, c) in &want {
+            if !self.hosts.iter().any(|h| h.pattern == *p) {
+                self.add_host(p, c)?;
+            }
+        }
+        let want: Vec<(String, String, String)> = set.lists.iter().map(|l| (kept(l.path.clone()), kept(l.comment.clone()), kept(l.url.clone()))).collect();
+        self.blocklists.retain(|b| want.iter().any(|(p, c, u)| *p == b.path && *c == b.comment && *u == b.url));
+        for (p, c, u) in &want {
+            if !self.blocklists.iter().any(|b| b.path == *p) {
+                let id = self.add_blocklist(p, c, read_list(p))?;
+                if let Some(b) = self.blocklists.iter_mut().find(|b| b.id == id) {
+                    b.url = u.clone();
+                }
+            }
         }
         Ok(())
     }

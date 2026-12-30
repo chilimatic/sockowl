@@ -20,6 +20,8 @@ mod engine;
 mod fleet;
 #[cfg(feature = "fleet")]
 mod fleet_cli;
+#[cfg(feature = "fleet")]
+mod fleet_send;
 mod geo;
 mod graph;
 mod ifaces;

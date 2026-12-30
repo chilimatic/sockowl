@@ -31,7 +31,7 @@ use std::io;
 use std::path::Path;
 
 use sockowl_proto::event::{ActorId, EnvelopeV1};
-use sockowl_proto::ledger::{self, Change, Class, Entry, LedgerFold, RevisionV1, RuleSetV1};
+use sockowl_proto::ledger::{self, Change, Class, Entry, LedgerFold, RevisionV1, RuleSetV2};
 use sockowl_proto::local::Origin;
 use sockowl_proto::{Event, Hash, StreamId, cbor::Bytes};
 
@@ -301,7 +301,7 @@ impl HostLedger {
     pub fn record(
         &mut self,
         origin: &Origin,
-        after: &RuleSetV1,
+        after: &RuleSetV2,
     ) -> Result<Option<RevisionV1>, LedgerError> {
         match ledger::diff(&self.fold.set, after) {
             None => Ok(None),
@@ -358,7 +358,7 @@ impl HostLedger {
     /// The rule set at revision `rev`, if the ledger had it after one of
     /// its entries (for a `rules.toml` whose first line names `rev`).
     /// Replays the ledger again.
-    pub fn set_at(&self, rev: &RevisionV1) -> Result<Option<RuleSetV1>, LedgerError> {
+    pub fn set_at(&self, rev: &RevisionV1) -> Result<Option<RuleSetV2>, LedgerError> {
         let mut fold = LedgerFold::default();
         let mut found = None;
         self.replay(|r| {
@@ -380,6 +380,46 @@ impl HostLedger {
             Ok(())
         })?;
         Ok(out)
+    }
+
+    /// The signed events after revision counter `base` (from the first
+    /// entry that raised the counter above it), as stored, oldest first;
+    /// at most the newest `max`. Whether older ones were left out. For a
+    /// `conflict` answer (step S24): a controller checks their signatures
+    /// and their hash chain. Replays the ledger again.
+    pub fn events_since(&self, base: u64, max: usize) -> Result<(Vec<Vec<u8>>, bool), LedgerError> {
+        let mut out = std::collections::VecDeque::new();
+        let mut more = false;
+        self.replay(|r| {
+            if r.entry.rev.counter > base || !out.is_empty() {
+                if out.len() == max {
+                    out.pop_front();
+                    more = true;
+                }
+                if max > 0 {
+                    out.push_back(r.event.raw().to_vec());
+                } else {
+                    more = true;
+                }
+            }
+            Ok(())
+        })?;
+        Ok((out.into(), more))
+    }
+
+    /// Signs `value` with the host key: only the host contexts of a write
+    /// answer, `sockowl/ack/v1` and `sockowl/conflict/v1`, may be signed
+    /// here (`crate::ack`). The signed map and the signature.
+    pub(crate) fn sign_answer<T: serde::Serialize>(
+        &self,
+        value: T,
+    ) -> Result<(Vec<u8>, [u8; 64]), sign::SignError> {
+        let s = sign::sign(&self.signer, value)?;
+        let ctx = sign::context_of(s.raw())?;
+        if !matches!(ctx, Context::Ack | Context::Conflict) {
+            return Err(sign::SignError::WrongContext);
+        }
+        Ok((s.raw().to_vec(), *s.sig()))
     }
 
     /// Tests only: the store, to damage it.

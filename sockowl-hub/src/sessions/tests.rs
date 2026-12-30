@@ -1758,3 +1758,147 @@ fn writes_go_to_the_host_at_the_rate_of_the_relay() {
     drop(host);
     stop(hub, flag);
 }
+
+/// A signed answer of web1 (host key seed 0x07, or `key` if given) to
+/// write `w`.
+fn answer_for(hub: &Hub, w: &[u8], conflict: bool, key: u8) -> Vec<u8> {
+    use sockowl_fleet::ack::{AckResultV1, AckV1, ConflictV1, SignedReplyV1};
+    use sockowl_proto::ledger::RevisionV1;
+    let (fleet, head) = {
+        let c = lock(&hub.chain);
+        (c.0.state().fleet(), c.0.head())
+    };
+    let (by, write) = ack::write_ref(w).unwrap();
+    let host = ActorId::new("web1").unwrap();
+    let rev = RevisionV1 {
+        counter: 3,
+        hash: sockowl_proto::Hash([3; 32]),
+    };
+    let hk = SecretKey::new(KeyKind::Host, &secret(key)).unwrap();
+    let (raw, sig) = if conflict {
+        let c = ConflictV1 {
+            ctx: sockowl_fleet::sign::Context::Conflict,
+            fleet,
+            host,
+            by,
+            write,
+            base_rev: Some(2),
+            rev,
+            rules: Default::default(),
+            entries: Vec::new(),
+            more: false,
+            answer: None,
+            head,
+        };
+        let s = sockowl_fleet::sign::sign(&hk, c).unwrap();
+        (s.raw().to_vec(), *s.sig())
+    } else {
+        let a = AckV1 {
+            ctx: sockowl_fleet::sign::Context::Ack,
+            fleet,
+            host,
+            by,
+            write,
+            result: AckResultV1::Applied,
+            rev,
+            head,
+        };
+        let s = sockowl_fleet::sign::sign(&hk, a).unwrap();
+        (s.raw().to_vec(), *s.sig())
+    };
+    cbor::to_vec(&SignedReplyV1 {
+        reply: cbor::Bytes(raw),
+        sig: cbor::Bytes(sig.to_vec()),
+    })
+    .unwrap()
+}
+
+/// S24: a host's signed answer goes to a UI session of the member that
+/// signed the write, as `Ack` or `Conflict`; one with a bad signature,
+/// or signed by another host than the session's, is dropped and counted.
+#[test]
+fn a_write_answer_goes_to_the_signer() {
+    let t = TempDir::new("sess-answer");
+    let hub = hub_at(&t.0.join("store"), Limits::default());
+    let (addr, flag) = listen(&hub);
+    let mut host = Client::connect(addr, HOST).unwrap();
+    host.hello(Some(head()));
+    let w1 = write_for(&hub, "web1", 1);
+    let w2 = write_for(&hub, "web1", 2);
+    let applied = answer_for(&hub, &w1, false, 0x07);
+    let conflict = answer_for(&hub, &w2, true, 0x07);
+    // Signed with the key of web2: not the session's host.
+    let other = answer_for(&hub, &w1, false, 0x09);
+    let mut bad: sockowl_fleet::ack::SignedReplyV1 = cbor::from_slice(&applied).unwrap();
+    bad.sig.0[0] ^= 1;
+    let bad = cbor::to_vec(&bad).unwrap();
+    let envs: Vec<_> = [&bad, &other, &applied, &conflict]
+        .into_iter()
+        .map(|b| host_env(HostToHubV1::Ack(cbor::Bytes(b.clone()))))
+        .collect();
+    host.send(&envs);
+    host.pump_until_status(&hub, "two dropped", |s| {
+        member_status(s, "web1").dropped == 2
+    });
+    assert_eq!(
+        lock(&hub.state)
+            .answers
+            .values()
+            .map(VecDeque::len)
+            .sum::<usize>(),
+        2
+    );
+    let mut ui = Client::connect(addr, USER).unwrap();
+    ui.hello(None);
+    let got = ui.pump_until("the answers", |g| {
+        ui_messages(g)
+            .iter()
+            .flatten()
+            .any(|m| matches!(m, HubToUiV1::Conflict { .. }))
+    });
+    let answers: Vec<_> = ui_messages(&got)
+        .into_iter()
+        .flatten()
+        .filter_map(|m| match m {
+            HubToUiV1::Ack { host, ack } => Some(("ack", host, ack.0)),
+            HubToUiV1::Conflict { host, conflict } => Some(("conflict", host, conflict.0)),
+            _ => None,
+        })
+        .collect();
+    let web1 = ActorId::new("web1").unwrap();
+    assert_eq!(
+        answers,
+        [("ack", web1.clone(), applied), ("conflict", web1, conflict)]
+    );
+    let st = lock(&hub.state);
+    assert!(st.answers.is_empty() && st.answer_bytes == 0, "sent once");
+    drop(st);
+    drop((host, ui));
+    stop(hub, flag);
+}
+
+/// Kept answers older than WRITE_HOLD are dropped and counted.
+#[test]
+fn write_answers_expire() {
+    let t = TempDir::new("sess-answer-bound");
+    let hub = hub_at(&t.0.join("store"), Limits::default());
+    let now = Instant::now();
+    let mut st = lock(&hub.state);
+    let a = |at| Answer {
+        at,
+        host: ActorId::new("web1").unwrap(),
+        conflict: false,
+        bytes: vec![0; 10],
+    };
+    let old = now.checked_sub(WRITE_HOLD).unwrap();
+    st.answers
+        .entry(ActorId::new("laptop").unwrap())
+        .or_default()
+        .extend([a(old), a(now)]);
+    st.answer_bytes = 20;
+    let dropped = st.total.dropped;
+    sweep_answers(&mut st, now);
+    assert_eq!(st.answer_bytes, 10);
+    assert_eq!(st.total.dropped, dropped + 1);
+    assert_eq!(st.answers.values().map(VecDeque::len).sum::<usize>(), 1);
+}

@@ -56,7 +56,7 @@ pub enum ToDaemon {
 }
 
 /// One line from the monitor to a UI. On the socket it is a
-/// `wire::ToClientV8`.
+/// `wire::ToClientV9`.
 #[derive(Clone)]
 pub enum ToClient {
     /// First line after the client's hello.
@@ -94,6 +94,9 @@ pub enum ToClient {
     /// no fleet, or no verified manifest yet. The wire struct as it is:
     /// plain data that `sockowld` built from a manifest it verified.
     Head(Option<wire::VerifiedHeadV1>),
+    /// The signed answer to a `FleetWrite` (S24), for the relay that sent
+    /// it: the bytes of a `sockowl/write/reply`.
+    WriteAck(Vec<u8>),
 }
 
 impl Snapshot {
@@ -539,9 +542,9 @@ pub(crate) fn kept(r: sockowl_proto::RawStr) -> String {
     String::from_utf8(r.into_bytes()).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
-impl From<&ToClient> for wire::ToClientV8 {
+impl From<&ToClient> for wire::ToClientV9 {
     fn from(m: &ToClient) -> Self {
-        use wire::ToClientV8 as W;
+        use wire::ToClientV9 as W;
         match m {
             ToClient::Hello { version, interval_ms, warnings } => W::Hello(wire::DaemonHello {
                 version: *version,
@@ -563,13 +566,14 @@ impl From<&ToClient> for wire::ToClientV8 {
             ToClient::Log(l) => W::Log(l.iter().map(Into::into).collect()),
             ToClient::Usage(u) => W::Usage(u.into()),
             ToClient::Head(h) => W::Head(h.clone()),
+            ToClient::WriteAck(b) => W::WriteAck(wire::Bytes(b.clone())),
         }
     }
 }
 
-impl From<wire::ToClientV8> for ToClient {
-    fn from(w: wire::ToClientV8) -> Self {
-        use wire::ToClientV8 as W;
+impl From<wire::ToClientV9> for ToClient {
+    fn from(w: wire::ToClientV9) -> Self {
+        use wire::ToClientV9 as W;
         match w {
             W::Hello(h) => ToClient::Hello { version: h.version, interval_ms: h.interval_ms, warnings: h.warnings.into_iter().map(kept).collect() },
             W::Error(e) => ToClient::Error(kept(e)),
@@ -585,6 +589,7 @@ impl From<wire::ToClientV8> for ToClient {
             W::Log(l) => ToClient::Log(l.into_iter().map(Into::into).collect()),
             W::Usage(u) => ToClient::Usage(u.into()),
             W::Head(h) => ToClient::Head(h),
+            W::WriteAck(b) => ToClient::WriteAck(b.0),
         }
     }
 }
@@ -592,13 +597,13 @@ impl From<wire::ToClientV8> for ToClient {
 /// Written from a reference, like the snapshot inside it.
 impl serde::Serialize for ToClient {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        wire::ToClientV8::from(self).serialize(s)
+        wire::ToClientV9::from(self).serialize(s)
     }
 }
 
 impl<'de> serde::Deserialize<'de> for ToClient {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        wire::ToClientV8::deserialize(d).map(Into::into)
+        wire::ToClientV9::deserialize(d).map(Into::into)
     }
 }
 
@@ -967,23 +972,23 @@ mod tests {
     /// its time as text (`connlog::Entry`), which ends in the year 9999.
     #[test]
     fn golden_to_client_lines_convert_both_ways() {
-        let norm = |w: wire::ToClientV8| match w {
-            wire::ToClientV8::Snapshot(mut s) => {
+        let norm = |w: wire::ToClientV9| match w {
+            wire::ToClientV9::Snapshot(mut s) => {
                 s.collector.counted.sort_unstable();
                 s.questions.iter_mut().for_each(|q| q.since = 0);
-                wire::ToClientV8::Snapshot(s)
+                wire::ToClientV9::Snapshot(s)
             }
-            wire::ToClientV8::Log(mut l) => {
+            wire::ToClientV9::Log(mut l) => {
                 l.iter_mut().filter(|e| e.time > 253_402_300_799).for_each(|e| e.time = 0);
-                wire::ToClientV8::Log(l)
+                wire::ToClientV9::Log(l)
             }
             other => other,
         };
-        let file = golden("to-client", 8);
-        assert_eq!(file.len(), 15, "one line of each kind, the head with and without a value, a reply to a root request and to a fleet write");
+        let file = golden("to-client", 9);
+        assert_eq!(file.len(), 16, "one line of each kind, the head with and without a value, a reply to a root request and to a fleet write, a write answer");
         for l in file {
-            let w: wire::ToClientV8 = serde_json::from_str(&l).unwrap();
-            let back = wire::ToClientV8::from(&ToClient::from(w.clone()));
+            let w: wire::ToClientV9 = serde_json::from_str(&l).unwrap();
+            let back = wire::ToClientV9::from(&ToClient::from(w.clone()));
             assert_eq!(norm(back), norm(w), "{l}");
         }
     }

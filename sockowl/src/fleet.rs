@@ -32,6 +32,7 @@ use std::time::{Duration, Instant};
 
 use sockowl_common::{DIR_OUT, IPPROTO_TCP};
 use sockowl_fleet::host::{Delivered, FLEET_PORT, HostFleet, HostPaths};
+use sockowl_fleet::ack::AnswerConflictV1;
 use sockowl_fleet::write::{self, HostCheck, MAX_AHEAD_MS, MAX_NARROWING_RULES, Nonces, RateLimit, WRITES_PER_MINUTE, WriteError, WriteRequestV1};
 use sockowl_proto::Hash;
 use sockowl_proto::fsm::Membership;
@@ -378,41 +379,51 @@ impl DaemonFleet {
                 Some((Some(delivery_reply(msg)), changed))
             }
             Request::FleetWrite(bytes) => {
-                let (msg, applied) = self.fleet_write(bytes, mon, wall_ms());
+                let (msg, outcome) = self.fleet_write(bytes, mon, wall_ms());
                 eprintln!("sockowld: {}", sockowl_proto::rawstr::sanitize(&msg));
-                Some((Some(crate::daemon::fleet_write_reply(msg)), applied))
+                let changed = matches!(outcome, Outcome::Applied | Outcome::CommittedNotApplied);
+                let reply = match self.sign_answer(bytes, outcome) {
+                    Some(signed) => ToClient::WriteAck(signed),
+                    None => crate::daemon::fleet_write_reply(msg),
+                };
+                Some((Some(reply), changed))
             }
             _ => None,
         }
     }
 
     /// A signed write of a controller: checks it (see the module
-    /// documentation) and runs it. The message, and whether it was done.
-    fn fleet_write<K: Kernel>(&mut self, bytes: &[u8], mon: &mut Monitor<K>, now_ms: u64) -> (String, bool) {
-        let refused = |why: String| (format!("fleet write refused: {why}"), false);
+    /// documentation) and runs it. The message for the log, and what
+    /// became of it.
+    fn fleet_write<K: Kernel>(&mut self, bytes: &[u8], mon: &mut Monitor<K>, now_ms: u64) -> (String, Outcome) {
+        let unsigned = |why: String| (format!("fleet write refused: {why}"), Outcome::Unsigned);
         let Some(ledger) = &self.ledger else {
-            return refused("no host ledger in this sockowld".into());
+            return unsigned("no host ledger in this sockowld".into());
         };
         // Without an open ledger there is no host name to check a write
         // against, so its nonce cannot be used: a resend within its 5
         // minutes is the same as a late delivery, which the hub can do
-        // anyway.
+        // anyway. No answer can be signed either.
         let (Some(host), Some(chain)) = (ledger.name().cloned(), self.host.chain()) else {
-            return refused("the ledger is not open, or the verified manifest does not name this host".into());
+            return unsigned("the ledger is not open, or the verified manifest does not name this host".into());
         };
+        // A refusal before the signature checked gets no signed answer:
+        // the write's signer is not known, and the answer goes to it.
         if let Some(p) = self.floor_problem(now_ms) {
-            return (p, false);
+            return (p, Outcome::Unsigned);
         }
         let floor = self.floor.clone().unwrap_or(u64::MAX);
         let c = HostCheck { chain, host: &host, floor_ms: floor, now_ms, beacon: &self.beacon };
+        let refused = |why: String| (format!("fleet write refused: {why}"), Outcome::Refused(why));
         let v = match write::check(&c, &mut self.nonces, bytes) {
             Ok(v) => v,
             // Decode errors name parts of the input: never logged.
-            Err(WriteError::Cbor(_)) => return refused("malformed write".into()),
+            Err(WriteError::Cbor(_)) => return unsigned("malformed write".into()),
+            Err(e @ (WriteError::TooLarge | WriteError::UnknownSigner | WriteError::Signature(_))) => return unsigned(e.to_string()),
             Err(e) => return refused(e.to_string()),
         };
         let by = v.by.as_str().to_string();
-        let refused = |why: String| (format!("fleet write by {by} refused: {why}"), false);
+        let refused = |why: String| (format!("fleet write by {by} refused: {why}"), Outcome::Refused(why));
         // An open ledger without a problem, not Stuck. After check 5: the
         // nonce is used.
         if let Err(e) = ledger.writable() {
@@ -423,13 +434,19 @@ impl DaemonFleet {
                 e.member().valid_until.is_some_and(|t| t < now_ms) || !matches!(e.word().membership(), Membership::Active | Membership::Expiring)
             });
         let w = &v.write;
-        // Check 8 by the kind of request.
-        let wire_req = wire_request(&w.request);
-        if let Err(e) = crate::proto::check_exact_exes(&wire_req) {
-            return refused(e.into());
-        }
-        let req = Request::from(wire_req);
-        let class = req.write_class();
+        // Check 8 by the kind of request. `ReplaceRules` and
+        // `AcceptBaseline` are no local requests: they always need the
+        // controller key.
+        let req = match wire_request(&w.request) {
+            Some(wire_req) => {
+                if let Err(e) = crate::proto::check_exact_exes(&wire_req) {
+                    return refused(e.into());
+                }
+                Some(Request::from(wire_req))
+            }
+            None => None,
+        };
+        let class = req.as_ref().map_or(WriteClass::Controller, Request::write_class);
         match class {
             WriteClass::NotAWrite => return refused("not a write".into()),
             WriteClass::Controller if !v.controller => return refused("this request needs the controller key".into()),
@@ -467,6 +484,26 @@ impl DaemonFleet {
         if !self.rate.take(&v.request_key, cost, now_ms) {
             return refused(format!("rate limit: more than {WRITES_PER_MINUTE} rule changes in a minute with this request key"));
         }
+        // Check 11. An answer is bound by its ask id: the first valid
+        // answer wins, and a later one to the same destination gets the
+        // first answer and the rule it made (owner decision: a `base_rev`
+        // that differs does not refuse an answer to an open question).
+        // Every other write needs the revision counter.
+        let conflict = |why: String, answer| (format!("fleet write by {by}: conflict: {why}"), Outcome::Conflict { base_rev: w.base_rev, answer });
+        let counter = mon.ledger.as_ref().map(|l| l.revision().counter);
+        let is_answer = matches!(w.request, WriteRequestV1::Answer { .. });
+        if let WriteRequestV1::Answer { question, dest, .. } = &w.request {
+            let d = crate::proto::DestId::from(dest.clone());
+            let open = mon.asks.pending.iter().any(|p| p.id == *question && p.dests.iter().any(|x| crate::proto::DestId::from(x) == d));
+            if !open && let Some(first) = mon.asks.closed_by(*question, dest) {
+                let a = AnswerConflictV1 { question: first.id, dest: first.dest.clone(), by: first.by.clone(), answer: first.answer.clone(), rule: first.rule.clone() };
+                return conflict("the question was answered before".into(), Some(a));
+            }
+        } else if let (Some(b), Some(c)) = (w.base_rev, counter)
+            && b != c
+        {
+            return conflict(format!("based on revision {b}, the host is at {c}"), None);
+        }
         // No write accepted in this run may pass check 4 of the next one.
         if w.issued_at > self.saved_issued {
             if let Err(e) = write::save_floor(&self.host.paths().state, w.issued_at) {
@@ -474,12 +511,86 @@ impl DaemonFleet {
             }
             self.saved_issued = w.issued_at;
         }
-        let gate = WriteGate { name: by.clone(), controller_key: v.controller, read_only, base_rev: w.base_rev, prepared: 0, outcome: None };
-        match mon.fleet_request(req, gate) {
-            Ok(msg) => (format!("fleet write by {by}: {msg}"), true),
+        let mut gate = WriteGate::new(by.clone(), v.controller, read_only, w.base_rev);
+        gate.answer = is_answer;
+        let (done, conflicted) = match (&w.request, req) {
+            (WriteRequestV1::ReplaceRules { rules }, _) => mon.fleet_replace_rules(rules, gate),
+            (WriteRequestV1::AcceptBaseline { rev }, _) => {
+                if read_only {
+                    return refused("this host is read-only (outdated, expired, suspended or removed): only narrowing writes and removals".into());
+                }
+                let r = mon.fleet_accept_baseline(rev, &mut gate);
+                (r, gate.conflict)
+            }
+            (_, Some(req)) => mon.fleet_request(req, gate),
+            (_, None) => (Err("not a write".into()), false),
+        };
+        match done {
+            Ok(msg) if mon.kernel_stale && !changes_no_rules(&w.request) => (format!("fleet write by {by}: committed, not applied: {msg}"), Outcome::CommittedNotApplied),
+            Ok(msg) => (format!("fleet write by {by}: {msg}"), Outcome::Applied),
+            Err(why) if conflicted => conflict(why, None),
             Err(why) => refused(why),
         }
     }
+
+    /// The signed answer to the write `bytes`: an ack or a conflict with
+    /// the host key. None when there is none (no open ledger, bytes that
+    /// are no write): the relay then gets the message only.
+    fn sign_answer(&self, bytes: &[u8], outcome: Outcome) -> Option<Vec<u8>> {
+        use sockowl_fleet::ack::{self, AckResultV1, AckV1, ConflictV1};
+        let ledger = self.ledger.as_ref()?;
+        let host = ledger.name()?.clone();
+        let head = self.host.chain()?.head();
+        let (by, write) = ack::write_ref(bytes)?;
+        let fleet = self.host.pin();
+        let rev = sockowl_proto::ledger::RevisionV1 { counter: 0, hash: Hash::ZERO };
+        let result = match outcome {
+            Outcome::Unsigned => return None,
+            Outcome::Applied => AckResultV1::Applied,
+            Outcome::CommittedNotApplied => AckResultV1::CommittedNotApplied,
+            Outcome::Refused(why) => AckResultV1::Refused(ack::reason(&sockowl_proto::rawstr::sanitize(&why))),
+            Outcome::Conflict { base_rev, answer } => {
+                let c = ConflictV1 {
+                    ctx: sockowl_fleet::Context::Conflict,
+                    fleet,
+                    host: host.clone(),
+                    by: by.clone(),
+                    write,
+                    base_rev,
+                    rev,
+                    rules: Default::default(),
+                    entries: Vec::new(),
+                    more: false,
+                    answer,
+                    head,
+                };
+                // A conflict that does not fit is a refusal that says so.
+                match ledger.sign_conflict(c) {
+                    Some(b) => return Some(b),
+                    None => AckResultV1::Refused(ack::reason("conflict: the host's rules changed since the write was signed (the conflict answer is too large)")),
+                }
+            }
+        };
+        ledger.sign_ack(AckV1 { ctx: sockowl_fleet::Context::Ack, fleet, host, by, write, result, rev, head })
+    }
+}
+
+/// What became of a fleet write: the base of its signed answer.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Outcome {
+    /// No signed answer: no open ledger (no host name), a write floor
+    /// problem, or a write whose signature did not check (bytes that are
+    /// no write, an unknown signer, a bad signature).
+    Unsigned,
+    /// Done: a rule change is in the ledger and in force.
+    Applied,
+    /// The ledger entry is durable, the kernel write failed (Stuck).
+    CommittedNotApplied,
+    /// Refused, nothing changed: the reason.
+    Refused(String),
+    /// `base_rev` is not the revision counter, `AcceptBaseline` names
+    /// another revision, or a question was answered before (`answer`).
+    Conflict { base_rev: Option<u64>, answer: Option<sockowl_fleet::ack::AnswerConflictV1> },
 }
 
 /// Whether a write request never changes the rules: no `base_rev`, and
@@ -501,17 +612,20 @@ fn changes_no_rules(r: &WriteRequestV1) -> bool {
         | WriteRequestV1::ReloadBlocklists
         | WriteRequestV1::Answer { answer: A::Rule { .. }, .. }
         | WriteRequestV1::SetLimit { .. }
-        | WriteRequestV1::AddRules { .. } => false,
+        | WriteRequestV1::AddRules { .. }
+        | WriteRequestV1::ReplaceRules { .. }
+        | WriteRequestV1::AcceptBaseline { .. } => false,
     }
 }
 
-/// The local request of a write. Limits go from bytes to MB per second.
-/// The rules it adds are `Local` here; the write gate makes them the
-/// controller's.
-fn wire_request(r: &WriteRequestV1) -> wire::RequestV7 {
+/// The local request of a write; None for the fleet-only writes
+/// `ReplaceRules` and `AcceptBaseline`. Limits go from bytes to MB per
+/// second. The rules it adds are `Local` here; the write gate makes them
+/// the controller's.
+fn wire_request(r: &WriteRequestV1) -> Option<wire::RequestV7> {
     use wire::RequestV7 as W;
     let mb = |b: &Option<u64>| b.map(|b| b as f64 / 1e6);
-    match r.clone() {
+    Some(match r.clone() {
         WriteRequestV1::ToggleBlock(t) => W::ToggleBlock(t),
         WriteRequestV1::RemoveRule { id, hash } => W::RemoveRule { id, hash },
         WriteRequestV1::SetRuleTimer { id, hash, secs } => W::SetRuleTimer { id, hash, secs },
@@ -526,7 +640,8 @@ fn wire_request(r: &WriteRequestV1) -> wire::RequestV7 {
         WriteRequestV1::CheckPorts(m) => W::CheckPorts(m),
         WriteRequestV1::SetLimit { exe, up_bps, down_bps } => W::SetLimit { exe, up_mb: mb(&up_bps), down_mb: mb(&down_bps) },
         WriteRequestV1::AddRules { action, rules, time, place } => W::AddRules { action, rules, time, place, source: wire::RuleSource::Local },
-    }
+        WriteRequestV1::ReplaceRules { .. } | WriteRequestV1::AcceptBaseline { .. } => return None,
+    })
 }
 
 const _: () = assert!(MAX_NARROWING_RULES == crate::monitor::write::MAX_NARROWING_RULES);

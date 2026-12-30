@@ -344,6 +344,11 @@ fn header(raw: &[u8]) -> Result<(Context, Hash), SignError> {
 }
 
 /// Checks `ctx` and `fleet` of a signed structure.
+/// The context of a signed map, without checking its signature.
+pub fn context_of(raw: &[u8]) -> Result<Context, SignError> {
+    Ok(header(raw)?.0)
+}
+
 fn check_header(ctx: Context, fleet: &Hash, raw: &[u8]) -> Result<(), SignError> {
     let (got_ctx, got_fleet) = header(raw)?;
     if got_ctx != ctx {

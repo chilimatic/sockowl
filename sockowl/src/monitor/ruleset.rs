@@ -127,10 +127,10 @@ impl<K: Kernel> Monitor<K> {
     }
 
     /// Adds the rule, or removes it if it exists.
-    /// Blocks a hostname pattern. Saved with the rules (s).
+    /// Blocks a hostname pattern. Saved with the rules (s). Host blocks
+    /// are in the ledger's rule set since S24: a local change (a fleet
+    /// write makes it the controller's).
     pub(crate) fn block_host(&mut self, pattern: &str, comment: &str) -> String {
-        // Host blocks are not in the ledger (it covers rules, default and
-        // limits): no origin is needed.
         self.change_rules(&rules::Origin::default(), |r| {
             r.add_host(pattern, comment)?;
             let p = rules::host_pattern(pattern)?;
@@ -139,8 +139,9 @@ impl<K: Kernel> Monitor<K> {
     }
 
     /// Reads every host block list again (SIGHUP, r in the Hosts tab). A
-    /// write transaction (`auto`: the lists are not in the ledger, so it
-    /// makes no entry), so it takes the rule lock like every change.
+    /// write transaction (`auto`: the ledger keeps the lists, not their
+    /// names, so it makes no entry), so it takes the rule lock like every
+    /// change.
     pub(crate) fn reload_blocklists(&mut self) -> String {
         if self.rules.blocklists.is_empty() {
             return "no blocklists in the rules file".into();
@@ -633,6 +634,17 @@ impl<K: Kernel> Monitor<K> {
             lost += self.probe.mark_pids(id, &pids);
         }
         (lost > 0).then(|| format!("exe marks full: exe rules do not apply to {lost} processes")).or(inode_error)
+    }
+}
+
+/// Reads new host block lists for `Rules::set_ledger_set`, with the
+/// budget of names that `used` names (the lists in force) leave.
+pub(crate) fn list_reader(used: usize) -> impl FnMut(&str) -> Result<(HashSet<String>, usize), String> {
+    let mut left = crate::blocklist::MAX_NAMES.saturating_sub(used);
+    move |p: &str| {
+        let names = read_blocklist(Path::new(p), left);
+        left -= names.as_ref().map_or(0, |(n, _)| n.len().min(left));
+        names
     }
 }
 

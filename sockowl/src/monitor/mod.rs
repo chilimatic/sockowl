@@ -32,6 +32,7 @@ mod alerts;
 pub(crate) mod listen;
 mod logging;
 mod ruleset;
+pub(crate) use ruleset::list_reader;
 pub(crate) mod write;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -151,6 +152,9 @@ pub(crate) trait RuleLedger: Send {
     fn revision(&self) -> sockowl_proto::ledger::RevisionV1;
     /// Whether `rev` is a revision of this ledger.
     fn knows(&self, rev: &sockowl_proto::ledger::RevisionV1) -> bool;
+    /// Records that `by` accepts revision `rev` as the baseline (S24): no
+    /// rule changes, the counter grows. The new revision; Err: refused.
+    fn accept(&mut self, by: &rules::Origin, rev: &sockowl_proto::ledger::RevisionV1) -> Result<sockowl_proto::ledger::RevisionV1, String>;
 }
 
 pub(crate) struct Monitor<K: Kernel = Probe> {

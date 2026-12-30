@@ -155,6 +155,8 @@ enum Item {
     Log(LogEvent),
     Alert(RawStr),
     Listener(NewListener),
+    /// The signed answer to a write (S24), as `sockowld` signed it.
+    Ack(Vec<u8>),
 }
 
 /// The bytes an item holds in [`Pending`]: its strings and a fixed part.
@@ -168,6 +170,7 @@ fn item_size(item: &Item) -> usize {
                 .sum(),
             Item::Alert(t) => t.as_bytes().len(),
             Item::Listener(l) => l.comm.as_bytes().len() + l.exe.as_bytes().len(),
+            Item::Ack(b) => b.len(),
         }
 }
 
@@ -204,6 +207,12 @@ impl Pending {
 
     pub fn listener(&mut self, l: NewListener, at: Instant) {
         self.push(Item::Listener(l), at);
+    }
+
+    /// The signed answer of `sockowld` to a write of the hub: it goes in
+    /// order with the other items.
+    pub fn ack(&mut self, bytes: Vec<u8>, at: Instant) {
+        self.push(Item::Ack(bytes), at);
     }
 
     /// The usage; it replaces one that was not sent.
@@ -463,7 +472,7 @@ impl Link {
                 .is_none_or(|t| now.saturating_duration_since(t) >= PROBLEM_EVERY)
         {
             let detail = format!(
-                "{lost} log events, alerts or listeners dropped: the relay's queue was full"
+                "{lost} log events, alerts, listeners or write answers dropped: the relay's queue was full"
             );
             let p = HostProblem {
                 kind: ProblemKind::LogIncomplete,
@@ -528,6 +537,7 @@ impl Link {
                     age_ms,
                     listener: l.clone(),
                 }),
+                Item::Ack(b) => HostToHubV1::Ack(cbor::Bytes(b.clone())),
             };
             // The log batch before goes first: the order stays.
             if !logs.is_empty() {
@@ -537,8 +547,9 @@ impl Link {
                 if !envs.is_empty() {
                     break;
                 }
-                self.notes
-                    .push("alert or listener too large for an update, not sent".into());
+                self.notes.push(
+                    "alert, listener or write answer too large for an update, not sent".into(),
+                );
             }
             pending.pop();
         }

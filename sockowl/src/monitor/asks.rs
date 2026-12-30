@@ -140,6 +140,12 @@ impl<K: Kernel> Monitor<K> {
         };
         p.selected = di;
         p.scope = scope;
+        // Kept for a late answer (S24): who answered, and how.
+        let by = match &self.write_gate {
+            Some(_) => sockowl_proto::local::Origin::Controller { name: user.into() },
+            None => sockowl_proto::local::Origin::Ask { user: user.into() },
+        };
+        let closed = |rule| ask::Closed { id: question, dest: dest.into(), by: by.clone(), answer: a.into(), rule };
         match a {
             Answer::Once { allow } => {
                 let d = p.dests.remove(di);
@@ -150,6 +156,7 @@ impl<K: Kernel> Monitor<K> {
                 }
                 let action = if allow { sockowl_common::ACTION_ALLOW } else { sockowl_common::ACTION_DENY };
                 self.answer_conns(&d.conns, action);
+                self.asks.close(closed(None));
                 let target = d.host.unwrap_or_else(|| d.remote.to_string());
                 Ok(format!("{} {comm} to {target}:{} once", if allow { "allowed" } else { "denied" }, d.port))
             }
@@ -167,6 +174,7 @@ impl<K: Kernel> Monitor<K> {
                 let action = if allow { rules::Action::Allow } else { rules::Action::Deny };
                 let label = format!("{action} {m}");
                 let origin = rules::Origin::Ask { user: user.to_string() };
+                let made = m.clone();
                 let msg = self.change_rules_checked(&origin.clone(), |r| {
                     let done = r.upsert(action, m, "asked", time, rules::Place::Top, rules::unix_now(), origin)?;
                     let how = match time {
@@ -176,6 +184,10 @@ impl<K: Kernel> Monitor<K> {
                     };
                     Ok(if done.added() { format!("{label} ({how})") } else { format!("{label}: the same rule without an end is in the table") })
                 });
+                if msg.is_ok() {
+                    let rule = self.rules.rules.iter().find(|r| r.action == action && r.m == made).map(rules::ledger_rule);
+                    self.asks.close(closed(rule));
+                }
                 self.drop_decided_asks();
                 msg
             }

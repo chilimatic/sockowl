@@ -70,7 +70,7 @@ pub(crate) struct Fake {
     pub(crate) default: u8,
     conns: HashMap<sockowl_common::ConnKey, sockowl_common::ConnState>,
     names: VecDeque<sockowl_common::NameEvent>,
-    asks: VecDeque<sockowl_common::AskEvent>,
+    pub(crate) asks: VecDeque<sockowl_common::AskEvent>,
     denies: VecDeque<sockowl_common::DenyEvent>,
     verdicts: Vec<(sockowl_common::ConnKey, u8)>,
     pub(crate) fail_block: bool,
@@ -223,7 +223,7 @@ impl Kernel for Fake {
     }
 }
 
-fn key(port: u16) -> sockowl_common::FlowKey {
+pub(crate) fn key(port: u16) -> sockowl_common::FlowKey {
     // TEST-NET-2 addresses and high ports: no real socket matches them.
     let mut k = sockowl_common::FlowKey {
         family: 4,
@@ -2349,7 +2349,7 @@ fn every_kind_of_rule_diff_has_its_class() {
 #[test]
 fn the_write_gate_needs_the_revision_the_keys_and_the_host() {
     use write::{DiffClass as D, WriteGate};
-    let gate = |controller_key, read_only, base_rev| WriteGate { name: "ctl".into(), controller_key, read_only, base_rev, prepared: 0, outcome: None };
+    let gate = |controller_key, read_only, base_rev| WriteGate::new("ctl".into(), controller_key, read_only, base_rev);
     let r = Rules::default();
     let run = |mut g: WriteGate, class, counter| write::gate_for_test(&mut g, class, counter, &r, &r);
     assert_eq!(run(gate(false, false, Some(4)), D::Narrowing, Some(4)), Ok(()));

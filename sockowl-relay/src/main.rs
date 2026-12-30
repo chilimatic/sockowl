@@ -611,8 +611,11 @@ impl Relay {
             ToClient::Listener(l) => self.pending.listener(l, now),
             ToClient::Usage(u) => self.pending.usage(u),
             ToClient::Head(h) => self.on_head(h, now),
-            // Answers to manifest deliveries and writes: the hub can make
-            // many.
+            // The signed answer to a write goes to the hub, which sends it
+            // to the controller's sessions (S24).
+            ToClient::WriteAck(b) => self.pending.ack(b.0, now),
+            // Answers to manifest deliveries and writes that cannot be
+            // signed: the hub can make many.
             ToClient::Reply(r) => self.local_line(&r.msg.display()),
             ToClient::Error(e) => self.local_line(&e.display()),
             // Not in the relay stream of sockowld.

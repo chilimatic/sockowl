@@ -3331,6 +3331,192 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   next `sockowl/local/request` version after S16 (v5 if nothing else
   bumps it first) and `proto::VERSION` + 1.
 - Risks: the CLI is a stop-gap until S40. Keep it small.
+- As-built (worktree `feature/fleet-s24`, not yet merged):
+  - Answers to writes (`sockowl-fleet/src/ack.rs`). `sockowld` answers
+    each fleet write with a signed reply (`sockowl/write/reply` v1: the
+    signed map and the host key signature). The map is an `AckV1`
+    (`sockowl/ack/v1`) or a `ConflictV1` (`sockowl/conflict/v1`). Both
+    name the write by its signer and the BLAKE3 hash of the signed write
+    map (`write_ref`), and carry the host's revision after the write and
+    its manifest head. The ack result is typed: `Applied`,
+    `CommittedNotApplied` or `Refused(reason)`. The reason is escaped and
+    cut to 1 KiB. The host key may sign only the ack and conflict
+    contexts through `HostLedger::sign_answer`. `verify_reply` checks the
+    size (at most 1 MiB), the context, that the host is a host member
+    with a host key (and, at the hub, the host of the session), and the
+    signature.
+  - The result comes from the `Outcome` of `DaemonFleet::fleet_write`,
+    never from the text of a message. A request that is Ok is `Applied`.
+    It is `CommittedNotApplied` when the host is Stuck after it (the
+    ledger entry is durable, the kernel write failed; N6), but only for a
+    write that changes rules. An Err is `Refused`, or a conflict when the
+    write gate marked it as one. A write gets no signed answer, only the
+    text reply as in S23, when the ledger is not open (no host name), the
+    write floor has a problem, or the write fails before its signature
+    checked (too large, bytes that are no write, an unknown signer, a bad
+    signature). The answer goes to the signer, and that signer is not
+    known until the signature checks.
+  - Conflicts. A write with a `base_rev` that is not the revision
+    counter is refused before it runs (at the place of check 11) with a
+    `ConflictV1`. The write gate also marks a conflict that it finds in
+    `prepare`. The conflict carries the current revision, the full rule
+    set of the fold, and the signed ledger events since `base_rev`
+    (`HostLedger::events_since`: from the first entry above the base, with
+    the `auto` entries after it). It has at most the 64 newest events and
+    `more` when older ones were left out. A conflict over 1 MiB leaves the
+    events out and sets `more`. A conflict that is still too large becomes
+    a refusal that says so.
+  - Answers to questions (the owner decision of the lead). The ask id
+    binds an answer: a `base_rev` that differs does not refuse a valid
+    answer to an open question (`WriteGate::answer`), so the first valid
+    answer wins. The monitor keeps the 256 newest answers that closed a
+    destination (`ask::Closed`: id, destination, who, the answer and the
+    rule it made, or none for an answer once). A later answer to a
+    destination that is no longer open gets a `ConflictV1` with
+    `AnswerConflictV1` (the first answer and its rule) and no ledger
+    events. An answer to a question that timed out or is not in the kept
+    list is refused as before ("question already answered or timed
+    out").
+  - New write requests (only in `WriteRequestV1`, not on the local
+    socket; both need the controller key):
+    - `ReplaceRules { rules }`: the given `RuleSetV2` in place of the
+      rules, the default action, the limits, the host blocks and the
+      blocklists, in one write transaction with the usual gate checks.
+      Rules keep the origins and end times that the set names (a timed
+      rule keeps its end), so a revert to an older set gives that set's
+      hash again. The ledger entry is the controller's (class
+      `control`). A new blocklist in the set is read from its path with
+      the name budget of the monitor.
+    - `AcceptBaseline { rev }`: a `control` entry `baseline-accepted`
+      that changes no rule and raises the counter, under the rule lock.
+      It needs a `base_rev` equal to the counter, and `rev` must be the
+      host's revision now; else a conflict. A read-only host and a Stuck
+      host refuse it.
+    - `write/v1` stays version 1 with the two new variants: nothing with
+      S23 is released, so no host reads the old form.
+  - Host blocks and blocklists are in the ledger. `RuleSetV2`
+    (`sockowl/ledger/rule-set` v2) adds `hosts` (pattern and comment,
+    sorted) and `lists` (path, comment and URL, sorted). A set without
+    host blocks and lists is hashed in its v1 form, so revisions from
+    before S24 keep their hash. New changes `host-block-set` and
+    `blocklist-set` (v1), and `rules-replaced` v2 (v1 upcasts). A diff
+    with one changed part gets that part's change type, more than one
+    gives `rules-replaced`. An `auto` entry may not change host blocks or
+    lists. So a fleet `BlockHost` or `RemoveHost` is a ledger entry and
+    raises the revision; the commit saves the rules file through the
+    fold, and the S23 special save of changed host blocks is gone. After
+    an upgrade, a host with host blocks records them once as a `file`
+    entry at the first reconcile.
+  - The manifest refuses a member whose `request_key` equals its
+    `controller_key`.
+  - Local protocol: `VERSION` 24, `ToClientV9` adds `WriteAck(bytes)`,
+    for the client that sent the `FleetWrite` only (the relay). Golden
+    file `to-client/v9.jsonl`. The request version is unchanged.
+    `sockowl-client` and the TUI ignore `WriteAck`; `sockowl-desktop`
+    needed no change.
+  - Relay: `WriteAck` goes to the hub as `HostToHubV1::Ack` with the
+    same bytes, in order with log events, alerts and listeners, in the
+    same bounded queue.
+  - Hub: a `HostToHubV1::Ack` is checked with `verify_reply` against the
+    hub's head and the session's host. It is kept for the member that
+    signed the write: at most 16 per member (the oldest goes), 16 MiB for
+    all members together (a new one that does not fit is dropped), each
+    for 5 minutes. The next tick of a UI session of that member sends
+    each as `HubToUiV1::Ack` or `Conflict`, one update each, before the
+    snapshots. One that fails its check or is dropped is counted as
+    dropped.
+  - `sockowl fleet write --host NAME [--base-rev N] [--controller]
+    [--dir DIR] [--head HEX] [--out FILE] REQUEST_JSON`: reads the
+    request as JSON, the keys and the genesis manifest of the key
+    directory, finds the member with this request key, and builds a
+    write (random nonce, valid for 5 minutes). The head is `--head`, or
+    the genesis by default; the help text says that a host refuses a
+    genesis head once the fleet has a newer manifest version. The command
+    decodes what it will sign and shows the signer, the host and the
+    request, with every character outside printable ASCII written as
+    `\u{..}`. With `--controller` this text is in the passphrase prompt
+    of the controller key. With `--out` the signed write goes into a new
+    0600 file and is not sent.
+  - Without `--out` the write goes through the hub
+    (`sockowl/src/fleet_send.rs`, the only module that dials). It dials
+    the hub addresses of the genesis on port 7466 in order, with the
+    Noise key `noise.key` of the key directory (handshake timestamps in
+    `hub-timestamps` there). It sends the hello and `UiToHubV1::Write`,
+    and waits at most 30 s for a `HubToUiV1::Ack` or `Conflict` whose
+    answer names this write. It checks the answer with `verify_reply`
+    against the genesis and prints it (host text escaped). No answer in
+    30 s is an error that says the write may still wait at the hub for up
+    to 5 minutes. This module is a stop-gap: the UI client of S38
+    replaces it.
+  - `sockowl` depends on `sockowl-transport` (a workspace crate) only
+    under the `fleet` feature (approved 2026-12-30). The default build
+    does not pull it in, and `Cargo.lock` gains only that edge.
+  - Fuzz target `signed_write` also decodes `AckV1`, `ConflictV1` and
+    `SignedReplyV1`, and runs `write_ref` and `verify_reply`.
+- Proto and versions: new `sockowl/ack/v1`, `sockowl/conflict/v1`,
+  `sockowl/write/reply` v1 (golden files in
+  `sockowl-fleet/testdata/sockowl/ack/` and `conflict/`);
+  `sockowl/ledger/rule-set` v2, `host-block-set` v1, `blocklist-set` v1,
+  `rules-replaced` v2 (golden files and the v2 hash in
+  `sockowl-proto/testdata/sockowl/ledger/`); local `VERSION` 24 with
+  `ToClientV9`. The net types are unchanged (`HostToHubV1::Ack` and
+  `HubToUiV1::Ack`/`Conflict` were there).
+- Tests: `sockowl-proto` ledger: the v2 rule set and its hash, the v1
+  hash unchanged, host and list diffs, `rules-replaced` v1 upcast, an
+  `auto` entry may not change host blocks. `sockowl-fleet`: ack and
+  conflict verify with the host key, wrong answers are refused (another
+  host, a changed map or signature, a non-host signer), a large conflict
+  leaves the events out, `write_ref`, golden files; `events_since`; the
+  manifest refuses a reused key. `sockowl`: the S23 fleet write tests now
+  read the signed answer and check it against the manifest and the
+  write; two writes on the same `base_rev` give one `applied` and one
+  conflict with the rule set and the entry since the base; the first
+  answer to a question wins and the second gets the first answer and its
+  rule; `ReplaceRules` needs the controller key, keeps a timed rule's end
+  and gives the old hash on a revert; `AcceptBaseline`; a fleet host
+  block is a `control` entry and raises the revision; a Stuck commit is
+  `committed, not applied`; `fleet write` signs into a new file and
+  never over one, with the genesis or `--head` as head; `fleet write`
+  through a fake hub on this machine (Noise handshake, the first address
+  refused, the second answers) gets the host's ack back and checks it.
+  `sockowl-relay`: a write answer goes in order with the
+  other items. `sockowl-hub`: an answer goes to the signer's UI session
+  as `Ack` or `Conflict`; a bad signature or another host's answer is
+  dropped; kept answers expire.
+- Not verified: a write and its answer end to end over real hub, relay
+  and `sockowld` processes (each hop is tested on its own; the CLI only
+  against a fake hub in a test, not `sockowl-hub`); the CLI's passphrase
+  prompt on a real terminal; the fuzz target was only compiled, not run.
+- Deferred:
+  - A later `applied` when a Stuck host's retry works is not sent; the
+    controller sees it in the snapshot.
+  - Two controllers: the manifest cannot add a second controller until
+    S29, so the acceptance test runs two writes of one controller on the
+    same `base_rev` (two of its UIs). The host checks only the base, not
+    who wrote it.
+- Open owner questions (safe defaults in place):
+  - May `sockowl` depend on `sockowl-transport` (a workspace crate,
+    under the `fleet` feature) so that `fleet write` sends the write
+    through the hub and prints the answer? Answered 2026-12-30: yes,
+    under the `fleet` feature only; built.
+  - `fleet write` uses the genesis as the head. After a manifest version
+    the host refuses such writes (stale head). Should it take `--head`,
+    or wait for S40? Answered 2026-12-30: an optional `--head HEX`, the
+    genesis stays the default; built.
+  - A write answer goes to one UI session of the signer (the first that
+    ticks). Should every session of the member get it?
+  - `ReplaceRules` keeps the origins that the set names (needed for a
+    revert to give the old hash). A controller can then write a rule
+    that shows another origin, for example an ask of a user; the ledger
+    entry still names the controller. Is that acceptable, or should new
+    rules always show the controller?
+  - A write refused before its signature checked, or while the write
+    floor has a problem, gets no signed answer (only the text reply to
+    the relay). Is that right?
+  - After a `sockowld` restart the kept answers are gone: a late answer
+    to a question of the earlier run is refused as from an earlier run,
+    not answered with a conflict.
+
 
 ### S25 – State statements, head beacons, head lag
 

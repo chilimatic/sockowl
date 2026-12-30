@@ -388,6 +388,14 @@ pub(crate) fn check_member(m: &MemberV1) -> Result<(), ManifestError> {
     }
     if let Some(k) = &m.controller_key {
         check_ed25519(KeyKind::Controller, k, &format!("{who} controller_key"))?;
+        // One key would sign both halves of a write that is not narrowing
+        // (the S23 review). The check of keys used twice in the manifest
+        // finds it too; this one names the reason.
+        if m.request_key.as_ref() == Some(k) {
+            return invalid(format!(
+                "{who}: request_key and controller_key are the same key"
+            ));
+        }
     }
     if let Some(k) = &m.data_key {
         check_x25519(k, &format!("{who} data_key"))?;
@@ -874,6 +882,17 @@ pub(crate) mod tests {
         // The recovery key as a request key.
         let e = err(check(|g| g.members[2].request_key = Some(g.recovery)));
         assert!(e.contains("used twice"), "{e}");
+        // One key as request key and controller key of the same member.
+        let e = err(check(|g| {
+            g.members[2].request_key = g.members[2].controller_key
+        }));
+        assert!(
+            e.contains("request_key and controller_key are the same key"),
+            "{e}"
+        );
+        let mut m = genesis().manifest().members[2].clone();
+        m.request_key = m.controller_key;
+        assert!(check_member(&m).is_err(), "also in a chain change");
     }
 
     /// A change to a valid genesis and the error it must give.
