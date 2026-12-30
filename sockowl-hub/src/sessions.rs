@@ -2842,18 +2842,23 @@ impl Sess<'_> {
             return None;
         }
         self.state_in = Some(now);
-        let checked = {
+        let (checked, on_head) = {
             let c = lock(&self.hub.chain);
-            statement::verify_state(c.0.state(), Some(name), &bytes).map(|s| {
-                let at = (0..=c.0.seq()).find(|q| c.0.hash_at(*q) == Some(s.head));
-                (s, at, c.0.seq())
-            })
+            (
+                statement::verify_state(c.0.state(), Some(name), &bytes).map(|s| {
+                    let at = (0..=c.0.seq()).find(|q| c.0.hash_at(*q) == Some(s.head));
+                    (s, at, c.0.seq())
+                }),
+                statement::unchecked_statement_head(&bytes) == Some(c.0.head()),
+            )
         };
         let (s, at, head) = match checked {
             Ok(x) => x,
             Err(e) => {
-                if matches!(e, statement::StatementError::Signature(sockowl_fleet::sign::SignError::BadSignature)) {
-                    // Shown like a bad write (owner decision 2026-12-30).
+                // Shown like a bad write (owner decision 2026-12-30), only
+                // for a statement of the hub's head: one of an older head
+                // may be signed with a key changed since (CR-14).
+                if on_head && matches!(e, statement::StatementError::Signature(sockowl_fleet::sign::SignError::BadSignature)) {
                     self.bad_signature(Signed::State, now);
                 }
                 self.count_dropped(1);
@@ -2904,13 +2909,19 @@ impl Sess<'_> {
             return;
         }
         self.beacon_in = Some(now);
+        // A beacon for another head than the hub's is dropped as stale
+        // (code review CR-3), before its signature check: hosts on the
+        // hub's head would refuse it, and a bad signature of an older head
+        // may come from a key changed since (CR-14).
         let checked = {
             let c = lock(&self.hub.chain);
-            statement::verify_beacon(c.0.state(), Some(&self.member.name), &bytes)
-                .map(|b| (b, c.0.head()))
+            (statement::unchecked_statement_head(&bytes) == Some(c.0.head()))
+                .then(|| statement::verify_beacon(c.0.state(), Some(&self.member.name), &bytes).map(|b| (b, c.0.head())))
         };
-        // A beacon for another head than the hub's is dropped too (code
-        // review CR-3): hosts on the hub's head would refuse it.
+        let Some(checked) = checked else {
+            self.count_dropped(1);
+            return;
+        };
         let b = match checked {
             Ok((b, head)) if b.head == head => b,
             Err(statement::StatementError::Signature(sockowl_fleet::sign::SignError::BadSignature)) => {

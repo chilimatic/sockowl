@@ -870,6 +870,9 @@ fn waiting_writes_are_bounded() {
     let h = host(&d);
     enabled(&h);
     let (mut m, mut f) = start(&h, true);
+    let t = Instant::now();
+    f.statement_round(&mut m, t);
+    f.take_out();
     let c = f.host.chain().unwrap();
     let fleet = c.state().fleet();
     let mk = |n: u8| {
@@ -890,8 +893,13 @@ fn waiting_writes_are_bounded() {
     for n in 0..beacons::MAX_PARKED_PER_SIGNER as u8 {
         assert!(send(&mut f, &mut m, mk(n)).starts_with("fleet write waits: "));
     }
+    f.statement_round(&mut m, t + beacons::STATE_MIN_GAP);
+    f.take_out();
     let msg = send(&mut f, &mut m, mk(99));
     assert!(msg.starts_with("refused: unknown") && msg.contains("too many writes"), "{msg}");
+    // Code review CR-12: a write with no room still asks for the head.
+    f.statement_round(&mut m, t + beacons::STATE_MIN_GAP * 2);
+    assert!(matches!(&f.take_out()[..], [ToClient::State(_)]), "the head is still asked for");
 }
 
 /// S25-R2-6: the problems of the fleet writes do not hide each other: a
@@ -945,6 +953,49 @@ fn forged_writes_and_beacons_show_a_red_problem() {
     assert!(p.contains("2 fleet writes/beacons with a bad signature since ") && p.contains("last claimed signer ctl: the hub or relay may be compromised"), "{p}");
     // The real write still passes: the forged copy used no nonce.
     assert_eq!(send(&mut f, &mut m, real), "applied");
+}
+
+/// Code review CR-14: a bad signature of a write or beacon that names an
+/// older head of the host is no forgery (the key may have changed since,
+/// and a write can wait at the hub for minutes); on the host's current
+/// head it is.
+#[test]
+fn a_bad_signature_on_an_older_head_is_no_forgery() {
+    use sockowl_fleet::chain::SegmentV1;
+    let d = super::tests::Dir::new("write-forged-old-head");
+    let h = host(&d);
+    enabled(&h);
+    let (mut m, mut f) = start(&h, true);
+    let t = Instant::now();
+    let g = f.host.chain().unwrap().head();
+    let v1 = new_request_key_version(&f);
+    let seg = SegmentV1::encode([v1.raw()]).unwrap();
+    let Some((Some(ToClient::Reply { .. }), true)) = f.request(&Request::DeliverManifest(seg), &mut m, t) else { panic!() };
+    let forged_at = |f: &DaemonFleet, head, n: u8| {
+        let now = wall_ms();
+        let w = WriteV1 {
+            ctx: Context::Write,
+            fleet: f.host.chain().unwrap().state().fleet(),
+            host: ActorId::new("web1").unwrap(),
+            base_rev: None,
+            head,
+            issued_at: now,
+            nonce: Nonce([n; 16]),
+            expiry: now + 60_000,
+            request: WriteRequestV1::ScanDevices,
+        };
+        write::sign(ActorId::new("ctl").unwrap(), w, &key(KeyKind::Request, 0x43), None).unwrap()
+    };
+    let b = forged_at(&f, g, 1);
+    let msg = send(&mut f, &mut m, b);
+    assert!(msg.starts_with("fleet write refused: ") && msg.contains("signature"), "{msg}");
+    let b = beacon(&f, "ctl", 0x43, g, 1);
+    let msg = send_beacon(&mut f, &mut m, b);
+    assert!(msg.starts_with("beacon refused: ") && !msg.contains("claimed signer"), "{msg}");
+    assert_eq!(f.forgeries.problem(Instant::now()), None, "no forgery on an older head");
+    let b = forged_at(&f, v1.hash(), 2);
+    send(&mut f, &mut m, b);
+    assert!(f.forgeries.problem(Instant::now()).unwrap().starts_with("1 fleet writes/beacons"), "a forgery on the current head");
 }
 
 /// Version 1 of the chain of `f`, not delivered: a new view user `phone`

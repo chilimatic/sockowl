@@ -578,13 +578,14 @@ impl DaemonFleet {
     /// Keeps a write whose head this host does not have (its signature
     /// checked), and asks the hub for that head. It waits at most
     /// `FETCH_WAIT`, and not past its expiry.
+    /// The head is asked for also when there is no room for the write
+    /// (code review CR-7, CR-12).
     fn park(&mut self, bytes: &[u8], now: Instant) -> Result<(), &'static str> {
+        self.statements.want_head();
         let (by, write) = sockowl_fleet::ack::write_ref(bytes).ok_or("malformed write")?;
         let left = expiry_of(bytes).map_or(0, |e| e.saturating_sub(wall_ms()));
         let until = now + beacons::FETCH_WAIT.min(Duration::from_millis(left));
-        self.parked.park(beacons::Waiting { bytes: bytes.to_vec(), by, write, until })?;
-        self.statements.want_head();
-        Ok(())
+        self.parked.park(beacons::Waiting { bytes: bytes.to_vec(), by, write, until })
     }
 
     /// A signed write of a controller: checks it (see the module
@@ -618,12 +619,15 @@ impl DaemonFleet {
             Ok(v) => v,
             // Decode errors name parts of the input: never logged.
             Err(WriteError::Cbor(_)) => return unsigned("malformed write".into()),
-            // The signer is known at the host's head and the write names a
-            // head the host has, but its signature fails: the hub checked
-            // it, so a hub or relay changed it (or a bug). A warning and a
-            // red problem (owner decision 2026-12-30).
+            // The signer is known at the host's head, the write names that
+            // head, but its signature fails: the hub checked it, so a hub
+            // or relay changed it (or a bug). A warning and a red problem
+            // (owner decision 2026-12-30). A write that names an older head
+            // may be signed with a key changed since (it can wait at the
+            // hub for minutes): no forgery (code review CR-14).
             Err(e @ WriteError::Signature(sockowl_fleet::sign::SignError::BadSignature)) => {
-                if let Some((by, hash)) = sockowl_fleet::ack::write_ref(bytes)
+                if write::unchecked_head(bytes) == Some(chain.head())
+                    && let Some((by, hash)) = sockowl_fleet::ack::write_ref(bytes)
                     && let Some(w) = self.forgeries.record("write", &by, Some(hash), now, now_ms)
                 {
                     eprintln!("<4>sockowld: warning: {w}");

@@ -350,6 +350,18 @@ pub fn unchecked_beacon_ref(bytes: &[u8]) -> Option<(ActorId, Hash)> {
     cbor::from_slice::<Head>(&s.body.0).ok().map(|h| (h.by, h.head))
 }
 
+/// The `head` a state statement or a beacon names, read without checking
+/// its signature: a bad signature counts as one only for a frame on the
+/// receiver's own head (code review CR-14).
+pub fn unchecked_statement_head(bytes: &[u8]) -> Option<Hash> {
+    let s = decode(bytes).ok()?;
+    #[derive(Deserialize)]
+    struct Head {
+        head: Hash,
+    }
+    cbor::from_slice::<Head>(&s.body.0).ok().map(|h| h.head)
+}
+
 /// Checks a state statement against the manifest state `st`: the host it
 /// names is a host member with a host key (`from`, if given, must be that
 /// host), and the host key signature checks. The checked statement.

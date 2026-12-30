@@ -3768,8 +3768,11 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     the host's queue limits, and goes at the host's 4 a second like any
     write. The record stays for the answer.
   - Forged writes and beacons (owner decision 2026-12-30). A write or
-    beacon whose signer is known at the host's head (and that names a
-    head the host has) but whose signature fails is a forgery: the hub
+    beacon whose signer is known at the host's head, that names the
+    host's current head, but whose signature fails is a forgery (code
+    review CR-14: one that names an older head may be signed with a key
+    changed since, as a write can wait at the hub for minutes, and gets
+    the usual refusal only): the hub
     checks signatures before it passes them on, so a hub or relay
     changed it, or there is a bug. `sockowld` logs a journal warning
     (`<4>` priority prefix) with the claimed signer, the kind and the
@@ -3780,8 +3783,10 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     h after the last one (monotonic clock; kept in memory). Frames that
     cannot be checked (`SignerAtUnknownHead`, a beacon of a signer not
     known at the host's head) are no forgery: a log line only. At the
-    hub, a UI's head beacon or a host's state statement with a bad
-    signature is shown like a bad write: a red `InvalidSignature`
+    hub, a UI's head beacon or a host's state statement that names the
+    hub's head and has a bad signature is shown like a bad write (a
+    beacon for another head is dropped as stale before its signature
+    check, CR-14): a red `InvalidSignature`
     problem for that member and a journal warning, at most once per
     60 s per member (the next warning counts the others).
     Residual risk: the host keeps no unchecked write, so a hostile hub
@@ -3939,7 +3944,9 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   and the answer is a refusal); a write and a beacon of a known signer
   with a bad signature get no signed answer and show the red forgery
   problem with the count and the claimed signer, and the real write
-  still passes; the forgery warning goes at most every 10 s with the
+  still passes; a bad signature on an older head is no forgery
+  (CR-14); a write over the waiting bound still asks for the head
+  (CR-12); the forgery warning goes at most every 10 s with the
   count of the others, and the problem goes 24 h after the last one; `fleet.toml` sets the timing, a bad value, an unknown
   key or a file others may write keeps the defaults with a problem
   (R2-4); a damaged statement counter stays visible next to the beacon
@@ -3960,7 +3967,8 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
   when the host states its head, and the host's answer then goes to the
   UI session; one whose host states the head only after the write hold
   does not go again; a UI beacon and a host statement with a bad
-  signature show `InvalidSignature` for their member;
+  signature show `InvalidSignature` for their member, but not for an
+  older head than the hub's (CR-14);
   a beacon goes to the host session with the same bytes,
   a bad signature, a too early one and a replay (also after a restart)
   are dropped, a good beacon right after a bad one in one session is
@@ -4079,6 +4087,14 @@ none of the contest rules. S29 to S35 add more controllers and the rest.
     unchecked path.
   - CR-11: closed. The unchecked room without a bound per signer is
     gone with the unchecked path.
+  - CR-12: fixed. A checked write that gets no room in the waiting set
+    asks for the head again (`want_head` before the bound check).
+  - CR-13: fixed. An `if let` match guard (newer than Rust 1.90, the
+    workspace MSRV) is rewritten; the 1.90 checks pass.
+  - CR-14: fixed. A bad signature counts as a forgery (host) or
+    `InvalidSignature` (hub) only for a frame that names the receiver's
+    current head; one for an older head gets the usual refusal or is
+    dropped as stale.
 - Open owner questions (safe defaults in place):
   - A beacon for a head older than the host's does not count. Is that
     right, or should any beacon of an active controller count?

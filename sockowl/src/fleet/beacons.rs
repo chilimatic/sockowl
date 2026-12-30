@@ -122,9 +122,14 @@ impl Beacons {
             {
                 return Ok(None);
             }
-            // The signer is known at a head the host has: a forgery.
-            Err(E::Signature(sockowl_fleet::sign::SignError::BadSignature)) if let Some((by, _)) = unchecked => {
-                return Err(Refused::Forged(by));
+            // The signer is known at the host's head and the beacon names
+            // that head: a forgery. One for an older head may be signed
+            // with a key changed since: no forgery (code review CR-14).
+            Err(e @ E::Signature(sockowl_fleet::sign::SignError::BadSignature)) => {
+                return Err(match unchecked {
+                    Some((by, h)) if h == chain.head() => Refused::Forged(by),
+                    _ => e.to_string().into(),
+                });
             }
             // Decode errors name parts of the input: never logged.
             Err(E::Cbor(_)) => return Err("malformed beacon".into()),

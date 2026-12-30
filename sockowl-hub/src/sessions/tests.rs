@@ -2585,3 +2585,33 @@ fn bad_beacon_and_statement_signatures_are_shown() {
     drop((host, ui));
     stop(hub, flag);
 }
+
+/// Code review CR-14: a beacon or state statement with a bad signature
+/// that names an older head than the hub's is dropped as stale, not
+/// shown as `InvalidSignature` (the key may have changed since).
+#[test]
+fn a_bad_signature_on_an_older_head_is_not_shown() {
+    let t = TempDir::new("sess-bad-sigs-old");
+    let hub = hub_at(&t.0.join("store"), Limits::default());
+    let g = hub.head();
+    assert_eq!(add_web3(&hub), 1);
+    let (addr, flag) = listen(&hub);
+    let mut host = Client::connect(addr, HOST).unwrap();
+    host.hello(Some(g));
+    let mut bad_state: SignedStatementV1 = cbor::from_slice(&state_for(&hub, g.hash, 5)).unwrap();
+    bad_state.sig.0[0] ^= 1;
+    host.send(&[host_env(HostToHubV1::State(cbor::Bytes(cbor::to_vec(&bad_state).unwrap())))]);
+    host.pump_until_status(&hub, "dropped", |s| member_status(s, "web1").dropped == 1);
+    let mut ui = Client::connect(addr, USER).unwrap();
+    ui.hello(None);
+    let bad_beacon = {
+        let fleet = lock(&hub.chain).0.state().fleet();
+        let b = BeaconV1 { ctx: Context::Beacon, fleet, by: ActorId::new("laptop").unwrap(), head: g.hash, time: wall_ms(), counter: 1 };
+        sign_beacon(&SecretKey::new(KeyKind::Request, &secret(0x05)).unwrap(), b).unwrap()
+    };
+    ui.send(&[UiToHubV1::Beacon(cbor::Bytes(bad_beacon)).to_envelope(1).unwrap()]);
+    let s = ui.pump_until_status(&hub, "dropped", |s| member_status(s, "laptop").dropped == 1);
+    assert!(!s.problems.iter().any(|p| p.kind == "InvalidSignature"), "{:?}", s.problems);
+    drop((host, ui));
+    stop(hub, flag);
+}
